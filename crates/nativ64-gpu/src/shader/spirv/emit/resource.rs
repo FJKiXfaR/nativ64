@@ -687,6 +687,8 @@ pub(in crate::shader::spirv) struct Res {
     sampler_array: Option<u32>,
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
+    /// The same, with a typed format for `OpImageTexelPointer` (set 0, binding 5).
+    atomic_images: BTreeMap<u8, (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
     /// Static samplers: set 1, binding k = `samplers[k]`.
@@ -726,6 +728,7 @@ impl Res {
             textures: BTreeMap::new(),
             sampler_array: None,
             images: BTreeMap::new(),
+            atomic_images: BTreeMap::new(),
             lds: None,
             samplers: Vec::new(),
             imports: None,
@@ -751,6 +754,8 @@ const MIN_LDS: u32 = 256;
 const SET_BINDLESS: u32 = 0;
 const BIND_SAMPLED: u32 = 0;
 const BIND_STORAGE: u32 = 1;
+/// The storage images again with a typed format, for `OpImageTexelPointer`.
+const BIND_ATOMIC: u32 = 5;
 const BIND_SAMPLERS: u32 = 2;
 /// The set of the static samplers.
 const SET_STATIC: u32 = 1;
@@ -2646,6 +2651,30 @@ impl<'a> Tr<'a> {
         (var, img)
     }
 
+    /// The storage images again, as `OpImageTexelPointer` needs them: a Vulkan atomic requires
+    /// a typed R32*/R64* image format, where `storage_array` is format-unknown.
+    fn atomic_array(&mut self, dim: u8) -> (u32, u32) {
+        if let Some(&t) = self.res().atomic_images.get(&dim) {
+            return t;
+        }
+        let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
+        let tu = self.g.t_u32();
+        // R32ui = 33: the u32 storage images the title's atomics run on
+        let img = self
+            .g
+            .m
+            .global(Op::TypeImage, None, &[tu, d, 0, arrayed, 0, 2, 33]);
+        let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
+        let var = self.global(StorageClass::UniformConstant, arr);
+        self.g
+            .m
+            .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
+        self.g.m.decorate(var, Decoration::Binding, &[BIND_ATOMIC]);
+        self.g.m.name(var, &format!("atomic_images_dim{dim}"));
+        self.res().atomic_images.insert(dim, (var, img));
+        (var, img)
+    }
+
     /// `image_load*` / `image_store*` on a table slot: an SRV is fetched (`OpImageFetch`) and a
     /// UAV read (`OpImageRead`) or written (`OpImageWrite`), by the registry index in the slot.
     /// `image_atomic_*`: an integer atomic on the texel of a storage image at the address (the
@@ -2698,7 +2727,7 @@ impl<'a> Tr<'a> {
         };
         let index = self.bits_of(c.srcs[ns - 1][0]);
         self.non_uniform(index);
-        let (var, img) = self.storage_array(dim);
+        let (var, img) = self.atomic_array(dim);
         // `OpImageTexelPointer` names the image through its descriptor pointer
         let pst = self.g.t_ptr(StorageClass::UniformConstant, img);
         let image = self.g.op(Op::AccessChain, pst, &[var, index]);
