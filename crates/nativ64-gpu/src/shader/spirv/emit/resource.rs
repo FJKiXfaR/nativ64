@@ -2713,6 +2713,7 @@ impl<'a> Tr<'a> {
             "or" => (Op::AtomicOr, true),
             "xor" => (Op::AtomicXor, true),
             "swap" => (Op::AtomicExchange, true),
+            "cmpswap" => (Op::AtomicCompareExchange, true),
             "inc" => (Op::AtomicIIncrement, false),
             "dec" => (Op::AtomicIDecrement, false),
             _ => return refuse(name),
@@ -2743,7 +2744,21 @@ impl<'a> Tr<'a> {
         let ptr = self.g.op(Op::ImageTexelPointer, p, &[image, coord, zero]);
         // Device scope, relaxed
         let (scope, relaxed) = (self.g.k(1), self.g.k(0));
-        let old = if operand {
+        let old = if matches!(spirv_op, Op::AtomicCompareExchange) {
+            // the console's compare-swap: VDATA0 is the new value, VDATA1 the comparator
+            let Some(&new) = c.srcs[1].first() else {
+                return bad("an image compare-swap without its value");
+            };
+            let Some(&cmp) = c.srcs[1].get(1) else {
+                return bad("an image compare-swap without its comparator");
+            };
+            let (new, cmp) = (self.bits_of(new), self.bits_of(cmp));
+            self.g.op(
+                Op::AtomicCompareExchange,
+                tu,
+                &[ptr, scope, relaxed, relaxed, new, cmp],
+            )
+        } else if operand {
             let Some(&v) = c.srcs[1].first() else {
                 return bad("an image atomic without its value");
             };
