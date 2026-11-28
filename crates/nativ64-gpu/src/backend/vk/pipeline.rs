@@ -818,7 +818,7 @@ fn build(
         }
         let mesh_first = mesh_bytes.is_some();
         let made = if child_wanted(mesh_first) {
-            match create_in_child(
+            let p = create_in_child(
                 || {
                     d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
                         .ok()
@@ -830,10 +830,8 @@ fn build(
                         .map(|p| p[0])
                         .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
                 },
-            ) {
-                Ok(p) => Ok(vec![p]),
-                Err(e) => return Err(e),
-            }
+            )?;
+            Ok(vec![p])
         } else {
             d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
                 .map(|p| p.to_vec())
@@ -1017,7 +1015,7 @@ fn build_compute(
             )
             .layout(layouts.layout);
         let made = if child_wanted(false) {
-            match create_in_child(
+            let p = create_in_child(
                 || {
                     d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
                         .ok()
@@ -1029,10 +1027,8 @@ fn build_compute(
                         .map(|p| p[0])
                         .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
                 },
-            ) {
-                Ok(p) => Ok(vec![p]),
-                Err(e) => return Err(e),
-            }
+            )?;
+            Ok(vec![p])
         } else {
             d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
                 .map(|p| p.to_vec())
