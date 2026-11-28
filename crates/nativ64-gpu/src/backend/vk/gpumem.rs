@@ -91,6 +91,23 @@ pub struct GpuMemory<'g> {
 }
 
 impl<'g> GpuMemory<'g> {
+    /// The device address range the imports cover: a buffer that the code builds (a
+    /// descriptor word read from memory) whose base falls outside it holds a title address
+    /// that was never imported, and a read through it would fault the device.
+    pub fn device_range(&self) -> (u64, u64) {
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for i in self.imports.values().chain(self.retired.iter()) {
+            lo = lo.min(i.buffer.address);
+            hi = hi.max(i.buffer.address + i.buffer.len as u64);
+        }
+        if lo > hi {
+            (0, 0)
+        } else {
+            (lo, hi)
+        }
+    }
+
     pub fn new(gpu: &'g Gpu) -> Self {
         table::watch_gpu_changes();
         crate::xmem::return_big_blocks_to_the_host();

@@ -684,6 +684,8 @@ pub(in crate::shader::spirv) struct Res {
     static_vars: Vec<u32>,
     /// A `Function` variable the guarded loads write their result to.
     tmp: Option<u32>,
+    /// The import table's device range, loaded from the root block once.
+    mem_range: Option<(u32, u32)>,
 }
 
 impl Res {
@@ -702,6 +704,7 @@ impl Res {
 
     pub(super) fn new(analysis: Analysis) -> Self {
         Self {
+            mem_range: None,
             analysis,
             root: None,
             textures: BTreeMap::new(),
@@ -828,6 +831,25 @@ impl<'a> Tr<'a> {
     }
 
     /// `view_table` (member 2 of the root block).
+    /// The device address range every import lies in (`0..0` when nothing is imported): a
+    /// buffer the code builds whose base falls outside it was built from a title address that
+    /// was never imported, and reading it would fault the device.
+    fn mem_range(&mut self) -> (u32, u32) {
+        if let Some(r) = self.res().mem_range {
+            return r;
+        }
+        let t = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t);
+        let root = self.root();
+        let (k3, k4) = (self.g.k(3), self.g.k(4));
+        let a = self.g.op(Op::AccessChain, p, &[root, k3]);
+        let lo = self.g.op(Op::Load, t, &[a, 2, 8]);
+        let a = self.g.op(Op::AccessChain, p, &[root, k4]);
+        let hi = self.g.op(Op::Load, t, &[a, 2, 8]);
+        self.res().mem_range = Some((lo, hi));
+        (lo, hi)
+    }
+
     fn view_table(&mut self) -> u32 {
         let t = self.t64();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t);
@@ -970,6 +992,16 @@ impl<'a> Tr<'a> {
         let bytes = self.g.op(Op::Select, t64, &[raw, n64, scaled]);
         let max = self.k64(u64::MAX);
         let size = self.g.op(Op::Select, t64, &[unbounded, max, bytes]);
+        // a descriptor built from words read out of memory carries a title address, not one of
+        // our device addresses: a read through it would fault the device, so a base outside the
+        // imports makes the buffer empty (reads return 0)
+        let (lo, hi) = self.mem_range();
+        let tb = self.g.t_bool();
+        let above = self.g.op(Op::ULessThanEqual, tb, &[lo, base]);
+        let below = self.g.op(Op::ULessThan, tb, &[base, hi]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[above, below]);
+        let zero64 = self.k64(0);
+        let size = self.g.op(Op::Select, t64, &[valid, size, zero64]);
         Buf { base, size, stride }
     }
 
@@ -1153,7 +1185,9 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
-        // a raw load from an address the program has: a root descriptor or computed
+        // a raw load from an address the program has: a root descriptor or computed. An
+        // address outside the imports is a title address that was never imported (a descriptor
+        // word read from memory, say): a load through it would fault the device, so it reads 0.
         let (lo, hi) = (self.bits_of(c.srcs[0][0]), self.bits_of(c.srcs[0][1]));
         let (lo, hi) = (self.zext(lo), self.zext(hi));
         let t64 = self.t64();
@@ -1161,9 +1195,14 @@ impl<'a> Tr<'a> {
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
         let base = self.add64(base, off);
+        let (mlo, mhi) = self.mem_range();
+        let tb = self.g.t_bool();
         for j in 0..n {
             let a = self.add_k64(base, 4 * j as u64);
-            out.push(Opd::V(self.bda_u32(a)));
+            let above = self.g.op(Op::ULessThanEqual, tb, &[mlo, a]);
+            let below = self.g.op(Op::ULessThan, tb, &[a, mhi]);
+            let valid = self.g.op(Op::LogicalAnd, tb, &[above, below]);
+            out.push(Opd::V(self.guarded_load(a, valid)?));
         }
         Ok(Some(out))
     }

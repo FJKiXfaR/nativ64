@@ -36,6 +36,19 @@ use ash::{vk, Device};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 
+/// The root block's view of the import table: title address in, device address out, with the
+/// device range the built descriptors are checked against.
+pub(crate) struct RootMem<'a, 'g>(pub(crate) &'a mut super::gpumem::GpuMemory<'g>);
+
+impl super::rootblock::Mem for RootMem<'_, '_> {
+    fn translate(&mut self, a: u64) -> Option<u64> {
+        self.0.translate(a, 1).map(|m| m.address)
+    }
+    fn device_range(&mut self) -> (u64, u64) {
+        self.0.device_range()
+    }
+}
+
 /// Why a draw was not recorded.
 pub(super) enum Skip {
     /// No pipeline, or one that did not build or is not for graphics.
@@ -1169,13 +1182,11 @@ impl<'g> VkBackend<'g> {
         let mem = &mut self.draw.mem;
         let list = &self.draw.list;
         let root_started = std::time::Instant::now();
-        let block = rootblock::fill(&built.rows, &list.root, view_table, &mut |a| {
-            mem.translate(a, 1).map(|m| m.address)
-        })
-        .map_err(|e| match e {
-            rootblock::FillError::Memory(w) => Skip::Memory(w),
-            rootblock::FillError::Layout(w) => Skip::State(w),
-        })?;
+        let block = rootblock::fill(&built.rows, &list.root, view_table, &mut RootMem(mem))
+            .map_err(|e| match e {
+                rootblock::FillError::Memory(w) => Skip::Memory(w),
+                rootblock::FillError::Layout(w) => Skip::State(w),
+            })?;
         if root_started.elapsed().as_millis() >= 1 {
             eprintln!(
                 "nativ64-gpu: the root block of a draw took {} ms",

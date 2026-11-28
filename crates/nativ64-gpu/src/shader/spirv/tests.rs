@@ -2529,10 +2529,11 @@ pub(crate) mod stage {
         ]);
         let w = translate(&vs_with(&lines, one_table), None);
         assert_eq!(entry_model(&w), 0);
-        // table_base[8] once for the descriptor, view_table once per buffer load
+        // table_base[8] once for the descriptor, view_table once per buffer load (the memory
+        // range is only read by programs that build a descriptor, not by table reads)
         assert_eq!(aligned_loads(&w, 8), 3);
-        // the root block: user_data[32], table_base[32], view_table
-        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 4));
+        // the root block: user_data[32], table_base[32], view_table, mem_lo, mem_hi
+        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 6));
     }
 
     #[test]
@@ -2570,8 +2571,8 @@ pub(crate) mod stage {
             "buffer_store_dword v4, v1, s[0:3], 0 offen",
         ]);
         let w = translate(&vs_with(&lines, |_| {}), None);
-        // the root block is only read for the user dwords: no table, no view table
-        assert_eq!(aligned_loads(&w, 8), 0);
+        // the root block is read for mem_lo/mem_hi (the built descriptor's base check)
+        assert_eq!(aligned_loads(&w, 8), 2);
         // the stores of the guarded loads' result, and the one store the program does
         assert!(count_op(&w, OP_STORE) >= 6);
     }
@@ -2603,7 +2604,8 @@ pub(crate) mod stage {
     fn raw_scalar_load_reads_a_root_descriptor_address() {
         let lines = vs_lines(&["s_load_dwordx4 s[0:3], s[8:9], 0x0"]);
         let w = translate(&vs_with(&lines, |_| {}), None);
-        assert_eq!(aligned_loads(&w, 8), 0);
+        // mem_lo and mem_hi once: the load is guarded against the import range
+        assert_eq!(aligned_loads(&w, 8), 2);
         // four dwords loaded from the address the two user dwords make, and the root block
         assert_eq!(count_op(&w, 120), 4 + 1); // OpConvertUToPtr
     }

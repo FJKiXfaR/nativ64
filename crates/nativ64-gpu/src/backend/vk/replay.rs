@@ -472,15 +472,18 @@ impl<'g> VkBackend<'g> {
         // a frame's lists include hundreds of empty ones and a recursion per list overflows the
         // stack (the frames of this title are 20,000 lists).
         let split = submit_split();
-        if split > 0 && lists.len() > 1 {
-            let mut start = 0;
-            let mut acc = 0usize;
-            for i in 0..lists.len() {
-                acc += lists[i].len();
-                if acc >= split || i + 1 == lists.len() {
-                    self.replay_one(&lists[start..=i]);
-                    start = i + 1;
-                    acc = 0;
+        if split > 0 {
+            // batches of lists, and a list longer than the batch is cut into command slices:
+            // state does not carry between lists, but the order inside one does, so only lists
+            // are merged, never cut across their boundaries
+            for list in lists {
+                if list.is_empty() {
+                    self.replay_one(std::slice::from_ref(list));
+                    continue;
+                }
+                for chunk in list.chunks(split) {
+                    let one = vec![chunk.to_vec()];
+                    self.replay_one(&one);
                 }
             }
             return;
@@ -490,6 +493,22 @@ impl<'g> VkBackend<'g> {
 
     /// One submission's worth of lists: the replay itself (the split above hands it batches).
     fn replay_one(&mut self, lists: &[Vec<Command>]) {
+        // `NATIV64_DUMP_LISTS=<dir>`: every submission's commands to a file, so the one a device
+        // loss names (the last written before the fault) can be read in full
+        if let Some(dir) = std::env::var_os("NATIV64_DUMP_LISTS") {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let mut out = String::new();
+            for (k, list) in lists.iter().enumerate() {
+                out.push_str(&format!("list {k}: {} commands\n", list.len()));
+                for c in list {
+                    out.push_str(&format!("{c:?}\n"));
+                }
+            }
+            let _ = std::fs::write(dir.join(format!("submit-{n:07}.txt")), out);
+        }
         self.dispatch_skipped = false;
         if !self.device_lost {
             // a pipeline cache write is due when new pipelines were made (the runner may exit

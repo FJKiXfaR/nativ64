@@ -131,9 +131,12 @@ impl VkBackend<'_> {
             eprintln!("nativ64-gpu: the view table of a dispatch took {vt_ms} ms");
         }
         let mem = &mut self.draw.mem;
-        let block = rootblock::fill(&built.rows, &self.draw.list.croot, view_table, &mut |a| {
-            mem.translate(a, 1).map(|m| m.address)
-        })
+        let block = rootblock::fill(
+            &built.rows,
+            &self.draw.list.croot,
+            view_table,
+            &mut crate::backend::vk::draw::RootMem(mem),
+        )
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),
             rootblock::FillError::Layout(w) => Skip::State(w),
