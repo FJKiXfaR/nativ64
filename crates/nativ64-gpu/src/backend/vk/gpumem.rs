@@ -58,6 +58,11 @@ struct Import<'g> {
 /// Imports unused for this many submissions are dropped: the driver pins (and populates) the
 /// pages of an import, so an import nobody reads any more only holds host memory.
 const IDLE_SUBMISSIONS: u64 = 300;
+/// Imports freed by the title stay alive this many submissions, so a stale descriptor read
+/// through them returns stale data instead of faulting the device.
+const GRAVEYARD_SUBMISSIONS: u64 = 32;
+/// Most bytes the graveyard may hold before the oldest entries go.
+const GRAVEYARD_CAP: usize = 2 << 30;
 /// Most bytes kept imported across submissions: past it, the least recently used imports go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
 /// set of the view records made every submission drop dozens of windows and rewrite thousands
@@ -80,6 +85,10 @@ pub struct GpuMemory<'g> {
     imports: BTreeMap<usize, Import<'g>>,
     /// Imports replaced by a bigger one during the submission in progress.
     retired: Vec<Import<'g>>,
+    /// Imports dropped because the title freed their pages, kept alive for a grace period (the
+    /// device address stays valid, so a stale descriptor reads stale data instead of faulting),
+    /// by the submission they were freed at.
+    graveyard: Vec<(u64, Import<'g>)>,
     /// Submissions that synced.
     epoch: u64,
     /// The ranges the last `sync` saw changed (the placed images over them go too).
@@ -97,7 +106,12 @@ impl<'g> GpuMemory<'g> {
     pub fn device_range(&self) -> (u64, u64) {
         let mut lo = u64::MAX;
         let mut hi = 0u64;
-        for i in self.imports.values().chain(self.retired.iter()) {
+        for i in self
+            .imports
+            .values()
+            .chain(self.retired.iter())
+            .chain(self.graveyard.iter().map(|(_, i)| i))
+        {
             lo = lo.min(i.buffer.address);
             hi = hi.max(i.buffer.address + i.buffer.len as u64);
         }
@@ -115,6 +129,7 @@ impl<'g> GpuMemory<'g> {
             gpu,
             imports: BTreeMap::new(),
             retired: Vec::new(),
+            graveyard: Vec::new(),
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
@@ -196,20 +211,44 @@ impl<'g> GpuMemory<'g> {
             self.changed = changes;
         }
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
+        self.sweep_graveyard();
         any
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
         let dropped = &mut self.dropped;
-        self.imports.retain(|&start, i| {
+        let graveyard = &mut self.graveyard;
+        let epoch = self.epoch;
+        let mut keep = std::collections::BTreeMap::new();
+        for (start, i) in std::mem::take(&mut self.imports) {
             let hit = changes
                 .iter()
                 .any(|&(a, n)| a < i.end && start < a.saturating_add(n));
             if hit {
                 dropped.push((start, i.end));
+                graveyard.push((epoch, i));
+            } else {
+                keep.insert(start, i);
             }
-            !hit
-        });
+        }
+        self.imports = keep;
+    }
+
+    /// Frees the graveyard's imports once they are older than the grace period or the graveyard
+    /// is past its byte cap.
+    fn sweep_graveyard(&mut self) {
+        let epoch = self.epoch;
+        let mut bytes: usize = self.graveyard.iter().map(|(_, i)| i.buffer.len).sum();
+        let mut keep = Vec::new();
+        for (freed_at, i) in std::mem::take(&mut self.graveyard) {
+            if epoch - freed_at >= GRAVEYARD_SUBMISSIONS || bytes > GRAVEYARD_CAP {
+                bytes = bytes.saturating_sub(i.buffer.len);
+                // `i` is dropped: its device buffer is freed
+            } else {
+                keep.push((freed_at, i));
+            }
+        }
+        self.graveyard = keep;
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
