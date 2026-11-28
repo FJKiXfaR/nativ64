@@ -405,6 +405,12 @@ impl<'g> GpuMemory<'g> {
             ));
             return None;
         }
+        if std::env::var_os("NATIV64_LOG_IMPORT_ADDR").is_some() {
+            log_once(format!(
+                "import: title {start:#x}..{end:#x} -> device {:#x}",
+                buffer.address
+            ));
+        }
         for s in old {
             if let Some(i) = self.imports.remove(&s) {
                 self.retired.push(i);
