@@ -1782,7 +1782,13 @@ impl Tr<'_> {
         let entry = f.entry as u32;
         let k = self.g.k(entry);
         self.g.store(state, k);
-        let (hdr, body, cont, done) = (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        let (hdr, body, cont, done, sw_merge) = (
+            self.g.m.id(),
+            self.g.m.id(),
+            self.g.m.id(),
+            self.g.m.id(),
+            self.g.m.id(),
+        );
         let mut labels: HashMap<BlockId, u32> = HashMap::new();
         for blk in &f.rpo {
             labels.insert(*blk, self.g.m.id());
@@ -1793,8 +1799,9 @@ impl Tr<'_> {
         self.g.term(Op::Branch, &[body]);
         self.g.label(body);
         let cur = self.g.load(tu, state);
-        self.g.op0(Op::SelectionMerge, &[done, 0]);
-        let mut ops = vec![cur, done];
+        // the switch needs its own merge block: the loop's merge cannot be a selection merge too
+        self.g.op0(Op::SelectionMerge, &[sw_merge, 0]);
+        let mut ops = vec![cur, sw_merge];
         let order: Vec<BlockId> = f.rpo.clone();
         for &blk in &order {
             ops.push(blk as u32);
@@ -1822,15 +1829,19 @@ impl Tr<'_> {
                         Some(c) => c,
                         None => self.branch_cond(blk, op, cond)?,
                     };
-                    let (t, e) = (self.g.m.id(), self.g.m.id());
-                    self.g.op0(Op::SelectionMerge, &[cont, 0]);
+                    // the branch needs its own merge: the loop's continue target cannot be a
+                    // selection merge too
+                    let (t, e, bmerge) = (self.g.m.id(), self.g.m.id(), self.g.m.id());
+                    self.g.op0(Op::SelectionMerge, &[bmerge, 0]);
                     self.g.term(Op::BranchConditional, &[c, t, e]);
                     for (l, target) in [(t, taken), (e, fall)] {
                         self.g.label(l);
                         let k = self.g.k(*target as u32);
                         self.g.store(state, k);
-                        self.g.branch(cont);
+                        self.g.branch(bmerge);
                     }
+                    self.g.label(bmerge);
+                    self.g.branch(cont);
                 }
                 Term::End => {
                     if self.stage.is_none() {
@@ -1840,6 +1851,9 @@ impl Tr<'_> {
                 }
             }
         }
+        // the switch's default (an unknown state) leaves the loop
+        self.g.label(sw_merge);
+        self.g.branch(done);
         self.g.label(cont);
         self.g.branch(hdr);
         self.g.label(done);
