@@ -96,6 +96,8 @@ pub struct Gen {
     scratch: Option<u32>,
     /// A function-local u32 used by the spin exchange's bounded wait.
     tmp: Option<u32>,
+    /// The stage is a fragment (pixel) shader: its integer inputs must be Flat.
+    fragment: bool,
 }
 
 impl Gen {
@@ -121,6 +123,7 @@ impl Gen {
             workgroup: false,
             scratch: None,
             tmp: None,
+            fragment: false,
         }
     }
 
@@ -278,9 +281,9 @@ impl Gen {
         let p = self.t_ptr(StorageClass::Input, ty);
         let v = self.m.global_var(p, StorageClass::Input, None);
         self.m.decorate(v, Decoration::BuiltIn, &[b as u32]);
-        // `SubgroupLocalInvocationId` is a uint input; Vulkan requires an integer fragment
-        // input to be Flat, and the decoration is harmless in the other stages
-        if b == BuiltIn::SubgroupLocalInvocationId {
+        // `SubgroupLocalInvocationId` is a uint input; Vulkan requires an integer *fragment*
+        // input to be Flat (and forbids Flat on a vertex input)
+        if b == BuiltIn::SubgroupLocalInvocationId && self.fragment {
             self.m.decorate(v, Decoration::Flat, &[]);
         }
         self.m.name(v, "builtin");
@@ -1077,6 +1080,7 @@ fn build<'a>(
     code: &[u8],
 ) -> Result<Built, SpirvError> {
     let mut g = Gen::new();
+    g.fragment = matches!(io, Some(StageIo::Pixel(_)));
     let (tu, tb) = (g.t_u32(), g.t_bool());
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);
