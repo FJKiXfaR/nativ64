@@ -2466,8 +2466,6 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         let offset_vec = if offset {
-            // a non-constant texel offset needs the capability
-            self.g.m.capability(Capability::ImageGatherExtended);
             let tu = self.g.t_u32();
             let packed = self.bits_of(addr[ncoord_words + extra]);
             // the operand is an integer vector: use the dwords' own (unsigned) type
@@ -2533,6 +2531,59 @@ impl<'a> Tr<'a> {
                 .global(Op::TypeVector, None, &[tf, cs.len() as u32]);
             self.g.op(Op::CompositeConstruct, tv, &cs)
         };
+        // a dynamic texel offset: Vulkan allows it only for gathers, so the sample asks at
+        // `coord + offset / size` instead
+        let coord = if let Some(off) = offset_vec {
+            let (_, img_ty) = self.texture_array(m.dim);
+            let image_id = self.g.op(Op::Image, img_ty, &[si]);
+            // the size query's result has one component per coordinate (a cube has two: its
+            // direction is three)
+            let sd = if m.dim == 3 { 2 } else { ncoord };
+            let tu = self.g.t_u32();
+            let size_ty = if sd == 1 {
+                tu
+            } else {
+                self.g.m.global(Op::TypeVector, None, &[tu, sd])
+            };
+            self.g.m.capability(Capability::ImageQuery);
+            // the query takes an integer level of detail
+            let lod0 = self.g.k(0);
+            let size = self.g.op(Op::ImageQuerySizeLod, size_ty, &[image_id, lod0]);
+            // the size as floats, then the per-axis texel-UV delta
+            let mut sf = Vec::new();
+            for k in 0..ncoord as usize {
+                let c = if sd == 1 {
+                    size
+                } else {
+                    // an extract index is a literal
+                    self.g.op(Op::CompositeExtract, tu, &[size, k as u32])
+                };
+                let c = self.g.op(Op::ConvertUToF, tf, &[c]);
+                sf.push(c);
+            }
+            let mut of = Vec::new();
+            for k in 0..ncoord as usize {
+                let c = if sd == 1 {
+                    off
+                } else {
+                    self.g.op(Op::CompositeExtract, tu, &[off, k as u32])
+                };
+                of.push(self.g.op(Op::ConvertSToF, tf, &[c]));
+            }
+            let mut delta = Vec::new();
+            for k in 0..ncoord as usize {
+                delta.push(self.g.op(Op::FDiv, tf, &[of[k], sf[k]]));
+            }
+            if sd == 1 {
+                self.g.op(Op::FAdd, tf, &[coord, delta[0]])
+            } else {
+                let tv = self.g.m.global(Op::TypeVector, None, &[tf, ncoord]);
+                let shift = self.g.op(Op::CompositeConstruct, tv, &delta);
+                self.g.op(Op::FAdd, tv, &[coord, shift])
+            }
+        } else {
+            coord
+        };
         if name == "image_get_lod" {
             // `OpImageQueryLod`: x is the mipmap array index, y the primary LOD. The console
             // instruction returns two dwords; the first is the LOD (y) and the second the
@@ -2589,11 +2640,8 @@ impl<'a> Tr<'a> {
             let b = self.g.as_f32(bits);
             let v4f = self.vec4(Class::Float);
             // ImageOperands Bias (1) then the bias, the offset last
-            let mut ops = vec![si, coord, 1 | if offset { 0x10 } else { 0 }, b];
-            if let Some(o) = offset_vec {
-                ops.push(o);
-            }
-            self.g.op(Op::ImageSampleImplicitLod, v4f, &ops)
+            self.g
+                .op(Op::ImageSampleImplicitLod, v4f, &[si, coord, 1, b])
         } else if dref {
             // the compare value follows the coordinates; the level is 0
             let bits = self.bits_of(addr[ncoord_words]);
@@ -2612,19 +2660,11 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         } else if !explicit && !compute_implicit {
-            if let Some(o) = offset_vec {
-                self.g
-                    .op(Op::ImageSampleImplicitLod, v4, &[si, coord, 0x10, o])
-            } else {
-                self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
-            }
+            self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
         } else if compute_implicit {
             let lod = self.g.fconst(0.0);
-            let mut ops = vec![si, coord, 2 | if offset { 0x10 } else { 0 }, lod];
-            if let Some(o) = offset_vec {
-                ops.push(o);
-            }
-            self.g.op(Op::ImageSampleExplicitLod, v4, &ops)
+            self.g
+                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
         } else {
             let lod = if zero_lod {
                 self.g.fconst(0.0)
@@ -2633,11 +2673,8 @@ impl<'a> Tr<'a> {
                 self.g.as_f32(bits)
             };
             // ImageOperands Lod
-            let mut ops = vec![si, coord, 2 | if offset { 0x10 } else { 0 }, lod];
-            if let Some(o) = offset_vec {
-                ops.push(o);
-            }
-            self.g.op(Op::ImageSampleExplicitLod, v4, &ops)
+            self.g
+                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
         };
         let mut out = Vec::new();
         if m.d16 {
