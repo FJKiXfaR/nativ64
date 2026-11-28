@@ -40,6 +40,10 @@ fi
 mkdir -p "$out"
 
 script=""
+# the terms CONFIRM form needs both rows ticked before Confirm lights up: up, up, A (Privacy),
+# left, down, A (Terms), down, A (Confirm) - the exact spacing the confirm run used. It is played
+# once, around where the terms screen has come up in this session's runs.
+script="0x40@f9400+2,0x40@f9406+2,4@f9412+2,0x100@f9420+2,0x80@f9426+2,4@f9432+2,0x80@f9440+2,4@f9446+2"
 f=7000
 while [ "$f" -lt 32000 ]; do
     script="$script,4@f$f+2,ry=-1@f$((f + 8))+30,4@f$((f + 60))+2"
