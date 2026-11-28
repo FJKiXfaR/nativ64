@@ -696,10 +696,9 @@ impl<'g> VkBackend<'g> {
                 self.device_lost = true;
                 let named = gpu.log_device_fault();
                 let drawn = super::draw::last_drawn();
-                // the draws just recorded are the suspects: skipping them lets the title go on
-                // (this run, and the next ones - the list is kept on disk)
-                let suspects: Vec<usize> = drawn.iter().rev().take(2).copied().collect();
-                super::draw::note_bad_serials(&suspects);
+                // no pipeline is skipped here: the loss may be non-deterministic, and the last
+                // drawn pipelines are usually innocent (skipping the mesh empties the world).
+                // The recovery in `backend::with` names a draw only when the loss repeats.
                 // a development run should not leave a black window behind: snapshot what was
                 // being replayed and stop, so the script that started the run sees a failure
                 write_fault_snapshot(lists, &named, &drawn, self.frames, &format!("{e}"));

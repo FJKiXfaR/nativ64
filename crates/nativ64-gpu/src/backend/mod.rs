@@ -9,6 +9,7 @@
 mod trace;
 pub mod vk;
 
+use self::vk::draw;
 use crate::d3d12::command::{Command, Rect};
 use nativ64::windowing::{main_window, window_client_size, window_surface};
 use std::path::PathBuf;
@@ -213,6 +214,11 @@ pub fn with<R>(mut f: impl FnMut(&mut dyn Backend) -> R) -> R {
     );
     let rebuilds = REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if repeated {
+        // the same submission lost the device twice: the fault is deterministic there, so the
+        // most recent draw is named bad and the submission is dropped (its frame comes from the
+        // next one)
+        let last: Vec<usize> = draw::last_drawn().iter().rev().take(1).copied().collect();
+        draw::note_bad_serials(&last);
         eprintln!(
             "nativ64-gpu: the device was lost again before a frame was shown ({rebuilds} rebuilds): \
              the failing submission is dropped, its frame comes from the next one"
