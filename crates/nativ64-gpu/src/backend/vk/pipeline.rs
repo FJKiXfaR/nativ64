@@ -887,12 +887,11 @@ fn create_in_child(
     // SAFETY: `fds` is a live pair; the child's only work is one create, one destroy, a one-byte
     // write and `_exit` (no allocation the parent could have held a lock on).
     unsafe {
-        let (mut r, mut w) = (0i32, 0i32);
         let mut fds = [0i32; 2];
         if libc::pipe(fds.as_mut_ptr()) != 0 {
             return Err("a pipe for a pipeline child".into());
         }
-        (r, w) = (fds[0], fds[1]);
+        let (r, w) = (fds[0], fds[1]);
         match libc::fork() {
             -1 => {
                 libc::close(r);
