@@ -226,6 +226,8 @@ fn say_location(rip: u64) {
     }
 }
 
+/// For a fatal fault in host code (our binary, a system library): its file and the offset there,
+/// for addr2line. Not for the sampler: `dladdr` takes the loader's lock, which the sampled thread
 /// The report of an exception nobody handled (`nativ64::seh`'s fatal hook): same shape as a
 /// fault in host code, then ends the process.
 fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord) {
