@@ -816,7 +816,28 @@ fn build(
             }
             eprintln!("nativ64-gpu: compiling graphics {} (dumped)", pd.serial);
         }
-        let made = d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None);
+        let mesh_first = mesh_bytes.is_some();
+        let made = if child_wanted(mesh_first) {
+            match create_in_child(
+                || {
+                    d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
+                        .ok()
+                        .map(|p| p[0])
+                },
+                |p| d.destroy_pipeline(p, None),
+                || {
+                    d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
+                        .map(|p| p[0])
+                        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
+                },
+            ) {
+                Ok(p) => Ok(vec![p]),
+                Err(e) => return Err(e),
+            }
+        } else {
+            d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
+                .map(|p| p.to_vec())
+        };
         super::device::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         d.destroy_shader_module(vm, None);
         for m in [pm, gm].into_iter().flatten() {
@@ -838,6 +859,83 @@ fn build(
             topology: topo,
             topology_type: g.topology_type,
         })
+    }
+}
+
+/// Whether pipelines are compiled in a forked child first (`NATIV64_PIPELINE_CHILD`): `all` (or
+/// `1`), `mesh` (a graphics pipeline whose first stage is a mesh stage) or unset/`0` for none.
+fn child_wanted(mesh: bool) -> bool {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("NATIV64_PIPELINE_CHILD").unwrap_or_default());
+    match mode.as_str() {
+        "all" | "1" => true,
+        "mesh" | "mesh-only" => mesh,
+        _ => false,
+    }
+}
+
+/// A pipeline created in a forked child first: a driver compiler crash (a SIGSEGV inside
+/// libnvidia-gpucomp, seen on some translated programs) ends the child instead of the title, and
+/// the parent skips the pipeline. `probe` makes the pipeline, `destroy` frees it (the child runs
+/// both and reports one byte), and `real` runs in the parent only when the probe succeeded (the
+/// driver's compiler is deterministic, so it succeeds there too).
+fn create_in_child(
+    probe: impl Fn() -> Option<vk::Pipeline>,
+    destroy: impl Fn(vk::Pipeline),
+    real: impl FnOnce() -> Result<vk::Pipeline, String>,
+) -> Result<vk::Pipeline, String> {
+    // SAFETY: `fds` is a live pair; the child's only work is one create, one destroy, a one-byte
+    // write and `_exit` (no allocation the parent could have held a lock on).
+    unsafe {
+        let (mut r, mut w) = (0i32, 0i32);
+        let mut fds = [0i32; 2];
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return Err("a pipe for a pipeline child".into());
+        }
+        (r, w) = (fds[0], fds[1]);
+        match libc::fork() {
+            -1 => {
+                libc::close(r);
+                libc::close(w);
+                Err("fork for a pipeline child".into())
+            }
+            0 => {
+                libc::close(r);
+                let made = probe();
+                let ok = made.is_some();
+                if let Some(p) = made {
+                    destroy(p);
+                }
+                let b = [u8::from(ok)];
+                libc::write(w, b.as_ptr().cast(), 1);
+                libc::_exit(0)
+            }
+            pid => {
+                libc::close(w);
+                // a compiler that hangs must not hang the title either
+                let mut pfd = libc::pollfd {
+                    fd: r,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = libc::poll(&mut pfd, 1, 120_000);
+                let mut b = [0u8; 1];
+                let n = if ready > 0 {
+                    libc::read(r, b.as_mut_ptr().cast(), 1)
+                } else {
+                    0
+                };
+                libc::close(r);
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+                if n == 1 && b[0] == 1 {
+                    real()
+                } else {
+                    Err("the driver's compiler crashed in a child process".into())
+                }
+            }
+        }
     }
 }
 
@@ -919,7 +1017,27 @@ fn build_compute(
                     .name(c"main"),
             )
             .layout(layouts.layout);
-        let made = d.create_compute_pipelines(gpu.pipeline_cache, &[info], None);
+        let made = if child_wanted(false) {
+            match create_in_child(
+                || {
+                    d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
+                        .ok()
+                        .map(|p| p[0])
+                },
+                |p| d.destroy_pipeline(p, None),
+                || {
+                    d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
+                        .map(|p| p[0])
+                        .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
+                },
+            ) {
+                Ok(p) => Ok(vec![p]),
+                Err(e) => return Err(e),
+            }
+        } else {
+            d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
+                .map(|p| p.to_vec())
+        };
         super::device::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         d.destroy_shader_module(module, None);
         let pipeline = match made {
