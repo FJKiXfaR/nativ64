@@ -87,6 +87,13 @@ pub struct Gen {
     builtins: std::collections::HashMap<u32, u32>,
     /// Builtin variables to add to the entry point's interface.
     pub extra_iface: Vec<u32>,
+    /// The instruction being emitted runs in a wave32 program (else wave64: two subgroups).
+    wave32: bool,
+    /// The stage has workgroup memory (compute, mesh), so the wave64 cross-subgroup scratch
+    /// can live there.
+    workgroup: bool,
+    /// The wave64 cross-subgroup scratch (a u32 array in workgroup memory), made lazily.
+    scratch: Option<u32>,
 }
 
 impl Gen {
@@ -108,6 +115,9 @@ impl Gen {
             types: std::collections::HashMap::new(),
             builtins: std::collections::HashMap::new(),
             extra_iface: Vec::new(),
+            wave32: true,
+            workgroup: false,
+            scratch: None,
         }
     }
 
@@ -281,6 +291,58 @@ impl Gen {
             self.op(Op::UConvert, tu, &[hi]),
         )
     }
+
+    /// The subgroup's id within the workgroup (0 for the first 32 lanes).
+    fn subgroup_id(&mut self) -> u32 {
+        self.m.capability(Capability::GroupNonUniform);
+        let t = self.t_u32();
+        let v = self.builtin(BuiltIn::SubgroupId, t);
+        self.load(t, v)
+    }
+
+    /// The wave64 cross-subgroup scratch (a u32 array in workgroup memory): 64 value slots and
+    /// 64 flag slots, made lazily.
+    fn wave_scratch(&mut self) -> (u32, u32) {
+        if let Some(v) = self.scratch {
+            let t = self.t_u32();
+            return (v, self.t_ptr(StorageClass::Workgroup, t));
+        }
+        let t = self.t_u32();
+        let n = self.k(128);
+        let arr = self.m.global(Op::TypeArray, None, &[t, n]);
+        let p = self.t_ptr(StorageClass::Workgroup, arr);
+        let v = self.m.global_var(p, StorageClass::Workgroup, None);
+        self.m.name(v, "wave64_scratch");
+        self.scratch = Some(v);
+        (v, self.t_ptr(StorageClass::Workgroup, t))
+    }
+
+    /// `OpControlBarrier` over the workgroup (the wave64 exchange's fence).
+    fn wg_barrier(&mut self) {
+        let wg = self.k(2);
+        let sem = self.k(0x108);
+        self.op0(Op::ControlBarrier, &[wg, wg, sem]);
+    }
+
+    /// Exchanges one dword between the two subgroups of the wave: returns the values the two
+    /// subgroups wrote (subgroup 0's first).
+    fn wave_xchg(&mut self, local: u32) -> (u32, u32) {
+        let t = self.t_u32();
+        let (scratch, ep) = self.wave_scratch();
+        let sg = self.subgroup_id();
+        let p = self.op(Op::AccessChain, ep, &[scratch, sg]);
+        self.store(p, local);
+        self.wg_barrier();
+        let not1 = self.k(!1u32);
+        let wb = self.op(Op::BitwiseAnd, t, &[sg, not1]);
+        let p0 = self.op(Op::AccessChain, ep, &[scratch, wb]);
+        let a0 = self.load(t, p0);
+        let one = self.k(1);
+        let idx1 = self.op(Op::IAdd, t, &[wb, one]);
+        let p1 = self.op(Op::AccessChain, ep, &[scratch, idx1]);
+        let a1 = self.load(t, p1);
+        (a0, a1)
+    }
 }
 
 impl Backend for Gen {
@@ -292,8 +354,12 @@ impl Backend for Gen {
         let tv4 = self.m.global(Op::TypeVector, None, &[t, 4]);
         let one = self.kb(true);
         let ballot = self.op(Op::GroupNonUniformBallot, tv4, &[scope, one]);
-        // the group operation (Reduce) is an immediate operand after the scope
-        self.op(Op::GroupNonUniformBallotBitCount, t, &[scope, 0, ballot])
+        let local = self.op(Op::GroupNonUniformBallotBitCount, t, &[scope, 0, ballot]);
+        if self.wave32 || !self.workgroup {
+            return local;
+        }
+        let (c0, c1) = self.wave_xchg(local);
+        self.op(Op::IAdd, t, &[c0, c1])
     }
 
     fn f64bin(
@@ -351,8 +417,11 @@ impl Backend for Gen {
         let tv4 = self.m.global(Op::TypeVector, None, &[t, 4]);
         let ballot = self.op(Op::GroupNonUniformBallot, tv4, &[scope, bit]);
         let lo = self.op(Op::CompositeExtract, t, &[ballot, 0]);
-        let hi = self.op(Op::CompositeExtract, t, &[ballot, 1]);
-        (lo, hi)
+        if self.wave32 || !self.workgroup {
+            return (lo, self.k(0));
+        }
+        // wave64: the two subgroups' ballots are the low and high dwords
+        self.wave_xchg(lo)
     }
 
     fn active_first(&mut self) -> u32 {
@@ -363,14 +432,34 @@ impl Backend for Gen {
         let tv4 = self.m.global(Op::TypeVector, None, &[t, 4]);
         let one = self.kb(true);
         let ballot = self.op(Op::GroupNonUniformBallot, tv4, &[scope, one]);
-        self.op(Op::GroupNonUniformBallotFindLSB, t, &[scope, ballot])
+        let local = self.op(Op::GroupNonUniformBallotFindLSB, t, &[scope, ballot]);
+        if self.wave32 || !self.workgroup {
+            return local;
+        }
+        let (f0, f1) = self.wave_xchg(local);
+        let minus1 = self.k(u32::MAX);
+        let tb = self.t_bool();
+        let has0 = self.op(Op::INotEqual, tb, &[f0, minus1]);
+        let k32 = self.k(32);
+        let alt = self.op(Op::IAdd, t, &[k32, f1]);
+        self.op(Op::Select, t, &[has0, f0, alt])
     }
 
     fn lane_id(&mut self) -> u32 {
         self.m.capability(Capability::GroupNonUniform);
         let t = self.t_u32();
         let v = self.builtin(BuiltIn::SubgroupLocalInvocationId, t);
-        self.load(t, v)
+        let local = self.load(t, v);
+        if self.wave32 {
+            return local;
+        }
+        // wave64: the lane in the wave is (subgroup % 2) * 32 + the subgroup lane
+        let sg = self.subgroup_id();
+        let one = self.k(1);
+        let sub = self.op(Op::BitwiseAnd, t, &[sg, one]);
+        let sh = self.k(5);
+        let off = self.op(Op::ShiftLeftLogical, t, &[sub, sh]);
+        self.op(Op::IAdd, t, &[off, local])
     }
 
     fn broadcast_first(&mut self, a: u32) -> u32 {
@@ -378,7 +467,41 @@ impl Backend for Gen {
         self.m.capability(Capability::GroupNonUniformBallot);
         let scope = self.k(3);
         let t = self.t_u32();
-        self.op(Op::GroupNonUniformBroadcastFirst, t, &[scope, a])
+        let local = self.op(Op::GroupNonUniformBroadcastFirst, t, &[scope, a]);
+        if self.wave32 || !self.workgroup {
+            return local;
+        }
+        // wave64: the value of subgroup 0 when it has an active lane, else subgroup 1's
+        let tv4 = self.m.global(Op::TypeVector, None, &[t, 4]);
+        let one = self.kb(true);
+        let ballot = self.op(Op::GroupNonUniformBallot, tv4, &[scope, one]);
+        let zero = self.k(0);
+        let tb = self.t_bool();
+        let act = self.op(Op::INotEqual, tb, &[ballot, zero]);
+        let one = self.k(1);
+        let act32 = self.op(Op::Select, t, &[act, one, zero]);
+        let (scratch, ep) = self.wave_scratch();
+        let sg = self.subgroup_id();
+        let p = self.op(Op::AccessChain, ep, &[scratch, sg]);
+        self.store(p, local);
+        let k64 = self.k(64);
+        let fidx = self.op(Op::IAdd, t, &[sg, k64]);
+        let pf = self.op(Op::AccessChain, ep, &[scratch, fidx]);
+        self.store(pf, act32);
+        self.wg_barrier();
+        let not1 = self.k(!1u32);
+        let wb = self.op(Op::BitwiseAnd, t, &[sg, not1]);
+        let p0 = self.op(Op::AccessChain, ep, &[scratch, wb]);
+        let v0 = self.load(t, p0);
+        let one = self.k(1);
+        let idx1 = self.op(Op::IAdd, t, &[wb, one]);
+        let p1 = self.op(Op::AccessChain, ep, &[scratch, idx1]);
+        let v1 = self.load(t, p1);
+        let fidx0 = self.op(Op::IAdd, t, &[wb, k64]);
+        let f0p = self.op(Op::AccessChain, ep, &[scratch, fidx0]);
+        let f0 = self.load(t, f0p);
+        let f0b = self.op(Op::INotEqual, tb, &[f0, zero]);
+        self.op(Op::Select, t, &[f0b, v0, v1])
     }
 
     type V = u32;
@@ -1279,6 +1402,11 @@ impl Tr<'_> {
                     }
                 }
             }
+            self.g.wave32 = i.instr.wave32;
+            self.g.workgroup = matches!(
+                self.stage.as_ref().map(|s| s.model()),
+                Some(ExecutionModel::GLCompute | ExecutionModel::MeshEXT)
+            );
             let ctx = Ctx {
                 inst: i,
                 srcs,
