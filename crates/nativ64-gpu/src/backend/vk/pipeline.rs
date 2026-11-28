@@ -163,8 +163,8 @@ impl<'g> Pipelines<'g> {
         self.map.entry(key).or_insert_with(|| {
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = std::time::Instant::now();
-            if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
-                super::pdump::dump(std::path::Path::new(&dir), pd, rect, formats);
+            if let Some(dir) = crate::dump_pipelines_dir() {
+                super::pdump::dump(&dir, pd, rect, formats);
             }
             let built = build(gpu, bindless, samplers, pd, rect, formats);
             profile::exec_add(profile::Exec::Pipelines, 1);
@@ -813,8 +813,7 @@ fn build(
             .dynamic_state(&dy)
             .layout(layouts.layout)
             .push_next(&mut rendering);
-        if let Some(dir) = std::env::var_os("NATIV64_DUMP_SPIRV") {
-            let dir = std::path::PathBuf::from(dir);
+        if let Some(dir) = crate::dump_spirv_dir() {
             let _ = std::fs::create_dir_all(&dir);
             for (tag, w) in [
                 ("vert", &tv.words),
@@ -1006,8 +1005,7 @@ fn build_compute(
             .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
         // `NATIV64_DUMP_SPIRV=<dir>`: write each module just before the driver compiles it, and
         // name it, so a driver crash in the compiler points at its shader
-        if let Some(dir) = std::env::var_os("NATIV64_DUMP_SPIRV") {
-            let dir = std::path::PathBuf::from(dir);
+        if let Some(dir) = crate::dump_spirv_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let at = dir.join(format!("compute-{n:06}.spv"));
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

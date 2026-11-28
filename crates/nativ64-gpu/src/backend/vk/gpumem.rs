@@ -405,7 +405,7 @@ impl<'g> GpuMemory<'g> {
             ));
             return None;
         }
-        if std::env::var_os("NATIV64_LOG_IMPORT_ADDR").is_some() {
+        if crate::log_import_addresses() {
             log_once(format!(
                 "import: title {start:#x}..{end:#x} -> device {:#x}",
                 buffer.address

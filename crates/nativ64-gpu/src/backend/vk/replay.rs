@@ -711,7 +711,8 @@ impl<'g> VkBackend<'g> {
                 // The recovery in `backend::with` names a draw only when the loss repeats.
                 // a development run should not leave a black window behind: snapshot what was
                 // being replayed and stop, so the script that started the run sees a failure
-                write_fault_snapshot(lists, &named, &drawn, self.frames, &format!("{e}"));
+                let ranges = self.draw.mem.import_ranges();
+                write_fault_snapshot(lists, &named, &drawn, self.frames, &format!("{e}"), &ranges);
                 if exit_on_device_lost() {
                     eprintln!(
                         "nativ64-gpu: exiting (NATIV64_EXIT_ON_DEVICE_LOST=0 keeps the process)"
@@ -2236,6 +2237,7 @@ fn write_fault_snapshot(
     drawn: &[usize],
     frame: u64,
     error: &str,
+    ranges: &[(u64, u64, u64)],
 ) {
     use std::collections::BTreeMap;
     let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -2282,6 +2284,27 @@ fn write_fault_snapshot(
             .collect::<Vec<_>>()
             .join(",")
     ));
+    // where each fault address lands: an import (a device address) or nothing (a title
+    // address that was never imported, or one that was freed) - the whole picture in one file
+    out.push_str(&format!("imports: {} ranges\n", ranges.len()));
+    for pair in fault.chunks(2) {
+        let (addr, precision) = (pair[0], pair.get(1).copied().unwrap_or(0));
+        let mut where_ =
+            "outside all imported ranges (a title address, or a freed import)".to_string();
+        for &(start, end, dev) in ranges {
+            let span = end.saturating_sub(start);
+            if addr >= dev && addr < dev.saturating_add(span) {
+                where_ = format!(
+                    "in the import of title {start:#x}..{end:#x} at device {dev:#x} (+{:#x})",
+                    addr - dev
+                );
+                break;
+            }
+        }
+        out.push_str(&format!(
+            "fault {addr:#x} (precision {precision:#x}): {where_}\n"
+        ));
+    }
     out.push_str(&format!(
         "lists {} commands {}\n",
         lists.len(),

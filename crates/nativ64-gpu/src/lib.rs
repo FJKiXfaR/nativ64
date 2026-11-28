@@ -6,6 +6,36 @@ compile_error!("nativ64-gpu supports Linux x86_64 only");
 
 pub mod backend;
 
+/// Whether the full diagnostic bundle is wanted: `NATIV64_DEBUG=1` turns every dump and log a
+/// fault investigation needs on at once, so one run gives the whole picture instead of one
+/// switch per artefact. The individual `NATIV64_*` variables still narrow it down.
+pub fn debug() -> bool {
+    std::env::var_os("NATIV64_DEBUG").is_some()
+}
+
+/// The directory SPIR-V modules are dumped to: `NATIV64_DUMP_SPIRV`, or the debug bundle's
+/// `<base>/spv` when `NATIV64_DEBUG` is on. `None` when neither is set.
+pub fn dump_spirv_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_SPIRV") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    debug().then(|| std::env::temp_dir().join("nativ64-debug").join("spv"))
+}
+
+/// The directory pipeline descriptions are dumped to (`NATIV64_DUMP_PIPELINES`, or the debug
+/// bundle's `<base>/pipelines`).
+pub fn dump_pipelines_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    debug().then(|| std::env::temp_dir().join("nativ64-debug").join("pipelines"))
+}
+
+/// Whether the import table is logged (`NATIV64_LOG_IMPORT_ADDR`, or the debug bundle).
+pub fn log_import_addresses() -> bool {
+    debug() || std::env::var_os("NATIV64_LOG_IMPORT_ADDR").is_some()
+}
+
 /// Builds every pipeline in `dir` (the dumps of `NATIV64_DUMP_PIPELINES`) into the driver's
 /// pipeline cache, without a title: `nativ64-precompile`.
 pub fn precompile_pipelines(dir: &std::path::Path) -> Result<usize, String> {
