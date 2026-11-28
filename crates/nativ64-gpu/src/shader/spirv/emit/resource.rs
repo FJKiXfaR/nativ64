@@ -803,14 +803,6 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Load, tu, &[ptr, 2, 4])
     }
 
-    /// A `u32` at a 64-bit device address.
-    fn bda_load64(&mut self, addr: u32) -> u32 {
-        let tu = self.g.t_u32();
-        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
-        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
-        self.g.op(Op::Load, tu, &[ptr, 2, 4])
-    }
-
     fn bda_store_u32(&mut self, addr: u32, v: u32) {
         let tu = self.g.t_u32();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
@@ -2941,15 +2933,17 @@ impl<'a> Tr<'a> {
 
     /// The four child ids and near distances of one box node (`box32` = type 5, else type 4),
     /// with the children beyond `tmax` or empty dropped.
+    #[allow(clippy::too_many_arguments)]
     fn bvh_box(
         &mut self,
         at: u32,
+        ok: u32,
         box32: bool,
         tmax: u32,
         o: [u32; 3],
         inv: [u32; 3],
         sort: u32,
-    ) -> ([u32; 4], [u32; 4]) {
+    ) -> R<([u32; 4], [u32; 4])> {
         let tu = self.g.t_u32();
         let chunks = if box32 { 7usize } else { 4usize };
         let mut words = Vec::with_capacity(chunks * 4);
@@ -2957,7 +2951,7 @@ impl<'a> Tr<'a> {
             let a = self.add_k64(at, 16 * j as u64);
             for k in 0..4 {
                 let addr = self.add_k64(a, 4 * k as u64);
-                let w = self.bda_load64(addr);
+                let w = self.guarded_load(addr, ok)?;
                 words.push(w);
             }
         }
@@ -2968,25 +2962,26 @@ impl<'a> Tr<'a> {
         let (mut tn, mut id) = ([pinf; 4], [ones; 4]);
         for k in 0..4usize {
             let (mn, mx) = if box32 {
+                // the box stores its bounds as float bits; the loads are u32, so read them
+                // as floats (using the words directly made the module invalid SPIR-V)
                 let b = 4 + 6 * k;
+                let (w0, w1, w2) = (words[b], words[b + 1], words[b + 2]);
+                let (w3, w4, w5) = (words[b + 3], words[b + 4], words[b + 5]);
                 (
-                    [words[b], words[b + 1], words[b + 2]],
-                    [words[b + 3], words[b + 4], words[b + 5]],
+                    [self.g.as_f32(w0), self.g.as_f32(w1), self.g.as_f32(w2)],
+                    [self.g.as_f32(w3), self.g.as_f32(w4), self.g.as_f32(w5)],
                 )
             } else {
                 let b = 4 + 3 * k;
                 let bit = (32 * b) as u32;
-                let mn = [
-                    self.unpack_half(&words, bit),
-                    self.unpack_half(&words, bit + 16),
-                    self.unpack_half(&words, bit + 32),
-                ];
-                let mx = [
-                    self.unpack_half(&words, bit + 48),
-                    self.unpack_half(&words, bit + 64),
-                    self.unpack_half(&words, bit + 80),
-                ];
-                (mn, mx)
+                // `unpack_half` gives the half's bits; the box arithmetic wants the float
+                let f = |s: &mut Self, off: u32| {
+                    let w = s.unpack_half(&words, off);
+                    s.g.as_f32(w)
+                };
+                let (m0, m1, m2) = (f(self, bit), f(self, bit + 16), f(self, bit + 32));
+                let (x0, x1, x2) = (f(self, bit + 48), f(self, bit + 64), f(self, bit + 80));
+                ([m0, m1, m2], [x0, x1, x2])
             };
             let t = self.g.t_f32();
             let d1 = [
@@ -3017,7 +3012,9 @@ impl<'a> Tr<'a> {
                 let slab = self.land(ge, le);
                 // an infinite inverse direction: the origin decides
                 let m = self.g.k(0x7fffffff);
-                let ab = self.g.op(Op::BitwiseAnd, tu, &[inv[c], m]);
+                // `inv` is a float now (it is used as one below): test its exponent bits
+                let inv_bits = self.g.as_bits(inv[c]);
+                let ab = self.g.op(Op::BitwiseAnd, tu, &[inv_bits, m]);
                 let p = self.g.k(0x7f800000);
                 let tb = self.g.t_bool();
                 let inf = self.g.op(Op::IEqual, tb, &[ab, p]);
@@ -3059,7 +3056,7 @@ impl<'a> Tr<'a> {
             id[i] = ii;
             id[j] = ij;
         }
-        (id, tn)
+        Ok((id, tn))
     }
 
     /// One acceleration-structure node of the console's RDNA2 BVH format against the ray:
@@ -3097,6 +3094,9 @@ impl<'a> Tr<'a> {
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
         let k8 = self.g.k(8);
         let base = self.g.op(Op::ShiftLeftLogical, t64, &[base, k8]);
+        // the descriptor holds the BVH's *title* address; the node reads must go through the
+        // import that maps it (reading the title address directly faults the device)
+        let (dev_base, _end, in_import) = self.va_to_device(base);
         let nmask = self.g.k(!7u32);
         let nlo = self.g.op(Op::BitwiseAnd, tu, &[node, nmask]);
         let nlo64 = self.zext(nlo);
@@ -3109,7 +3109,7 @@ impl<'a> Tr<'a> {
         };
         let k3 = self.g.k(3);
         let off = self.g.op(Op::ShiftLeftLogical, t64, &[off, k3]);
-        let at = self.add64(base, off);
+        let at = self.add64(dev_base, off);
         let at = {
             let m = self.k64(!3u64);
             self.g.op(Op::BitwiseAnd, t64, &[at, m])
@@ -3121,17 +3121,31 @@ impl<'a> Tr<'a> {
             self.g.op(Op::INotEqual, tb, &[s, z])
         };
         let k = nv;
-        let tmax = vgprs[k];
-        let o = [vgprs[k + 1], vgprs[k + 2], vgprs[k + 3]];
-        let dir = [vgprs[k + 4], vgprs[k + 5], vgprs[k + 6]];
-        let inv = [vgprs[k + 7], vgprs[k + 8], vgprs[k + 9]];
+        // the ray operands are float bits in the VGPRs: read them as floats, or every
+        // arithmetic use of them is invalid SPIR-V
+        let tmax = self.g.as_f32(vgprs[k]);
+        let o = [
+            self.g.as_f32(vgprs[k + 1]),
+            self.g.as_f32(vgprs[k + 2]),
+            self.g.as_f32(vgprs[k + 3]),
+        ];
+        let dir = [
+            self.g.as_f32(vgprs[k + 4]),
+            self.g.as_f32(vgprs[k + 5]),
+            self.g.as_f32(vgprs[k + 6]),
+        ];
+        let inv = [
+            self.g.as_f32(vgprs[k + 7]),
+            self.g.as_f32(vgprs[k + 8]),
+            self.g.as_f32(vgprs[k + 9]),
+        ];
         let pinf = self.g.fconst(f32::INFINITY);
         let zero_f = self.g.fconst(0.0);
         let zero = self.g.k(0);
         let ones = self.g.k(u32::MAX);
         // box32 (type 5) and box16 (type 4)
-        let (id5, _tn5) = self.bvh_box(at, true, tmax, o, inv, sort);
-        let (id4, _tn4) = self.bvh_box(at, false, tmax, o, inv, sort);
+        let (id5, _tn5) = self.bvh_box(at, in_import, true, tmax, o, inv, sort)?;
+        let (id4, _tn4) = self.bvh_box(at, in_import, false, tmax, o, inv, sort)?;
         // a leaf: two triangles per node, the type names the pair and the rotation
         let mut tri = [zero; 4];
         {
@@ -3156,21 +3170,25 @@ impl<'a> Tr<'a> {
             let t2_k48 = self.pick(t2, k48, k0);
             let a2 = self.pick(le1, k24, t2_k48);
             // vertices at at + a0, a1, a2 (16-byte aligned reads)
-            let mut verts = [[zero; 3]; 3];
+            // the vertex positions are float bits: read them as floats (their raw words feed
+            // the ray arithmetic)
+            let zero_f3 = self.g.fconst(0.0);
+            let mut verts = [[zero_f3; 3]; 3];
             for (n, a) in [a0, a1, a2].iter().enumerate() {
-                let mut words = [zero; 3];
+                let mut words = [zero_f3; 3];
                 for (j, w) in words.iter_mut().enumerate() {
                     let off = self.g.k(4 * j as u32);
                     let sum = self.g.op(Op::IAdd, tu, &[*a, off]);
                     let off64 = self.zext(sum);
                     let addr = self.add64(at, off64);
-                    *w = self.bda_load64(addr);
+                    let bits = self.guarded_load(addr, in_import)?;
+                    *w = self.g.as_f32(bits);
                 }
                 verts[n] = words;
             }
             let (v0, v1, v2) = (verts[0], verts[1], verts[2]);
             let at60 = self.add_k64(at, 60);
-            let tw = self.bda_load64(at60);
+            let tw = self.guarded_load(at60, in_import)?;
             let t = self.g.t_f32();
             let e1 = [
                 self.g.op(Op::FSub, t, &[v1[0], v0[0]]),
@@ -3230,8 +3248,17 @@ impl<'a> Tr<'a> {
                 let is = self.g.op(Op::IEqual, tb, &[s1, kc]);
                 bcj = self.pick(is, *v, bcj);
             }
-            let miss = [pinf, self.g.fconst(1.0), zero, zero];
-            let res = [dist, det, bci, bcj];
+            // the four result dwords are raw bits (they go into VGPRs), so store the floats'
+            // bits, not the float values
+            let one_f = self.g.fconst(1.0);
+            let bits = |s: &mut Self, v: u32| s.g.as_bits(v);
+            let miss = [bits(self, pinf), bits(self, one_f), zero, zero];
+            let res = [
+                bits(self, dist),
+                bits(self, det),
+                bits(self, bci),
+                bits(self, bcj),
+            ];
             for d in 0..4 {
                 tri[d] = self.pick(hit, res[d], miss[d]);
             }
@@ -3240,11 +3267,18 @@ impl<'a> Tr<'a> {
         let is5 = self.g.op(Op::IEqual, tb, &[ty, k5]);
         let is4 = self.g.op(Op::IEqual, tb, &[ty, k4]);
         let is_leaf = self.g.op(Op::ULessThanEqual, tb, &[ty, k3]);
+        // the BVH is not readable when its address is not imported: report the miss pattern
+        // (a leaf miss), not a traversal into unreadable memory
+        let one_f = self.g.fconst(1.0);
+        let miss = [self.g.as_bits(pinf), self.g.as_bits(one_f), zero, zero];
         let mut out = Vec::with_capacity(4);
         for d in 0..4 {
             let rest = self.pick(is4, id4[d], ones);
             let boxes = self.pick(is5, id5[d], rest);
             let v = self.pick(is_leaf, tri[d], boxes);
+            // the BVH is not readable when its address is not imported: report a miss, not a
+            // traversal into unreadable memory
+            let v = self.pick(in_import, v, miss[d]);
             out.push(self.lane_result(c, d, v));
         }
         Ok(Some(out))
