@@ -9,7 +9,6 @@
 mod trace;
 pub mod vk;
 
-use self::vk::draw;
 use crate::d3d12::command::{Command, Rect};
 use nativ64::windowing::{main_window, window_client_size, window_surface};
 use std::path::PathBuf;
@@ -212,15 +211,39 @@ pub fn with<R>(mut f: impl FnMut(&mut dyn Backend) -> R) -> R {
         "nativ64-gpu: the device was lost: its objects and device are destroyed, a new device \
          and backend replace it (the lost pipelines are skipped from now on)"
     );
+    let rebuilds = REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if repeated {
-        for serial in draw::last_drawn().iter().rev().take(1) {
-            draw::note_bad_pipeline(*serial);
-        }
+        eprintln!(
+            "nativ64-gpu: the device was lost again before a frame was shown ({rebuilds} rebuilds): \
+             the failing submission is dropped, its frame comes from the next one"
+        );
+    } else {
+        // the first loss of the frame: the retried submission may well pass on the new device
+        let _ = rebuilds;
+    }
+    if rebuilds >= MAX_REBUILDS {
+        eprintln!(
+            "nativ64-gpu: {MAX_REBUILDS} device rebuilds: the driver keeps losing the device \
+             (the fault is in a translated program, see native-gaps.md); stopping the replay \
+             instead of rebuilding again"
+        );
+        std::process::exit(9);
     }
     *cur = Some(select());
     let cur = cur.as_mut().expect("a backend");
+    if repeated {
+        // hand the call back without replaying it: retrying a submission that just faulted the
+        // device keeps the loop going
+        return r;
+    }
     f(cur.backend.as_mut())
 }
+
+/// Rebuilds allowed in one run: past this the same fault is not going to heal itself, and each
+/// rebuild re-uploads the title's textures (the GPU memory goes from a few GB back to a full
+/// load).
+const MAX_REBUILDS: u32 = 6;
+static REBUILDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// How many device losses happened since a frame was last shown; the second one in a row names
 /// the draw to skip.
