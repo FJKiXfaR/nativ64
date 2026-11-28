@@ -1101,6 +1101,22 @@ impl<'g> VkBackend<'g> {
     /// are handled; the argument buffer is read from title memory (the GPU wrote it in an earlier
     /// submission, and the host sees the same memory).
     #[allow(clippy::too_many_arguments)]
+    /// One mesh pipeline's draw: `groups` task workgroups. Counts a title wrote from a skipped
+    /// dispatch can be garbage, and a draw of billions of groups faults the device; anything
+    /// past the compute dispatch limit is dropped and named once.
+    fn mesh_dispatch(&mut self, d: &Device, cb: vk::CommandBuffer, groups: [u32; 3], what: &str) {
+        const MAX_GROUPS: u32 = 65535;
+        if groups.iter().any(|&g| g > MAX_GROUPS) {
+            self.mesh_skipped = true;
+            log_once(format!(
+                "{what} with group counts {groups:?} is not replayed"
+            ));
+            return;
+        }
+        log_once(format!("{what} of {groups:?} replayed"));
+        self.mesh_dispatch_command(d, cb, groups);
+    }
+
     fn execute_indirect(
         &mut self,
         d: &Device,
@@ -1324,16 +1340,45 @@ impl<'g> VkBackend<'g> {
                 self.stats.dispatches += 1;
                 self.dispatch_command(d, cb, c);
             }
-            C::DispatchMesh { x, .. } | C::DispatchMeshX { x, .. } => {
+            C::DispatchMesh { x, y, z } => {
                 self.stats.dispatches += 1;
                 if std::env::var_os("NATIV64_SKIP_MESH").is_some() {
                     // a bisect switch: count the mesh draws without replaying them
                     self.mesh_skipped = true;
                     return self.skip(c, "NATIV64_SKIP_MESH");
                 }
-                // a mesh pipeline's draw: `x` task workgroups (indirect forms are counted and
-                // left to the same path)
-                self.mesh_dispatch_command(d, cb, [*x, 1, 1]);
+                self.mesh_dispatch(d, cb, [*x, *y, *z], "DispatchMesh");
+            }
+            C::DispatchMeshX {
+                x,
+                indirect,
+                flags,
+                payload,
+            } => {
+                self.stats.dispatches += 1;
+                if std::env::var_os("NATIV64_SKIP_MESH").is_some() {
+                    self.mesh_skipped = true;
+                    return self.skip(c, "NATIV64_SKIP_MESH");
+                }
+                // the indirect form names an arguments buffer holding (x, y, z); without one the
+                // x operand stands for it
+                let mut groups = [*x, 1, 1];
+                if *indirect != 0 {
+                    match crate::hostmem::peek(*indirect, 12) {
+                        Some(b) => {
+                            groups = [
+                                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                                u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                            ]
+                        }
+                        None => log_once(format!(
+                            "a mesh dispatch's arguments at {:#x} are not in host memory (flags {flags:#x}, payload {payload:#x})",
+                            *indirect
+                        )),
+                    }
+                }
+                self.mesh_dispatch(d, cb, groups, "DispatchMeshX");
             }
             C::ExecuteIndirect {
                 signature,
