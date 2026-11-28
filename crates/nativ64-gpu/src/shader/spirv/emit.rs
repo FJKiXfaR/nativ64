@@ -278,6 +278,11 @@ impl Gen {
         let p = self.t_ptr(StorageClass::Input, ty);
         let v = self.m.global_var(p, StorageClass::Input, None);
         self.m.decorate(v, Decoration::BuiltIn, &[b as u32]);
+        // `SubgroupLocalInvocationId` is a uint input; Vulkan requires an integer fragment
+        // input to be Flat, and the decoration is harmless in the other stages
+        if b == BuiltIn::SubgroupLocalInvocationId {
+            self.m.decorate(v, Decoration::Flat, &[]);
+        }
         self.m.name(v, "builtin");
         self.builtins.insert(b as u32, v);
         self.extra_iface.push(v);
