@@ -185,6 +185,7 @@ pub fn decode(bytes: &[u8]) -> Option<(PipelineData, bool, Vec<u32>)> {
             "vertex" => "vertex",
             "pixel" => "pixel",
             "mesh" => "mesh",
+            "compute" => "compute",
             "geometry" => "geometry",
             "hull" => "hull",
             "domain" => "domain",

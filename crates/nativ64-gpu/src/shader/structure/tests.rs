@@ -193,11 +193,11 @@ fn two_level_break_is_data() {
 }
 
 #[test]
-fn irreducible_graph_is_an_error() {
-    assert!(matches!(
-        st(&IRREDUCIBLE),
-        Err(StructError::Irreducible { .. })
-    ));
+fn irreducible_graph_becomes_a_state_machine() {
+    // the tree cannot describe a loop with two entries, so the whole function becomes the
+    // emitter's state machine (Node::Machine) instead of failing the program
+    let Structured { tree, .. } = st(&IRREDUCIBLE).expect("structured");
+    assert!(matches!(tree.as_slice(), [Node::Machine]));
 }
 
 #[test]

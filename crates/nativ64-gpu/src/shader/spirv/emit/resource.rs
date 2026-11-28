@@ -2318,7 +2318,12 @@ impl<'a> Tr<'a> {
         let ncomp = if arrayed != 0 { 3 } else { 2 };
         let tu2 = self.g.m.global(Op::TypeVector, None, &[tu, ncomp]);
         let zero = self.g.k(0);
-        let lod = lod.unwrap_or(zero);
+        // the explicit gather's level is a float (the ISA passes it to the hardware's filter);
+        // `OpImageQuerySizeLod` wants the integer mip level
+        let lod = match lod {
+            Some(l) => self.g.op(Op::ConvertFToU, tu, &[l]),
+            None => zero,
+        };
         let size = self.g.op(Op::ImageQuerySizeLod, tu2, &[image, lod]);
         let sw = self.g.op(Op::CompositeExtract, tu, &[size, 0]);
         let sh = self.g.op(Op::CompositeExtract, tu, &[size, 1]);
