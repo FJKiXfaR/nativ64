@@ -94,6 +94,8 @@ pub struct Gen {
     workgroup: bool,
     /// The wave64 cross-subgroup scratch (a u32 array in workgroup memory), made lazily.
     scratch: Option<u32>,
+    /// A function-local u32 used by the spin exchange's bounded wait.
+    tmp: Option<u32>,
 }
 
 impl Gen {
@@ -118,6 +120,7 @@ impl Gen {
             wave32: true,
             workgroup: false,
             scratch: None,
+            tmp: None,
         }
     }
 
@@ -258,7 +261,7 @@ impl Gen {
         let my_lane = self.op(Op::IAdd, t, &[off, local]);
         let p = self.op(Op::AccessChain, ep, &[scratch, my_lane]);
         self.store(p, a);
-        self.wg_barrier();
+        self.wave64_sync();
         let not1 = self.k(!1u32);
         let wb = self.op(Op::BitwiseAnd, t, &[sg, not1]);
         let wave_base = self.op(Op::ShiftLeftLogical, t, &[wb, sh5]); // (subgroup & !1) * 32
@@ -330,7 +333,7 @@ impl Gen {
             return (v, self.t_ptr(StorageClass::Workgroup, t));
         }
         let t = self.t_u32();
-        let n = self.k(128);
+        let n = self.k(256);
         let arr = self.m.global(Op::TypeArray, None, &[t, n]);
         let p = self.t_ptr(StorageClass::Workgroup, arr);
         let v = self.m.global_var(p, StorageClass::Workgroup, None);
@@ -341,11 +344,135 @@ impl Gen {
         (v, self.t_ptr(StorageClass::Workgroup, t))
     }
 
-    /// `OpControlBarrier` over the workgroup (the wave64 exchange's fence).
-    fn wg_barrier(&mut self) {
+    /// The wave64 exchange's fence. A group barrier is legal and cheap only when the
+    /// workgroup is exactly one wave (its two halves run the same control flow); a mesh or a
+    /// big compute group has several waves whose control flow may differ, so a group barrier
+    /// there would deadlock and fault the device - the two halves meet through arrival
+    /// counters instead (see `docs/` in the xcl reference: wave64-on-wave32).
+    fn wave64_sync(&mut self) {
+        let t = self.t_u32();
+        let nv = self.builtin(BuiltIn::NumSubgroups, t);
+        let nsub = self.load(t, nv);
+        let two = self.k(2);
+        let tb = self.t_bool();
+        let one_wave = self.op(Op::ULessThanEqual, tb, &[nsub, two]);
+        let (then_l, else_l, merge) = (self.m.id(), self.m.id(), self.m.id());
+        self.op0(Op::SelectionMerge, &[merge, 0]);
+        self.term(Op::BranchConditional, &[one_wave, then_l, else_l]);
+        self.label(then_l);
         let wg = self.k(2);
         let sem = self.k(0x108);
         self.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        self.branch(merge);
+        self.label(else_l);
+        self.spin_sync();
+        self.branch(merge);
+        self.label(merge);
+    }
+
+    /// A function-local u32, made once.
+    fn fn_tmp(&mut self) -> u32 {
+        if let Some(v) = self.tmp {
+            return v;
+        }
+        let t = self.t_u32();
+        let pf = self.t_ptr(StorageClass::Function, t);
+        let v = self.m.id();
+        self.locals
+            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+        self.tmp = Some(v);
+        v
+    }
+
+    /// `OpMemoryBarrier` (workgroup, acquire-release): the stores before it are visible.
+    fn wg_memory_barrier(&mut self) {
+        let wg = self.k(2);
+        let sem = self.k(0x108);
+        self.op0(Op::MemoryBarrier, &[wg, sem]);
+    }
+
+    fn wg_atomic_iadd(&mut self, ptr: u32, val: u32) -> u32 {
+        let t = self.t_u32();
+        let scope = self.k(2);
+        let sem = self.k(0x108);
+        self.op(Op::AtomicIAdd, t, &[ptr, scope, sem, val])
+    }
+
+    fn wg_atomic_load(&mut self, ptr: u32) -> u32 {
+        let t = self.t_u32();
+        let scope = self.k(2);
+        // a load may only take Acquire (not AcquireRelease), + WorkgroupMemory
+        let sem = self.k(0x102);
+        self.op(Op::AtomicLoad, t, &[ptr, scope, sem])
+    }
+
+    /// Zeroes the scratch's counters once, at the start of a compute or mesh program.
+    fn init_wave_scratch(&mut self) {
+        if self.scratch.is_some() {
+            return;
+        }
+        let (scratch, ep) = self.wave_scratch();
+        let zero = self.k(0);
+        for i in 128u32..256 {
+            let idx = self.k(i);
+            let p = self.op(Op::AccessChain, ep, &[scratch, idx]);
+            self.store(p, zero);
+        }
+    }
+
+    /// The multi-wave arrival exchange: each half bumps its own counter (one lane), then every
+    /// lane waits, bounded, until the partner's counter reaches that exchange's number.
+    fn spin_sync(&mut self) {
+        let t = self.t_u32();
+        let (scratch, ep) = self.wave_scratch();
+        let sg = self.subgroup_id();
+        let (zero, one) = (self.k(0), self.k(1));
+        self.wg_memory_barrier();
+        // my exchange number: lane 0 adds 1 to my counter, the others add 0, then lane 0's
+        // result is broadcast to the half
+        let lv = self.builtin(BuiltIn::SubgroupLocalInvocationId, t);
+        let local = self.load(t, lv);
+        let tb = self.t_bool();
+        let first = self.op(Op::IEqual, tb, &[local, zero]);
+        let contrib = self.select(first, one, zero);
+        let base = self.k(128);
+        let my_at = self.op(Op::IAdd, t, &[base, sg]);
+        let cptr = self.op(Op::AccessChain, ep, &[scratch, my_at]);
+        let my_old = self.wg_atomic_iadd(cptr, contrib);
+        let scope = self.k(3);
+        self.m.capability(Capability::GroupNonUniformBallot);
+        let my_old = self.op(Op::GroupNonUniformBroadcastFirst, t, &[scope, my_old]);
+        let need = self.op(Op::IAdd, t, &[my_old, one]);
+        let partner = self.op(Op::BitwiseXor, t, &[sg, one]);
+        let other_at = self.op(Op::IAdd, t, &[base, partner]);
+        let optr = self.op(Op::AccessChain, ep, &[scratch, other_at]);
+        self.spin_wait(need, optr);
+        self.wg_memory_barrier();
+    }
+
+    /// A bounded wait until `AtomicLoad(other)` reaches `need` (or the poll budget runs out).
+    fn spin_wait(&mut self, need: u32, other: u32) {
+        let t = self.t_u32();
+        let tb = self.t_bool();
+        let cnt = self.fn_tmp();
+        let (zero, one) = (self.k(0), self.k(1));
+        let limit = self.k(1 << 20);
+        self.store(cnt, zero);
+        let (hdr, cont, done) = (self.m.id(), self.m.id(), self.m.id());
+        self.branch(hdr);
+        self.label(hdr);
+        self.op0(Op::LoopMerge, &[done, cont, 0]);
+        self.branch(cont);
+        self.label(cont);
+        let seen = self.wg_atomic_load(other);
+        let ok = self.op(Op::ULessThanEqual, tb, &[need, seen]);
+        let c = self.load(t, cnt);
+        let timeout = self.op(Op::ULessThanEqual, tb, &[limit, c]);
+        let c2 = self.op(Op::IAdd, t, &[c, one]);
+        self.store(cnt, c2);
+        let stop = self.op(Op::LogicalOr, tb, &[ok, timeout]);
+        self.term(Op::BranchConditional, &[stop, done, hdr]);
+        self.label(done);
     }
 
     /// Exchanges one dword between the two subgroups of the wave: returns the values the two
@@ -356,7 +483,7 @@ impl Gen {
         let sg = self.subgroup_id();
         let p = self.op(Op::AccessChain, ep, &[scratch, sg]);
         self.store(p, local);
-        self.wg_barrier();
+        self.wave64_sync();
         let not1 = self.k(!1u32);
         let wb = self.op(Op::BitwiseAnd, t, &[sg, not1]);
         let p0 = self.op(Op::AccessChain, ep, &[scratch, wb]);
@@ -512,7 +639,7 @@ impl Backend for Gen {
         let fidx = self.op(Op::IAdd, t, &[sg, k64]);
         let pf = self.op(Op::AccessChain, ep, &[scratch, fidx]);
         self.store(pf, act32);
-        self.wg_barrier();
+        self.wave64_sync();
         let not1 = self.k(!1u32);
         let wb = self.op(Op::BitwiseAnd, t, &[sg, not1]);
         let p0 = self.op(Op::AccessChain, ep, &[scratch, wb]);
@@ -1039,6 +1166,9 @@ fn build<'a>(
         t.code_prologue()?;
     } else {
         t.load_inputs(&inputs)?;
+    }
+    if matches!(io, Some(StageIo::Compute(_) | StageIo::Mesh(_))) {
+        t.g.init_wave_scratch();
     }
     t.nodes(&s.tree)?;
     if !t.g.terminated {
