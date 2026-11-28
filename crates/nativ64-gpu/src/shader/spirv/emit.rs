@@ -237,12 +237,34 @@ impl Gen {
 }
 
 impl Gen {
-    /// `a` from the lane `index` (`OpGroupNonUniformShuffle`).
+    /// `a` from the lane `index` (`OpGroupNonUniformShuffle`, or the wave64 exchange for a
+    /// lane in the other subgroup).
     pub(super) fn shuffle(&mut self, a: u32, index: u32) -> u32 {
-        self.m.capability(Capability::GroupNonUniformShuffle);
-        let scope = self.k(3);
+        if self.wave32 || !self.workgroup {
+            self.m.capability(Capability::GroupNonUniformShuffle);
+            let scope = self.k(3);
+            let t = self.t_u32();
+            return self.op(Op::GroupNonUniformShuffle, t, &[scope, a, index]);
+        }
+        // wave64: every lane stores its value in its slot, then reads the target lane's. The
+        // slots are laid out by the workgroup's subgroup (two subgroups per wave).
         let t = self.t_u32();
-        self.op(Op::GroupNonUniformShuffle, t, &[scope, a, index])
+        let (scratch, ep) = self.wave_scratch();
+        let sg = self.subgroup_id();
+        let v = self.builtin(BuiltIn::SubgroupLocalInvocationId, t);
+        let local = self.load(t, v);
+        let sh5 = self.k(5);
+        let off = self.op(Op::ShiftLeftLogical, t, &[sg, sh5]); // subgroup * 32
+        let my_lane = self.op(Op::IAdd, t, &[off, local]);
+        let p = self.op(Op::AccessChain, ep, &[scratch, my_lane]);
+        self.store(p, a);
+        self.wg_barrier();
+        let not1 = self.k(!1u32);
+        let wb = self.op(Op::BitwiseAnd, t, &[sg, not1]);
+        let wave_base = self.op(Op::ShiftLeftLogical, t, &[wb, sh5]); // (subgroup & !1) * 32
+        let target = self.op(Op::IAdd, t, &[wave_base, index]);
+        let p2 = self.op(Op::AccessChain, ep, &[scratch, target]);
+        self.load(t, p2)
     }
 
     /// A builtin input variable (`gl_SubgroupInvocationID`, ...), made once.
@@ -313,6 +335,8 @@ impl Gen {
         let p = self.t_ptr(StorageClass::Workgroup, arr);
         let v = self.m.global_var(p, StorageClass::Workgroup, None);
         self.m.name(v, "wave64_scratch");
+        // workgroup variables are part of the entry point's interface
+        self.extra_iface.push(v);
         self.scratch = Some(v);
         (v, self.t_ptr(StorageClass::Workgroup, t))
     }

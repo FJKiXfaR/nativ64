@@ -3743,11 +3743,7 @@ impl<'a> Tr<'a> {
             let a = self.g.op(Op::BitwiseOr, tu, &[a, or_k]);
             self.g.op(Op::BitwiseXor, tu, &[a, xor_k])
         };
-        self.g.m.capability(Capability::GroupNonUniformShuffle);
-        let scope = self.g.k(3);
-        let addr = self
-            .g
-            .op(Op::GroupNonUniformShuffle, tu, &[scope, addr, sw]);
+        let addr = self.g.shuffle(addr, sw);
         let two = self.g.k(2);
         let word = self.g.op(Op::ShiftRightLogical, tu, &[addr, two]);
         let nn = self.g.k(n);

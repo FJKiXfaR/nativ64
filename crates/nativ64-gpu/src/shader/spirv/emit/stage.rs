@@ -687,12 +687,7 @@ impl<'a> Tr<'a> {
             Opd::B(b) => self.g.select(b, one, zero),
         };
         if name == "v_readlane_b32" {
-            self.g.m.capability(Capability::GroupNonUniformShuffle);
-            let scope = self.g.k(3);
-            let t = self.g.t_u32();
-            let v = self
-                .g
-                .op(Op::GroupNonUniformShuffle, t, &[scope, value, lane]);
+            let v = self.g.shuffle(value, lane);
             return Ok(vec![Opd::V(v)]);
         }
         let (reg, _) = c.inst.dsts[0];
