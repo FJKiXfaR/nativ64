@@ -9,6 +9,7 @@
 mod trace;
 pub mod vk;
 
+use self::vk::draw;
 use crate::d3d12::command::{Command, Rect};
 use nativ64::windowing::{main_window, window_client_size, window_surface};
 use std::path::PathBuf;
@@ -191,8 +192,12 @@ pub fn with<R>(mut f: impl FnMut(&mut dyn Backend) -> R) -> R {
     }
     let r = f(cur.as_mut().unwrap().backend.as_mut());
     if !cur.as_ref().unwrap().backend.lost() {
+        LOSSES_IN_A_ROW.store(0, std::sync::atomic::Ordering::Relaxed);
         return r;
     }
+    // one loss is recovered without giving anything up (the retried submission may pass on the
+    // new device); only a loss that repeats before a frame is shown names a draw to skip
+    let repeated = LOSSES_IN_A_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1;
     // the lost device: the backend's objects go with it, then the device itself
     let old = cur.take().expect("a selected backend");
     {
@@ -207,10 +212,19 @@ pub fn with<R>(mut f: impl FnMut(&mut dyn Backend) -> R) -> R {
         "nativ64-gpu: the device was lost: its objects and device are destroyed, a new device \
          and backend replace it (the lost pipelines are skipped from now on)"
     );
+    if repeated {
+        for serial in draw::last_drawn().iter().rev().take(1) {
+            draw::note_bad_pipeline(*serial);
+        }
+    }
     *cur = Some(select());
     let cur = cur.as_mut().expect("a backend");
     f(cur.backend.as_mut())
 }
+
+/// How many device losses happened since a frame was last shown; the second one in a row names
+/// the draw to skip.
+static LOSSES_IN_A_ROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {

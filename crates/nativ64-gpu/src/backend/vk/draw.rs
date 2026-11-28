@@ -412,7 +412,7 @@ fn bad_pipelines() -> &'static std::sync::Mutex<std::collections::HashSet<usize>
 }
 
 /// Whether `serial` is in the skip list (see [`note_bad_pipeline`]).
-pub(super) fn bad_pipeline(serial: usize) -> bool {
+pub(crate) fn bad_pipeline(serial: usize) -> bool {
     bad_pipelines()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -421,7 +421,7 @@ pub(super) fn bad_pipeline(serial: usize) -> bool {
 
 /// Records that `serial`'s draws lost the device: it is skipped from now on (and in later runs),
 /// so a fault the translation still has does not stop every run at the same frame.
-pub(super) fn note_bad_pipeline(serial: usize) {
+pub(crate) fn note_bad_pipeline(serial: usize) {
     let mut set = bad_pipelines().lock().unwrap_or_else(|e| e.into_inner());
     if !set.insert(serial) {
         return;

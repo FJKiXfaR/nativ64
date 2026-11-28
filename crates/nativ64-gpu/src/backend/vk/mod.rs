@@ -7,7 +7,7 @@
 mod bindless;
 mod compute;
 mod device;
-mod draw;
+pub(crate) mod draw;
 mod format;
 mod gpumem;
 mod image;
