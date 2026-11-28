@@ -110,7 +110,7 @@ pub fn encode(pd: &PipelineData, rect: bool, formats: &[u32]) -> Vec<u8> {
 /// The description `encode` wrote, or None for a file that is not one.
 pub fn decode(bytes: &[u8]) -> Option<(PipelineData, bool, Vec<u32>)> {
     let mut r = Reader { bytes, at: 0 };
-    if r.take(8)? != MAGIC {
+    if r.bytes()? != MAGIC {
         return None;
     }
     let serial = r.u64()?;
@@ -179,10 +179,15 @@ pub fn decode(bytes: &[u8]) -> Option<(PipelineData, bool, Vec<u32>)> {
     for _ in 0..r.u32()? {
         let name = r.name()?;
         let bytes = r.bytes()?.to_vec();
+        // the graphics description's five stage names (build() still refuses the ones it does
+        // not translate, so a geometry pipeline dumps and comes back as a failed build)
         let name = match name.as_str() {
             "vertex" => "vertex",
             "pixel" => "pixel",
             "mesh" => "mesh",
+            "geometry" => "geometry",
+            "hull" => "hull",
+            "domain" => "domain",
             _ => return None,
         };
         stages.push(Stage { name, bytes });

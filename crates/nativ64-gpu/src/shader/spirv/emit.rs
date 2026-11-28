@@ -22,7 +22,7 @@ use super::alu::{
 };
 use super::builder::{inst, Module};
 use crate::shader::io::StageIo;
-use crate::shader::ir::{Func, Reg, Src, Term, Val};
+use crate::shader::ir::{BlockId, Func, Reg, Src, Term, Val};
 use crate::shader::resource::{SamplerDesc, Translated};
 use crate::shader::structure::{BrKind, BranchKind, Guard, LaneUse, Node, Structured, Target};
 
@@ -1466,6 +1466,80 @@ impl Tr<'_> {
         Ok(())
     }
 
+    /// The whole function as a loop over a state variable: every block is a case of a switch,
+    /// and a jump stores the next block's number and goes round. The fallback for a CFG whose
+    /// loop has two entries (irreducible), which a tree cannot describe.
+    fn machine(&mut self) -> R<()> {
+        let f = self.f;
+        let tu = self.g.t_u32();
+        let state = self.global(StorageClass::Private, tu);
+        let entry = f.entry as u32;
+        let k = self.g.k(entry);
+        self.g.store(state, k);
+        let (hdr, body, cont, done) = (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        let mut labels: HashMap<BlockId, u32> = HashMap::new();
+        for blk in &f.rpo {
+            labels.insert(*blk, self.g.m.id());
+        }
+        self.g.branch(hdr);
+        self.g.label(hdr);
+        self.g.op0(Op::LoopMerge, &[done, cont, 0]);
+        self.g.term(Op::Branch, &[body]);
+        self.g.label(body);
+        let cur = self.g.load(tu, state);
+        self.g.op0(Op::SelectionMerge, &[done, 0]);
+        let mut ops = vec![cur, done];
+        let order: Vec<BlockId> = f.rpo.clone();
+        for &blk in &order {
+            ops.push(blk as u32);
+            ops.push(labels[&blk]);
+            let _ = blk;
+        }
+        self.g.term(Op::Switch, &ops);
+        for &blk in &order {
+            let label = labels[&blk];
+            self.g.label(label);
+            self.code(blk)?;
+            match &f.blocks[blk].term {
+                Term::Jump(to) => {
+                    let k = self.g.k(*to as u32);
+                    self.g.store(state, k);
+                    self.g.branch(cont);
+                }
+                Term::Branch {
+                    op,
+                    cond,
+                    taken,
+                    fall,
+                } => {
+                    let c = match self.demote_cond(blk) {
+                        Some(c) => c,
+                        None => self.branch_cond(blk, op, cond)?,
+                    };
+                    let (t, e) = (self.g.m.id(), self.g.m.id());
+                    self.g.op0(Op::SelectionMerge, &[cont, 0]);
+                    self.g.term(Op::BranchConditional, &[c, t, e]);
+                    for (l, target) in [(t, taken), (e, fall)] {
+                        self.g.label(l);
+                        let k = self.g.k(*target as u32);
+                        self.g.store(state, k);
+                        self.g.branch(cont);
+                    }
+                }
+                Term::End => {
+                    if self.stage.is_none() {
+                        self.write_outputs()?;
+                    }
+                    self.g.term(Op::Return, &[]);
+                }
+            }
+        }
+        self.g.label(cont);
+        self.g.branch(hdr);
+        self.g.label(done);
+        Ok(())
+    }
+
     fn node(&mut self, n: &Node) -> R<()> {
         match n {
             Node::Code(b) => self.code(*b),
@@ -1543,6 +1617,7 @@ impl Tr<'_> {
                 }
                 Ok(())
             }
+            Node::Machine => self.machine(),
             Node::Return => {
                 if self.stage.is_none() {
                     self.write_outputs()?;

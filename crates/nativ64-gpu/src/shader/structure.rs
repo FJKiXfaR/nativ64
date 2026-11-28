@@ -982,6 +982,10 @@ pub enum Node {
         depth: usize,
     },
     Return,
+    /// A CFG that is not reducible (two entries of one loop): the whole function becomes a
+    /// loop over a state variable, each block a case of the switch - the classic fallback that
+    /// keeps the translation of a program whose flow a tree cannot describe.
+    Machine,
 }
 
 /// The nodes as text, for tests and dumps: `b3` code, `block 5 {..}`, `loop 1 {..}`,
@@ -1029,6 +1033,7 @@ pub fn render(nodes: &[Node]) -> String {
                 }
             }
             Node::Return => "ret".to_string(),
+            Node::Machine => "machine".to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1261,7 +1266,14 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
     divergent_scalar(f, &masks, &mut branches)?;
     let guards = guards(f, &masks, &branches);
     let demotes = demotes(f);
-    let tree = build_tree(f)?;
+    // a reducible CFG becomes Ramsey's tree; one with a loop that has two entries (irreducible)
+    // becomes a state machine in the emitter, the fallback that still runs every block in its
+    // own case
+    let tree = match build_tree(f) {
+        Ok(t) => t,
+        Err(StructError::Irreducible { .. }) => vec![Node::Machine],
+        Err(e) => return Err(e),
+    };
     Ok(Structured {
         masks,
         branches,
