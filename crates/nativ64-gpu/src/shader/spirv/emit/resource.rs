@@ -2410,6 +2410,11 @@ impl<'a> Tr<'a> {
         if let Some(op) = name.strip_prefix("image_atomic_") {
             return self.image_atomic(c, op);
         }
+        // the `_o` forms carry texel offsets after the coordinates
+        let (offset, name) = match name.strip_suffix("_o") {
+            Some(b) => (true, b),
+            None => (false, name),
+        };
         // (explicit level, level 0, depth compare, explicit gradients, bias)
         let (explicit, zero_lod, dref, grad, bias) = match name {
             "image_sample" => (false, false, false, false, false),
@@ -2455,9 +2460,34 @@ impl<'a> Tr<'a> {
             ncoord as usize
         };
         let addr = &c.srcs[ns - 3];
-        if addr.len() != ncoord_words + extra {
+        // the `_o` address carries one packed dword of 8-bit signed texel offsets
+        let noff = usize::from(offset);
+        if addr.len() != ncoord_words + extra + noff {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
+        let offset_vec = if offset {
+            // a non-constant texel offset needs the capability
+            self.g.m.capability(Capability::ImageGatherExtended);
+            let tu = self.g.t_u32();
+            let packed = self.bits_of(addr[ncoord_words + extra]);
+            // the operand is an integer vector: use the dwords' own (unsigned) type
+            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
+            let mut comps = Vec::new();
+            for k in 0..ncoord as usize {
+                let sh = self.g.k(8 * k as u32);
+                let x = self.g.op(Op::ShiftRightLogical, tu, &[packed, sh]);
+                let mask = self.g.k(0xff);
+                let x = self.g.op(Op::BitwiseAnd, tu, &[x, mask]);
+                // sign-extend the 8-bit offset
+                let sh24 = self.g.k(24);
+                let x = self.g.op(Op::ShiftLeftLogical, tu, &[x, sh24]);
+                let x = self.g.op(Op::ShiftRightArithmetic, tu, &[x, sh24]);
+                comps.push(x);
+            }
+            Some(self.g.op(Op::CompositeConstruct, tv, &comps))
+        } else {
+            None
+        };
         // the tfe / lwe status dwords follow the channel results
         let trailer = if m.tfe { 1 } else { 0 } + usize::from(m.lwe);
         let is_vertex = matches!(self.io(), StageIo::Vertex(_));
@@ -2543,27 +2573,38 @@ impl<'a> Tr<'a> {
             let tf2 = self.g.t_f32();
             let _ = tf2;
             let v4f = self.vec4(Class::Float);
-            self.g.op(
-                Op::ImageSampleExplicitLod,
-                v4f,
-                &[si, coord, 4, axes[0], axes[1]],
-            )
+            let mut ops = vec![
+                si,
+                coord,
+                4 | if offset { 0x10 } else { 0 },
+                axes[0],
+                axes[1],
+            ];
+            if let Some(o) = offset_vec {
+                ops.push(o);
+            }
+            self.g.op(Op::ImageSampleExplicitLod, v4f, &ops)
         } else if bias {
             let bits = self.bits_of(addr[ncoord_words]);
             let b = self.g.as_f32(bits);
             let v4f = self.vec4(Class::Float);
-            // ImageOperands Bias (1) then the bias
-            self.g
-                .op(Op::ImageSampleImplicitLod, v4f, &[si, coord, 1, b])
+            // ImageOperands Bias (1) then the bias, the offset last
+            let mut ops = vec![si, coord, 1 | if offset { 0x10 } else { 0 }, b];
+            if let Some(o) = offset_vec {
+                ops.push(o);
+            }
+            self.g.op(Op::ImageSampleImplicitLod, v4f, &ops)
         } else if dref {
             // the compare value follows the coordinates; the level is 0
             let bits = self.bits_of(addr[ncoord_words]);
             let d = self.g.as_f32(bits);
             let lod = self.g.fconst(0.0);
             let tf = self.g.t_f32();
-            let r = self
-                .g
-                .op(Op::ImageSampleDrefExplicitLod, tf, &[si, coord, d, 2, lod]);
+            let mut ops = vec![si, coord, d, 2 | if offset { 0x10 } else { 0 }, lod];
+            if let Some(o) = offset_vec {
+                ops.push(o);
+            }
+            let r = self.g.op(Op::ImageSampleDrefExplicitLod, tf, &ops);
             let mut out = Vec::new();
             let bits = self.g.as_bits(r);
             for j in 0..chans.len() {
@@ -2571,11 +2612,19 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         } else if !explicit && !compute_implicit {
-            self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
+            if let Some(o) = offset_vec {
+                self.g
+                    .op(Op::ImageSampleImplicitLod, v4, &[si, coord, 0x10, o])
+            } else {
+                self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
+            }
         } else if compute_implicit {
             let lod = self.g.fconst(0.0);
-            self.g
-                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
+            let mut ops = vec![si, coord, 2 | if offset { 0x10 } else { 0 }, lod];
+            if let Some(o) = offset_vec {
+                ops.push(o);
+            }
+            self.g.op(Op::ImageSampleExplicitLod, v4, &ops)
         } else {
             let lod = if zero_lod {
                 self.g.fconst(0.0)
@@ -2584,8 +2633,11 @@ impl<'a> Tr<'a> {
                 self.g.as_f32(bits)
             };
             // ImageOperands Lod
-            self.g
-                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
+            let mut ops = vec![si, coord, 2 | if offset { 0x10 } else { 0 }, lod];
+            if let Some(o) = offset_vec {
+                ops.push(o);
+            }
+            self.g.op(Op::ImageSampleExplicitLod, v4, &ops)
         };
         let mut out = Vec::new();
         if m.d16 {
