@@ -1972,6 +1972,8 @@ impl<'a> Tr<'a> {
     fn non_uniform(&mut self, id: u32) -> u32 {
         // a value can be the index of more than one access chain; one decoration is enough
         if self.res().non_uniform.insert(id) {
+            // the decoration requires the capability, or the module is invalid SPIR-V
+            self.g.m.capability(Capability::ShaderNonUniform);
             self.g.m.decorate(id, Decoration::NonUniform, &[]);
         }
         id
