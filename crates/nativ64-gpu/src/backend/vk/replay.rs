@@ -1117,6 +1117,7 @@ impl<'g> VkBackend<'g> {
         self.mesh_dispatch_command(d, cb, groups);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_indirect(
         &mut self,
         d: &Device,
