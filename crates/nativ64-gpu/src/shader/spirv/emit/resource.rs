@@ -941,6 +941,9 @@ impl<'a> Tr<'a> {
         let is_buf = self.g.op(Op::IEqual, tb, &[kind, one]);
         let none = self.k64(0);
         let size = self.g.op(Op::Select, t64, &[is_buf, size, none]);
+        // a null base (a view whose memory is gone) reads nothing instead of faulting at 0
+        let is_null = self.g.op(Op::IEqual, tb, &[base, none]);
+        let size = self.g.op(Op::Select, t64, &[is_null, none, size]);
         Buf { base, size, stride }
     }
 

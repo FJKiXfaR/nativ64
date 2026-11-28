@@ -1188,11 +1188,16 @@ impl<'a> Tr<'a> {
                     let b31 = t.g.op(Op::ShiftRightLogical, tu, &[bits, k31]);
                     let culled = t.g.op(Op::INotEqual, tb, &[b31, z]);
                     let mut idx = [z; 3];
+                    // a primitive index is a vertex slot (10 bits on the console); a wrong
+                    // value past the mesh's vertices would make the rasterizer read out of the
+                    // position array, so clamp it to the last valid slot
+                    let maxv = t.g.k(u32::from(m.max_vertices.saturating_sub(1)));
                     for (k, slot) in idx.iter_mut().enumerate() {
                         let sh = t.g.k(10 * k as u32);
                         let i = t.g.op(Op::ShiftRightLogical, tu, &[bits, sh]);
                         let mask = t.g.k(0x3ff);
                         let i = t.g.op(Op::BitwiseAnd, tu, &[i, mask]);
+                        let i = t.g.ibin(super::super::alu::IBin::UMin, i, maxv);
                         *slot = t.g.select(culled, z, i);
                     }
                     let v = t.g.op(Op::CompositeConstruct, v3, &idx);
