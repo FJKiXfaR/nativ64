@@ -544,6 +544,13 @@ fn build(
     }
     // a mesh pipeline: one mesh stage and a pixel stage, no vertex input
     let mesh_bytes = stage(pd, "mesh");
+    if mesh_bytes.is_some() {
+        log_once(format!(
+            "mesh pipeline {} built (stages {:?})",
+            pd.serial,
+            pd.stages.iter().map(|s| s.name).collect::<Vec<_>>()
+        ));
+    }
     let fixed = fixed_state(g)?;
     check_fixed(&fixed, g)?;
     let first_name = if mesh_bytes.is_some() {

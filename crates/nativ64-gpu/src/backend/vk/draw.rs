@@ -872,6 +872,14 @@ impl<'g> VkBackend<'g> {
             first_vertex: 0,
             first_instance: 0,
         };
+        // one line per mesh pipeline, so a fault can name the draws that were recorded
+        let ptr = self.draw.list.pipeline;
+        if let Some(pd) = (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
+            log_once(format!(
+                "mesh draw: pipeline {} groups {groups:?}",
+                pd.serial
+            ));
+        }
         match self.try_draw(d, cb, &c, &[], Some(groups)) {
             Ok(()) => {
                 self.stats.drawn += 1;

@@ -1326,6 +1326,11 @@ impl<'g> VkBackend<'g> {
             }
             C::DispatchMesh { x, .. } | C::DispatchMeshX { x, .. } => {
                 self.stats.dispatches += 1;
+                if std::env::var_os("NATIV64_SKIP_MESH").is_some() {
+                    // a bisect switch: count the mesh draws without replaying them
+                    self.mesh_skipped = true;
+                    return self.skip(c, "NATIV64_SKIP_MESH");
+                }
                 // a mesh pipeline's draw: `x` task workgroups (indirect forms are counted and
                 // left to the same path)
                 self.mesh_dispatch_command(d, cb, [*x, 1, 1]);

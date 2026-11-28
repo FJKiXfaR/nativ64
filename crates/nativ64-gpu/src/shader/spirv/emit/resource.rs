@@ -3900,6 +3900,18 @@ impl<'a> Tr<'a> {
         let v = self.g.op(Op::BitwiseAnd, tu, &[m0, mask_v]);
         let p = self.g.op(Op::ShiftRightLogical, tu, &[m0, k12]);
         let p = self.g.op(Op::BitwiseAnd, tu, &[p, mask_p]);
+        // the counts must stay inside what the pipeline declares (a dispatch of more mesh
+        // output slots than the execution modes give is undefined, and a driver's mesh path
+        // may fault on it)
+        let StageIo::Mesh(m) = self.io() else {
+            return bad("a mesh allocation request outside the mesh stage");
+        };
+        let (max_v, max_p) = (
+            self.g.k(u32::from(m.max_vertices)),
+            self.g.k(u32::from(m.max_primitives)),
+        );
+        let v = self.g.ext(tu, GL::UMin, &[v, max_v]);
+        let p = self.g.ext(tu, GL::UMin, &[p, max_p]);
         self.g.m.capability(Capability::MeshShadingEXT);
         self.g.op0(Op::SetMeshOutputsEXT, &[v, p]);
         Ok(Some(Vec::new()))

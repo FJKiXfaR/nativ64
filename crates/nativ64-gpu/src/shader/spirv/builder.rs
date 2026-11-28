@@ -82,6 +82,11 @@ impl Module {
         if !self.caps.contains(&(c as u32)) {
             self.caps.push(c as u32);
         }
+        // a capability an extension defines also declares the extension (the validator, and a
+        // driver's front end, reads the module's own `OpExtension` lines)
+        if c == Capability::MeshShadingEXT {
+            self.extension("SPV_EXT_mesh_shader");
+        }
     }
 
     /// `OpExtension`, once per name.

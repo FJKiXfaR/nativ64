@@ -215,6 +215,26 @@ impl<'a> Tr<'a> {
         self.g.load(ty, v)
     }
 
+    /// Whether this invocation's mesh output slot (its thread index) is inside `count` slots:
+    /// a group can be wider than the program's declared maxima (128 lanes, 126 primitives), and
+    /// writing past the output array is a GPU memory write, not a dropped value.
+    fn mesh_output_slot(&mut self, tid: u32, count: u16) -> u32 {
+        let tb = self.g.t_bool();
+        let k = self.g.k(u32::from(count));
+        self.g.op(Op::ULessThan, tb, &[tid, k])
+    }
+
+    /// `gl_WorkGroupID.x`: the builtin is a 3-component vector, the dispatch's x the only one a
+    /// compute or mesh program counts in.
+    fn workgroup_id_x(&mut self) -> u32 {
+        let tu = self.g.t_u32();
+        let v3 = self.g.m.global(Op::TypeVector, None, &[tu, 3]);
+        let v = self.builtin_in(BuiltIn::WorkgroupId, v3);
+        let all = self.g.load(v3, v);
+        // the component index is a literal, not an id
+        self.g.op(Op::CompositeExtract, tu, &[all, 0])
+    }
+
     /// The value of an entry register, as a `Src` the program reads.
     pub(super) fn begin_stage(&mut self) -> R<()> {
         let io = self.io();
@@ -357,7 +377,7 @@ impl<'a> Tr<'a> {
                 if n != 5 {
                     return unsupported(&format!("entry v{n}"));
                 }
-                let gid = self.load_builtin(BuiltIn::WorkgroupId, tu);
+                let gid = self.workgroup_id_x();
                 let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
                 let kt = self.g.k(u32::from(m.group_lanes));
                 let base = self.g.op(Op::IMul, tu, &[gid, kt]);
@@ -959,7 +979,15 @@ impl<'a> Tr<'a> {
                 };
                 let tu = self.g.t_u32();
                 let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                self.guarded(c.active, |t| {
+                let inside = self.mesh_output_slot(tid, m.max_vertices);
+                let active = match c.active {
+                    Some(a) => {
+                        let tb = self.g.t_bool();
+                        Some(self.g.op(Op::LogicalAnd, tb, &[a, inside]))
+                    }
+                    None => Some(inside),
+                };
+                self.guarded(active, |t| {
                     for &(ch, bits) in &chans {
                         let tf = t.g.t_f32();
                         let tp = t.g.t_ptr(StorageClass::Output, tf);
@@ -1042,11 +1070,12 @@ impl<'a> Tr<'a> {
                     let v4 = t.vec4(Class::Float);
                     let p = t.g.t_ptr(StorageClass::Output, v4);
                     let ptr = t.g.op(Op::AccessChain, p, &[var, tid]);
-                    // the exported channels, the rest of the position as the console leaves them
-                    let mut comps = [t.g.k(0); 4];
+                    // the exported channels; the rest of the position reads as the console
+                    // leaves it (w = 1: a position the rasteriser keeps)
+                    let zero_f = t.g.fconst(0.0);
+                    let mut comps = [zero_f; 4];
                     if let Some(w) = comps.get_mut(3) {
-                        // w defaults to 1 (a position the rasteriser keeps)
-                        *w = t.g.k(0x3f800000);
+                        *w = t.g.fconst(1.0);
                     }
                     for &(ch, bits) in &chans {
                         if let Some(c) = comps.get_mut(ch as usize) {
@@ -1124,12 +1153,21 @@ impl<'a> Tr<'a> {
                 };
                 let tu = self.g.t_u32();
                 let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                self.guarded(c.active, |t| {
+                let inside = self.mesh_output_slot(tid, m.max_vertices);
+                let active = match c.active {
+                    Some(a) => {
+                        let tb = self.g.t_bool();
+                        Some(self.g.op(Op::LogicalAnd, tb, &[a, inside]))
+                    }
+                    None => Some(inside),
+                };
+                self.guarded(active, |t| {
                     let tf = t.g.t_f32();
                     let v4 = t.vec4(Class::Float);
                     let p = t.g.t_ptr(StorageClass::Output, v4);
                     let ptr = t.g.op(Op::AccessChain, p, &[var, tid]);
-                    let mut comps = [t.g.k(0); 4];
+                    let zero_f = t.g.fconst(0.0);
+                    let mut comps = [zero_f; 4];
                     for &(ch, bits) in &chans {
                         if let Some(c) = comps.get_mut(ch as usize) {
                             *c = t.g.as_f32(bits);
