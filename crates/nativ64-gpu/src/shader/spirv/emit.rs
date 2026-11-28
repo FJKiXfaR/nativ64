@@ -601,10 +601,12 @@ impl Backend for Gen {
         let t = self.t_u32();
         let v = self.builtin(BuiltIn::SubgroupLocalInvocationId, t);
         let local = self.load(t, v);
-        if self.wave32 {
+        // a vertex or pixel program has no workgroup, so no second subgroup and no
+        // `SubgroupId` (which Vulkan allows in compute/mesh only)
+        if self.wave32 || !self.workgroup {
             return local;
         }
-        // wave64: the lane in the wave is (subgroup % 2) * 32 + the subgroup lane
+        // wave64 compute/mesh: the lane in the wave is (subgroup % 2) * 32 + the subgroup lane
         let sg = self.subgroup_id();
         let one = self.k(1);
         let sub = self.op(Op::BitwiseAnd, t, &[sg, one]);
