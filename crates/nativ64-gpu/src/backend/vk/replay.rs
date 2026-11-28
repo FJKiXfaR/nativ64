@@ -698,9 +698,8 @@ impl<'g> VkBackend<'g> {
                 let drawn = super::draw::last_drawn();
                 // the draws just recorded are the suspects: skipping them lets the title go on
                 // (this run, and the next ones - the list is kept on disk)
-                for serial in drawn.iter().rev().take(2) {
-                    super::draw::note_bad_pipeline(*serial);
-                }
+                let suspects: Vec<usize> = drawn.iter().rev().take(2).copied().collect();
+                super::draw::note_bad_serials(&suspects);
                 // a development run should not leave a black window behind: snapshot what was
                 // being replayed and stop, so the script that started the run sees a failure
                 write_fault_snapshot(lists, &named, &drawn, self.frames, &format!("{e}"));

@@ -220,12 +220,31 @@ extern "win64" fn is_feature_available(_this: *mut c_void, feature: u32) -> bool
 
 static FEATURE_VTBL: Table<4> = table!(4; is_feature_available);
 
-/// The answer to a request for an API: the system, user and task queue APIs exist.
+/// The telemetry event provider (`XGameEventWrite`), whose id is also its interface id.
+pub const API_EVENT: Guid = Guid::new(
+    0xbbfb_dcc7,
+    0xbfe7,
+    0x409b,
+    [0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d],
+);
+static EVENT_IIDS: [Guid; 1] = [API_EVENT];
+
+/// `XGameEventWrite(user, service config id, session id, name, dimensions, measurements)`:
+/// events go nowhere, and the title is told they were written.
+extern "win64" fn event_write(_this: *mut c_void) -> i32 {
+    S_OK
+}
+
+static EVENT_VTBL: Table<4> = table!(4; event_write);
+
+/// The answer to a request for an API: the system, feature, event, user and task queue APIs exist.
 fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     if *api == API_SYSTEM && *iid == IID_SYSTEM {
         Some(SystemObj::create(&SYSTEM_VTBL, &SYSTEM_IIDS, ()) as *mut c_void)
     } else if *api == API_FEATURE && *iid == API_FEATURE {
         Some(new_object(&FEATURE_VTBL, &FEATURE_IIDS))
+    } else if *api == API_EVENT && *iid == API_EVENT {
+        Some(new_object(&EVENT_VTBL, &EVENT_IIDS))
     } else {
         crate::xuser::query(api, iid).or_else(|| crate::xasync::query(api, iid))
     }
@@ -369,7 +388,17 @@ mod tests {
     }
 
     #[test]
-    fn system_api_gives_the_console_and_sandbox_ids() {
+    fn event_writes_succeed_and_go_nowhere() {
+        unsafe {
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&API_EVENT, &API_EVENT, &mut obj), S_OK);
+            let write: extern "win64" fn(*mut c_void) -> i32 = method(obj, 3);
+            assert_eq!(write(obj), S_OK);
+        }
+    }
+
+    #[test]
+    fn console_id_slot_checks_its_buffer() {
         unsafe {
             let mut obj = std::ptr::null_mut();
             assert_eq!(QueryApiImpl(&API_SYSTEM, &IID_SYSTEM, &mut obj), S_OK);
@@ -400,8 +429,18 @@ mod tests {
                 get_console(o, 8, std::ptr::null_mut(), &mut used),
                 E_POINTER
             );
-            // Slot 4 is XSystemGetXboxLiveSandboxId: the id with its terminator.
+            assert_eq!(release(o), 0);
+        }
+    }
+
+    #[test]
+    fn system_api_gives_the_sandbox_id() {
+        unsafe {
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&API_SYSTEM, &IID_SYSTEM, &mut obj), S_OK);
+            let o = obj as *mut SystemObj;
             let mut buf = [0xffu8; 16];
+            let mut used = 0usize;
             assert_eq!(sandbox_id(o, 16, buf.as_mut_ptr(), &mut used), S_OK);
             assert_eq!(used, 7);
             assert_eq!(&buf[..7], b"RETAIL\0");

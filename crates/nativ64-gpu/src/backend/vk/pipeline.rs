@@ -153,7 +153,9 @@ impl<'g> Pipelines<'g> {
             log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
             return self.map.entry(key).or_insert(Outcome::Failed(why));
         }
-        if super::draw::bad_pipeline(pd.serial as usize) {
+        let fingerprint = super::draw::fingerprint(pd, rect, formats);
+        super::draw::note_serial(pd.serial as usize, fingerprint);
+        if super::draw::bad_pipeline(fingerprint) {
             let why = "skipped (an earlier creation or its draws lost the device)".to_string();
             log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
             return self.map.entry(key).or_insert(Outcome::Failed(why));
@@ -182,7 +184,7 @@ impl<'g> Pipelines<'g> {
                     ));
                     // remembered across a rebuilt backend and later runs: the same translation
                     // fails the same way, and retrying it costs a compile each time
-                    super::draw::note_bad_pipeline(pd.serial as usize);
+                    super::draw::note_bad_pipeline(fingerprint);
                     Outcome::Failed(why)
                 }
             };

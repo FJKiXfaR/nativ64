@@ -387,9 +387,10 @@ fn mesh_quarantine_on() -> bool {
 
 /// `NATIV64_SKIP_PIPELINE=<serial[,serial...]>`: leave out the draws of those pipelines in
 /// every frame (a GPU fault from one draw is first placed by its pipeline).
-/// `$XDG_CACHE_HOME/nativ64/bad-pipelines.txt`: pipelines whose draws lost the device in an
-/// earlier run. They are skipped while the fault behind them is not understood - one line per
-/// serial - so every run gets past the point that stopped the last one.
+/// `$XDG_CACHE_HOME/nativ64/bad-pipelines.txt`: pipelines whose creation failed or whose draws
+/// lost the device, by a fingerprint of the description (a serial is unique only within a run,
+/// so it cannot be kept across runs). They are skipped while the fault behind them is not
+/// understood, so every run gets past the point that stopped the last one.
 fn bad_pipelines_path() -> std::path::PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
@@ -398,24 +399,23 @@ fn bad_pipelines_path() -> std::path::PathBuf {
     base.join("nativ64").join("bad-pipelines.txt")
 }
 
-/// The pipelines that lost the device: the ones an earlier run wrote down, and those a loss in
-/// this run named.
-fn bad_pipelines() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static BAD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+/// The fingerprints of the pipelines that are skipped: those an earlier run wrote down, and
+/// those a failure in this run named.
+fn bad_pipelines() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static BAD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
         std::sync::OnceLock::new();
     BAD.get_or_init(|| {
         let mut set = std::collections::HashSet::new();
         if let Ok(text) = std::fs::read_to_string(bad_pipelines_path()) {
             for line in text.lines() {
-                let line = line.trim();
-                if let Ok(n) = line.parse::<usize>() {
+                if let Ok(n) = line.trim().parse::<u64>() {
                     set.insert(n);
                 }
             }
         }
         if !set.is_empty() {
             log_once(format!(
-                "skipping {} pipeline(s) that lost the device in an earlier run ({})",
+                "skipping {} pipeline(s) that failed in an earlier run ({})",
                 set.len(),
                 bad_pipelines_path().display()
             ));
@@ -424,42 +424,95 @@ fn bad_pipelines() -> &'static std::sync::Mutex<std::collections::HashSet<usize>
     })
 }
 
-/// Whether `serial` is in the skip list (see [`note_bad_pipeline`]).
-pub(crate) fn bad_pipeline(serial: usize) -> bool {
+/// A pipeline's serial and the fingerprint of its description, so a device-loss report that
+/// names serials can name fingerprints.
+fn serial_fingerprints() -> &'static std::sync::Mutex<std::collections::HashMap<usize, u64>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Registers `serial`'s fingerprint (called when a pipeline is created).
+pub(super) fn note_serial(serial: usize, fingerprint: u64) {
+    serial_fingerprints()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(serial, fingerprint);
+}
+
+/// The fingerprint of a pipeline's description: every stage's name and bytecode, the rectangle
+/// flag and the varied target formats.
+pub(super) fn fingerprint(
+    pd: &crate::d3d12::pipeline::PipelineData,
+    rect: bool,
+    formats: &[u32],
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for st in &pd.stages {
+        eat(st.name.as_bytes());
+        eat(&st.bytes);
+    }
+    if let Some(g) = &pd.graphics {
+        eat(&g.raw);
+        for f in &g.target_formats {
+            eat(&f.to_le_bytes());
+        }
+    }
+    eat(&pd.serial.to_le_bytes());
+    eat(&[u8::from(rect)]);
+    for f in formats {
+        eat(&f.to_le_bytes());
+    }
+    h
+}
+
+/// Whether `fingerprint` is in the skip list.
+pub(super) fn bad_pipeline(fingerprint: u64) -> bool {
     bad_pipelines()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&serial)
+        .contains(&fingerprint)
 }
 
-/// Records that `serial`'s draws lost the device: it is skipped from now on (and in later runs),
-/// so a fault the translation still has does not stop every run at the same frame.
-pub(crate) fn note_bad_pipeline(serial: usize) {
+/// Records that a pipeline failed (its creation, or its draws lost the device): it is skipped
+/// from now on and in later runs.
+pub(crate) fn note_bad_pipeline(fingerprint: u64) {
     let mut set = bad_pipelines().lock().unwrap_or_else(|e| e.into_inner());
-    if !set.insert(serial) {
+    if !set.insert(fingerprint) {
         return;
     }
     log_once(format!(
-        "pipeline {serial} lost the device: its draws are skipped from now on (recorded in {})",
+        "pipeline {fingerprint:016x} failed: it is skipped from now on (recorded in {})",
         bad_pipelines_path().display()
     ));
     let path = bad_pipelines_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut text: Vec<String> = set.iter().map(|s| s.to_string()).collect();
+    let mut text: Vec<String> = set.iter().map(|s| format!("{s:016x}")).collect();
     text.sort();
     let _ = std::fs::write(&path, text.join("\n") + "\n");
 }
 
-fn skipped_by_pipeline(serial: usize) -> bool {
-    if bad_pipelines()
+/// Records the failures of the pipelines with these serials (a device-loss report names serials).
+pub(crate) fn note_bad_serials(serials: &[usize]) {
+    let map = serial_fingerprints()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&serial)
-    {
-        return true;
+        .unwrap_or_else(|e| e.into_inner());
+    let known: Vec<u64> = serials.iter().filter_map(|s| map.get(s).copied()).collect();
+    drop(map);
+    for fp in known {
+        note_bad_pipeline(fp);
     }
+}
+
+fn skipped_by_pipeline(serial: usize) -> bool {
     static SERIALS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
     let Some(serials) = SERIALS.get_or_init(|| {
         let v = std::env::var("NATIV64_SKIP_PIPELINE").ok()?;
