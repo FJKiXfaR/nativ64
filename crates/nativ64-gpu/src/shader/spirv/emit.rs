@@ -626,9 +626,12 @@ impl Backend for Gen {
         let tv4 = self.m.global(Op::TypeVector, None, &[t, 4]);
         let one = self.kb(true);
         let ballot = self.op(Op::GroupNonUniformBallot, tv4, &[scope, one]);
+        // the ballot is a v4uint; this subgroup's 32-bit word is component 0 (compare that,
+        // not the (scalar) zero, or the SPIR-V is invalid and the driver compiler crashes)
+        let word = self.op(Op::CompositeExtract, t, &[ballot, 0]);
         let zero = self.k(0);
         let tb = self.t_bool();
-        let act = self.op(Op::INotEqual, tb, &[ballot, zero]);
+        let act = self.op(Op::INotEqual, tb, &[word, zero]);
         let one = self.k(1);
         let act32 = self.op(Op::Select, t, &[act, one, zero]);
         let (scratch, ep) = self.wave_scratch();

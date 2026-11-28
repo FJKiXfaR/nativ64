@@ -287,11 +287,23 @@ impl Gpu {
         let _ = &named;
         for a in &addrs {
             log_once(format!(
-                "device fault address: {:#x} (reported {:#x}, type {:?})",
+                "device fault: address {:#x} (precision {:#x}, type {:?})",
                 a.reported_address, a.address_precision, a.address_type
             ));
             named.push(a.reported_address);
             named.push(a.address_precision);
+        }
+        // the vendor (NVIDIA) side of the fault: its code and data often name the failing
+        // shader stage or engine
+        for v in &vendors {
+            log_once(format!(
+                "device fault vendor info: {} (code {:#x}, data {:#x})",
+                v.description_as_c_str()
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                v.vendor_fault_code,
+                v.vendor_fault_data
+            ));
         }
         named
     }
