@@ -438,6 +438,12 @@ impl Drop for WatchdogPoke {
 }
 
 impl<'g> VkBackend<'g> {
+    /// Builds every pipeline the dump directory holds into this device's pipeline cache: the
+    /// offline half of the warm-up (`nativ64-precompile`). No draw runs.
+    pub fn precompile(&mut self, dir: &std::path::Path) -> std::result::Result<usize, String> {
+        super::pdump::build_all(self.gpu, &mut self.draw, dir)
+    }
+
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,

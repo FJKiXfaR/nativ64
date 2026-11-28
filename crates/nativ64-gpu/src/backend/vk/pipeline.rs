@@ -169,6 +169,9 @@ impl<'g> Pipelines<'g> {
                     pd.serial
                 );
             }
+            if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
+                super::pdump::dump(std::path::Path::new(&dir), pd, rect, formats);
+            }
             let outcome = match build(gpu, bindless, samplers, pd, rect, formats) {
                 Ok(b) => Outcome::Built(b),
                 Err(why) => {

@@ -78,6 +78,15 @@ impl Module {
         id
     }
 
+    /// A capability this crate's `spirv` enums do not name yet (`FragmentShaderBarycentricKHR`,
+    /// 5281), with the extension that defines it.
+    pub fn extra_capability(&mut self, c: u32, ext: &str) {
+        if !self.caps.contains(&c) {
+            self.caps.push(c);
+        }
+        self.extension(ext);
+    }
+
     pub fn capability(&mut self, c: Capability) {
         if !self.caps.contains(&(c as u32)) {
             self.caps.push(c as u32);

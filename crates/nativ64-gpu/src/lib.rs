@@ -5,6 +5,12 @@
 compile_error!("nativ64-gpu supports Linux x86_64 only");
 
 pub mod backend;
+
+/// Builds every pipeline in `dir` (the dumps of `NATIV64_DUMP_PIPELINES`) into the driver's
+/// pipeline cache, without a title: `nativ64-precompile`.
+pub fn precompile_pipelines(dir: &std::path::Path) -> Result<usize, String> {
+    backend::vk::precompile_pipelines(dir)
+}
 pub mod d3d12;
 pub mod d3d12_xs;
 pub mod hostmem;

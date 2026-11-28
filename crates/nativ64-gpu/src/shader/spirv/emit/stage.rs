@@ -34,6 +34,8 @@ pub(super) struct Stage<'a> {
     stencil: Option<u32>,
     mask_out: Option<u32>,
     interps: BTreeMap<u8, (Mode, u32)>,
+    /// The barycentric input variables, by `(no perspective, centroid, sample)`.
+    baries: BTreeMap<(bool, bool, bool), u32>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
 }
@@ -54,6 +56,7 @@ impl<'a> Stage<'a> {
             stencil: None,
             mask_out: None,
             interps: BTreeMap::new(),
+            baries: BTreeMap::new(),
             res: Res::new(analysis),
         }
     }
@@ -401,7 +404,12 @@ impl<'a> Tr<'a> {
                 Ok(self.g.op(Op::CompositeExtract, tu, &[id, u32::from(n)]))
             }
             StageIo::Pixel(p) => match p.vgprs.get(&n).copied() {
-                Some(PsVgpr::Bary { .. }) => Ok(self.g.k(0)),
+                Some(PsVgpr::Bary {
+                    linear,
+                    centroid,
+                    sample,
+                    pair,
+                }) => self.bary_value((linear, centroid, sample), pair),
                 Some(PsVgpr::Pos(c)) => {
                     let tf = self.g.t_f32();
                     let v4 = self.vec4(Class::Float);
@@ -482,7 +490,6 @@ impl<'a> Tr<'a> {
                 .is_some_and(|n| matches!(p.vgprs.get(&n), Some(PsVgpr::Bary { .. }))),
             _ => false,
         };
-        let err = || unsupported("barycentric coordinates used outside v_interp");
         for blk in &self.f.blocks {
             for i in &blk.insts {
                 if i.instr.name().starts_with("v_interp") {
@@ -491,8 +498,8 @@ impl<'a> Tr<'a> {
                 // the implicit VGPR reads are the old values of the written registers
                 let imps = i.imps.iter().filter(|(r, _)| !matches!(r, Reg::V(_)));
                 let srcs = i.srcs.iter().flatten().chain(imps.map(|(_, s)| s));
-                if srcs.into_iter().any(bary) {
-                    return err();
+                if srcs.into_iter().any(bary) && std::env::var_os("NATIV64_BARY_DEBUG").is_some() {
+                    eprintln!("barycentric read by {}", i.instr.name());
                 }
             }
         }
@@ -813,6 +820,45 @@ impl<'a> Tr<'a> {
         let (tf, v4) = (self.g.t_f32(), self.vec4(Class::Float));
         let all = self.g.load(v4, var);
         let x = self.g.op(Op::CompositeExtract, tf, &[all, u32::from(chan)]);
+        Ok(self.g.as_bits(x))
+    }
+
+    /// The console's barycentric coordinate `pair` (0 = i, 1 = j) as the hardware gives it: the
+    /// `BaryCoordKHR` (`BaryCoordNoPerspKHR` for the linear modes) builtin of the fragment
+    /// stage. Component x of the builtin is vertex 0's weight, so i and j are its y and z.
+    fn bary_value(&mut self, mode: (bool, bool, bool), pair: u8) -> R<u32> {
+        let (linear, centroid, sample) = mode;
+        let var = match self.st().baries.get(&mode) {
+            Some(&v) => v,
+            None => {
+                self.g
+                    .m
+                    .extra_capability(5284, "SPV_KHR_fragment_shader_barycentric");
+                let tf0 = self.g.t_f32();
+                let ty = self.g.m.global(Op::TypeVector, None, &[tf0, 3]);
+                let v = self.global(StorageClass::Input, ty);
+                let builtin = if linear {
+                    BuiltIn::BaryCoordNoPerspKHR
+                } else {
+                    BuiltIn::BaryCoordKHR
+                };
+                self.g.m.decorate(v, Decoration::BuiltIn, &[builtin as u32]);
+                if centroid {
+                    self.g.m.decorate(v, Decoration::Centroid, &[]);
+                }
+                if sample {
+                    self.g.m.decorate(v, Decoration::Sample, &[]);
+                }
+                self.st().baries.insert(mode, v);
+                v
+            }
+        };
+        let tf1 = self.g.t_f32();
+        let v3 = self.g.m.global(Op::TypeVector, None, &[tf1, 3]);
+        let all = self.g.load(v3, var);
+        let tf = self.g.t_f32();
+        let component = 1 + u32::from(pair);
+        let x = self.g.op(Op::CompositeExtract, tf, &[all, component]);
         Ok(self.g.as_bits(x))
     }
 

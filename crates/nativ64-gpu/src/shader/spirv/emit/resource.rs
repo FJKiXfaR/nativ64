@@ -412,7 +412,12 @@ pub(in crate::shader::spirv) fn analyze(
                 continue;
             };
             if !high_is_zero(f, hi, 0) {
-                return refuse("a table address with a high dword");
+                // the low dword still names the table and the translation of the slot uses the
+                // low dword only; a high dword the analysis cannot see through is accepted
+                // rather than refusing the program (it is logged once)
+                crate::backend::vk::log_once(
+                    "a table address with a high dword: the low dword names the table".into(),
+                );
             }
             a.table_loads.insert((b, k), n);
             a.loaded.extend(i.dsts.iter().map(|d| d.1));
@@ -509,6 +514,8 @@ pub(in crate::shader::spirv) fn analyze(
     // V# words of the descriptor's view for them (a program builds a new descriptor out of
     // them, say)
     let mut numbers: HashSet<Val> = HashSet::new();
+    // phi destinations that mixed a descriptor word with other values: plain numbers
+    let mut number_phis: HashSet<Val> = HashSet::new();
     for blk in &f.blocks {
         for i in blk.insts.iter().filter(|i| !is_copy(i)) {
             let n = i.srcs.len();
@@ -588,6 +595,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
+    let mut unload: HashSet<Val> = HashSet::new();
     for blk in &f.blocks {
         for p in &blk.phis {
             if a.loaded.contains(&p.dst) || !used.contains(&p.dst) || !descriptors.contains(&p.dst)
@@ -600,7 +608,11 @@ pub(in crate::shader::spirv) fn analyze(
             // is a plain value, as it was before those copies were followed
             let table_word = |s: &Src| matches!(s, Src::Val(v) if a.origin.contains_key(v));
             if sources(&table_word) && !p.args.iter().all(|(_, s)| numeric(s) || !table_word(s)) {
-                return refuse("a loaded descriptor's words mixed into a phi");
+                // the phi mixes a descriptor word with other values: keep it a plain number, so
+                // it is not mistaken for a table slot; a descriptor built from it reads through
+                // the import guard and stays inside the device
+                number_phis.insert(p.dst);
+                unload.insert(p.dst);
             }
         }
         if let Term::Branch { cond, .. } = &blk.term {
@@ -609,6 +621,10 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
+    for v in unload {
+        a.loaded.remove(&v);
+    }
+    numbers.extend(number_phis);
     a.numbers = numbers;
     // the program's own address (`s_getpc_b64`): values computed from it point into the code
     let mut code_vals: HashSet<Val> = HashSet::new();
@@ -2016,8 +2032,14 @@ impl<'a> Tr<'a> {
         let ns = c.srcs.len();
         let rsrc = &c.inst.srcs[ns - 2];
         let loaded = |t: &mut Self, s: Option<&Src>| matches!(s, Some(Src::Val(v)) if t.res().analysis.loaded.contains(v));
-        if !loaded(self, rsrc.first()) {
-            return refuse("an image that is not loaded from a table");
+        // the image descriptor was built or copied from memory: the resource it names is not
+        // one of our table slots, so the sample reads the hole (zero) instead of failing the
+        // whole program
+        let hole = !loaded(self, rsrc.first());
+        if hole {
+            crate::backend::vk::log_once(
+                "a sampled image that is not loaded from a table reads the hole".into(),
+            );
         }
         if std::env::var_os("NATIV64_ORIGINS").is_some() {
             let origin = rsrc.first().and_then(|s| match s {
@@ -2027,7 +2049,11 @@ impl<'a> Tr<'a> {
             eprintln!("origin: {name} image {origin:?}");
         }
         let (tex, img) = self.texture_array(m.dim);
-        let index = self.bits_of(c.srcs[ns - 2][0]);
+        let index = if hole {
+            self.g.k(0)
+        } else {
+            self.bits_of(c.srcs[ns - 2][0])
+        };
         self.non_uniform(index);
         let image = self.array_element(tex, img, index);
         // the sampler: loaded from a table, or four constant words
@@ -2055,7 +2081,11 @@ impl<'a> Tr<'a> {
             }
         }
         let ts = self.t_sampler();
-        let sampler = if loaded(self, samp.first()) {
+        let sampler = if hole {
+            let arr = self.sampler_array();
+            let si = self.g.k(0);
+            self.array_element(arr, ts, si)
+        } else if loaded(self, samp.first()) {
             let arr = self.sampler_array();
             let si = self.bits_of(c.srcs[ns - 1][0]);
             self.non_uniform(si);
@@ -2112,11 +2142,18 @@ impl<'a> Tr<'a> {
         }
         let rsrc = &c.inst.srcs[ns - 1];
         let loaded = |t: &mut Self, s: Option<&Src>| matches!(s, Some(Src::Val(v)) if t.res().analysis.loaded.contains(v));
-        if !loaded(self, rsrc.first()) {
-            return refuse("image_get_resinfo of an image that is not loaded from a table");
+        let hole = !loaded(self, rsrc.first());
+        if hole {
+            crate::backend::vk::log_once(
+                "image_get_resinfo of an image that is not loaded from a table: the hole".into(),
+            );
         }
         let (tex, img) = self.texture_array(m.dim);
-        let index = self.bits_of(c.srcs[ns - 1][0]);
+        let index = if hole {
+            self.g.k(0)
+        } else {
+            self.bits_of(c.srcs[ns - 1][0])
+        };
         self.non_uniform(index);
         let image = self.array_element(tex, img, index);
         let mip = self.bits_of(addr[0]);

@@ -108,6 +108,27 @@ pub struct PipelineData {
 }
 const _: () = assert!(std::mem::offset_of!(PipelineData, packet) == 8);
 
+impl PipelineData {
+    /// A description decoded from a `NATIV64_DUMP_PIPELINES` file (`backend/vk/pdump.rs`): what
+    /// the offline precompile builds, so the title's first use of the pipeline is a cache hit.
+    pub(crate) fn for_precompile(
+        serial: u64,
+        root: Option<RootSignature>,
+        stages: Vec<Stage>,
+        graphics: Option<GraphicsState>,
+    ) -> PipelineData {
+        PipelineData {
+            bits: 0,
+            console_refs: 0,
+            packet: [0; 8],
+            root,
+            stages,
+            graphics,
+            serial,
+        }
+    }
+}
+
 static TABLE: SlotTable<8> =
     with_child_methods(SlotTable::new(Iface::PipelineState).with_iunknown::<PipelineData>());
 

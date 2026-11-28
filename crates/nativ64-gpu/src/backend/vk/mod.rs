@@ -14,6 +14,7 @@ mod image;
 mod inspect;
 mod instance;
 mod memory;
+mod pdump;
 mod pipeline;
 mod present;
 mod profile;
@@ -80,12 +81,19 @@ fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
 }
 
 /// Print `msg` to stderr unless the same message was already printed.
-pub(super) fn log_once(msg: String) {
+pub(crate) fn log_once(msg: String) {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
     if seen.lock().unwrap().insert(msg.clone()) {
         eprintln!("nativ64-gpu: {msg}");
     }
+}
+
+/// Opens the GPU and builds every dumped pipeline into its cache (`nativ64-precompile`).
+pub fn precompile_pipelines(dir: &std::path::Path) -> std::result::Result<usize, String> {
+    let gpu = Gpu::open().map_err(|e| format!("no Vulkan device: {e}"))?;
+    let mut backend = VkBackend::new(&gpu);
+    backend.precompile(dir)
 }
 
 #[cfg(test)]

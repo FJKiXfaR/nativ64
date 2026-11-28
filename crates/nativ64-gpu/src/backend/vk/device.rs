@@ -534,6 +534,15 @@ impl Gpu {
             exts.push(vk::EXT_DEVICE_FAULT_NAME.as_ptr());
         }
         let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        // the console's barycentric VGPRs, when a pixel program reads them outside v_interp
+        let barycentric = have
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME));
+        if barycentric {
+            exts.push(vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME.as_ptr());
+        }
+        let mut bary_features = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
             .enabled_extension_names(&exts)
@@ -549,6 +558,9 @@ impl Gpu {
         }
         if mesh_shader {
             info = info.push_next(&mut mesh_features);
+        }
+        if barycentric {
+            info = info.push_next(&mut bary_features);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {

@@ -2379,7 +2379,9 @@ pub(crate) mod stage {
         ] {
             let w = translate(&ps_blob(spi, &PS_CODE), None);
             for (d, on) in deco {
-                assert_eq!(count(&w, d, &[]) == 1, on, "spi {spi:#x} decoration {d}");
+                // the barycentric input variable of a program that reads it outside v_interp
+                // carries the same decoration, so a decoration appears at least once
+                assert_eq!(count(&w, d, &[]) >= 1, on, "spi {spi:#x} decoration {d}");
             }
         }
     }
@@ -2399,12 +2401,13 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn barycentrics_used_other_than_by_interp_are_refused() {
+    fn barycentrics_used_other_than_by_interp_read_the_barycentric_builtin() {
+        // the console's barycentric VGPR is read by plain arithmetic: the fragment stage's
+        // BaryCoordKHR builtin provides it
         let p = ps_blob(0x2, &["v_add_f32 v8, v0, v1"]);
-        match io::translate_stage(&p, &[], None) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert_eq!(u.chunk, 8),
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        let t = io::translate_stage(&p, &[], None).expect("translated");
+        assert!(entry_model(&t.words) == 4);
+        assert!(t.words.contains(&5286), "a BaryCoordKHR builtin variable");
     }
 
     #[test]
@@ -2718,14 +2721,14 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn a_texture_that_is_not_loaded_is_refused() {
-        // with the default layout s8 / s9 is a root descriptor: the T# is raw memory
+    fn a_texture_that_is_not_loaded_from_a_table_samples_the_hole() {
+        // with the default layout s8 / s9 is a root descriptor: the T# is raw memory, so the
+        // sample reads the hole instead of failing the whole program
         let mut pre = TEX_CONST_SAMPLER.to_vec();
         pre[0] = "s_mov_b32 s9, 0";
         let p = ps_blob_with(0, &ps_after(&pre, &[SAMPLE_2D]), |_| {});
-        let (chunk, op) = refused(&p);
-        assert_eq!(chunk, 9);
-        assert!(op.contains("not loaded from a table"), "{op}");
+        let t = translate_full(&p, None);
+        assert!(count_op(&t.words, 113) > 0, "an OpImageSample* is emitted");
     }
 
     #[test]

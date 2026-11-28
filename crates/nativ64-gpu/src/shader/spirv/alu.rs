@@ -2641,6 +2641,27 @@ impl<K: Backend> X<'_, K> {
                 let r1 = self.b.fbin(op, a1, b1);
                 Ok(Res::v(self.b.pack_half2(r0, r1)))
             }
+            // packed 16-bit shifts: each half shifts by its own half of the first source
+            "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => {
+                let (a, b) = (self.v(0)?, self.v(1)?);
+                let (a0, a1) = (self.and_k(a, 0xffff), self.shr_k(a, 16));
+                let shl = self.shl_k(b, 16);
+                let b0 = self.shr_k(shl, 16);
+                let b1 = self.shr_k(b, 16);
+                let op = if name == "v_pk_lshlrev_b16" {
+                    IBin::Shl
+                } else if name == "v_pk_lshrrev_b16" {
+                    IBin::Shr
+                } else {
+                    IBin::Sar
+                };
+                // the amount is the low 4 bits of its half, and the result is 16 bits
+                let r0 = self.shift(op, b0, a0);
+                let r1 = self.shift(op, b1, a1);
+                let r0 = self.and_k(r0, 0xffff);
+                let r1 = self.shl_k(r1, 16);
+                Ok(Res::v(self.ib(IBin::Or, r0, r1)))
+            }
             "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
                 let a = self.v(0)?;
                 let b = self.v(1)?;
@@ -2667,6 +2688,19 @@ impl<K: Backend> X<'_, K> {
                     let t = self.b.fbin(op, a, b);
                     self.b.fbin(op, t, c)
                 };
+                Ok(Res::v(self.b.pack_half(r)))
+            }
+            "v_sin_f16" | "v_cos_f16" => {
+                let a = self.v(0)?;
+                let a = self.b.unpack_half(a);
+                let tau = self.fk(std::f32::consts::TAU);
+                let t = self.fb(FBin::Mul, a, tau);
+                let op = if name == "v_sin_f16" {
+                    FUn::Sin
+                } else {
+                    FUn::Cos
+                };
+                let r = self.b.fun(op, t);
                 Ok(Res::v(self.b.pack_half(r)))
             }
             "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16" | "v_log_f16"
