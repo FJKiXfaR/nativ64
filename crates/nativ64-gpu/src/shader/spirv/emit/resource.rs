@@ -2660,6 +2660,11 @@ impl<'a> Tr<'a> {
             return t;
         }
         let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
+        // a runtime array in a descriptor needs its capability too, or the variable is illegal
+        self.g.m.capability(Capability::RuntimeDescriptorArray);
+        self.g
+            .m
+            .capability(Capability::StorageImageArrayNonUniformIndexing);
         let tu = self.g.t_u32();
         // R32ui = 33: the u32 storage images the title's atomics run on
         let img = self
