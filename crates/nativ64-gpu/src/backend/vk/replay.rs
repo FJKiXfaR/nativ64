@@ -242,7 +242,7 @@ pub struct VkBackend<'g> {
     pub(super) frames: u64,
     /// Set when a submission failed with a lost device: the device does not come back, so
     /// replaying is pointless (and every later Vulkan call would fail the same way).
-    pub(super) device_lost: bool,
+    pub(crate) device_lost: bool,
     /// The `GpuMemory` import generation the import table was last filled from.
     imports_gen: u64,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
@@ -664,6 +664,11 @@ impl<'g> VkBackend<'g> {
                 self.device_lost = true;
                 let named = gpu.log_device_fault();
                 let drawn = super::draw::last_drawn();
+                // the draws just recorded are the suspects: skipping them lets the title go on
+                // (this run, and the next ones - the list is kept on disk)
+                for serial in drawn.iter().rev().take(2) {
+                    super::draw::note_bad_pipeline(*serial);
+                }
                 // a development run should not leave a black window behind: snapshot what was
                 // being replayed and stop, so the script that started the run sees a failure
                 write_fault_snapshot(lists, &named, &drawn, self.frames, &format!("{e}"));
@@ -2161,8 +2166,10 @@ fn submit_split() -> usize {
 /// it running with a black window, which only a player wants).
 fn exit_on_device_lost() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // the device loss is recovered by rebuilding the device and backend; a run that wants the
+    // old behaviour (exit 9 so a script sees the failure) asks for it
     *ON.get_or_init(|| {
-        !std::env::var("NATIV64_EXIT_ON_DEVICE_LOST").is_ok_and(|v| v == "0" || v == "no")
+        std::env::var("NATIV64_EXIT_ON_DEVICE_LOST").is_ok_and(|v| v == "1" || v == "yes")
     })
 }
 

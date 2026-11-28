@@ -189,6 +189,9 @@ impl<'g> VkBackend<'g> {
             };
         });
         if let Err(e) = result {
+            if format!("{e}").contains("device has been lost") {
+                self.device_lost = true;
+            }
             log_once(format!("present failed: {e}"));
         }
     }

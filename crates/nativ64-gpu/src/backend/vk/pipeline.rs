@@ -153,6 +153,11 @@ impl<'g> Pipelines<'g> {
             log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
             return self.map.entry(key).or_insert(Outcome::Failed(why));
         }
+        if super::draw::bad_pipeline(pd.serial as usize) {
+            let why = "skipped (an earlier creation or its draws lost the device)".to_string();
+            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
+            return self.map.entry(key).or_insert(Outcome::Failed(why));
+        }
         self.map.entry(key).or_insert_with(|| {
             // The first use of a pipeline translates and creates it; one that takes most of a
             // second is what a frame's stall is made of, so name it.
@@ -172,6 +177,9 @@ impl<'g> Pipelines<'g> {
                         "pipeline {} is not replayed{kind}: {why}",
                         pd.serial
                     ));
+                    // remembered across a rebuilt backend and later runs: the same translation
+                    // fails the same way, and retrying it costs a compile each time
+                    super::draw::note_bad_pipeline(pd.serial as usize);
                     Outcome::Failed(why)
                 }
             };

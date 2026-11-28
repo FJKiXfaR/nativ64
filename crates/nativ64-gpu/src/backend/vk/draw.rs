@@ -374,7 +374,79 @@ fn mesh_quarantine_on() -> bool {
 
 /// `NATIV64_SKIP_PIPELINE=<serial[,serial...]>`: leave out the draws of those pipelines in
 /// every frame (a GPU fault from one draw is first placed by its pipeline).
+/// `$XDG_CACHE_HOME/nativ64/bad-pipelines.txt`: pipelines whose draws lost the device in an
+/// earlier run. They are skipped while the fault behind them is not understood - one line per
+/// serial - so every run gets past the point that stopped the last one.
+fn bad_pipelines_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    base.join("nativ64").join("bad-pipelines.txt")
+}
+
+/// The pipelines that lost the device: the ones an earlier run wrote down, and those a loss in
+/// this run named.
+fn bad_pipelines() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static BAD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    BAD.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(text) = std::fs::read_to_string(bad_pipelines_path()) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Ok(n) = line.parse::<usize>() {
+                    set.insert(n);
+                }
+            }
+        }
+        if !set.is_empty() {
+            log_once(format!(
+                "skipping {} pipeline(s) that lost the device in an earlier run ({})",
+                set.len(),
+                bad_pipelines_path().display()
+            ));
+        }
+        std::sync::Mutex::new(set)
+    })
+}
+
+/// Whether `serial` is in the skip list (see [`note_bad_pipeline`]).
+pub(super) fn bad_pipeline(serial: usize) -> bool {
+    bad_pipelines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&serial)
+}
+
+/// Records that `serial`'s draws lost the device: it is skipped from now on (and in later runs),
+/// so a fault the translation still has does not stop every run at the same frame.
+pub(super) fn note_bad_pipeline(serial: usize) {
+    let mut set = bad_pipelines().lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(serial) {
+        return;
+    }
+    log_once(format!(
+        "pipeline {serial} lost the device: its draws are skipped from now on (recorded in {})",
+        bad_pipelines_path().display()
+    ));
+    let path = bad_pipelines_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text: Vec<String> = set.iter().map(|s| s.to_string()).collect();
+    text.sort();
+    let _ = std::fs::write(&path, text.join("\n") + "\n");
+}
+
 fn skipped_by_pipeline(serial: usize) -> bool {
+    if bad_pipelines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&serial)
+    {
+        return true;
+    }
     static SERIALS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
     let Some(serials) = SERIALS.get_or_init(|| {
         let v = std::env::var("NATIV64_SKIP_PIPELINE").ok()?;
