@@ -468,7 +468,9 @@ impl<'g> VkBackend<'g> {
         self.mesh_skipped = false;
         // `NATIV64_SUBMIT_SPLIT=<commands>`: submit in batches of lists up to that size, each
         // waited for, so one huge submission cannot monopolise the GPU and a device loss lands
-        // on a small batch instead of a frame
+        // on a small batch instead of a frame. The batches are walked here, not by recursing:
+        // a frame's lists include hundreds of empty ones and a recursion per list overflows the
+        // stack (the frames of this title are 20,000 lists).
         let split = submit_split();
         if split > 0 && lists.len() > 1 {
             let mut start = 0;
@@ -476,13 +478,18 @@ impl<'g> VkBackend<'g> {
             for i in 0..lists.len() {
                 acc += lists[i].len();
                 if acc >= split || i + 1 == lists.len() {
-                    self.execute(&lists[start..=i]);
+                    self.replay_one(&lists[start..=i]);
                     start = i + 1;
                     acc = 0;
                 }
             }
             return;
         }
+        self.replay_one(lists);
+    }
+
+    /// One submission's worth of lists: the replay itself (the split above hands it batches).
+    fn replay_one(&mut self, lists: &[Vec<Command>]) {
         self.dispatch_skipped = false;
         if !self.device_lost {
             // a pipeline cache write is due when new pipelines were made (the runner may exit
