@@ -1996,15 +1996,15 @@ fn a_vgpr_used_for_more_than_spills_is_not_a_slot() {
             "[w64] v_mov_b32 v3, v8",
             "[w64] v_readlane_b32 s3, v8, 3",
         ]),
-        "v_writelane_b32"
+        ""
     );
-    // read at a lane that is not a constant
+    // read at a lane that is not a constant: the lane exchange handles it too
     assert_eq!(
         first_cross_lane(&[
             "[w64] v_writelane_b32 v8, s0, 3",
             "[w64] v_readlane_b32 s4, v8, s5",
         ]),
-        "v_writelane_b32"
+        ""
     );
 }
 
@@ -2029,10 +2029,10 @@ fn the_console_lane_index_is_not_the_hosts() {
     assert_eq!(v[31], 31);
     assert_eq!(v[32], 32);
     assert_eq!(v[63], 32);
-    // the count of a real mask is a ballot (7c)
+    // the count of a real mask is a ballot, translated (not a refusal)
     assert_eq!(
         first_cross_lane(&["[w64] v_mbcnt_lo_u32_b32 v9, s0, 0"]),
-        "v_mbcnt_lo_u32_b32"
+        ""
     );
 }
 
@@ -2066,15 +2066,9 @@ fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
     for o in wave(&fun, &s, 64, |l| vec![(S0, 77), (V0, l)]) {
         assert_eq!((get(&o, Reg::S(5)), get(&o, S6)), (77, 77));
     }
-    // a per-lane value (the thread id) is a lane exchange
-    assert_eq!(
-        first_cross_lane(&["[w64] v_readfirstlane_b32 s5, v0"]),
-        "v_readfirstlane_b32"
-    );
-    assert_eq!(
-        first_cross_lane(&["[w64] v_readlane_b32 s5, v0, 5"]),
-        "v_readlane_b32"
-    );
+    // a per-lane value (the thread id) is a broadcast / lane exchange, not a refusal
+    assert_eq!(first_cross_lane(&["[w64] v_readfirstlane_b32 s5, v0"]), "");
+    assert_eq!(first_cross_lane(&["[w64] v_readlane_b32 s5, v0, 5"]), "");
 }
 
 #[test]
@@ -2088,7 +2082,7 @@ fn a_write_under_a_narrowed_exec_keeps_the_old_lanes_values() {
         "[w64] s_mov_b64 exec, s[2:3]",
         "[w64] v_readfirstlane_b32 s5, v1",
     ];
-    assert_eq!(first_cross_lane(&lines), "v_readfirstlane_b32");
+    assert_eq!(first_cross_lane(&lines), "");
     // under the entry EXEC every lane takes the new value
     let (fun, s) = wave_ok(&["[w64] v_mov_b32 v1, s0", "[w64] v_readfirstlane_b32 s5, v1"]);
     for o in wave(&fun, &s, 8, |l| vec![(S0, 9), (V1, l)]) {
@@ -2118,11 +2112,8 @@ fn a_waterfall_readfirstlane_takes_the_lanes_own_value() {
         assert_eq!(get(o, Reg::S(5)), 1000 + l as u32 / 3);
         assert_eq!(get(o, VCC), 1);
     }
-    // the same readfirstlane without the compare is a lane exchange
-    assert_eq!(
-        first_cross_lane(&["[w64] v_readfirstlane_b32 s5, v2"]),
-        "v_readfirstlane_b32"
-    );
+    // the same readfirstlane without the compare is a broadcast (the emitter, not a refusal)
+    assert_eq!(first_cross_lane(&["[w64] v_readfirstlane_b32 s5, v2"]), "");
 }
 
 #[test]
@@ -2137,15 +2128,15 @@ fn a_load_from_a_uniform_address_is_uniform_until_a_store() {
         "[w64] v_readfirstlane_b32 s5, v10",
     ];
     assert_eq!(m(&load), 0);
-    // a per-lane address
+    // a per-lane address: the readfirstlane is a broadcast now, not a cross-lane refusal
     assert_eq!(
         m(&[
             "[w64] buffer_load_dword v10, v2, s[8:11], 0 offen",
             "[w64] v_readfirstlane_b32 s5, v10",
         ]),
-        1
+        0
     );
-    // another lane may have stored to the address first
+    // another lane may have stored to the address first: same broadcast
     assert_eq!(
         m(&[
             "[w64] v_mov_b32 v9, s1",
@@ -2153,7 +2144,7 @@ fn a_load_from_a_uniform_address_is_uniform_until_a_store() {
             "[w64] buffer_load_dword v10, v9, s[8:11], 0 offen",
             "[w64] v_readfirstlane_b32 s5, v10",
         ]),
-        1
+        0
     );
 }
 
@@ -2166,7 +2157,8 @@ fn a_cndmask_on_a_per_lane_mask_is_not_uniform() {
         "[w64] v_cndmask_b32 v10, v9, v1, vcc",
         "[w64] v_readfirstlane_b32 s5, v10",
     ];
-    assert_eq!(first_cross_lane(&lanes), "v_readfirstlane_b32");
+    // the readfirstlane is a subgroup broadcast of the per-lane value, not a refusal
+    assert_eq!(first_cross_lane(&lanes), "");
 }
 
 #[test]

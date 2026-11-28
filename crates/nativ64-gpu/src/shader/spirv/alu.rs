@@ -2126,11 +2126,44 @@ impl<K: Backend> X<'_, K> {
             // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {
-                    // the count of a real mask: a ballot (chunk 7c)
-                    return Err(Unsupported {
-                        chunk: 7,
-                        op: format!("{name} of a mask"),
-                    });
+                    // the count of the set bits of a real mask below this lane (a ballot): the
+                    // first source's dwords are the mask, the lane's own bit below it is the
+                    // count, the second source is added
+                    let Some(a) = self.c.srcs.first().and_then(|v| v.first()).copied() else {
+                        return Err(Unsupported {
+                            chunk: 7,
+                            op: format!("{name} of a mask"),
+                        });
+                    };
+                    let prev = self.v(1)?;
+                    let (lo, hi) = match a {
+                        Opd::B(bit) => self.b.ballot_words(bit),
+                        Opd::V(lo) => (lo, self.k(0)),
+                    };
+                    let a = if name == "v_mbcnt_lo_u32_b32" { lo } else { hi };
+                    let lane = self.b.lane_id();
+                    let k32 = self.k(32);
+                    let k31 = self.k(31);
+                    let below = if name == "v_mbcnt_lo_u32_b32" {
+                        lane
+                    } else {
+                        // the high half: the lanes 32..63, so lane - 32 (0 when below)
+                        let z = self.k(0);
+                        let lt = self.b.icmp(ICmp::ULt, lane, k32);
+                        let sub = self.b.ibin(IBin::Sub, lane, k32);
+                        self.b.select(lt, z, sub)
+                    };
+                    let sh = self.b.ibin(IBin::And, below, k31);
+                    let one = self.k(1);
+                    let one_sh = self.b.ibin(IBin::Shl, one, sh);
+                    let mask = self.b.ibin(IBin::Sub, one_sh, one);
+                    let full = self.b.icmp(ICmp::UGe, below, k32);
+                    let ones = self.k(u32::MAX);
+                    let mask = self.b.select(full, ones, mask);
+                    let x = self.b.ibin(IBin::And, a, mask);
+                    let n = self.b.iun(IUn::BitCount, x);
+                    let r = self.b.ibin(IBin::Add, n, prev);
+                    return Ok(Res::v(r));
                 }
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {

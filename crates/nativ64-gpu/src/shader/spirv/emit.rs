@@ -1212,6 +1212,16 @@ impl Tr<'_> {
                     self.write(reg, val, Opd::V(x))?;
                     continue;
                 }
+                Some(LaneUse::Broadcast) => {
+                    let x = self.read(i.srcs[0][0])?;
+                    let Opd::V(x) = x else {
+                        return bad("a broadcast of a lane mask");
+                    };
+                    let broadcast = self.g.broadcast_first(x);
+                    let (reg, val) = i.dsts[0];
+                    self.write(reg, val, Opd::V(broadcast))?;
+                    continue;
+                }
                 _ => {}
             }
             let lane = match lane_use {

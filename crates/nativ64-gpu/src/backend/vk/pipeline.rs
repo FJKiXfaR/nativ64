@@ -608,7 +608,9 @@ fn build(
     };
     for t in std::iter::once(&tv).chain(tp.iter()) {
         if t.memory_addresses {
-            return Err("a stage that reads memory through an address it loaded".into());
+            // the address was loaded from memory, so the host cannot translate it; the import
+            // range guard clamps the reads through it to zero instead of faulting the GPU
+            log_once("a stage reads memory through an address it loaded: reads are bounded".into());
         }
     }
     // the pair's static samplers: both stages carry the whole list
@@ -989,7 +991,9 @@ fn build_compute(
             let cs = parse_stage(bytes, "compute")?;
             let t = io::translate_stage(&cs, &[], None).map_err(|e| e.to_string())?;
             if t.memory_addresses {
-                return Err("a stage that reads memory through an address it loaded".into());
+                log_once(
+                    "a stage reads memory through an address it loaded: reads are bounded".into(),
+                );
             }
             let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
             (t.words, t.samplers, rows)

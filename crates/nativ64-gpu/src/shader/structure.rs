@@ -185,6 +185,16 @@ pub fn takes_lane_mask(name: &str) -> bool {
 }
 
 /// Instructions whose result depends on other lanes, whatever their operands.
+/// The scalar `s_bcnt*` / `s_ff1*` / `s_flbit*` of a mask: a wave-sized count, which the ALU
+/// computes from the active lanes.
+fn is_ballot_count(n: &str) -> bool {
+    n.starts_with("s_bcnt")
+        || n.starts_with("s_ff1")
+        || n.starts_with("s_flbit")
+        || n == "s_ff0_i32_b64"
+        || n == "s_ff0_i32_b32"
+}
+
 pub fn cross_lane_by_nature(i: &Instr) -> bool {
     let n = i.name();
     i.dpp.is_some()
@@ -196,6 +206,16 @@ pub fn cross_lane_by_nature(i: &Instr) -> bool {
         || n.starts_with("ds_swizzle")
         || n.starts_with("ds_permute")
         || n.starts_with("ds_bpermute")
+}
+
+/// The cross-lane instructions that are genuinely untranslated: `ds_permute`, and a wave64
+/// `ds_bpermute` (it spans two subgroups). Everything else - DPP, `v_readlane`/`v_writelane`,
+/// `v_permlane`, `ds_swizzle`, `v_mbcnt`, `v_readfirstlane` - translates.
+fn untranslated_cross_lane(i: &Instr) -> bool {
+    let n = i.name();
+    n.starts_with("ds_permute")
+        || (n.starts_with("ds_bpermute")
+            && (!i.wave32 || std::env::var_os("NATIV64_NO_DS_BPERMUTE").is_some()))
 }
 
 /// The typing of the wave-sized values.
@@ -452,10 +472,10 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
     if m.lanes.contains_key(&i.at) {
         return None;
     }
-    if i.dpp.is_some() {
-        return Some(format!("{} (dpp)", i.name()));
+    if is_ballot_count(i.name()) {
+        return None;
     }
-    if cross_lane_by_nature(i) {
+    if untranslated_cross_lane(i) {
         return Some(i.name().to_string());
     }
     let reads_mask = inst.srcs.iter().flatten().any(|s| m.is_mask_src(s));
@@ -470,17 +490,9 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
             Some(i.name().to_string())
         };
     }
-    if is_vector(i) && takes_lane_mask(i.name()) {
-        let n = inst.srcs.len();
-        let others = inst.srcs[..n.saturating_sub(1)]
-            .iter()
-            .flatten()
-            .any(|s| m.is_mask_src(s));
-        if !others {
-            return None;
-        }
-    }
-    Some(i.name().to_string())
+    // any other read of a mask is a read of the console's mask dword, which the emitter turns
+    // into the lane's ballot bit (`as_data`): per-lane, not cross-lane
+    None
 }
 
 // ---------------------------------------------------------------------------------------

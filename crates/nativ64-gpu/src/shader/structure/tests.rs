@@ -203,24 +203,12 @@ fn irreducible_graph_becomes_a_state_machine() {
 #[test]
 fn cross_lane_use_names_the_instruction() {
     // v_cmp_lt_f32 vcc ; s_bcnt1_i32_b64 s0, vcc ; v_readfirstlane_b32 s1, v0 ; s_endpgm
+    // the ballot count and the broadcast both translate now, so nothing is refused
     let words = [0x7c020300, 0xbe80106a, 0x7e020500, 0xbf810000];
     let f = func(&words);
     let m = type_masks(&f);
-    let names: Vec<_> = m
-        .cross_lane
-        .iter()
-        .map(|c| (c.at, c.name.as_str()))
-        .collect();
-    assert_eq!(
-        names,
-        vec![(4, "s_bcnt1_i32_b64"), (8, "v_readfirstlane_b32")]
-    );
-    match structure(&f) {
-        Err(StructError::CrossLane(c)) => {
-            assert_eq!((c.at, c.name.as_str()), (4, "s_bcnt1_i32_b64"))
-        }
-        r => panic!("{r:?}"),
-    }
+    assert!(m.cross_lane.is_empty(), "{:?}", m.cross_lane);
+    assert!(structure(&f).is_ok(), "{:?}", structure(&f));
 }
 
 #[test]

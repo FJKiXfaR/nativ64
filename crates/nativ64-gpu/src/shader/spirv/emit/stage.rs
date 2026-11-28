@@ -245,7 +245,7 @@ impl<'a> Tr<'a> {
         let tu = self.g.t_u32();
         match self.stage.as_ref().map(|s| s.io) {
             None => Ok(Some(self.g.k(0))),
-            Some(StageIo::Compute(_)) => {
+            Some(StageIo::Compute(_)) | Some(StageIo::Mesh(_)) => {
                 let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))

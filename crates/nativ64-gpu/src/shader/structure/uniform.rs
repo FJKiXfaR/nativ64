@@ -25,6 +25,9 @@ pub enum LaneUse {
     SlotRead { vgpr: u16, lane: u8 },
     /// `v_mbcnt_lo(-1, x)` (`hi: false`) / `v_mbcnt_hi(-1, x)`: the console lane index.
     LaneIndex { hi: bool },
+    /// `v_readfirstlane` of a value that differs per lane and is not the waterfall pattern: a
+    /// subgroup broadcast of the lowest active lane's value.
+    Broadcast,
 }
 
 /// `a` is `b` or narrows it (`Masks::within`).
@@ -422,7 +425,10 @@ pub(super) fn lane_use(
         let waterfall = eq_cmps
             .iter()
             .any(|s| s.contains(&Src::Val(v)) && s.contains(&Src::Val(*res)));
-        return waterfall.then_some(LaneUse::Waterfall);
+        if waterfall {
+            return Some(LaneUse::Waterfall);
+        }
+        return Some(LaneUse::Broadcast);
     }
     if n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32" {
         return (src(0) == Some(Src::Const(u32::MAX))).then_some(LaneUse::LaneIndex {
