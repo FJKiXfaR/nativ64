@@ -520,27 +520,6 @@ fn count_format(format: u32) {
     *m.entry(format).or_default() += 1;
 }
 
-/// Prints the histogram (once, at the first call after a change).
-pub fn log_buffer_formats() {
-    if !formats_on() {
-        return;
-    }
-    let Some(m) = FORMATS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .cloned()
-    else {
-        return;
-    };
-    let line = m
-        .iter()
-        .map(|(f, n)| format!("{f}:{n}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    log_once(format!("buffer view formats (dxgi:count) {line}"));
-}
-
 fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
     match buffer_view(view) {
         None => Rec::None,
@@ -653,9 +632,6 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
 const BUFFER_DIMENSION: u32 = 1;
 
-/// How many views whose memory did not translate are retried in one submission.
-const RETRY_BUDGET: usize = 512;
-
 /// The view records in a buffer, indexed like the descriptor registry.
 pub struct ViewTable<'g> {
     gpu: &'g Gpu,
@@ -666,8 +642,6 @@ pub struct ViewTable<'g> {
     changes: crate::d3d12::descriptor::Consumer,
     /// Indices of buffer views whose memory did not translate: tried again.
     retry: Vec<usize>,
-    /// Where the next update starts in `retry` (a rotation, so the budget reaches every view).
-    retry_from: usize,
     /// Per index, the title address span its record points into (empty when it has none).
     spans: Vec<(u64, u64)>,
 }
@@ -681,7 +655,6 @@ impl<'g> ViewTable<'g> {
             capacity,
             changes: crate::d3d12::descriptor::Consumer::new(),
             retry: Vec::new(),
-            retry_from: 0,
             spans: vec![(0, 0); capacity],
         })
     }
@@ -772,24 +745,22 @@ impl<'g> ViewTable<'g> {
         let mut again = std::mem::take(&mut self.retry);
         again.sort_unstable();
         again.dedup();
-        if again.len() > RETRY_BUDGET {
-            let start = self.retry_from % again.len();
-            again.rotate_left(start);
-            self.retry_from = self.retry_from.wrapping_add(RETRY_BUDGET);
-            let rest: Vec<usize> = again.drain(RETRY_BUDGET..).collect();
-            self.retry.extend(rest);
-            log_once(format!("view table: {} views still waiting to translate, retrying {RETRY_BUDGET} a submission", again.len() + RETRY_BUDGET));
-        }
-        for index in again {
-            let v = crate::d3d12::descriptor::view_at(index);
+        let views: Vec<(usize, Option<View>)> = again
+            .into_iter()
+            .map(|index| (index, crate::d3d12::descriptor::view_at(index)))
+            .chain(changed.into_iter().map(|(index, v)| (index as usize, v)))
+            .collect();
+        // their memory imported first, in as few imports as it allows
+        let accesses: Vec<(u64, u64)> = views
+            .iter()
+            .filter_map(|(_, v)| buffer_view(v.as_ref()?))
+            .map(|(_, address, size, _)| (address, size.max(1)))
+            .collect();
+        mem.prepare(&accesses);
+        for (index, v) in views {
             let rec = v.as_ref().map_or(Rec::None, |v| record_of(v, mem));
             self.put(index, rec);
         }
-        for (index, v) in changed {
-            let rec = v.as_ref().map_or(Rec::None, |v| record_of(v, mem));
-            self.put(index as usize, rec);
-        }
-        log_buffer_formats();
     }
 }
 

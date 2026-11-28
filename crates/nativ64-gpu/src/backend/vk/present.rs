@@ -101,6 +101,7 @@ impl<'g> VkBackend<'g> {
     /// Present `resource` (after the earlier submissions, which have completed): dump it, and
     /// blit `rect` of it (all when None) to `window`.
     pub fn present(&mut self, resource: usize, rect: Option<Rect>, window: Option<Window>) {
+        let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
         // the input script may wait for a presented frame (`NATIV64_INPUT_WAIT_FRAME`)
         nativ64::gameinput::note_presented_frame(self.frames);

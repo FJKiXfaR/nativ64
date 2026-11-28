@@ -528,6 +528,9 @@ impl<'g> VkBackend<'g> {
         // A long synchronous replay must not look like a hang to the title's watchdog.
         let _poke = WatchdogPoke::start();
         let gpu = self.gpu;
+        let t0 = std::time::Instant::now();
+        super::profile::exec_take();
+        let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
         self.reap();
         // draws and dispatches: each needs a root block, and the resources they read
@@ -556,6 +559,9 @@ impl<'g> VkBackend<'g> {
         self.tex.submission += 1;
         super::profile::count(super::profile::Count::Submissions, 1);
         let ts = super::profile::start();
+        let t_sync = std::time::Instant::now();
+        let mut passes = 0u32;
+        let step = super::profile::step(super::profile::Step::Sync);
         if draws > 0 {
             // what the draws can read gets an image; the rest stays out of device memory
             self.tex.wanted = super::residency::scan(lists, &mut self.tex.reads);
@@ -564,6 +570,7 @@ impl<'g> VkBackend<'g> {
             // does not pile up (pinned host memory) before the draws.
             self.tex.capped = true;
             loop {
+                passes += 1;
                 self.tex.staged = 0;
                 self.tex.more = false;
                 let r = gpu.submit_once(|d, cb| {
@@ -582,7 +589,10 @@ impl<'g> VkBackend<'g> {
             self.tex.capped = false;
         }
         super::profile::stop(super::profile::Phase::Sync, ts);
-        let sync_done = started.elapsed();
+        let sync = t_sync.elapsed();
+        drop(step);
+        let _step = super::profile::step(super::profile::Step::Record);
+        let t_record = std::time::Instant::now();
         let tr = super::profile::start();
         // the replay's commands, in batches when NATIV64_SUBMIT_SPLIT says so (each batch is
         // recorded and waited for; the textures were synced once above)
@@ -762,13 +772,27 @@ impl<'g> VkBackend<'g> {
                 self.stats.dispatched - dispatched0,
                 (self.stats.hashed - hashed0) >> 20,
                 elapsed.as_secs_f64(),
-                sync_done.as_secs_f64(),
-                (elapsed - sync_done).as_secs_f64()
+                sync.as_secs_f64(),
+                (elapsed - sync).as_secs_f64()
             );
         }
         self.tex.ring.end_submission(gpu);
         self.refresh_stats();
         super::profile::stop(super::profile::Phase::Record, tr);
+        let total = t0.elapsed();
+        if total >= super::profile::SLOW_EXECUTE {
+            eprintln!(
+                "nativ64-gpu: {}",
+                super::profile::slow_line(
+                    total,
+                    sync,
+                    passes,
+                    t_record.elapsed(),
+                    draws,
+                    super::profile::exec_take()
+                )
+            );
+        }
     }
 
     /// Image of `res`, made (and moved to `GENERAL`) at first use; None when the resource is

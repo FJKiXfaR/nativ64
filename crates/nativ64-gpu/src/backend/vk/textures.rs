@@ -46,7 +46,7 @@
 //! of a placed view is read from words 10 and 11 of its description **[unverified]**.
 
 use super::format::FormatInfo;
-use super::profile::{self, Count, Phase};
+use super::profile::{self, Count, Exec, Phase};
 use super::replay::{global_barrier, mip_count, TitleImage, VkBackend};
 use super::sampler::Spec;
 use super::{log_once, Gpu};
@@ -573,10 +573,12 @@ fn upload(
         profile::count(Count::Skipped, 1);
         return false;
     }
+    let _step = profile::step(profile::Step::Upload);
     let th = profile::start();
-    // The memory may live outside the ranges the memory table tracks (an `XMem` heap maps its
-    // own pages) and may be freed from another thread while this upload runs: a copy that
-    // cannot fault (a slice over it could) decides whether there is anything to upload.
+    let t0 = std::time::Instant::now();
+    // The memory may be freed from another thread while this upload runs (the title's own
+    // thread, or a race with an import): a copy that cannot fault decides whether there is
+    // anything to upload, instead of a slice that would crash the process.
     let Some(data) = crate::hostmem::peek(at as u64, size) else {
         log_once(format!(
             "texture memory {at:#x} (+{size:#x}) is not readable: not uploaded"
@@ -589,6 +591,7 @@ fn upload(
     profile::stop(Phase::Hash, th);
     profile::count(Count::Hashed, size as u64);
     if t.uploaded == Some(hash) {
+        profile::exec_since(Exec::UploadNs, t0);
         return false;
     }
     let tu = profile::start();
@@ -662,6 +665,9 @@ fn upload(
     stats.uploads += 1;
     profile::count(Count::Uploads, 1);
     profile::stop(Phase::Upload, tu);
+    profile::exec_add(Exec::Uploads, 1);
+    profile::exec_add(Exec::UploadBytes, total as u64);
+    profile::exec_since(Exec::UploadNs, t0);
     true
 }
 

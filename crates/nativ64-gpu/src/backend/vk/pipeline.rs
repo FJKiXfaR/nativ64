@@ -30,7 +30,7 @@
 use super::bindless::{Bindless, Layouts};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
-use super::{log_once, Gpu};
+use super::{log_once, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
 use crate::shader::io::{self, StageIo};
@@ -161,20 +161,15 @@ impl<'g> Pipelines<'g> {
             return self.map.entry(key).or_insert(Outcome::Failed(why));
         }
         self.map.entry(key).or_insert_with(|| {
-            // The first use of a pipeline translates and creates it; one that takes most of a
-            // second is what a frame's stall is made of, so name it.
-            let started = std::time::Instant::now();
-            if std::env::var_os("NATIV64_PIPELINE_TRACE").is_some() {
-                let bytes: usize = pd.stages.iter().map(|s| s.bytes.len()).sum();
-                eprintln!(
-                    "nativ64-gpu: building pipeline {} ({bytes} shader bytes, rect {rect})",
-                    pd.serial
-                );
-            }
+            let _step = profile::step(profile::Step::Pipeline);
+            let t0 = std::time::Instant::now();
             if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
                 super::pdump::dump(std::path::Path::new(&dir), pd, rect, formats);
             }
-            let outcome = match build(gpu, bindless, samplers, pd, rect, formats) {
+            let built = build(gpu, bindless, samplers, pd, rect, formats);
+            profile::exec_add(profile::Exec::Pipelines, 1);
+            profile::exec_since(profile::Exec::PipelineNs, t0);
+            let outcome = match built {
                 Ok(b) => Outcome::Built(b),
                 Err(why) => {
                     let kind = if rect { " as a rectangle list" } else { "" };
@@ -188,7 +183,7 @@ impl<'g> Pipelines<'g> {
                     Outcome::Failed(why)
                 }
             };
-            let elapsed = started.elapsed();
+            let elapsed = t0.elapsed();
             if elapsed.as_secs_f64() > 0.5 {
                 let bytes: usize = pd.stages.iter().map(|s| s.bytes.len()).sum();
                 eprintln!(
