@@ -701,7 +701,7 @@ pub(in crate::shader::spirv) struct Res {
     /// A `Function` variable the guarded loads write their result to.
     tmp: Option<u32>,
     /// The import table's device range, loaded from the root block once.
-    mem_range: Option<(u32, u32)>,
+    pub(super) mem_range: Option<(u32, u32)>,
 }
 
 impl Res {

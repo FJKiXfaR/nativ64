@@ -1477,6 +1477,11 @@ impl Tr<'_> {
     }
 
     fn code(&mut self, b: usize) -> R<()> {
+        // the mem-range loads are cached per block: a value cached in one block does not
+        // dominate a use in another (spirv-val's dominance rule)
+        if let Some(st) = self.stage.as_mut() {
+            st.res.mem_range = None;
+        }
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
