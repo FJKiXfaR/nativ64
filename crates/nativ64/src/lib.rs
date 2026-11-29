@@ -36,6 +36,7 @@ pub mod api_ms_win_core_threadpool_legacy;
 pub mod api_ms_win_core_timezone;
 pub mod api_ms_win_core_util;
 pub mod api_ms_win_core_winrt;
+pub mod api_ms_win_core_winrt_error;
 pub mod api_ms_win_core_winrt_string;
 pub mod api_ms_win_crt_convert;
 pub mod api_ms_win_crt_environment;
@@ -62,6 +63,7 @@ pub mod gameinput;
 pub mod handles;
 pub mod mmdevapi;
 pub mod msvcp140;
+pub mod oleaut32;
 pub mod paths;
 pub mod printf;
 pub mod process;
@@ -87,6 +89,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_debug::EXPORTS,
     api_ms_win_core_debug::ASM_EXPORTS,
     api_ms_win_core_winrt::EXPORTS,
+    api_ms_win_core_winrt_error::EXPORTS,
     api_ms_win_core_winrt_string::EXPORTS,
     api_ms_win_core_errorhandling::EXPORTS,
     api_ms_win_core_errorhandling::ASM_EXPORTS,
@@ -105,6 +108,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_string::EXPORTS,
     api_ms_win_core_string_obsolete::EXPORTS,
     api_ms_win_core_threadpool::EXPORTS,
+    oleaut32::EXPORTS,
     api_ms_win_core_threadpool_legacy::EXPORTS,
     api_ms_win_core_processenvironment::EXPORTS,
     api_ms_win_core_processthreads::EXPORTS,

@@ -17,6 +17,7 @@ fn statuses() -> BTreeMap<String, &'static str> {
     for (module, ordinals) in [
         ("ws2_32", nativ64::ws2_32::ORDINALS),
         ("gameinput", nativ64::gameinput::ORDINALS),
+        ("oleaut32", nativ64::oleaut32::ORDINALS),
     ] {
         for &(ordinal, _name) in ordinals {
             if nativ64::lookup_ordinal(module, ordinal).is_some() {
