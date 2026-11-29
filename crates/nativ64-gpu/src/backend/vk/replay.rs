@@ -229,6 +229,8 @@ pub struct ReplayStats {
     pub hashed: u64,
     /// Textures not hashed because the write watch saw none of their pages written.
     pub watch_skips: u64,
+    /// Looks skipped because the texture's range is still only pool holes (zeros).
+    pub hole_skips: u64,
     pub uploads: u64,
     /// Images and bytes of device memory alive for resources, and for placed views.
     pub images: u64,

@@ -706,6 +706,60 @@ nativ64::win32! {
     }
 }
 
+/// For each 64 KiB page of `at..end`: whether it views a pool slot with no data (`SEEK_DATA`).
+/// Pages that view consecutive slots take one `lseek` for the run. None without a pool.
+fn hole_pages(at: usize, end: usize) -> Option<Vec<bool>> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let fd = p.fd?;
+    if p.views.is_empty() || end <= at {
+        return None;
+    }
+    let first = at & !(PHYSICAL_PAGE - 1);
+    let slots: Vec<Option<usize>> = (first..end)
+        .step_by(PHYSICAL_PAGE)
+        .map(|a| p.views.get(&a).copied())
+        .collect();
+    let mut holes = vec![false; slots.len()];
+    let mut i = 0;
+    while i < slots.len() {
+        let Some(slot) = slots[i] else {
+            i += 1;
+            continue;
+        };
+        // the run of pages viewing slot, slot + 1, ...
+        let mut n = 1;
+        while slots.get(i + n) == Some(&Some(slot + n)) {
+            n += 1;
+        }
+        let to = ((slot + n) * PHYSICAL_PAGE) as libc::off_t;
+        // each data page found is not a hole; the search goes on after it
+        let mut j = 0;
+        while j < n {
+            let from = ((slot + j) * PHYSICAL_PAGE) as libc::off_t;
+            // SAFETY: plain lseek on the pool's own descriptor (only mapped, never read or
+            // written through its offset).
+            let data = unsafe { libc::lseek(fd, from, libc::SEEK_DATA) };
+            let stop = if data < 0 || data >= to {
+                n
+            } else {
+                data as usize / PHYSICAL_PAGE - slot
+            };
+            holes[i + j..i + stop].fill(true);
+            j = stop + 1;
+        }
+        i += n;
+    }
+    Some(holes)
+}
+
+/// True when every 64 KiB page of `at..at + len` views a pool slot the title never wrote: the
+/// range reads as zeros, and stays so until a write fills a slot (no page is read here).
+pub fn all_holes(at: usize, len: usize) -> bool {
+    at.checked_add(len)
+        .and_then(|end| hole_pages(at, end))
+        .is_some_and(|h| h.iter().all(|&x| x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

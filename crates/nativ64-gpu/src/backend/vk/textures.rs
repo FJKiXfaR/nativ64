@@ -225,6 +225,12 @@ impl TexState {
     }
 }
 
+/// The hash recorded for a range made only of pool holes (`len` zero bytes, never read): a
+/// marker, not `hash64` of the zeros, so that telling it costs nothing.
+fn holes_hash(len: usize) -> u64 {
+    0x6e61_7469_7636_3448 ^ (len as u64).rotate_left(17)
+}
+
 /// A 64-bit hash of `b` (four multiplicative lanes, 32 bytes a round).
 fn hash64(b: &[u8]) -> u64 {
     const K: [u64; 4] = [
@@ -573,6 +579,15 @@ fn upload(
         profile::count(Count::Skipped, 1);
         return false;
     }
+    // Only pool pages the title never wrote: the range reads as zeros and stays so until a
+    // write fills one of its slots, and the write watch never answers "unchanged" for those
+    // aliased pages - this is the check that spares hashing them at every submission.
+    let holes = crate::xmem::all_holes(at, size);
+    if holes && t.uploaded == Some(holes_hash(size)) {
+        stats.hole_skips += 1;
+        profile::count(Count::Skipped, 1);
+        return false;
+    }
     let _step = profile::step(profile::Step::Upload);
     let th = profile::start();
     let t0 = std::time::Instant::now();
@@ -588,7 +603,11 @@ fn upload(
     };
     // SAFETY: the pin holds these pages committed and readable.
     let data = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
-    let hash = hash64(data);
+    let hash = if holes {
+        holes_hash(size)
+    } else {
+        hash64(data)
+    };
     stats.hashed += size as u64;
     profile::stop(Phase::Hash, th);
     profile::count(Count::Hashed, size as u64);
