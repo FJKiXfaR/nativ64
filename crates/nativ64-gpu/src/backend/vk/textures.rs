@@ -577,15 +577,17 @@ fn upload(
     let th = profile::start();
     let t0 = std::time::Instant::now();
     // The memory may be freed from another thread while this upload runs (the title's own
-    // thread, or a race with an import): a copy that cannot fault decides whether there is
-    // anything to upload, instead of a slice that would crash the process.
-    let Some(data) = crate::hostmem::peek(at as u64, size) else {
+    // thread, or a race with an import): the pin keeps its pages mapped until the bytes are
+    // hashed and detiled, and a title thread that frees them waits for it (the copy the old
+    // `hostmem::peek` made is not needed).
+    let Some(_pinned) = nativ64::api_ms_win_core_memory::pin_committed(at, size) else {
         log_once(format!(
-            "texture memory {at:#x} (+{size:#x}) is not readable: not uploaded"
+            "texture memory {at:#x} (+{size:#x}) is not committed: not uploaded"
         ));
         return false;
     };
-    let data = data.as_slice();
+    // SAFETY: the pin holds these pages committed and readable.
+    let data = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
     let hash = hash64(data);
     stats.hashed += size as u64;
     profile::stop(Phase::Hash, th);

@@ -23,7 +23,7 @@
 use crate::api_ms_win_core_errorhandling::set_last_error;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -167,21 +167,68 @@ struct Table {
     regions: BTreeMap<usize, Region>,
     /// Where the next address search of each `Placement::lo` starts.
     cursors: BTreeMap<usize, usize>,
+    /// Ranges a host thread is reading ([`pin_committed`]): `start..end`, one entry per pin.
+    pins: Vec<(usize, usize)>,
 }
 
-static TABLE: RwLock<Table> = RwLock::new(Table {
+static TABLE: Mutex<Table> = Mutex::new(Table {
     regions: BTreeMap::new(),
     cursors: BTreeMap::new(),
+    pins: Vec::new(),
 });
+/// Signalled when a pin goes.
+static UNPINNED: Condvar = Condvar::new();
 
-fn table() -> RwLockReadGuard<'static, Table> {
-    TABLE.read().unwrap_or_else(|e| e.into_inner())
+fn table() -> MutexGuard<'static, Table> {
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The table for writes (allocations, commits, decommits, releases): readers keep running in
-/// parallel, so the GPU's `is_committed`/`committed_run` no longer queue behind each other.
-fn table_mut() -> RwLockWriteGuard<'static, Table> {
-    TABLE.write().unwrap_or_else(|e| e.into_inner())
+/// Waits, the table unlocked meanwhile, until no pin overlaps `start..end`: what makes pages
+/// unreadable (decommit, release, a placeholder, a protection without read) waits for the
+/// readers that pinned them.
+fn unpinned(
+    mut t: MutexGuard<'static, Table>,
+    start: usize,
+    end: usize,
+) -> MutexGuard<'static, Table> {
+    while t.pins.iter().any(|&(s, e)| s < end && start < e) {
+        t = UNPINNED.wait(t).unwrap_or_else(|e| e.into_inner());
+    }
+    t
+}
+
+/// A range of committed, readable pages that stays so while this lives (see [`pin_committed`]).
+#[derive(Debug)]
+pub struct Pinned {
+    start: usize,
+    end: usize,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        let mut t = table();
+        if let Some(i) = t.pins.iter().position(|&p| p == (self.start, self.end)) {
+            t.pins.swap_remove(i);
+        }
+        drop(t);
+        UNPINNED.notify_all();
+    }
+}
+
+/// When every page of `addr..addr + size` is committed and accessible (as [`is_committed`]):
+/// a pin that keeps them so until it is dropped. A `VirtualFree`, a placeholder split or a
+/// `VirtualProtect` that would take read access away from a pinned page waits for the pin, so
+/// a host thread (the GPU backend hashing or detiling a texture) can read title memory that
+/// another title thread is freeing. The pinning thread must not free or protect the range
+/// itself while it holds the pin, and must hold it briefly: such calls of the title block.
+pub fn pin_committed(addr: usize, size: usize) -> Option<Pinned> {
+    let end = addr.checked_add(size)?;
+    let mut t = table();
+    if !committed_in(&t, addr, end) {
+        return None;
+    }
+    t.pins.push((addr, end));
+    Some(Pinned { start: addr, end })
 }
 
 /// Ranges the GPU backend must forget (see [`take_gpu_changes`]).
@@ -211,24 +258,7 @@ pub fn take_gpu_changes() -> Vec<(usize, usize)> {
     if !WATCHED.load(std::sync::atomic::Ordering::Relaxed) {
         return Vec::new();
     }
-    let raw = std::mem::take(&mut *CHANGES.lock().unwrap_or_else(|e| e.into_inner()));
-    if raw.len() <= 1 {
-        return raw;
-    }
-    // A bulk map/decommit records one range per page; merge them so the GPU side matches a few
-    // ranges instead of tens of thousands (its per-import overlap test is linear in them).
-    let mut sorted = raw;
-    sorted.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
-    for (at, len) in sorted {
-        match merged.last_mut() {
-            Some((start, n)) if at <= start.saturating_add(*n) => {
-                *n = (*n).max(at.saturating_add(len) - *start);
-            }
-            _ => merged.push((at, len)),
-        }
-    }
-    merged
+    std::mem::take(&mut *CHANGES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn align_up(v: usize, a: usize) -> usize {
@@ -347,7 +377,7 @@ pub fn alloc(
     if !valid_protect(protect) {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    let mut t = table_mut();
+    let mut t = table();
     if base != 0 && kind & MEM_RESERVE == 0 {
         // Commit inside an existing reservation.
         let start = base & !(PAGE - 1);
@@ -399,7 +429,7 @@ pub fn alloc(
 /// `MEM_RESERVE | MEM_REPLACE_PLACEHOLDER`: turns the placeholder `base..base+size` (an
 /// allocation of exactly that size, all pages reserved) into an ordinary reservation.
 pub fn replace_placeholder(base: usize, size: usize, protect: u32) -> Result<usize, u32> {
-    let mut t = table_mut();
+    let mut t = table();
     let r = t.regions.get_mut(&base).ok_or(ERROR_INVALID_ADDRESS)?;
     if r.size != align_up(size, PAGE) || r.pages.iter().any(|&p| p != 0) {
         return Err(ERROR_INVALID_ADDRESS);
@@ -417,7 +447,7 @@ pub fn replace_placeholder(base: usize, size: usize, protect: u32) -> Result<usi
 /// Records that `addr..addr+len` (inside one allocation) now holds memory mapped over it by the
 /// caller (`protect` pages, as `MEM_COMMIT` would), so `VirtualQuery` reports it committed.
 pub fn mark_mapped(addr: usize, len: usize, protect: u32) -> Result<(), u32> {
-    let mut t = table_mut();
+    let mut t = table();
     let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
     let region = t.regions.get_mut(&b).unwrap();
     let end = addr + len;
@@ -432,7 +462,14 @@ pub fn mark_mapped(addr: usize, len: usize, protect: u32) -> Result<(), u32> {
 
 /// `MEM_RELEASE`: unmaps the allocation that starts exactly at `base`.
 pub fn release(base: usize) -> Result<(), u32> {
-    let mut t = table_mut();
+    let mut t = table();
+    loop {
+        let size = t.regions.get(&base).ok_or(ERROR_INVALID_ADDRESS)?.size;
+        t = unpinned(t, base, base + size);
+        if t.regions.get(&base).is_some_and(|r| r.size == size) {
+            break;
+        }
+    }
     let r = t.regions.remove(&base).ok_or(ERROR_INVALID_ADDRESS)?;
     // SAFETY: the whole mapping `alloc` made.
     unsafe { libc::munmap(base as *mut c_void, r.size) };
@@ -452,7 +489,14 @@ pub fn free(addr: usize, size: usize, kind: u32) -> Result<(), u32> {
         }
         _ if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER && size != 0 => placeholder(addr, size),
         MEM_DECOMMIT => {
-            let mut t = table_mut();
+            let mut t = table();
+            if size != 0 {
+                let end = addr.checked_add(size).ok_or(ERROR_INVALID_PARAMETER)?;
+                t = unpinned(t, addr & !(PAGE - 1), align_up(end, PAGE));
+            } else if let Some(r) = t.regions.get(&addr) {
+                let end = addr + r.size;
+                t = unpinned(t, addr, end);
+            }
             let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
             let (start, end) = if size == 0 {
                 if addr != b {
@@ -483,9 +527,9 @@ pub fn free(addr: usize, size: usize, kind: u32) -> Result<(), u32> {
 /// placeholder: reserved pages, released later by its base) and the rest of the allocation it
 /// was in is split around it.
 fn placeholder(addr: usize, size: usize) -> Result<(), u32> {
-    let mut t = table_mut();
-    let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
     let end = addr.checked_add(size).ok_or(ERROR_INVALID_PARAMETER)?;
+    let mut t = unpinned(table(), addr, end);
+    let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
     if !addr.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -532,8 +576,11 @@ pub fn is_committed(addr: usize, size: usize) -> bool {
     let Some(end) = addr.checked_add(size) else {
         return false;
     };
-    let t = table();
-    let Some(b) = find(&t, addr & !(PAGE - 1)) else {
+    committed_in(&table(), addr, end)
+}
+
+fn committed_in(t: &Table, addr: usize, end: usize) -> bool {
+    let Some(b) = find(t, addr & !(PAGE - 1)) else {
         return false;
     };
     let r = &t.regions[&b];
@@ -601,7 +648,10 @@ pub fn protect(addr: usize, size: usize, new: u32) -> Result<u32, u32> {
         .checked_add(size)
         .map(|e| align_up(e, PAGE))
         .ok_or(ERROR_INVALID_PARAMETER)?;
-    let mut t = table_mut();
+    let mut t = table();
+    if host_prot(new) & libc::PROT_READ == 0 {
+        t = unpinned(t, start, end);
+    }
     if let Some(b) = find(&t, start) {
         let region = t.regions.get_mut(&b).unwrap();
         if end > b + region.size {
@@ -864,6 +914,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_range_is_freed_or_hidden_only_once_unpinned() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let p = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        assert!(pin_committed(p + 0xf800, 0x1000).is_none());
+        // a decommit, a protection without read and a release each wait for the reader
+        let changes: [fn(usize) -> bool; 3] = [
+            |p| free(p, 0x1000, MEM_DECOMMIT).is_ok(),
+            |p| protect(p + 0x1000, 0x1000, PAGE_NOACCESS).is_ok(),
+            |p| release(p).is_ok(),
+        ];
+        for change in changes {
+            let p = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+            let pin = pin_committed(p + 0x800, 0x1000).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let t = std::thread::spawn(move || tx.send(change(p)).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            // SAFETY: pinned, so still committed and readable.
+            assert_eq!(unsafe { ((p + 0x1700) as *const u8).read_volatile() }, 0);
+            drop(pin);
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            t.join().unwrap();
+        }
+        // other ranges are not held up
+        let q = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        let _pin = pin_committed(q, 0x1000).unwrap();
+        assert!(protect(q + 0x1000, 0x1000, RO).is_ok());
+        assert!(free(q + 0x2000, 0x1000, MEM_DECOMMIT).is_ok());
+        assert!(pin_committed(q + 0x2000, 1).is_none());
+    }
+
+    #[test]
     fn alloc_errors() {
         unsafe {
             assert!(VirtualAlloc(0, 0, MEM_COMMIT, RW).is_null());
@@ -953,13 +1035,7 @@ mod tests {
         let ch = take_gpu_changes();
         assert!(ch.contains(&(a + 0x2000, 0x1000)), "{ch:x?}");
         release(a).unwrap();
-        // the ranges are merged (adjacent ones coalesce), so the release shows as a covering range
-        let ch = take_gpu_changes();
-        assert!(
-            ch.iter()
-                .any(|&(at, len)| at <= a && a + 0x10000 <= at + len),
-            "{ch:x?}"
-        );
+        assert!(take_gpu_changes().contains(&(a, 0x10000)));
     }
 
     /// The runs as a scan of the page states finds them.
