@@ -2441,6 +2441,8 @@ impl<'a> Tr<'a> {
             "image_sample_c_lz" | "image_sample_c_l" => (true, true, true, false, false),
             // the gradients / the bias follow the coordinates in the address
             "image_sample_d" => (true, false, false, true, false),
+            // gradients plus a depth compare
+            "image_sample_d_cl" | "image_sample_c_d" => (true, false, true, true, false),
             "image_sample_b" => (false, false, false, false, true),
             _ => return Ok(None),
         };
@@ -2633,6 +2635,19 @@ impl<'a> Tr<'a> {
                 } else {
                     let tv = self.g.m.global(Op::TypeVector, None, &[tf, g.len() as u32]);
                     self.g.op(Op::CompositeConstruct, tv, &g)
+                };
+                // a cube's gradient is a 3-component direction derivative: the console's two
+                // UV components are the first two, the third along the direction is zero
+                let v = if m.dim == 3 {
+                    let tv3 = self.g.m.global(Op::TypeVector, None, &[tf, 3]);
+                    let (x, y) = (
+                        self.g.op(Op::CompositeExtract, tf, &[v, 0]),
+                        self.g.op(Op::CompositeExtract, tf, &[v, 1]),
+                    );
+                    let z = self.g.fconst(0.0);
+                    self.g.op(Op::CompositeConstruct, tv3, &[x, y, z])
+                } else {
+                    v
                 };
                 axes.push(v);
             }
