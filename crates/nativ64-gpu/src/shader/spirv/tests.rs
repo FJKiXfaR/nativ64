@@ -2783,9 +2783,9 @@ pub(crate) mod stage {
         ]);
         let w = translate(&vs_with(&lines, one_table), None);
         assert_eq!(entry_model(&w), 0);
-        // table_base[8] once for the descriptor, view_table once per buffer load (the memory
-        // range is only read by programs that build a descriptor, not by table reads)
-        assert_eq!(aligned_loads(&w, 8), 3);
+        // table_base[8] once for the descriptor, view_table once per buffer load, and the
+        // imports' memory range once (the table slot's index read is guarded against it)
+        assert_eq!(aligned_loads(&w, 8), 5);
         // the root block: user_data[32], table_base[32], view_table, mem_lo, mem_hi
         assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 6));
     }
@@ -2804,8 +2804,8 @@ pub(crate) mod stage {
             "s_buffer_load_dword s5, s[0:3], s10",
         ]);
         let w = translate(&vs_with(&lines, one_table), None);
-        // two table slots, three buffer reads
-        assert_eq!(aligned_loads(&w, 8), 2 + 3);
+        // two table slots, three buffer reads, and the imports' memory range once
+        assert_eq!(aligned_loads(&w, 8), 2 + 3 + 2);
     }
 
     #[test]

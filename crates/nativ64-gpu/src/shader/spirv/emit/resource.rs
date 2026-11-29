@@ -898,6 +898,17 @@ impl<'a> Tr<'a> {
         Ok(self.g.load(tu, tmp))
     }
 
+    /// A `u32` at a device address, or 0 when the address is outside the imports (a stale
+    /// descriptor index can name one, and an unguarded read would lose the device).
+    fn guarded_bda(&mut self, addr: u32) -> R<u32> {
+        let (lo, hi) = self.mem_range();
+        let tb = self.g.t_bool();
+        let above = self.g.op(Op::ULessThanEqual, tb, &[lo, addr]);
+        let below = self.g.op(Op::ULessThan, tb, &[addr, hi]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[above, below]);
+        self.guarded_load(addr, valid)
+    }
+
     fn and(&mut self, a: u32, b: Option<u32>) -> u32 {
         match b {
             Some(b) => {
@@ -1150,9 +1161,10 @@ impl<'a> Tr<'a> {
             let slot = self.table_base(t);
             let slot = self.add64(slot, delta);
             let slot = self.add64(slot, off);
-            // our slots hold `"nVEW"` and the registry index
+            // our slots hold `"nVEW"` and the registry index; the index is a device read, so
+            // it is guarded against the imports (a stale table can name memory that is gone)
             let at = self.add_k64(slot, 4);
-            let index = self.bda_u32(at);
+            let index = self.guarded_bda(at)?;
             if c.inst
                 .dsts
                 .iter()
