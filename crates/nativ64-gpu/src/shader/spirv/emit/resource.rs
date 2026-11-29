@@ -964,7 +964,7 @@ impl<'a> Tr<'a> {
 
     /// The dword at byte `off` of the view table record `index` (a runtime value: the record
     /// says what the descriptor names).
-    fn record_dword(&mut self, index: u32, off: u64) -> u32 {
+    fn record_dword(&mut self, index: u32, off: u64) -> R<u32> {
         let table = self.view_table();
         let i64 = self.zext(index);
         let five = self.g.k(5);
@@ -972,7 +972,14 @@ impl<'a> Tr<'a> {
         let sh = self.g.op(Op::ShiftLeftLogical, t64, &[i64, five]);
         let rec = self.add64(table, sh);
         let a = self.add_k64(rec, off);
-        self.bda_u32(a)
+        // the view table's record is a device read: a stale descriptor index must not fault,
+        // so it is bounded by the imports like every other read
+        let (lo, hi) = self.mem_range();
+        let tb = self.g.t_bool();
+        let above = self.g.op(Op::ULessThanEqual, tb, &[lo, a]);
+        let below = self.g.op(Op::ULessThan, tb, &[a, hi]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[above, below]);
+        self.guarded_load(a, valid)
     }
 
     /// The dword of `words` that holds the `bits`-wide component starting at byte `bit / 8`.
@@ -1192,10 +1199,10 @@ impl<'a> Tr<'a> {
                         let at = self.add_k64(slot_g, 4);
                         self.bda_u32(at)
                     };
-                    let lo = self.record_dword(index_g, 8);
-                    let hi = self.record_dword(index_g, 12);
-                    let stride = self.record_dword(index_g, 20);
-                    let size = self.record_dword(index_g, 16);
+                    let lo = self.record_dword(index_g, 8)?;
+                    let hi = self.record_dword(index_g, 12)?;
+                    let stride = self.record_dword(index_g, 20)?;
+                    let size = self.record_dword(index_g, 16)?;
                     let mask = self.g.k(0xffff);
                     let hi16 = self.g.op(Op::BitwiseAnd, tu, &[hi, mask]);
                     let sh = self.g.k(16);
@@ -1543,7 +1550,7 @@ impl<'a> Tr<'a> {
             Some(Src::Val(v)) if self.res().analysis.format_ok.contains(v)
         ) {
             let index = self.bits_of(c.srcs[resources][0]);
-            Some((self.record_dword(index, 4), false))
+            Some((self.record_dword(index, 4)?, false))
         } else if c.srcs[resources].len() >= 4 && std::env::var_os("NATIV64_NO_BUILT_FMT").is_none()
         {
             let w3 = self.bits_of(c.srcs[resources][3]);
