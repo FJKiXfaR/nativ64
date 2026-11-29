@@ -952,6 +952,13 @@ impl<'a> Tr<'a> {
         // a null base (a view whose memory is gone) reads nothing instead of faulting at 0
         let is_null = self.g.op(Op::IEqual, tb, &[base, none]);
         let size = self.g.op(Op::Select, t64, &[is_null, none, size]);
+        // a stale record can name memory whose import has been freed (the async loading
+        // re-imports memory): a base outside the imports reads nothing, like a built one
+        let (lo, hi) = self.mem_range();
+        let above = self.g.op(Op::ULessThanEqual, tb, &[lo, base]);
+        let below = self.g.op(Op::ULessThan, tb, &[base, hi]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[above, below]);
+        let size = self.g.op(Op::Select, t64, &[valid, size, none]);
         Buf { base, size, stride }
     }
 
