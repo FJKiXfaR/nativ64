@@ -512,10 +512,25 @@ impl<'g> GpuMemory<'g> {
     /// The title ranges imported so far, as `(start, end, device address)`, in start order:
     /// what a flat/global address needs to be translated by the shader.
     pub fn import_ranges(&self) -> Vec<(u64, u64, u64)> {
-        self.imports
+        let mut v: Vec<(u64, u64, u64)> = self
+            .imports
             .iter()
             .map(|(&start, i)| (start as u64, i.end as u64, i.buffer.address))
-            .collect()
+            .collect();
+        // the imports a free retired are still mapped, and their device buffers still exist:
+        // a fault there is not a fault on a freed import, so the snapshot has to tell them apart
+        for i in self
+            .retired
+            .iter()
+            .chain(self.graveyard.iter().map(|(_, i)| i))
+        {
+            v.push((
+                (i.end - i.buffer.len) as u64,
+                i.end as u64,
+                i.buffer.address,
+            ));
+        }
+        v
     }
 
     /// A counter that changes whenever an import is made.
