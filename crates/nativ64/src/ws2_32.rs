@@ -10,7 +10,8 @@
 //! `WSACleanup` undoes one (`WSANOTINITIALISED` and `SOCKET_ERROR` when unbalanced).
 //! Imports by ordinal resolve through [`crate::lookup_ordinal`]. No Wine oracle is vendored.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const WSAVERNOTSUPPORTED: i32 = 10092;
@@ -97,6 +98,106 @@ fn wsa_error() -> i32 {
     }
 }
 
+/// The `HOSTENT` a host lookup hands out (Win64 layout: pointers then two shorts).
+#[repr(C)]
+pub struct HostEnt {
+    name: *mut c_char,
+    aliases: *mut *mut c_char,
+    addr_type: i16,
+    length: i16,
+    addr_list: *mut *mut c_char,
+}
+
+/// The per-thread data `gethostbyname` returns a pointer into; valid until the next call, as on
+/// Windows.
+struct HostStorage {
+    name: Vec<u8>,
+    aliases: [*mut c_char; 1],
+    addr: [u8; 4],
+    addr_list: [*mut c_char; 2],
+    hostent: HostEnt,
+}
+
+impl Default for HostStorage {
+    fn default() -> Self {
+        HostStorage {
+            name: Vec::new(),
+            aliases: [std::ptr::null_mut()],
+            addr: [0; 4],
+            addr_list: [std::ptr::null_mut(), std::ptr::null_mut()],
+            hostent: HostEnt {
+                name: std::ptr::null_mut(),
+                aliases: std::ptr::null_mut(),
+                addr_type: 0,
+                length: 0,
+                addr_list: std::ptr::null_mut(),
+            },
+        }
+    }
+}
+
+thread_local! {
+    static HOST_STORAGE: RefCell<HostStorage> = RefCell::new(HostStorage::default());
+}
+
+/// A dotted-quad IPv4 address, as `gethostbyname` accepts it without a lookup.
+fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut n = 0;
+    for part in text.split('.') {
+        if n == 4 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        out[n] = part.parse::<u8>().ok()?;
+        n += 1;
+    }
+    (n == 4).then_some(out)
+}
+
+/// A name looked up in a hosts file's text (the form `/etc/hosts` has).
+fn hostent_from_hosts(text: &str, wanted: &str) -> Option<[u8; 4]> {
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut fields = line.split_whitespace();
+        let Some(ip) = fields.next().and_then(parse_ipv4) else {
+            continue;
+        };
+        if fields.any(|name| name.eq_ignore_ascii_case(wanted)) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// The `/etc/hosts` answer for a name. DNS is not attempted: the title's name lookups are offline
+/// (see `getaddrinfo` above), and a resolver stall would hang the caller for seconds.
+fn lookup_hosts(name: &str) -> Option<[u8; 4]> {
+    std::fs::read("/etc/hosts")
+        .ok()
+        .and_then(|text| hostent_from_hosts(&String::from_utf8_lossy(&text), name))
+}
+
+/// Fills this thread's `HOSTENT` and returns it. The address is a one-element list, as Win32 hands
+/// out for a name with one address.
+fn fill_hostent(name: &[u8], addr: [u8; 4]) -> *mut HostEnt {
+    HOST_STORAGE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.name.clear();
+        s.name.extend_from_slice(name);
+        s.name.push(0);
+        s.addr = addr;
+        s.addr_list = [s.addr.as_mut_ptr().cast(), std::ptr::null_mut()];
+        s.hostent = HostEnt {
+            name: s.name.as_mut_ptr().cast(),
+            aliases: s.aliases.as_mut_ptr(),
+            addr_type: libc::AF_INET as i16,
+            length: 4,
+            addr_list: s.addr_list.as_mut_ptr(),
+        };
+        &mut s.hostent as *mut HostEnt
+    })
+}
+
 /// The host descriptor of a Winsock handle (`INVALID_SOCKET` is `WSAENOTSOCK`).
 fn fd(s: u64) -> Result<i32, i32> {
     if s == INVALID_SOCKET || s > i32::MAX as u64 {
@@ -161,6 +262,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (21, "setsockopt"),
     (22, "shutdown"),
     (23, "socket"),
+    (52, "gethostbyname"),
     (57, "gethostname"),
     (111, "WSAGetLastError"),
     (112, "WSASetLastError"),
@@ -220,6 +322,28 @@ win32! {
         }
         std::ptr::copy_nonoverlapping(buf.as_ptr(), name, n + 1);
         0
+    }
+    // A literal address, or a name in the hosts file. A leading dot/empty name is refused the way
+    // Windows refuses an unknown host; a NULL name is WSAEFAULT.
+    Native fn gethostbyname(name: *const u8) -> *mut HostEnt {
+        if name.is_null() {
+            set_error(WSAEFAULT);
+            return std::ptr::null_mut();
+        }
+        let Ok(text) = (unsafe { CStr::from_ptr(name.cast()) }).to_str() else {
+            set_error(WSAHOST_NOT_FOUND);
+            return std::ptr::null_mut();
+        };
+        if let Some(addr) = parse_ipv4(text) {
+            return fill_hostent(text.as_bytes(), addr);
+        }
+        match lookup_hosts(text) {
+            Some(addr) => fill_hostent(text.as_bytes(), addr),
+            None => {
+                set_error(WSAHOST_NOT_FOUND);
+                std::ptr::null_mut()
+            }
+        }
     }
     // No network: every name is unknown. The error is also the return value (not -1).
     Native fn getaddrinfo(_node: *const u8, _service: *const u8, _hints: *const u8, res: *mut *mut u8) -> i32 {
@@ -793,6 +917,56 @@ mod tests {
         assert_eq!(
             lookup_ordinal("ws2_32.dll", 57).unwrap().name,
             "gethostname"
+        );
+    }
+
+    #[test]
+    fn gethostbyname_resolves_literals_and_hosts_entries() {
+        // a literal address comes back without a lookup
+        unsafe {
+            let he = gethostbyname(c"127.0.0.1".as_ptr().cast());
+            assert!(!he.is_null(), "a literal address: {}", WSAGetLastError());
+            assert_eq!((*he).addr_type, libc::AF_INET as i16);
+            assert_eq!((*he).length, 4);
+            let list = (*he).addr_list;
+            assert!(!list.is_null());
+            let first = *list;
+            assert!(!first.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts(first.cast::<u8>(), 4),
+                [127, 0, 0, 1]
+            );
+            assert!((*list.add(1)).is_null(), "the list is NUL-terminated");
+            let name = std::ffi::CStr::from_ptr((*he).name);
+            assert_eq!(name.to_str().unwrap(), "127.0.0.1");
+            // the pointer stays valid until the next call (Windows' static-buffer contract)
+            let again = gethostbyname(c"127.0.0.1".as_ptr().cast());
+            assert_eq!(again, he);
+            // failures: NULL is an invalid argument, an unknown name is host-not-found
+            WSASetLastError(0);
+            assert!(gethostbyname(null_mut()).is_null());
+            assert_eq!(WSAGetLastError(), WSAEFAULT);
+            WSASetLastError(0);
+            assert!(gethostbyname(c"nativ64.invalid".as_ptr().cast()).is_null());
+            assert_eq!(WSAGetLastError(), WSAHOST_NOT_FOUND);
+        }
+        // the hosts file parsing itself, without depending on the machine's entries
+        assert_eq!(
+            hostent_from_hosts(
+                "127.0.0.1 localhost\n::1 localhost\n10.1.2.3  Example.ORG alias\n",
+                "example.org"
+            ),
+            Some([10, 1, 2, 3])
+        );
+        assert_eq!(hostent_from_hosts("# nothing\n", "localhost"), None);
+        assert_eq!(parse_ipv4("1.2.3"), None);
+        assert_eq!(parse_ipv4("1.2.3.4.5"), None);
+        assert_eq!(parse_ipv4("256.1.1.1"), None);
+        assert_eq!(parse_ipv4("10.0.0.7"), Some([10, 0, 0, 7]));
+        // the ordinal that was unresolved before maps to it now
+        assert_eq!(
+            lookup_ordinal("ws2_32.dll", 52).unwrap().name,
+            "gethostbyname"
         );
     }
 
