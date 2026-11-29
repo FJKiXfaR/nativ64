@@ -9,10 +9,79 @@ use std::sync::Mutex;
 
 pub const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154u32 as i32;
 
+pub const CO_E_NOTINITIALIZED: HRESULT = 0x8004_01F0u32 as i32;
+pub const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+
+/// The apartment kinds COM and WinRT share (`APTTYPE_STA` = 0, `APTTYPE_MTA` = 1).
+pub const APARTMENT_STA: u32 = 0;
+pub const APARTMENT_MTA: u32 = 1;
+
 thread_local! {
-    /// Nesting count of `CoInitializeEx` on this thread.
+    /// Nesting count of `CoInitializeEx` / `RoInitialize` on this thread.
     static INIT_COUNT: Cell<u32> = const { Cell::new(0) };
+    /// The kind of apartment this thread was initialized into, while it is initialized.
+    static APARTMENT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The OLE context token of this thread's apartment (opaque, stable while initialized).
+    static CONTEXT_TOKEN: Cell<usize> = const { Cell::new(0) };
 }
+
+/// The apartment kind of this thread, if it is initialized (COM or WinRT).
+pub fn current_apartment() -> Option<u32> {
+    APARTMENT.with(|c| c.get())
+}
+
+/// One `CoInitializeEx` / `RoInitialize` on this thread: `S_OK` when this initializes it, `S_FALSE`
+/// when the thread already is in the same apartment, `RPC_E_CHANGED_MODE` for the other apartment.
+pub fn init_apartment(kind: u32) -> HRESULT {
+    match APARTMENT.with(|c| c.get()) {
+        None => {
+            APARTMENT.with(|c| c.set(Some(kind)));
+            INIT_COUNT.with(|c| c.set(1));
+            S_OK
+        }
+        Some(already) if already == kind => {
+            INIT_COUNT.with(|c| c.set(c.get() + 1));
+            S_FALSE
+        }
+        Some(_) => RPC_E_CHANGED_MODE,
+    }
+}
+
+/// One `CoUninitialize` / `RoUninitialize`; the last one leaves the apartment.
+pub fn uninit_apartment() {
+    INIT_COUNT.with(|c| {
+        let n = c.get();
+        if n == 0 {
+            return;
+        }
+        c.set(n - 1);
+        if n == 1 {
+            APARTMENT.with(|a| a.set(None));
+            CONTEXT_TOKEN.with(|t| t.set(0));
+        }
+    });
+}
+
+/// The OLE context token of this thread: a stable, non-zero opaque value while initialized.
+pub fn context_token() -> Option<usize> {
+    current_apartment()?;
+    let token = CONTEXT_TOKEN.with(|t| {
+        if t.get() == 0 {
+            t.set(next_token());
+        }
+        t.get()
+    });
+    Some(token)
+}
+
+/// A unique non-zero token value (a host address would do too: callers only compare it).
+fn next_token() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
+    NEXT.fetch_add(0x10, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `CoAddRefServerProcess` / `CoReleaseServerProcess` count, as on Windows.
+static SERVER_PROCESS_REFS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// CLSIDs already reported, so each missing class is logged once.
 static REPORTED: Mutex<Vec<Guid>> = Mutex::new(Vec::new());
@@ -63,15 +132,54 @@ fn random_guid() -> Guid {
 
 win32! {
     module "api-ms-win-core-com" => "combase";
-    Native fn CoInitializeEx(_reserved: *mut u8, _flags: u32) -> HRESULT {
-        INIT_COUNT.with(|c| {
-            let n = c.get();
-            c.set(n + 1);
-            if n == 0 { S_OK } else { S_FALSE }
-        })
+    Native fn CoInitializeEx(_reserved: *mut u8, flags: u32) -> HRESULT {
+        // COINIT_APARTMENTTHREADED 0x2; COINIT_MULTITHREADED is 0. The other bits
+        // (COINIT_DISABLE_OLE1 0x4, COINIT_SPEED_OVER_MEMORY 0x8) do not change the apartment.
+        let kind = if flags & 0x2 != 0 { APARTMENT_STA } else { APARTMENT_MTA };
+        init_apartment(kind)
     }
     Native fn CoUninitialize() {
-        INIT_COUNT.with(|c| c.set(c.get().saturating_sub(1)));
+        uninit_apartment();
+    }
+    Native fn CoGetApartmentType(apartment_type: *mut u32, qualifier: *mut u32) -> HRESULT {
+        if apartment_type.is_null() || qualifier.is_null() {
+            return E_INVALIDARG;
+        }
+        let Some(kind) = current_apartment() else {
+            return CO_E_NOTINITIALIZED;
+        };
+        // APTTYPE_STA 0 / APTTYPE_MTA 1; APTTYPEQUALIFIER_NONE 0 for an explicit initialization.
+        *apartment_type = kind;
+        *qualifier = 0;
+        S_OK
+    }
+    Native fn CoGetContextToken(out: *mut usize) -> HRESULT {
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        match context_token() {
+            Some(token) => {
+                *out = token;
+                S_OK
+            }
+            None => CO_E_NOTINITIALIZED,
+        }
+    }
+    Native fn CoAddRefServerProcess() -> u32 {
+        SERVER_PROCESS_REFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+    Native fn CoReleaseServerProcess() -> u32 {
+        use std::sync::atomic::Ordering;
+        let mut n = SERVER_PROCESS_REFS.load(Ordering::Relaxed);
+        loop {
+            if n == 0 {
+                return 0;
+            }
+            match SERVER_PROCESS_REFS.compare_exchange(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return n - 1,
+                Err(current) => n = current,
+            }
+        }
     }
     Native fn CoCreateGuid(out: *mut Guid) -> HRESULT {
         if out.is_null() {
@@ -138,17 +246,53 @@ mod tests {
     #[test]
     fn init_counts_per_thread() {
         unsafe {
+            // COINIT_APARTMENTTHREADED then the same mode nests; the other mode is a mode change.
             assert_eq!(CoInitializeEx(null_mut(), 2), S_OK);
-            assert_eq!(CoInitializeEx(null_mut(), 0), S_FALSE);
+            assert_eq!(CoInitializeEx(null_mut(), 2), S_FALSE);
+            assert_eq!(CoInitializeEx(null_mut(), 0), RPC_E_CHANGED_MODE);
             CoUninitialize();
-            CoUninitialize();
+            CoUninitialize(); // leaves the apartment
             assert_eq!(CoInitializeEx(null_mut(), 0), S_OK);
             CoUninitialize();
             CoUninitialize(); // extra call: no underflow
             assert_eq!(CoInitializeEx(null_mut(), 0), S_OK);
+            CoUninitialize();
             std::thread::spawn(|| assert_eq!(CoInitializeEx(null_mut(), 0), S_OK))
                 .join()
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_apartment_type_and_context_token() {
+        unsafe {
+            let (mut kind, mut qualifier) = (99u32, 99u32);
+            assert_eq!(
+                CoGetApartmentType(&mut kind, &mut qualifier),
+                CO_E_NOTINITIALIZED
+            );
+            assert_eq!(CoGetApartmentType(null_mut(), &mut qualifier), E_INVALIDARG);
+            let mut token = 0usize;
+            assert_eq!(CoGetContextToken(&mut token), CO_E_NOTINITIALIZED);
+            assert_eq!(CoInitializeEx(null_mut(), 0), S_OK); // MTA
+            assert_eq!(CoGetApartmentType(&mut kind, &mut qualifier), S_OK);
+            assert_eq!((kind, qualifier), (APARTMENT_MTA, 0));
+            assert_eq!(CoGetContextToken(&mut token), S_OK);
+            assert_ne!(token, 0);
+            let mut again = 0usize;
+            assert_eq!(CoGetContextToken(&mut again), S_OK);
+            assert_eq!(again, token, "the token is stable on a thread");
+            CoUninitialize();
+            assert_eq!(
+                CoGetApartmentType(&mut kind, &mut qualifier),
+                CO_E_NOTINITIALIZED
+            );
+            CoUninitialize();
+            assert_eq!(CoAddRefServerProcess(), 1);
+            assert_eq!(CoAddRefServerProcess(), 2);
+            assert_eq!(CoReleaseServerProcess(), 1);
+            assert_eq!(CoReleaseServerProcess(), 0);
+            assert_eq!(CoReleaseServerProcess(), 0, "the count does not wrap");
         }
     }
 

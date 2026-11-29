@@ -128,6 +128,28 @@ fn effective(h: usize) -> Option<(u32, usize)> {
     (kind <= KIND_REFERENCE).then_some((length, data))
 }
 
+/// An owned `HSTRING` over these code units, holding one reference for the caller.
+pub fn hstring_from_units(units: &[u16]) -> usize {
+    if units.is_empty() {
+        empty()
+    } else {
+        create_owned(units)
+    }
+}
+
+/// The code units of an `HSTRING`; what the other host modules (a class id, a path) need to read.
+///
+/// # Safety
+/// `h` is NULL or a live `HSTRING` handed out by this module.
+pub unsafe fn hstring_units<'a>(h: usize) -> &'a [u16] {
+    unsafe { units(h) }
+}
+
+/// Releases one reference (NULL and string references are no-ops, as on Windows).
+pub fn hstring_release(h: usize) {
+    let _ = unsafe { WindowsDeleteString(h) };
+}
+
 win32! {
     module "api-ms-win-core-winrt-string";
 
