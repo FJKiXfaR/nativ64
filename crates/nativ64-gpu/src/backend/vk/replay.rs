@@ -24,6 +24,25 @@ use ash::{vk, Device};
 use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
 
+/// How many bytes of the pages over `at..at + len` are not resident (`mincore`); 0 when the
+/// kernel cannot tell. A title's anonymous pages read the shared zero page until they are
+/// written, so a run that grew after its import has pages the driver never pinned.
+#[cfg(test)]
+pub(super) fn absent_bytes(at: usize, len: usize) -> u64 {
+    const PAGE: usize = 4096;
+    if len == 0 {
+        return 0;
+    }
+    let start = at & !(PAGE - 1);
+    let span = (at + len).next_multiple_of(PAGE) - start;
+    let mut v = vec![0u8; span / PAGE];
+    // SAFETY: `v` holds one byte per page of the page-aligned range.
+    if unsafe { libc::mincore(start as *mut libc::c_void, span, v.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    v.iter().filter(|&&b| b & 1 == 0).count() as u64 * PAGE as u64
+}
+
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
 fn committed(at: usize, size: usize) -> bool {
     size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size)
