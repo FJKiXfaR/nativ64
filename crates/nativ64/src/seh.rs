@@ -129,6 +129,11 @@ pub unsafe fn lookup_function_entry(pc: usize) -> (usize, usize) {
             continue;
         }
         let rva = (pc - t.base) as u32;
+        // A table whose entries were unmapped must not be read (a test can free its fake image
+        // before the registry is forgotten).
+        if t.count == 0 || !mapped(t.entries, t.count * std::mem::size_of::<RuntimeFunction>()) {
+            continue;
+        }
         let e = std::slice::from_raw_parts(t.entries as *const RuntimeFunction, t.count);
         if rva < e[0].begin || rva >= e[t.count - 1].end {
             continue;
@@ -1517,8 +1522,17 @@ unsafe extern "win64" {
 mod tests {
     use super::*;
 
+    /// SEH state is process-global (the dispatch event log, the registered tables, the filter
+    /// list): the tests in this module take turns so one test's dispatch cannot land in another's
+    /// log.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn fault_lines_are_rate_limited_and_shaped() {
+        let _serial = serial();
         let due: Vec<u64> = (1..=20).filter(|&n| fault_line_due(n)).collect();
         assert_eq!(due, [1, 2, 3, 4, 8, 16]);
         assert_eq!(
@@ -1693,6 +1707,7 @@ mod tests {
 
     #[test]
     fn exports_registered() {
+        let _serial = serial();
         for n in [
             "RtlLookupFunctionEntry",
             "RtlVirtualUnwind",
@@ -1711,6 +1726,7 @@ mod tests {
 
     #[test]
     fn lookup_hits_and_misses() {
+        let _serial = serial();
         let m = Mem::new();
         m.rf(0, 0x100, 0x110, 0x400);
         m.rf(1, 0x120, 0x130, 0x400);
@@ -1744,6 +1760,7 @@ mod tests {
 
     #[test]
     fn lookup_in_a_pe_image() {
+        let _serial = serial();
         let m = Mem::new();
         // minimal PE32+ header whose exception directory holds two runtime functions
         m.put(0, &[0x4d, 0x5a]);
@@ -1782,10 +1799,13 @@ mod tests {
         unsafe {
             assert_eq!(RtlLookupFunctionEntry(m.0 + 0x2005, &mut 0, 0), 0);
         }
+        // the fake image must not outlive the mapping (the ranges are process-global)
+        crate::process::unregister_image_range(m.0);
     }
 
     #[test]
     fn standard_frame_body() {
+        let _serial = serial();
         let m = standard(1, &[]);
         let s = standard_stack();
         let mut c = Context::new();
@@ -1803,6 +1823,7 @@ mod tests {
 
     #[test]
     fn standard_frame_epilog_steps() {
+        let _serial = serial();
         let m = standard(1, &[]);
         // (rip offset, rsp index, rbx already popped)
         for (off, sp, rbx_popped) in [(10, 0, false), (14, 5, false), (15, 6, true), (16, 7, true)]
@@ -1830,6 +1851,7 @@ mod tests {
 
     #[test]
     fn standard_frame_partial_prolog() {
+        let _serial = serial();
         let m = standard(1, &[]);
         // rip offset -> index of rsp, which registers are already loaded
         for (off, sp, rbx, rbp) in [
@@ -1852,6 +1874,7 @@ mod tests {
 
     #[test]
     fn handler_only_for_its_type_and_past_the_prolog() {
+        let _serial = serial();
         // handler at +0x500, then one data word
         for (flags, e, u) in [(1u8, true, false), (2, false, true), (3, true, true)] {
             let m = standard(1 | (flags << 3), &[0, 5, 0, 0, 0xfe, 0xca, 0, 0]);
@@ -1877,6 +1900,7 @@ mod tests {
 
     #[test]
     fn frame_pointer() {
+        let _serial = serial();
         // push rbp; sub rsp,0x20; lea rbp,[rsp+0x10]; body; lea rsp,[rbp+0x10]; pop rbp; ret
         let mut code = vec![0x55, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x6c, 0x24, 0x10];
         code.extend_from_slice(&[0x90; 4]);
@@ -1916,6 +1940,7 @@ mod tests {
 
     #[test]
     fn saves_in_the_frame() {
+        let _serial = serial();
         // sub rsp,0x68 (4); rsi at +0x10 (9); rdi far at +0x40 (14); xmm6 at +0x30 (19);
         // xmm7 far at +0x50 (24)
         let info = [
@@ -1961,6 +1986,7 @@ mod tests {
 
     #[test]
     fn large_allocations() {
+        let _serial = serial();
         // ALLOC_LARGE, form 0: size in the next slot, in units of 8
         let m = Mem::single(&[0x90; 16], &[1, 4, 2, 0, 4, 0x01, 0x00, 0x02]);
         let s = Stack::new(600);
@@ -1984,6 +2010,7 @@ mod tests {
 
     #[test]
     fn machine_frame() {
+        let _serial = serial();
         for (info, f) in [(0x0au8, 0usize), (0x1a, 1)] {
             let m = Mem::single(&[0x90; 8], &[1, 0, 1, 0, 0, info, 0, 0]);
             let s = Stack::new(20);
@@ -2005,6 +2032,7 @@ mod tests {
 
     #[test]
     fn chained_info() {
+        let _serial = serial();
         let m = Mem::new();
         m.put(0, &[0x90; 0x20]);
         // primary: push rbp, exception handler at 0x500 with one data word
@@ -2043,6 +2071,7 @@ mod tests {
 
     #[test]
     fn leaf_callee_then_framed_caller() {
+        let _serial = serial();
         let m = standard(1, &[]);
         let s = standard_stack();
         let leaf = 0x7fff_0000_1000usize;
@@ -2071,6 +2100,7 @@ mod tests {
 
     #[test]
     fn malformed_unwind_info_leaves_the_context() {
+        let _serial = serial();
         // version 3: an unsupported layout
         let m = Mem::single(&[0x90; 8], &[3, 0, 0, 0]);
         let s = Stack::new(4);
@@ -2102,6 +2132,7 @@ mod tests {
 
     #[test]
     fn capture_context_fields() {
+        let _serial = serial();
         let m = Mem::new();
         let ctx = Context::new();
         let out = Box::new(0u64);
@@ -2159,6 +2190,7 @@ mod tests {
 
     #[test]
     fn capture_then_restore_resumes_after_the_capture() {
+        let _serial = serial();
         let m = Mem::new();
         // Runs on the restored context: record rax, r12, xmm3, rsp and the flags into [rbx],
         // then restore the original capture (rcx patched in by `round_trip`).
@@ -2387,6 +2419,7 @@ mod tests {
 
         #[test]
         fn raise_continued_by_a_vectored_handler() {
+            let _serial = serial();
             let m = Mem::new();
             let raise = nativ64_raise_exception as *const () as usize;
             let f = func(&m, 0, body(raise, 0xe001_0001, 42, None), info(0, 0, &[]));
@@ -2406,6 +2439,7 @@ mod tests {
 
         #[test]
         fn raise_passes_its_arguments() {
+            let _serial = serial();
             let args: [usize; 20] = std::array::from_fn(|i| 10 + i);
             unsafe {
                 let h = AddVectoredExceptionHandler(0, vec_args as *const () as usize);
@@ -2438,6 +2472,7 @@ mod tests {
 
         #[test]
         fn unwind_calls_unwind_handlers_and_lands_on_the_target() {
+            let _serial = serial();
             let c = 0xe002_0001;
             let (r, l) = chain(0);
             assert_eq!(r, 99, "the landing pad sees the return value");
@@ -2455,6 +2490,7 @@ mod tests {
 
         #[test]
         fn rtl_unwind_without_a_record_makes_one() {
+            let _serial = serial();
             let (r, l) = chain(1);
             assert_eq!(r, 99);
             let u = STATUS_UNWIND;
@@ -2467,6 +2503,7 @@ mod tests {
 
         #[test]
         fn unwind_to_a_frame_that_is_not_on_the_stack_is_fatal() {
+            let _serial = serial();
             let (r, l) = chain(2);
             // the failed unwind returned to the handler, the search went on and found nobody;
             // the raise returned, then A's own tail ran
@@ -2478,6 +2515,7 @@ mod tests {
 
         #[test]
         fn exit_unwind_has_its_flag() {
+            let _serial = serial();
             let (_, l) = chain(3);
             let f = EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND;
             assert!(l.contains(&("inner", f, 0xe002_0001)), "{l:?}");
@@ -2487,6 +2525,7 @@ mod tests {
 
         #[test]
         fn a_collided_unwind_goes_on_from_the_handlers_context() {
+            let _serial = serial();
             let (r, l) = chain(4);
             assert_eq!(r, 99);
             let c = 0xe002_0001;
@@ -2534,6 +2573,7 @@ mod tests {
 
         #[test]
         fn except_filter_executes_and_runs_the_finally() {
+            let _serial = serial();
             let (r, l) = c_specific(&|fl, label| vec![except(fl, label)], 1);
             assert_eq!(r, 7, "lands in the __except body");
             assert_eq!(l, [("filter", C, 0), ("fin", 1, 0)]);
@@ -2542,6 +2582,7 @@ mod tests {
 
         #[test]
         fn except_filter_searches_on_then_the_exception_is_fatal() {
+            let _serial = serial();
             let (r, l) = c_specific(&|fl, label| vec![except(fl, label)], 0);
             assert_eq!(r, 1, "RaiseException returned in a test build");
             assert_eq!(l, [("filter", C, 0)], "no unwind, no finally");
@@ -2552,6 +2593,7 @@ mod tests {
 
         #[test]
         fn except_filter_continues_execution() {
+            let _serial = serial();
             let (r, l) = c_specific(&|fl, label| vec![except(fl, label)], -1);
             assert_eq!(r, 1);
             assert_eq!(l, [("filter", C, 0)]);
@@ -2560,6 +2602,7 @@ mod tests {
 
         #[test]
         fn constant_execute_handler() {
+            let _serial = serial();
             let (r, l) = c_specific(&|_, label| vec![except(1, label)], 0);
             assert_eq!(r, 7);
             assert_eq!(l, [("fin", 1, 0)]);
@@ -2567,6 +2610,7 @@ mod tests {
 
         #[test]
         fn nested_scopes_inner_filter_declines() {
+            let _serial = serial();
             let (r, l) = c_specific(&|fl, label| vec![except(fl, label), except(1, label)], 0);
             assert_eq!(r, 7);
             assert_eq!(l, [("filter", C, 0), ("fin", 1, 0)]);
@@ -2574,6 +2618,7 @@ mod tests {
 
         #[test]
         fn a_finally_around_the_landing_pad_does_not_run() {
+            let _serial = serial();
             let (r, l) = c_specific(
                 &|fin_stub, label| {
                     // a __try/__finally enclosing the whole __try/__except, landing pad
@@ -2592,6 +2637,7 @@ mod tests {
 
         #[test]
         fn noncontinuable_exception_cannot_be_continued() {
+            let _serial = serial();
             unsafe {
                 let h = AddVectoredExceptionHandler(0, vec_codes as *const () as usize);
                 let no_args = std::ptr::null();
@@ -2610,6 +2656,7 @@ mod tests {
 
         #[test]
         fn a_bad_disposition_raises_invalid_disposition() {
+            let _serial = serial();
             let m = Mem::new();
             let hb = stub(&m, 0, h_bad as *const () as usize);
             let raise = nativ64_raise_exception as *const () as usize;
@@ -2632,6 +2679,7 @@ mod tests {
 
         #[test]
         fn backtrace_without_a_context_is_empty() {
+            let _serial = serial();
             unsafe {
                 assert_eq!(
                     backtrace_line(std::ptr::null_mut(), 16),
@@ -2647,6 +2695,7 @@ mod tests {
 
         #[test]
         fn unhandled_exception_goes_to_the_top_level_filter() {
+            let _serial = serial();
             let _lock = FILTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 let prev = SetUnhandledExceptionFilter(uef as *const () as usize);

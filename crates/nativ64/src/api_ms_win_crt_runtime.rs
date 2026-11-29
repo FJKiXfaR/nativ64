@@ -1457,8 +1457,10 @@ mod startup_tests {
             assert_eq!(
                 o.status.signal(),
                 Some(libc::SIGABRT),
-                "{mode}: {:?}",
-                o.status
+                "{mode}: {:?} stdout={} stderr={}",
+                o.status,
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
             );
         }
     }

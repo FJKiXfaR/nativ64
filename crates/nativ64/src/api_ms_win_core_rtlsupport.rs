@@ -121,13 +121,20 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process::register_image_range;
+    use crate::process::{register_image_range, unregister_image_range};
 
     #[test]
     fn registered() {
         assert!(
             crate::lookup("api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlPcToFileHeader").is_some()
         );
+    }
+
+    /// The image ranges are process-global: serialize the two tests that register fake ones (they
+    /// can otherwise release each other's range when the allocator hands back the same address).
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A 64 KiB-aligned address nothing is mapped at. A fixed fake one can fall inside what a
@@ -153,6 +160,7 @@ mod tests {
 
     #[test]
     fn finds_the_image_of_an_address() {
+        let _serial = serial();
         let b0 = unmapped_base();
         register_image_range(b0, 0x1000);
         register_image_range(b0 + 0x1_0000, 0x2000);
@@ -163,10 +171,14 @@ mod tests {
             assert_eq!(RtlPcToFileHeader(b0 + 0x1_1fff, &mut b), b0 + 0x1_0000);
             assert_eq!(b, b0 + 0x1_0000);
         }
+        // the ranges are process-global: a later test can map at the same address
+        unregister_image_range(b0);
+        unregister_image_range(b0 + 0x1_0000);
     }
 
     #[test]
     fn address_outside_every_image() {
+        let _serial = serial();
         let b0 = unmapped_base();
         register_image_range(b0, 0x1000);
         unsafe {
@@ -177,5 +189,6 @@ mod tests {
             // NULL out pointer is allowed
             assert_eq!(RtlPcToFileHeader(b0 + 0x800, std::ptr::null_mut()), b0);
         }
+        unregister_image_range(b0);
     }
 }

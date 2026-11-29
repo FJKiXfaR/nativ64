@@ -108,6 +108,16 @@ static IMAGE_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Records that the image mapped at `base` spans `size` bytes (the main image and every guest
 /// DLL), so that an address can be mapped back to its image ([`image_base_of`]). A range
 /// registered again at the same base replaces the earlier one.
+/// Forgets an image range (tests that register fake images; the loader keeps its images for the
+/// process lifetime).
+pub fn unregister_image_range(base: usize) {
+    IMAGE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|r| r.0 != base);
+    crate::seh::register_image_table(base, 0);
+}
+
 pub fn register_image_range(base: usize, size: usize) {
     let mut v = IMAGE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
     v.retain(|r| r.0 != base);

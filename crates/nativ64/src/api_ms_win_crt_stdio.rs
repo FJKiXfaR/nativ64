@@ -1556,7 +1556,9 @@ mod tests {
             assert_eq!(_lseeki64(fd, 0, 2), 5);
             assert_eq!(_lseeki64(fd, 0, 7), -1, "an unknown origin is invalid");
             assert_eq!(_close(fd), 0);
-            assert_eq!(_close(fd), -1, "a second close fails");
+            // A second close of this descriptor would race with parallel tests reusing the number;
+            // an obviously invalid one is deterministic.
+            assert_eq!(_close(-1), -1, "an invalid descriptor is refused");
             // read it back through a fresh read-only descriptor
             let fd = _open(p.as_ptr(), 0, 0);
             assert!(fd >= 0);
