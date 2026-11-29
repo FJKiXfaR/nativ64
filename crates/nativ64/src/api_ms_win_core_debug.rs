@@ -123,3 +123,54 @@ mod tests {
         }
     }
 }
+
+/// `DebugBreak`, which must capture its caller's context and so is an assembly entry
+/// ([`crate::seh::nativ64_debug_break`]): the breakpoint exception (`0x80000003`), dispatched to
+/// the vectored handlers and the frames' handlers. It is normally reached only when
+/// `IsDebuggerPresent` said a debugger is attached, which no run here has.
+pub static ASM_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        module: "api-ms-win-core-debug",
+        name: "DebugBreak",
+        addr: crate::seh::nativ64_debug_break as *const (),
+        status: crate::Status::Native,
+    },
+    crate::Export {
+        module: "kernel32",
+        name: "DebugBreak",
+        addr: crate::seh::nativ64_debug_break as *const (),
+        status: crate::Status::Native,
+    },
+];
+
+#[cfg(test)]
+mod break_tests {
+    use crate::api_ms_win_core_errorhandling::{
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+    };
+    use crate::seh::EXCEPTION_BREAKPOINT;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static CODE: AtomicU32 = AtomicU32::new(0);
+
+    /// Records the breakpoint and continues after the call; other exceptions are left alone.
+    unsafe extern "win64" fn resume(info: *mut crate::seh::ExceptionPointers) -> i32 {
+        let code = (*(*info).record).code;
+        if code != EXCEPTION_BREAKPOINT {
+            return 0;
+        }
+        CODE.store(code, Ordering::SeqCst);
+        -1 // EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    #[test]
+    fn debug_break_raises_the_breakpoint_exception() {
+        unsafe {
+            let h = AddVectoredExceptionHandler(1, resume as *const () as usize);
+            assert_ne!(h, 0);
+            crate::seh::nativ64_debug_break();
+            assert_eq!(RemoveVectoredExceptionHandler(h), 1);
+        }
+        assert_eq!(CODE.load(Ordering::SeqCst), EXCEPTION_BREAKPOINT);
+    }
+}

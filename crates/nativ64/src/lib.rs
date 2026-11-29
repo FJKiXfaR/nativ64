@@ -81,6 +81,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_com::EXPORTS,
     api_ms_win_core_console::EXPORTS,
     api_ms_win_core_debug::EXPORTS,
+    api_ms_win_core_debug::ASM_EXPORTS,
     api_ms_win_core_errorhandling::EXPORTS,
     api_ms_win_core_errorhandling::ASM_EXPORTS,
     api_ms_win_core_fibers::EXPORTS,

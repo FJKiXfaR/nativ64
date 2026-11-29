@@ -547,6 +547,9 @@ pub const EXCEPTION_NESTED_CALL: u32 = 0x10;
 pub const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
 pub const EXCEPTION_COLLIDED_UNWIND: u32 = 0x40;
 
+/// `EXCEPTION_BREAKPOINT`: what `DebugBreak` raises.
+pub const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
+
 /// A walk or a handler chain longer than this is taken for a corrupt stack.
 const MAX_FRAMES: usize = 100_000;
 
@@ -1470,9 +1473,28 @@ context_entry!("nativ64_raise_exception", raise_exception_impl);
 context_entry!("nativ64_rtl_unwind_ex", rtl_unwind_ex_impl);
 context_entry!("nativ64_rtl_unwind", rtl_unwind_ex_impl);
 
+// `DebugBreak`: the breakpoint exception, dispatched with the caller's context like
+// `RaiseException`. The arguments are set here and the context-capturing entry is jumped to, so
+// the return address (and the captured context) stays the caller's; a handler that continues
+// resumes after the caller's `call`.
+std::arch::global_asm!(
+    ".text",
+    ".globl nativ64_debug_break",
+    ".type nativ64_debug_break, @function",
+    "nativ64_debug_break:",
+    "mov ecx, 0x80000003",
+    "xor edx, edx",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "jmp nativ64_raise_exception",
+    ".size nativ64_debug_break, .-nativ64_debug_break",
+);
+
 unsafe extern "win64" {
     /// `RaiseException(code, flags, nargs, args)`.
     pub fn nativ64_raise_exception(code: u32, flags: u32, nargs: u32, args: *const usize);
+    /// `DebugBreak()`: `EXCEPTION_BREAKPOINT` with the caller's context.
+    pub fn nativ64_debug_break();
     /// `RtlUnwindEx(target_frame, target_ip, record, retval, context, history)`.
     pub fn nativ64_rtl_unwind_ex(
         target_frame: usize,
