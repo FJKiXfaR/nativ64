@@ -2890,6 +2890,15 @@ impl<'a> Tr<'a> {
         if c.inst.dsts.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        if c.inst.dsts.len() == 2 {
+            // the console's two-channel atomic is a 64-bit one; one 32-bit atomic on the first
+            // channel keeps the module valid (the second channel's update is not emulated)
+            let zero = self.g.k(0);
+            return Ok(Some(vec![
+                self.lane_result(c, 0, old),
+                self.lane_result(c, 1, zero),
+            ]));
+        }
         Ok(Some(vec![self.lane_result(c, 0, old)]))
     }
 

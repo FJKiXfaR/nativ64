@@ -1593,7 +1593,12 @@ impl Tr<'_> {
                 None => alu::exec(&mut self.g, &ctx)?,
             };
             if res.len() != i.dsts.len() {
-                return bad("an instruction returned the wrong number of results");
+                return bad(&format!(
+                    "{} returned {} results, not {}",
+                    i.instr.name(),
+                    res.len(),
+                    i.dsts.len()
+                ));
             }
             for ((reg, val), o) in i.dsts.iter().zip(res) {
                 self.write(*reg, *val, o)?;
