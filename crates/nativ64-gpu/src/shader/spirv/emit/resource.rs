@@ -2199,8 +2199,8 @@ impl<'a> Tr<'a> {
             "image_gather4_l" => true,
             _ => return refuse(name),
         };
-        if m.a16 || m.d16 || m.tfe || m.lwe || m.unorm {
-            return refuse(&format!("{name} with a16, d16, tfe, lwe or unorm"));
+        if m.d16 || m.tfe || m.lwe || m.unorm {
+            return refuse(&format!("{name} with d16, tfe, lwe or unorm"));
         }
         let Some((dim, _arrayed, ncoord)) = Self::image_dim(m.dim) else {
             return refuse(&format!("{name} on dimension {}", m.dim));
@@ -2214,11 +2214,16 @@ impl<'a> Tr<'a> {
             return bad("a gather whose operands do not match its form");
         }
         let addr = &c.srcs[ns - 3];
-        if addr.len() != ncoord as usize + usize::from(explicit) + usize::from(offset) {
+        let ncoord_words = if m.a16 {
+            (ncoord as usize).div_ceil(2)
+        } else {
+            ncoord as usize
+        };
+        if addr.len() != ncoord_words + usize::from(explicit) + usize::from(offset) {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         // the explicit form's level is the next address dword
-        let mut at = ncoord as usize;
+        let mut at = ncoord_words;
         let lod = explicit.then(|| {
             let bits = self.bits_of(addr[at]);
             at += 1;
@@ -2249,9 +2254,20 @@ impl<'a> Tr<'a> {
         // the coordinates are floats (the console keeps them as dwords)
         let tf = self.g.t_f32();
         let mut cs = Vec::new();
-        for &a in addr {
-            let bits = self.bits_of(a);
-            cs.push(self.g.as_f32(bits));
+        for k in 0..ncoord as usize {
+            let bits = self.bits_of(addr[if m.a16 { k / 2 } else { k }]);
+            if m.a16 {
+                // two 16-bit half coordinates per dword
+                let tu = self.g.t_u32();
+                let sh = self.g.k(16 * (k as u32 % 2));
+                let x = self.g.op(Op::ShiftRightLogical, tu, &[bits, sh]);
+                let half = self.g.k(0xffff);
+                let x = self.g.op(Op::BitwiseAnd, tu, &[x, half]);
+                let f = self.g.unpack_half(x);
+                cs.push(self.g.as_f32(f));
+            } else {
+                cs.push(self.g.as_f32(bits));
+            }
         }
         let coord = if cs.len() == 1 {
             cs[0]
