@@ -140,15 +140,16 @@ const IDLE_SUBMISSIONS: u64 = 300;
 /// replayed at the *next present*, later than the console's GPU would have run it, so the
 /// grace period has to cover a loading burst (the vertex fetch kept faulting at 32).
 const GRAVEYARD_SUBMISSIONS: u64 = 96;
-/// Most bytes the graveyard may hold before the oldest entries go. The machine has 61 GB and
-/// the imports pin host pages the title already owns, so this is generous on purpose.
-const GRAVEYARD_CAP: usize = 8 << 30;
+/// Most bytes the graveyard may hold before the oldest entries go. The machine has 61 GB (48 GB
+/// allowed for the title) and the imports pin host pages the title already owns, so this is
+/// generous on purpose.
+const GRAVEYARD_CAP: usize = 24 << 30;
 /// Most bytes kept imported across submissions: past it, the least recently used imports go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
 /// set of the view records made every submission drop dozens of windows and rewrite thousands
 /// of view records to import them again (tens of ms per frame). `NATIV64_IMPORT_CAP_MB`
 /// overrides it for measurement.
-const IMPORT_CAP: usize = 2048 << 20;
+const IMPORT_CAP: usize = 8192 << 20;
 
 fn import_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
