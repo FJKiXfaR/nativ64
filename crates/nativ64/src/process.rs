@@ -75,6 +75,16 @@ pub fn register_module(name: &str, path: &str, base: usize, lookup: ExportLookup
     });
 }
 
+/// Forgets a registered module by name (tests; the loader keeps its images for the process
+/// lifetime).
+pub fn unregister_module(name: &str) {
+    let name = name.to_ascii_lowercase();
+    MODULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|m| m.name != name);
+}
+
 /// Forgets every registered module (tests, or a base that unloads everything).
 pub fn clear_modules() {
     MODULES.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -134,6 +144,16 @@ pub fn image_base_of(addr: usize) -> Option<usize> {
         .iter()
         .find(|&&(b, s)| addr >= b && addr - b < s)
         .map(|r| r.0)
+}
+
+/// The range `[base, base + size)` of the image containing `addr`.
+pub fn image_range_of(addr: usize) -> Option<(usize, usize)> {
+    IMAGE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(b, s)| addr >= b && addr - b < s)
+        .copied()
 }
 
 /// Hooks the base installs so that threads made by `CreateThread` / `_beginthreadex` get what

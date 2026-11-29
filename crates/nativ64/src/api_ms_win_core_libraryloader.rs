@@ -18,11 +18,18 @@ use crate::api_ms_win_core_errorhandling::set_last_error;
 use crate::process::{main_module, registered_module, registered_module_at, ExportRef};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Mutex;
-
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
+const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
+const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815;
+
+/// `GetModuleHandleEx` flags.
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// Synthetic handles: `HOST_BASE + index * HOST_STEP` (looks like a mapped image, never used).
@@ -230,6 +237,253 @@ fn load_library(name: String) -> usize {
     })
 }
 
+// ---------------------------------------------------------------- resources
+
+/// The image a module handle names: `(base, size)`; handle NULL is the main module.
+fn module_image(h: usize) -> Option<(usize, usize)> {
+    let base = if h == 0 {
+        main_module()?.base
+    } else if main_module().is_some_and(|m| m.base == h)
+        || registered_module_at(h).is_some()
+        || crate::process::image_range_of(h).is_some_and(|(base, _)| base == h)
+    {
+        h
+    } else {
+        return None;
+    };
+    crate::process::image_range_of(base)
+}
+
+unsafe fn rd16(p: usize) -> u16 {
+    unsafe { (p as *const u16).read_unaligned() }
+}
+
+unsafe fn rd32(p: usize) -> u32 {
+    unsafe { (p as *const u32).read_unaligned() }
+}
+
+fn in_image(base: usize, size: usize, p: usize) -> bool {
+    p >= base && p - base < size
+}
+
+/// `(address of the resource directory, its size)` of the image at `base`, if it has one.
+unsafe fn resource_directory(base: usize, size: usize) -> Option<(usize, usize)> {
+    if size < 0x40 || !in_image(base, size, base) {
+        return None;
+    }
+    if unsafe { rd16(base) } != 0x5a4d {
+        return None;
+    }
+    let nt = base + unsafe { rd32(base + 0x3c) } as usize;
+    if !in_image(base, size, nt) || !in_image(base, size, nt + 0x100) {
+        return None;
+    }
+    if unsafe { rd32(nt) } != 0x4550 {
+        return None;
+    }
+    let opt = nt + 0x18;
+    let dirs = match unsafe { rd16(opt) } {
+        0x10b => opt + 96,
+        0x20b => opt + 112,
+        _ => return None,
+    };
+    let data_dir = dirs + 2 * 8; // the resource directory entry
+    if !in_image(base, size, data_dir + 8) {
+        return None;
+    }
+    let rva = unsafe { rd32(data_dir) } as usize;
+    let len = unsafe { rd32(data_dir + 4) } as usize;
+    if rva == 0 || len < 16 || !in_image(base, size, base + rva) {
+        return None;
+    }
+    Some((base + rva, len))
+}
+
+/// The number of entries of a resource directory.
+unsafe fn directory_count(dir: usize) -> usize {
+    unsafe { rd16(dir + 12) as usize + rd16(dir + 14) as usize }
+}
+
+fn directory_entry(dir: usize, index: usize) -> usize {
+    dir + 16 + index * 8
+}
+
+unsafe fn wide_eq_ci(a: usize, b: usize) -> bool {
+    let mut i = 0;
+    loop {
+        let x = unsafe { rd16(a + i * 2) };
+        let y = unsafe { rd16(b + i * 2) };
+        let lower = |c: u16| -> u16 {
+            if c < 0x80 && (c as u8).is_ascii_uppercase() {
+                c + 32
+            } else {
+                c
+            }
+        };
+        if x != y && lower(x) != lower(y) {
+            return false;
+        }
+        match (x, y) {
+            (0, 0) => return true,
+            (0, _) | (_, 0) => return false,
+            _ => i += 1,
+        }
+    }
+}
+
+/// Whether a directory entry is named/id'd `key`: an integer ID (<= 0xFFFF) or a UTF-16 string.
+unsafe fn entry_matches(res_dir: usize, entry: usize, key: usize) -> bool {
+    let raw = unsafe { rd32(entry) };
+    let named = raw & 0x8000_0000 != 0;
+    let value = (raw & 0x7fff_ffff) as usize;
+    if key <= 0xFFFF {
+        return !named && value == key;
+    }
+    if !named {
+        return false;
+    }
+    let name = res_dir + value;
+    (unsafe { rd16(name) } as usize) > 0 && unsafe { wide_eq_ci(name + 2, key) }
+}
+
+unsafe fn find_in_directory(dir: usize, res_dir: usize, key: usize) -> Option<usize> {
+    for i in 0..unsafe { directory_count(dir) } {
+        let entry = directory_entry(dir, i);
+        if unsafe { entry_matches(res_dir, entry, key) } {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// The subdirectory a directory entry points at, if it points at one.
+fn subdirectory(res_dir: usize, entry: usize) -> Option<usize> {
+    let offset = unsafe { rd32(entry + 4) };
+    (offset & 0x8000_0000 != 0).then(|| res_dir + (offset & 0x7fff_ffff) as usize)
+}
+
+/// The `IMAGE_RESOURCE_DATA_ENTRY` a directory entry points at, if it points at one (that is the
+/// `HRSRC` Win32 hands out).
+fn data_entry(res_dir: usize, entry: usize) -> Option<usize> {
+    let offset = unsafe { rd32(entry + 4) };
+    (offset & 0x8000_0000 == 0).then(|| res_dir + offset as usize)
+}
+
+/// `HRSRC FindResourceExW(HMODULE, LPCWSTR type, LPCWSTR name, WORD language)`.
+unsafe fn find_resource(h: usize, ty: usize, name: usize, language: u16) -> usize {
+    let Some((base, size)) = module_image(h) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let Some((dir, _len)) = (unsafe { resource_directory(base, size) }) else {
+        set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+        return 0;
+    };
+    let Some(type_entry) = (unsafe { find_in_directory(dir, dir, ty) }) else {
+        set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+        return 0;
+    };
+    let Some(names) = subdirectory(dir, type_entry) else {
+        set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+        return 0;
+    };
+    let Some(name_entry) = (unsafe { find_in_directory(names, dir, name) }) else {
+        set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+        return 0;
+    };
+    let Some(languages) = subdirectory(dir, name_entry) else {
+        set_last_error(ERROR_RESOURCE_LANG_NOT_FOUND);
+        return 0;
+    };
+    let mut chosen = None;
+    let mut neutral = None;
+    let mut first = None;
+    for i in 0..unsafe { directory_count(languages) } {
+        let entry = directory_entry(languages, i);
+        if unsafe { rd32(entry) } & 0x8000_0000 != 0 {
+            continue;
+        }
+        first.get_or_insert(entry);
+        let id = unsafe { rd32(entry) } as u16;
+        if id == language {
+            chosen = Some(entry);
+            break;
+        }
+        if id == 0 {
+            neutral = Some(entry);
+        }
+    }
+    let Some(entry) = chosen.or(neutral).or(first) else {
+        set_last_error(ERROR_RESOURCE_LANG_NOT_FOUND);
+        return 0;
+    };
+    match data_entry(dir, entry) {
+        Some(entry) => entry,
+        None => {
+            set_last_error(ERROR_RESOURCE_LANG_NOT_FOUND);
+            0
+        }
+    }
+}
+
+unsafe fn load_resource(h: usize, resource: usize) -> usize {
+    if resource == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some((base, size)) = module_image(h) else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let offset = unsafe { rd32(resource) } as usize;
+    let len = unsafe { rd32(resource + 4) } as usize;
+    if offset == 0 || len == 0 || !in_image(base, size, base + offset) || offset + len > size {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    base + offset
+}
+
+/// `BOOL GetModuleHandleExW(DWORD flags, LPCWSTR name_or_address, HMODULE *out)`.
+unsafe fn module_handle_ex(flags: u32, param: usize, out: *mut usize) -> i32 {
+    if out.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { *out = 0 };
+    let known = GET_MODULE_HANDLE_EX_FLAG_PIN
+        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+        | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
+    if flags & !known != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let found = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
+        if param == 0 {
+            None
+        } else {
+            crate::process::image_base_of(param)
+        }
+    } else if param == 0 {
+        main_module().map(|m| m.base)
+    } else {
+        let name = unsafe { wide_to_string(param as *const u16) };
+        find_module(&name)
+    };
+    match found {
+        Some(base) => {
+            // PIN and UNCHANGED_REFCOUNT only matter to a loader that unloads modules; the host
+            // keeps every image for the process lifetime.
+            unsafe { *out = base };
+            1
+        }
+        None => {
+            set_last_error(ERROR_MOD_NOT_FOUND);
+            0
+        }
+    }
+}
+
 win32! {
     module "api-ms-win-core-libraryloader" => "kernel32";
     Native fn GetModuleHandleW(name: *const u16) -> usize {
@@ -246,6 +500,39 @@ win32! {
     }
     Native fn GetProcAddress(h: usize, name: *const c_char) -> *const c_void {
         proc_address(h, name)
+    }
+    // The resource entries the OpenMP runtime uses (RT_STRING blocks by id): the type/name are
+    // integers when <= 0xFFFF, otherwise UTF-16 strings. The `HRSRC` is the image's own
+    // IMAGE_RESOURCE_DATA_ENTRY, as Win32 hands out; LoadResource returns base + OffsetToData.
+    Native fn FindResourceExW(h: usize, ty: usize, name: usize, language: u16) -> usize {
+        unsafe { find_resource(h, ty, name, language) }
+    }
+    Native fn FindResourceW(h: usize, ty: usize, name: usize) -> usize {
+        unsafe { find_resource(h, ty, name, 0) }
+    }
+    Native fn LoadResource(h: usize, resource: usize) -> usize {
+        unsafe { load_resource(h, resource) }
+    }
+    Native fn SizeofResource(_h: usize, resource: usize) -> u32 {
+        if resource == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { rd32(resource + 4) }
+    }
+    Native fn GetModuleHandleExW(flags: u32, name: usize, out: *mut usize) -> i32 {
+        unsafe { module_handle_ex(flags, name, out) }
+    }
+    Native fn GetModuleHandleExA(flags: u32, name: *const c_char, out: *mut usize) -> i32 {
+        let wide = if name.is_null() {
+            0
+        } else {
+            let s = unsafe { ansi_to_string(name) };
+            let mut w: Vec<u16> = s.encode_utf16().collect();
+            w.push(0);
+            return unsafe { module_handle_ex(flags, w.as_ptr() as usize, out) };
+        };
+        unsafe { module_handle_ex(flags, wide, out) }
     }
     Native fn LoadLibraryExW(name: *const u16, _file: usize, _flags: u32) -> usize {
         if name.is_null() {
@@ -426,5 +713,125 @@ mod tests {
             assert_eq!(GetLastError(), ERROR_PROC_NOT_FOUND);
             assert_eq!(FreeLibrary(0x1_4000_0000), 1);
         }
+    }
+    /// The module and image registries are process-global; these tests take turns.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A minimal PE32+ image carrying one RT_STRING resource: type 6, name 1, language 0, four
+    /// bytes at RVA 0x1100.
+    fn fake_resource_image() -> usize {
+        let size = 0x2000usize;
+        // SAFETY: a fresh anonymous mapping of our own.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let base = p as usize;
+        let w16 = |off: usize, v: u16| unsafe { ((base + off) as *mut u16).write_unaligned(v) };
+        let w32 = |off: usize, v: u32| unsafe { ((base + off) as *mut u32).write_unaligned(v) };
+        w16(0, 0x5a4d); // MZ
+        w32(0x3c, 0x40); // e_lfanew
+        w32(0x40, 0x4550); // PE signature
+        w16(0x58, 0x20b); // PE32+ optional header
+                          // data directory 2 (resources): rva 0x1000, size 0x100
+        w32(0xd8, 0x1000);
+        w32(0xdc, 0x100);
+        // resource directory at 0x1000: one id entry, the RT_STRING subdirectory
+        let dir = 0x1000usize;
+        w16(dir + 12, 0);
+        w16(dir + 14, 1);
+        w32(dir + 16, 6); // type RT_STRING
+        w32(dir + 20, 0x8000_0020); // subdirectory at dir + 0x20
+        let names = dir + 0x20;
+        w16(names + 12, 0);
+        w16(names + 14, 1);
+        w32(names + 16, 1); // name id 1
+        w32(names + 20, 0x8000_0000 | 0x40); // language directory at dir + 0x40
+        let langs = dir + 0x40;
+        w16(langs + 12, 0);
+        w16(langs + 14, 1);
+        w32(langs + 16, 0); // language 0 (neutral)
+        w32(langs + 20, 0x60); // data entry at dir + 0x60
+        let data_entry = dir + 0x60;
+        w32(data_entry, 0x1100); // OffsetToData
+        w32(data_entry + 4, 4); // Size
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"abcd".as_ptr(), (base + 0x1100) as *mut u8, 4);
+        }
+        crate::process::register_image_range(base, size);
+        base
+    }
+
+    fn unmap(base: usize) {
+        crate::process::unregister_image_range(base);
+        // SAFETY: the mapping was made by the test.
+        unsafe { libc::munmap(base as *mut libc::c_void, 0x2000) };
+    }
+
+    #[test]
+    fn resources_are_found_and_loaded() {
+        let _serial = serial();
+        let base = fake_resource_image();
+        unsafe {
+            let found = FindResourceExW(base, 6, 1, 0);
+            assert_ne!(found, 0, "the RT_STRING resource: {}", GetLastError());
+            let data = LoadResource(base, found);
+            assert_eq!(data, base + 0x1100, "LoadResource returns the payload");
+            assert_eq!(std::slice::from_raw_parts(data as *const u8, 4), b"abcd");
+            assert_eq!(SizeofResource(base, found), 4);
+            // FindResourceW is the same lookup with the neutral language
+            assert_ne!(FindResourceW(base, 6, 1), 0);
+            // a missing type, then a missing name, report their own errors
+            assert_eq!(FindResourceExW(base, 99, 1, 0), 0);
+            assert_eq!(GetLastError(), 1813);
+            assert_eq!(FindResourceExW(base, 6, 99, 0), 0);
+            assert_eq!(GetLastError(), 1814);
+            assert_eq!(LoadResource(base, 0), 0);
+            assert_eq!(GetLastError(), 87);
+            assert_eq!(SizeofResource(base, 0), 0);
+        }
+        unmap(base);
+    }
+
+    #[test]
+    fn get_module_handle_ex_resolves_names_and_addresses() {
+        let _serial = serial();
+        let base = fake_resource_image();
+        crate::process::register_module(
+            "nativ64fake.dll",
+            "C:\\nativ64fake.dll",
+            base,
+            std::sync::Arc::new(|_| None),
+        );
+        unsafe {
+            let mut h = 0usize;
+            let name: Vec<u16> = "nativ64fake.dll".encode_utf16().chain([0]).collect();
+            assert_eq!(GetModuleHandleExW(0, name.as_ptr() as usize, &mut h), 1);
+            assert_eq!(h, base);
+            // by address, with the image range registered
+            h = 0;
+            assert_eq!(GetModuleHandleExW(4, base + 0x100, &mut h), 1);
+            assert_eq!(h, base);
+            // unknown names and bad flags are refused with their errors
+            let missing: Vec<u16> = "nativ64nope.dll".encode_utf16().chain([0]).collect();
+            assert_eq!(GetModuleHandleExW(0, missing.as_ptr() as usize, &mut h), 0);
+            assert_eq!(h, 0);
+            assert_eq!(GetLastError(), 126);
+            assert_eq!(GetModuleHandleExW(0x8, 0, &mut h), 0);
+            assert_eq!(GetLastError(), 87);
+            assert_eq!(GetModuleHandleExW(0, 0, std::ptr::null_mut()), 0);
+        }
+        crate::process::unregister_module("nativ64fake.dll");
+        unmap(base);
     }
 }
