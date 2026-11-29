@@ -33,6 +33,7 @@ pub mod api_ms_win_core_synch;
 pub mod api_ms_win_core_sysinfo;
 pub mod api_ms_win_core_timezone;
 pub mod api_ms_win_core_util;
+pub mod api_ms_win_core_winrt_string;
 pub mod api_ms_win_crt_convert;
 pub mod api_ms_win_crt_environment;
 pub mod api_ms_win_crt_filesystem;
@@ -82,6 +83,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_console::EXPORTS,
     api_ms_win_core_debug::EXPORTS,
     api_ms_win_core_debug::ASM_EXPORTS,
+    api_ms_win_core_winrt_string::EXPORTS,
     api_ms_win_core_errorhandling::EXPORTS,
     api_ms_win_core_errorhandling::ASM_EXPORTS,
     api_ms_win_core_fibers::EXPORTS,
