@@ -136,10 +136,13 @@ struct Import<'g> {
 /// pages of an import, so an import nobody reads any more only holds host memory.
 const IDLE_SUBMISSIONS: u64 = 300;
 /// Imports freed by the title stay alive this many submissions, so a stale descriptor read
-/// through them returns stale data instead of faulting the device.
-const GRAVEYARD_SUBMISSIONS: u64 = 32;
-/// Most bytes the graveyard may hold before the oldest entries go.
-const GRAVEYARD_CAP: usize = 2 << 30;
+/// through them returns stale data instead of faulting the device. A recorded command is
+/// replayed at the *next present*, later than the console's GPU would have run it, so the
+/// grace period has to cover a loading burst (the vertex fetch kept faulting at 32).
+const GRAVEYARD_SUBMISSIONS: u64 = 96;
+/// Most bytes the graveyard may hold before the oldest entries go. The machine has 61 GB and
+/// the imports pin host pages the title already owns, so this is generous on purpose.
+const GRAVEYARD_CAP: usize = 8 << 30;
 /// Most bytes kept imported across submissions: past it, the least recently used imports go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
 /// set of the view records made every submission drop dozens of windows and rewrite thousands
