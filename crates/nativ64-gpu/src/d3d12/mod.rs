@@ -36,6 +36,7 @@ pub mod pipeline_state;
 pub mod present;
 pub mod query;
 pub mod queue;
+pub mod rdesc;
 pub mod resource;
 pub mod rootobj;
 pub mod rootsig;

@@ -608,6 +608,113 @@ pub unsafe fn serialize(
     }
 }
 
+// ---- The native description `ID3D12RootSignatureDeserializer` hands out ----
+
+/// A `D3D12_ROOT_SIGNATURE_DESC` in the title's win64 layout, owning the arrays its pointers
+/// name: what `ID3D12RootSignatureDeserializer::GetRootSignatureDesc` returns.
+///
+/// The description is always in the version-1.0 shape: 32-byte parameters with the union at +8,
+/// 5-word (20-byte) descriptor ranges and 13-word (52-byte) static samplers. The only caller in
+/// the title reads exactly that shape (parameter union at +8, range table at +16, 5-word ranges),
+/// so a 1.1/1.2 description is projected down to it; the versioned layouts are for the versioned
+/// deserializer interface.
+pub struct NativeDescription {
+    desc: RawDesc,
+    _parameters: Box<[u8]>,
+    /// One box per table parameter, kept alive because the parameter table points into them.
+    _ranges: Vec<Box<[u8]>>,
+    _samplers: Box<[u8]>,
+}
+
+impl NativeDescription {
+    /// The `const D3D12_ROOT_SIGNATURE_DESC*` to hand to the caller.
+    pub fn as_ptr(&self) -> *const c_void {
+        &self.desc as *const RawDesc as *const c_void
+    }
+}
+
+/// Writes `v` little-endian at `off` of `out`.
+fn put_raw(out: &mut [u8], off: usize, v: u32) {
+    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+impl RootSignature {
+    /// This description in the native version-1.0 layout (see [`NativeDescription`]).
+    pub fn native_description(&self) -> NativeDescription {
+        const PARAM: usize = 32;
+        const RANGE: usize = 20;
+        const SAMPLER: usize = 52;
+        // The range tables come first: the parameter table keeps pointers into them.
+        let mut ranges: Vec<Box<[u8]>> = Vec::new();
+        let mut parameter_table = vec![0u8; self.parameters.len() * PARAM];
+        for (i, p) in self.parameters.iter().enumerate() {
+            let at = &mut parameter_table[i * PARAM..(i + 1) * PARAM];
+            let kind = match &p.binding {
+                Binding::Table(_) => PARAM_TABLE,
+                Binding::Constants { .. } => PARAM_CONSTANTS,
+                Binding::Descriptor { kind, .. } => *kind,
+            };
+            put_raw(at, 0, kind);
+            put_raw(at, 24, p.visibility);
+            match &p.binding {
+                Binding::Table(rs) => {
+                    let mut bytes = vec![0u8; rs.len() * RANGE];
+                    for (j, r) in rs.iter().enumerate() {
+                        let range = &mut bytes[j * RANGE..(j + 1) * RANGE];
+                        for (k, w) in [r.kind, r.count, r.base_register, r.space, r.offset]
+                            .iter()
+                            .enumerate()
+                        {
+                            put_raw(range, k * 4, *w);
+                        }
+                    }
+                    let boxed = bytes.into_boxed_slice();
+                    put_raw(at, 8, rs.len() as u32);
+                    let ptr = boxed.as_ptr() as u64;
+                    at[16..24].copy_from_slice(&ptr.to_le_bytes());
+                    ranges.push(boxed);
+                }
+                Binding::Constants {
+                    register,
+                    space,
+                    count,
+                } => {
+                    put_raw(at, 8, *register);
+                    put_raw(at, 12, *space);
+                    put_raw(at, 16, *count);
+                }
+                Binding::Descriptor {
+                    register, space, ..
+                } => {
+                    put_raw(at, 8, *register);
+                    put_raw(at, 12, *space);
+                }
+            }
+        }
+        let parameters = parameter_table.into_boxed_slice();
+        let mut sampler_table = vec![0u8; self.samplers.len() * SAMPLER];
+        for (i, s) in self.samplers.iter().enumerate() {
+            for (k, word) in s.words.iter().enumerate() {
+                put_raw(&mut sampler_table, i * SAMPLER + k * 4, *word);
+            }
+        }
+        let samplers = sampler_table.into_boxed_slice();
+        let desc = RawDesc {
+            parameter_count: self.parameters.len() as u32,
+            parameters: parameters.as_ptr(),
+            sampler_count: self.samplers.len() as u32,
+            samplers: samplers.as_ptr(),
+            flags: self.flags,
+        };
+        NativeDescription {
+            desc,
+            _parameters: parameters,
+            _ranges: ranges,
+            _samplers: samplers,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
