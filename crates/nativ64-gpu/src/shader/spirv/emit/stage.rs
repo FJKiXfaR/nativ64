@@ -250,7 +250,9 @@ impl<'a> Tr<'a> {
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
             }
-            Some(_) => Ok(None),
+            // a vertex or pixel program has no workgroup: its lane is the subgroup's lane
+            // (the console's upper wave64 half has no hardware lanes there)
+            Some(_) => Ok(Some(super::alu::Backend::lane_id(&mut self.g))),
         }
     }
 
