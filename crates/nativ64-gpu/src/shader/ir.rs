@@ -506,6 +506,10 @@ fn operand_dword(code: u16, k: u16, f64: bool, at: usize) -> Result<Rd, IrError>
                 }))
             }
         }
+        // the hardware's special source operands: the flat/scratch/shared bases are our own
+        // (the shader never sees the console's flat scratch) and the POPS exiting wave id only
+        // orders primitives, so a constant keeps the program's arithmetic well defined
+        230 | 231 | 235..=239 => Ok(Rd::Const(0)),
         251 | 252 => err("vccz / execz used as a value"),
         253 => {
             if k == 0 {
