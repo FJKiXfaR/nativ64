@@ -1146,7 +1146,8 @@ impl<'g> VkBackend<'g> {
         let s = &self.stats;
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
-             released {}, evictions {}, wanted {}, placed keys {} over {} addresses; {host}",
+             released {}, evictions {}, wanted {}, placed keys {} over {} addresses, \
+             hashed {} MiB, hole skips {}, watch skips {}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -1157,7 +1158,10 @@ impl<'g> VkBackend<'g> {
             s.evictions,
             self.tex.wanted.len(),
             keys.len(),
-            addresses
+            addresses,
+            s.hashed >> 20,
+            s.hole_skips,
+            s.watch_skips
         )
     }
 
