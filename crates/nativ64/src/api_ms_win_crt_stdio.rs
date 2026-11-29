@@ -38,6 +38,20 @@ const ERANGE: i32 = 34;
 const EOF: i32 = -1;
 const O_TEXT: i32 = 0x4000;
 const O_BINARY: i32 = 0x8000;
+/// `_open` access/creation flags, the UCRT's values.
+const FOPEN_WRONLY: i32 = 0x0001;
+const FOPEN_RDWR: i32 = 0x0002;
+const FOPEN_APPEND: i32 = 0x0008;
+const FOPEN_CREAT: i32 = 0x0100;
+const FOPEN_TRUNC: i32 = 0x0200;
+const FOPEN_EXCL: i32 = 0x0400;
+/// Wide-text stream modes (`_O_WTEXT` and friends), which this `FILE` model does not have.
+const FOPEN_WTEXT: i32 = 0x10000;
+const FOPEN_U16TEXT: i32 = 0x20000;
+const FOPEN_U8TEXT: i32 = 0x40000;
+/// `_open`'s `mode` permission bits.
+const S_IREAD: i32 = 0x0100;
+const S_IWRITE: i32 = 0x0080;
 
 static FMODE: AtomicI32 = AtomicI32::new(0);
 /// `_commode`: the default commit mode of streams (0 = no commit-to-disk on flush).
@@ -434,6 +448,62 @@ unsafe fn read_bytes(f: &File, buf: &mut [u8]) -> usize {
     }
 }
 
+unsafe fn open_fd(path: &[u8], oflag: i32, mode: i32) -> i32 {
+    if oflag & (FOPEN_WTEXT | FOPEN_U16TEXT | FOPEN_U8TEXT) != 0 {
+        invalid();
+        return -1;
+    }
+    let access = oflag & (FOPEN_WRONLY | FOPEN_RDWR);
+    let mut flags = match access {
+        0 => libc::O_RDONLY,
+        FOPEN_WRONLY => libc::O_WRONLY,
+        FOPEN_RDWR => libc::O_RDWR,
+        _ => {
+            invalid();
+            return -1;
+        }
+    };
+    for (bit, host) in [
+        (FOPEN_CREAT, libc::O_CREAT),
+        (FOPEN_TRUNC, libc::O_TRUNC),
+        (FOPEN_APPEND, libc::O_APPEND),
+        (FOPEN_EXCL, libc::O_EXCL),
+    ] {
+        if oflag & bit != 0 {
+            flags |= host;
+        }
+    }
+    // Anything that may create or change a file goes under the write directory, as `fopen` does.
+    let write = oflag & (FOPEN_WRONLY | FOPEN_RDWR | FOPEN_CREAT | FOPEN_TRUNC | FOPEN_APPEND) != 0;
+    let Some(host) = open_host_path(path, write) else {
+        invalid();
+        return -1;
+    };
+    let mut p = host.as_os_str().as_bytes().to_vec();
+    p.push(0);
+    let mut host_mode = 0;
+    if mode & S_IREAD != 0 {
+        host_mode |= 0o444;
+    }
+    if mode & S_IWRITE != 0 {
+        host_mode |= 0o222;
+    }
+    if host_mode == 0 {
+        host_mode = 0o666;
+    }
+    let fd = libc::open(
+        p.as_ptr() as *const c_char,
+        flags | libc::O_CLOEXEC,
+        host_mode,
+    );
+    if fd < 0 {
+        set_errno(os_errno());
+        -1
+    } else {
+        fd
+    }
+}
+
 win32! {
     module "api-ms-win-crt-stdio" => "ucrtbase";
     Native fn __p__commode() -> *mut i32 { COMMODE.as_ptr() }
@@ -492,6 +562,103 @@ win32! {
             1 => &STDOUT as *const File as *mut File,
             2 => &STDERR as *const File as *mut File,
             _ => std::ptr::null_mut(),
+        }
+    }
+    // `_open` / `_wopen`: an fd (not a FILE), the UCRT's flag values mapped to the host's, and
+    // the same path resolution `fopen` uses (read files from the package, written ones under the
+    // write directory). `_O_WTEXT`/`_O_U8TEXT`/`_O_U16TEXT` are refused, as `_setmode` refuses them.
+    Native fn _open(path: *const u8, oflag: i32, mode: i32) -> i32 {
+        if path.is_null() {
+            return invalid();
+        }
+        let p: Vec<u8> = read_units(path, usize::MAX).iter().map(|&c| c as u8).collect();
+        unsafe { open_fd(&p, oflag, mode) }
+    }
+    Native fn _wopen(path: *const u16, oflag: i32, mode: i32) -> i32 {
+        if path.is_null() {
+            return invalid();
+        }
+        let p: Vec<u8> = printf::convert(&read_units(path, usize::MAX), true, false)
+            .iter()
+            .map(|&c| c as u8)
+            .collect();
+        unsafe { open_fd(&p, oflag, mode) }
+    }
+    Native fn _close(fd: i32) -> i32 {
+        if fd < 0 {
+            set_errno(libc::EBADF);
+            return -1;
+        }
+        if unsafe { libc::close(fd) } < 0 {
+            set_errno(os_errno());
+            -1
+        } else {
+            0
+        }
+    }
+    Native fn _read(fd: i32, buf: *mut u8, count: u32) -> i32 {
+        if count > i32::MAX as u32 || (buf.is_null() && count != 0) {
+            return invalid();
+        }
+        if count == 0 {
+            return 0;
+        }
+        loop {
+            let n = unsafe { libc::read(fd, buf.cast(), count as usize) };
+            if n < 0 {
+                if os_errno() == libc::EINTR {
+                    continue;
+                }
+                set_errno(os_errno());
+                return -1;
+            }
+            return n as i32;
+        }
+    }
+    Native fn _write(fd: i32, buf: *const u8, count: u32) -> i32 {
+        if count > i32::MAX as u32 || (buf.is_null() && count != 0) {
+            return invalid();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf, count as usize) };
+        if write_all(fd, bytes) {
+            count as i32
+        } else {
+            set_errno(os_errno());
+            -1
+        }
+    }
+    Native fn _lseeki64(fd: i32, offset: i64, origin: i32) -> i64 {
+        if !(0..=2).contains(&origin) {
+            invalid();
+            return -1;
+        }
+        let p = unsafe { libc::lseek(fd, offset, origin) };
+        if p < 0 {
+            set_errno(os_errno());
+            -1
+        } else {
+            p
+        }
+    }
+    Native fn _ftelli64(f: *mut File) -> i64 {
+        unsafe { tell(f) }
+    }
+    Native fn ferror(f: *mut File) -> i32 {
+        if f.is_null() {
+            return 0;
+        }
+        unsafe { (*f).err.load(Ordering::Relaxed) as i32 }
+    }
+    Native fn fputs(s: *const u8, f: *mut File) -> i32 {
+        if s.is_null() || f.is_null() {
+            return invalid();
+        }
+        let bytes: Vec<u8> = read_units(s, usize::MAX).iter().map(|&c| c as u8).collect();
+        if write_all(unsafe { (*f).fd() }, &bytes) {
+            0
+        } else {
+            unsafe { (*f).err.store(true, Ordering::Relaxed) };
+            EOF
         }
     }
     Native fn fopen(path: *const u8, mode: *const u8) -> *mut File {
@@ -1360,5 +1527,78 @@ mod tests {
             );
             assert_eq!(calls(), 1);
         }
+    }
+    fn c_path(path: &std::path::Path) -> Vec<u8> {
+        let mut b = path.to_str().unwrap().as_bytes().to_vec();
+        b.push(0);
+        b
+    }
+
+    #[test]
+    fn fd_level_open_write_read_seek_close() {
+        let path = std::env::temp_dir().join(format!("nativ64-crt-fd-{}.bin", std::process::id()));
+        let p = c_path(&path);
+        unsafe {
+            let fd = _open(
+                p.as_ptr(),
+                FOPEN_RDWR | FOPEN_CREAT | FOPEN_TRUNC | O_BINARY,
+                S_IREAD | S_IWRITE,
+            );
+            assert!(fd >= 0, "open failed");
+            let data = b"hello";
+            assert_eq!(_write(fd, data.as_ptr(), data.len() as u32), 5);
+            assert_eq!(_ftelli64(std::ptr::null_mut()), -1);
+            assert_eq!(_lseeki64(fd, 0, 0), 0);
+            let mut buf = [0u8; 8];
+            assert_eq!(_read(fd, buf.as_mut_ptr(), 5), 5);
+            assert_eq!(&buf[..5], data);
+            assert_eq!(_lseeki64(fd, 2, 0), 2);
+            assert_eq!(_lseeki64(fd, 0, 2), 5);
+            assert_eq!(_lseeki64(fd, 0, 7), -1, "an unknown origin is invalid");
+            assert_eq!(_close(fd), 0);
+            assert_eq!(_close(fd), -1, "a second close fails");
+            // read it back through a fresh read-only descriptor
+            let fd = _open(p.as_ptr(), 0, 0);
+            assert!(fd >= 0);
+            let mut whole = [0u8; 5];
+            assert_eq!(_read(fd, whole.as_mut_ptr(), 5), 5);
+            assert_eq!(&whole, data);
+            assert_eq!(_read(fd, whole.as_mut_ptr(), 5), 0, "EOF reads 0");
+            assert_eq!(_close(fd), 0);
+            // nonsense arguments
+            assert_eq!(_read(fd, std::ptr::null_mut(), 1), -1);
+            assert_eq!(_write(fd, std::ptr::null(), 1), -1);
+        }
+        let _ = std::fs::remove_file(&path);
+        let missing =
+            std::env::temp_dir().join(format!("nativ64-crt-missing-{}.bin", std::process::id()));
+        let m = c_path(&missing);
+        unsafe {
+            assert_eq!(_open(m.as_ptr(), 0, 0), -1);
+            assert_eq!(errno(), libc::ENOENT);
+        }
+    }
+
+    #[test]
+    fn fputs_ftell_and_the_error_flag() {
+        let path =
+            std::env::temp_dir().join(format!("nativ64-crt-fputs-{}.bin", std::process::id()));
+        let p = c_path(&path);
+        unsafe {
+            let f = fopen(p.as_ptr(), c"w+".as_ptr().cast());
+            assert!(!f.is_null());
+            assert_eq!(ferror(f), 0);
+            assert_eq!(fputs(c"abc".as_ptr().cast(), f), 0);
+            assert_eq!(_ftelli64(f), 3);
+            assert_eq!(fclose(f), 0);
+            // a read-only stream refuses the write and raises the error flag
+            let f = fopen(p.as_ptr(), c"r".as_ptr().cast());
+            assert!(!f.is_null());
+            assert_eq!(fputs(c"x".as_ptr().cast(), f), EOF);
+            assert_eq!(ferror(f), 1);
+            assert_eq!(fclose(f), 0);
+            assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
