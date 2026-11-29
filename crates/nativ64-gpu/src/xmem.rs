@@ -15,6 +15,8 @@ use std::sync::{Mutex, OnceLock};
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
+#[cfg(test)]
+const MEM_RELEASE: u32 = 0x8000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 /// 2 MiB pages (alignment); with `PAGES_64K_BIT`, 64 KiB pages.
 const PAGES_2M: u32 = 0x2000_0000;
@@ -546,6 +548,32 @@ fn default_free(address: *mut c_void, attributes: u64) {
     }
 }
 
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+/// `PAGE_GUARD`; and the protections a program can read through.
+const PAGE_GUARD: u32 = 0x100;
+const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+
+/// The console's `XMEM_BASIC_INFORMATION`: the host's `MEMORY_BASIC_INFORMATION` (0x30 bytes) and
+/// a 16-byte tail of XMem flags (bit 0 CPU-readable, bit 1 GPU-addressable), a tag code and a
+/// 4-byte tag. The layout is fixed by the title's call sites, not by a published header.
+#[repr(C)]
+struct XmemBasicInformation {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    _pad: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+    _pad2: u32,
+    flags: u64,
+    tag_code: u32,
+    tag: [u8; 4],
+}
+const _: () = assert!(size_of::<XmemBasicInformation>() == 0x40);
+
 nativ64::win32! {
     module "xmem";
 
@@ -703,6 +731,58 @@ nativ64::win32! {
     // A retail console has no tools memory.
     Native fn XMemIsToolsMemAvailable() -> i32 {
         0
+    }
+
+    // `BOOL XMemVirtualQuery(HANDLE process, const void* address, XMEM_BASIC_INFORMATION* info)`:
+    // the host's `MEMORY_BASIC_INFORMATION` plus the console's flag/tag words. The title's BVH
+    // builder middleware is the only caller; its call site (read from `XboxBvhBuilder.dll`,
+    // image offset 0x19c69 and the three repeats after it) fixes the contract: it passes
+    // `GetCurrentProcess()` as the handle, zeroes the whole 0x40-byte structure, then requires
+    // `State & MEM_COMMIT`, a readable protection and a nonzero low byte of the flags word.
+    Native fn XMemVirtualQuery(process: usize, address: *const c_void, info: *mut u8) -> i32 {
+        if info.is_null() {
+            nativ64::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if process != usize::MAX {
+            nativ64::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if address.is_null() {
+            nativ64::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        match nativ64::api_ms_win_core_memory::query(address as usize) {
+            Ok(q) => {
+                let readable = q.state == MEM_COMMIT
+                    && q.protect & PAGE_GUARD == 0
+                    && q.protect & READABLE != 0;
+                let mbi = XmemBasicInformation {
+                    base: q.base,
+                    allocation_base: q.allocation_base,
+                    allocation_protect: q.allocation_protect,
+                    region_size: q.size,
+                    state: q.state,
+                    protect: q.protect,
+                    kind: q.kind,
+                    _pad: 0,
+                    _pad2: 0,
+                    // bit 0: CPU-readable memory; bit 1: GPU-addressable memory. Every committed
+                    // page is host memory here, so it is GPU-addressable too.
+                    flags: readable as u64 | ((q.state == MEM_COMMIT) as u64) << 1,
+                    tag_code: 0,
+                    tag: [0; 4],
+                };
+                // SAFETY: the caller passes room for the whole structure (it zeroes 0x40 bytes);
+                // the write is unaligned-safe because a title is not trusted to align it.
+                unsafe { std::ptr::write_unaligned(info.cast::<XmemBasicInformation>(), mbi) };
+                1
+            }
+            Err(e) => {
+                nativ64::api_ms_win_core_errorhandling::set_last_error(e);
+                0
+            }
+        }
     }
 }
 
@@ -1107,5 +1187,79 @@ mod tests {
         assert_eq!(p as usize % 4096, 0);
         unsafe { XMemFree(p, attrs) };
         assert_eq!(unsafe { XMemIsToolsMemAvailable() }, 0);
+    }
+    #[test]
+    fn virtual_query_reports_committed_xmem_as_usable() {
+        let attrs = GPU_ALLOC_ATTRIBUTES | 12 << ALIGNMENT_SHIFT;
+        let p = unsafe { XMemAlloc(0x3000, attrs) };
+        assert!(!p.is_null());
+        let mut mbi = XmemBasicInformation {
+            base: 0,
+            allocation_base: 0,
+            allocation_protect: 0,
+            _pad: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            kind: 0,
+            _pad2: 0,
+            flags: 0,
+            tag_code: 7,
+            tag: [7; 4],
+        };
+        unsafe {
+            let at = (p as *mut u8).add(0x1000);
+            assert_eq!(
+                XMemVirtualQuery(
+                    usize::MAX,
+                    at.cast(),
+                    (&mut mbi as *mut XmemBasicInformation).cast()
+                ),
+                1
+            );
+            assert_eq!(mbi.base, at as usize & !0xFFF);
+            assert_eq!(mbi.allocation_base, p as usize);
+            assert_eq!(mbi.state, MEM_COMMIT);
+            assert_ne!(mbi.protect & READABLE, 0);
+            assert_eq!(mbi.protect & PAGE_GUARD, 0);
+            assert_eq!(mbi.flags & 3, 3);
+            assert_eq!((mbi.tag_code, mbi.tag), (0, [0; 4]));
+            assert!(mbi.region_size >= 0x1000);
+            XMemFree(p, attrs);
+        }
+    }
+
+    #[test]
+    fn virtual_query_refuses_bad_arguments_and_reserved_pages() {
+        let mut mbi = [0u8; 0x40];
+        unsafe {
+            let info = mbi.as_mut_ptr();
+            assert_eq!(XMemVirtualQuery(usize::MAX, std::ptr::null(), info), 0);
+            assert_eq!(
+                nativ64::api_ms_win_core_errorhandling::GetLastError(),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                XMemVirtualQuery(usize::MAX, info.cast(), std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                nativ64::api_ms_win_core_errorhandling::GetLastError(),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(XMemVirtualQuery(0, info.cast(), info), 0);
+            assert_eq!(
+                nativ64::api_ms_win_core_errorhandling::GetLastError(),
+                ERROR_INVALID_HANDLE
+            );
+            // a reserved (not committed) XMem range reports no readable/GPU flags in the low byte
+            let held = XMemVirtualAlloc(std::ptr::null_mut(), 0x2000, MEM_RESERVE, 0, 0);
+            assert!(!held.is_null());
+            assert_eq!(XMemVirtualQuery(usize::MAX, held, info), 1);
+            let mbi = (info as *const XmemBasicInformation).read_unaligned();
+            assert_eq!(mbi.state, MEM_RESERVE);
+            assert_eq!(mbi.flags & 3, 0);
+            XMemVirtualAlloc(held, 0x2000, MEM_RELEASE, 0, 0);
+        }
     }
 }
