@@ -941,6 +941,12 @@ impl<'g> VkBackend<'g> {
             self.inspect_draw(c, pd, &resources, extent, rects);
         }
         self.note_draw(c, pd.serial, resources.first().map(|t| t.resource));
+        if let Some(t) = resources.first() {
+            let has = self.frame_targets.iter().any(|&(r, _, _)| r == t.resource);
+            if !has {
+                self.frame_targets.push((t.resource, extent.0, extent.1));
+            }
+        }
         if self.skipped_by_filter() {
             return Ok(());
         }

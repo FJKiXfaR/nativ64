@@ -82,6 +82,23 @@ fn screenshot_request() -> Option<&'static std::path::PathBuf> {
     .as_ref()
 }
 
+/// Which resource to show and whether it is a fallback: the presented one when the frame's
+/// draws wrote to it, else the largest colour target they wrote to (the console's display
+/// controller scans out a plane resource whose relation to the render target we cannot name
+/// yet; without the fallback the window shows the empty presented surface). `None` when no
+/// draw wrote anywhere: the presented resource is shown as before.
+pub fn present_source(presented: usize, drawn: &[(usize, u32, u32)]) -> (usize, bool) {
+    if drawn.iter().any(|&(r, _, _)| r == presented) || drawn.is_empty() {
+        return (presented, false);
+    }
+    let largest = drawn
+        .iter()
+        .max_by_key(|&&(_, w, h)| u64::from(w) * u64::from(h))
+        .map(|&(r, _, _)| r)
+        .unwrap_or(presented);
+    (largest, true)
+}
+
 impl<'g> VkBackend<'g> {
     /// Dump presented images (see `dump_wanted`) as PNGs in `dir` (created when missing).
     pub fn set_dump_dir(&mut self, dir: std::path::PathBuf) {
@@ -100,6 +117,8 @@ impl<'g> VkBackend<'g> {
     /// blit `rect` of it (all when None) to `window`.
     pub fn present(&mut self, resource: usize, rect: Option<Rect>, window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
+        // the draws of the previous frame are done: this call decides what to show from the
+        // targets recorded since the last present
         self.frames += 1;
         // the input script may wait for a presented frame (`NATIV64_INPUT_WAIT_FRAME`)
         nativ64::gameinput::note_presented_frame(self.frames);
@@ -113,10 +132,22 @@ impl<'g> VkBackend<'g> {
             let line = self.memory_line();
             eprintln!("{line}");
         }
-        let Some((image, w, h)) = self.colour_image(resource) else {
-            log_once("PresentX of a resource nothing rendered to: nothing shown".into());
-            return;
+        let (source, fallback) = present_source(resource, &self.frame_targets);
+        let rect = if fallback { None } else { rect };
+        let (image, w, h) = match self.colour_image(source) {
+            Some(v) => v,
+            None => {
+                self.frame_targets.clear();
+                log_once("PresentX of a resource nothing rendered to: nothing shown".into());
+                return;
+            }
         };
+        if fallback {
+            log_once(format!(
+                "PresentX: {resource:#x} was not drawn this frame; showing the largest rendered \
+                 target {source:#x} ({w}x{h})"
+            ));
+        }
         if let Some(request) = screenshot_request() {
             if request.exists() {
                 let out = std::fs::read_to_string(request)
@@ -124,24 +155,25 @@ impl<'g> VkBackend<'g> {
                     .map(|t| std::path::PathBuf::from(t.trim()));
                 let _ = std::fs::remove_file(request);
                 if let Some(out) = out.filter(|p| !p.as_os_str().is_empty()) {
-                    self.dump_frame_to(resource, &out);
+                    self.dump_frame_to(source, &out);
                 }
             }
         }
         if let Some(dir) = self.dump.clone().filter(|_| dump_wanted(self.frames)) {
             let t = super::profile::start();
-            self.dump_frame(resource, &dir);
+            self.dump_frame(source, &dir);
             super::profile::stop(super::profile::Phase::Dump, t);
         }
         if self.inspecting_at_present() {
             self.dump_targets();
         }
         let Some(win) = window else { return };
-        let source_format = self.images[&resource]
-            .as_ref()
-            .expect("a colour image")
-            .info
-            .format;
+        let source_format = self
+            .images
+            .get(&source)
+            .and_then(|i| i.as_ref())
+            .map(|i| i.info.format)
+            .unwrap_or(vk::Format::R8G8B8A8_UNORM);
         if !self.swapchains.contains_key(&win.hwnd) {
             let sc =
                 match self
@@ -268,5 +300,26 @@ mod tests {
             ..rb
         };
         assert!(rgba8(&rb).is_none());
+    }
+    #[test]
+    fn the_presented_resource_is_shown_when_the_draws_wrote_it() {
+        use super::present_source;
+        assert_eq!(present_source(5, &[(5, 1920, 1080)]), (5, false));
+        assert_eq!(
+            present_source(7, &[(6, 3840, 2160), (7, 1920, 1080)]),
+            (7, false)
+        );
+        assert_eq!(present_source(5, &[]), (5, false));
+    }
+
+    #[test]
+    fn an_empty_presented_resource_falls_back_to_the_largest_rendered_target() {
+        use super::present_source;
+        // the title renders its UI into the 4K target while PresentX names an empty 1080p one
+        assert_eq!(
+            present_source(9, &[(4, 3840, 2160), (8, 1920, 1080)]),
+            (4, true)
+        );
+        assert_eq!(present_source(9, &[(8, 800, 600)]), (8, true));
     }
 }

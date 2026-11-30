@@ -278,6 +278,11 @@ pub struct VkBackend<'g> {
     pub(super) frames: u64,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
+    /// The colour targets the draws of the frame being recorded wrote to `(resource, w, h)`:
+    /// `PresentX` falls back to the largest of them when the resource it names was not drawn
+    /// (see `present_source`; the console's display controller scans out a plane resource we
+    /// cannot name yet).
+    pub(super) frame_targets: Vec<(usize, u32, u32)>,
     /// The addresses of evicted images not made again since (upload counters): at most one
     /// per address a texture was made at.
     pub(super) evicted_at: HashSet<u64>,
@@ -444,6 +449,7 @@ impl<'g> VkBackend<'g> {
             frames: 0,
             dd: Default::default(),
             evicted_at: HashSet::new(),
+            frame_targets: Vec::new(),
             mem_report: None,
             image_live: 0,
             alloc_budget: u64::MAX,
