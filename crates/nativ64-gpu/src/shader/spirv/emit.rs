@@ -1233,6 +1233,34 @@ impl Tr<'_> {
                 srcs.push(v);
             }
             let mut wave = Wave::None;
+            if let Some(LaneUse::RowMirror { half }) = lane_use {
+                let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
+                    return bad("a DPP mirror of something that is not a dword");
+                };
+                // lane `k` of each row of 16 reads the row's mirror image (within the row's
+                // halves for row_half_mirror); the row and its halves stay in the host subgroup
+                let tu = self.g.t_u32();
+                let Some(lane) = self.lane_index(i.instr.wave32)? else {
+                    return bad("a DPP mirror without the lane index");
+                };
+                let fifteen = self.g.k(15);
+                let row = self.g.op(Op::BitwiseAnd, tu, &[lane, fifteen]);
+                let sel = if half {
+                    let seven = self.g.k(7);
+                    let low = self.g.op(Op::BitwiseAnd, tu, &[row, seven]);
+                    let low = self.g.op(Op::ISub, tu, &[seven, low]);
+                    let eight = self.g.k(8);
+                    let high = self.g.op(Op::BitwiseAnd, tu, &[row, eight]);
+                    self.g.op(Op::BitwiseOr, tu, &[high, low])
+                } else {
+                    self.g.op(Op::ISub, tu, &[fifteen, row])
+                };
+                let not15 = self.g.k(!15u32);
+                let base = self.g.op(Op::BitwiseAnd, tu, &[lane, not15]);
+                let target = self.g.op(Op::BitwiseOr, tu, &[base, sel]);
+                srcs[0][0] = Opd::V(self.g.shuffle(x, target));
+                wave = Wave::Source;
+            }
             if let Some(LaneUse::Quad { sel }) = lane_use {
                 let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
                     return bad("a quad operation on something that is not a dword");

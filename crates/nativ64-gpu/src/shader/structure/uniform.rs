@@ -40,6 +40,9 @@ pub enum LaneUse {
     /// `ds_swizzle_b32` in quad mode, or a DPP `quad_perm` / `dpp8` that stays in the quad of
     /// 4 lanes: lane `k` of each quad reads the source of lane `sel[k]`.
     Quad { sel: [u8; 4] },
+    /// A DPP16 `row_mirror` / `row_half_mirror`: lane `k` of each row of 16 reads the source
+    /// of the row's mirror image, whole or within each half of it.
+    RowMirror { half: bool },
     /// `s_bcnt1_i32` of a lane mask: the number of invocations (of the host's active set)
     /// whose bit is set.
     BallotCount,
@@ -603,6 +606,22 @@ pub(super) fn lane_use(
                 amount: (d.ctrl & 15) as u8,
                 zero: d.bound_ctrl,
             });
+        }
+        if d.kind == crate::shader::gfx10::DppKind::Dpp16
+            && d.ctrl == 0x140
+            && d.row_mask == 15
+            && d.bank_mask == 15
+            && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
+        {
+            return Some(LaneUse::RowMirror { half: false });
+        }
+        if d.kind == crate::shader::gfx10::DppKind::Dpp16
+            && d.ctrl == 0x141
+            && d.row_mask == 15
+            && d.bank_mask == 15
+            && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
+        {
+            return Some(LaneUse::RowMirror { half: true });
         }
         return None;
     }
