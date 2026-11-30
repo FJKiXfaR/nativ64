@@ -61,10 +61,12 @@ impl Backend for VulkanBackend {
         "vulkan"
     }
     fn execute(&mut self, lists: &[Vec<Command>]) {
+        let _call = nativ64::apitrace::enter("gpu.execute");
         trace::execute(lists);
         self.0.execute(lists);
     }
     fn present(&mut self, resource: usize, rect: Option<Rect>) {
+        let _call = nativ64::apitrace::enter("gpu.present");
         let window = main_window().and_then(|hwnd| {
             let surface = window_surface(hwnd)?;
             let size = window_client_size(hwnd)
