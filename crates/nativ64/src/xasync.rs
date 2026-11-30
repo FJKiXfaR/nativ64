@@ -623,34 +623,6 @@ fn executable(addr: usize) -> bool {
     maps.iter().any(|&(a, b)| addr >= a && addr < b)
 }
 
-// The guest provider table of the `XAsyncBegin` call in flight on this thread.
-thread_local! {
-    static GUEST_PROVIDER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Adapts a guest provider table (`{begin, doWork, end, cancel, cleanup}`, the console's
-/// `XAsyncProvider`) to this module's provider protocol.
-extern "win64" fn guest_provider(op: u32, data: *const ProviderData) -> HRESULT {
-    let table = GUEST_PROVIDER.with(|c| c.get());
-    if table == 0 || !readable(table) {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the table is in a readable mapping and the slot is within it; the read below is
-    // bounded by the entry count the console provider has.
-    if op > 4 {
-        return E_INVALIDARG;
-    }
-    let slot = unsafe { (table as *const usize).add(op as usize).read() };
-    if slot == 0 || !executable(slot) {
-        return E_INVALIDARG;
-    }
-    // SAFETY: a function of one of the title's images, taking the provider data.
-    let f: unsafe extern "win64" fn(*const ProviderData) -> HRESULT =
-        unsafe { std::mem::transmute(slot) };
-    // SAFETY: as above.
-    unsafe { f(data) }
-}
-
 /// Queue slot 6: the title's runtime calls it as `slot(block, work)` - an `XAsyncBlock` and the
 /// address of the completion dispatcher that reads the block's context and calls the context's
 /// completion callback (the caller at image+0x55ddd30 does `call [vtbl+0x30]` with exactly those
