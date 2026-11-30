@@ -124,6 +124,31 @@ fn skip_serial(serial: u32) -> bool {
     .contains(&serial)
 }
 
+/// Whether `NATIV64_SKIP_STAGE` names one of this pipeline's stages (`mesh,pixel`): the companion
+/// of `NATIV64_SKIP_PIPELINE` for the case where serials move between runs (a stage kind does
+/// not), used to bisect a GPU hang to a whole stage.
+fn skip_stage(pd: &PipelineData) -> Option<&'static str> {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let wanted = SKIP.get_or_init(|| {
+        std::env::var("NATIV64_SKIP_STAGE")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if wanted.is_empty() {
+        return None;
+    }
+    pd.stages
+        .iter()
+        .find(|st| wanted.iter().any(|w| w == st.name))
+        .map(|st| st.name)
+}
+
 impl<'g> Pipelines<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
@@ -150,6 +175,11 @@ impl<'g> Pipelines<'g> {
         let key = (pd.serial, rect, formats.to_vec());
         if skip_serial(pd.serial as u32) {
             let why = format!("skipped (NATIV64_SKIP_PIPELINE names {})", pd.serial);
+            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
+            return self.map.entry(key).or_insert(Outcome::Failed(why));
+        }
+        if let Some(stage) = skip_stage(pd) {
+            let why = format!("skipped (NATIV64_SKIP_STAGE names {stage})");
             log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
             return self.map.entry(key).or_insert(Outcome::Failed(why));
         }

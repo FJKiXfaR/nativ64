@@ -386,6 +386,8 @@ fn mesh_quarantine_on() -> bool {
     })
 }
 
+/// `NATIV64_SKIP_STAGE=<stage[,stage...]>` (mesh, pixel, vertex, compute): the companion that
+/// skips every pipeline with that stage, for a hang bisection where serials differ between runs.
 /// `NATIV64_SKIP_PIPELINE=<serial[,serial...]>`: leave out the draws of those pipelines in
 /// every frame (a GPU fault from one draw is first placed by its pipeline).
 /// `$XDG_CACHE_HOME/nativ64/bad-pipelines.txt`: pipelines whose creation failed or whose draws
