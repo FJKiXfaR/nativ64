@@ -128,10 +128,12 @@ pub fn present_source_with(
                 .map(|&(r, _, _)| r)
                 .unwrap_or(presented);
             let presented_drawn = drawn.iter().any(|&(r, _, _)| r == presented);
-            // the presented resource is shown when the draws wrote it and no other target has
-            // clearly more draws (a full-screen clear into the present buffer is few draws,
-            // while the UI pass over it is many)
-            if presented_drawn && count(best) <= count(presented) {
+            // The presented resource wins as soon as the frame drew into it (or when the draw
+            // counts are unknown): a loading screen or an in-world frame is drawn there
+            // directly, and another target with more draws is often a cleared render target
+            // that would show up blank. Only a presented resource with an explicit zero draw
+            // count is the placeholder the title fills from a UI pass.
+            if presented_drawn && draws.get(&presented).copied() != Some(0) {
                 (presented, false)
             } else {
                 (best, true)
@@ -380,6 +382,15 @@ mod tests {
         use super::present_source_with;
         let none: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
         let no_draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        // the presented resource wins as soon as the frame drew into it: another target with
+        // more draws is often a cleared one (the loading frames were showing it as blank)
+        let mut draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        draws.insert(4, 10);
+        draws.insert(9, 3);
+        assert_eq!(
+            present_source_with(9, &[(4, 3840, 2160), (9, 1920, 1080)], &none, &draws),
+            (9, false)
+        );
         // no UI target exists yet: the largest drawn target is the best answer
         assert_eq!(
             present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &none, &no_draws),
