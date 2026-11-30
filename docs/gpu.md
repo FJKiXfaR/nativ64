@@ -498,6 +498,20 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   root block; when a fence wait fails (a GPU fault, NVIDIA Xid 13) it prints the checkpoints the
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048).
+- Offline prewarm (a run pays translations and driver compiles once, not every start):
+  - `NATIV64_DUMP_PIPELINES=<dir>` writes each pipeline description (`N64PIPE1`: the stages'
+    bytecode, fixed state, root signature model and varied target formats) the first time it is
+    used. Diagnostic: without the switch nothing is written.
+  - `nativ64-precompile <dir>` opens the GPU and builds every dump into the driver's
+    `VkPipelineCache` (`NATIV64_PIPELINE_CACHE`, default `$XDG_CACHE_HOME/nativ64/pipelines.bin`)
+    without the title.
+  - `NATIV64_PIPELINE_CACHE=<file>` seeds a run's `VkPipelineCache` from that file (written back
+    when the GPU is dropped; nothing is read or written per frame).
+  - `NATIV64_SHADER_CACHE=<dir>` (or `1` for `$XDG_CACHE_HOME/nativ64/shaders`) caches the
+    translated SPIR-V modules, their samplers and flags, keyed by the stage bytecode, target
+    formats, host subgroup size and the translator revision (`shader/cache.rs`), so a later run
+    reads them instead of translating again. `NATIV64_SHADER_CACHE_LOG=1` prints each lookup and
+    its time.
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size
