@@ -1310,7 +1310,15 @@ it says otherwise.
    inverse of the loads (unorm and snorm scale by the field's maximum, rounded to nearest; f32
    keeps its bits; an f16 field is packed from the value; integers keep their bits; the packed
    10_10_10_2 layout splits into 10, 10, 10 and 2 bits); a format that decodes to nothing (code
-   0, scaled/BGRA/other packed layouts) writes no component. The `d16` forms are still refused.
+   0, scaled/BGRA/other packed layouts) writes no component.
+   **As built (chunk 9b, d16 format access)** (`spirv/emit/resource.rs::half_words`,
+   `store_data`). The `[t]buffer_load_format_d16_x..xyzw` forms are loads whose components are
+   converted to halves and packed two per destination dword (a lone last component leaves the
+   high half zero); the integer formats convert through f32 first. The destination word count
+   is `ceil(components / 2)`. `buffer_store_format_d16_x..xyzw` take their data as packed
+   halves: each half is unpacked to f32 and then converted into the buffer's format, so a
+   d16 store needs a 16-bit format for the memory layout to be the hardware's. The `d16_hi`
+   forms are still refused.
    Tests: conversions run on a device (`NATIV64_SPIRV_RUN=1`: the unorm bytes, an f32, an f16
    pair and the packed fields), translation for a compute program.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view

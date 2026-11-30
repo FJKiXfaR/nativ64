@@ -4866,6 +4866,44 @@ pub(crate) mod stage {
         assert_eq!(out[8], 0x3ff8_03ff, "packed fields");
     }
 
+    /// d16 format access: an 8_8_8_8_UNORM element converted to halves two per dword on a load,
+    /// and a pair of halves converted to the format on a store.
+    fn cs_d16_formats() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            // 0x8000ff00: unorm components 0, 1, 0, 128/255
+            "v_mov_b32 v2, 0x8000ff00",
+            "s_mov_b32 s15, 0x1038fac",
+            "buffer_store_dword v2, off, s[12:15], 0 offset:256",
+            "buffer_load_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256",
+            "s_mov_b32 s15, 0x11014fac",
+            "buffer_store_dwordx2 v[4:5], off, s[12:15], 0",
+            // a d16 store of halves 1.0 and 0.5 into the unorm format: ff, 80
+            "s_mov_b32 s15, 0x1038fac",
+            "v_mov_b32 v6, 0x38003c00",
+            "buffer_store_format_d16_xy v6, off, s[12:15], 0 offset:16",
+        ]);
+        cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))
+    }
+
+    #[test]
+    fn d16_formats_translate() {
+        translate_full(&cs_d16_formats(), None);
+    }
+
+    #[test]
+    fn d16_formats_convert_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_d16_formats(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 8).unwrap();
+        // components 0, 1, 0 and 128/255 as f16, two per dword
+        assert_eq!(out[0], 0x3c00_0000, "first half pair");
+        assert_eq!(out[1], 0x3804_0000, "second half pair");
+        // 1.0 and 0.5 written as 8_8_8_8_UNORM
+        assert_eq!(out[4], 0x0000_80ff, "stored bytes");
+    }
+
     #[test]
     fn typed_loads_translate_for_built_and_loaded_buffers() {
         translate_full(&cs_typed_loads(), None);

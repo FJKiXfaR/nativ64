@@ -622,3 +622,8 @@ fcff85bf	s_cbranch_scc1 -4
 ff038fbe00600101	s_mov_b32 s15, 0x1016000
 ff038fbe00700401	s_mov_b32 s15, 0x1047000
 ff038fbe00200301	s_mov_b32 s15, 0x1032000
+00000ce200040380	buffer_load_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256
+000014e200020380	buffer_store_format_d16_xy v2, off, s[12:15], 0
+000074e000040380	buffer_store_dwordx2 v[4:5], off, s[12:15], 0
+ff020c7e003c0038	v_mov_b32 v6, 0x38003c00
+100014e200060380	buffer_store_format_d16_xy v6, off, s[12:15], 0 offset:16

@@ -1157,18 +1157,20 @@ impl<'a> Tr<'a> {
     fn mubuf(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
-        // `[t]buffer_load_format_x..xyzw`: the components converted from a format;
-        // `buffer_store_format_x..xyzw`: the components written in the buffer's format
+        // `[t]buffer_load_format_x..xyzw`: the components converted from a format (with a
+        // `d16_` prefix, converted to halves two per dword); `buffer_store_format_x..xyzw`:
+        // the components written in the buffer's format (a `d16_` store takes packed halves)
         let bare = name.strip_prefix('t').unwrap_or(name);
         let typed = bare
             .strip_prefix("buffer_load_format_")
-            .and_then(|c| ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == c));
+            .and_then(Self::format_width);
         let typed_store = bare
             .strip_prefix("buffer_store_format_")
-            .and_then(|c| ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == c));
+            .and_then(Self::format_width);
+        let typed_half = typed.is_some_and(|(_, half)| half);
         let (load, n) = match name {
-            _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
-            _ if typed_store.is_some() => (false, typed_store.unwrap_or(0) + 1),
+            _ if typed.is_some() => (true, typed.unwrap_or((1, false)).0),
+            _ if typed_store.is_some() => (false, typed_store.unwrap_or((1, false)).0),
             "buffer_load_dword" => (true, 1),
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
@@ -1184,7 +1186,8 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with tfe"));
         }
         let ns = c.srcs.len();
-        if ns < 2 || (load && c.inst.dsts.len() != n) {
+        let dst_words = if typed_half { n.div_ceil(2) } else { n };
+        if ns < 2 || (load && c.inst.dsts.len() != dst_words) {
             return bad("a buffer instruction whose operands do not match its width");
         }
         let buf = self.buffer_of(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
@@ -1262,6 +1265,16 @@ impl<'a> Tr<'a> {
                 let v = self.g.select(is_channel, channel, constant);
                 out.push(self.lane_result(c, j, v));
             }
+            if typed_half {
+                let mut comps = Vec::new();
+                for o in out {
+                    match o {
+                        Opd::V(v) => comps.push(v),
+                        Opd::B(_) => return bad("a half component that is a mask"),
+                    }
+                }
+                return Ok(Some(self.half_words(comps, numeric)?));
+            }
             return Ok(Some(out));
         }
         if let Some(typed_store) = typed_store {
@@ -1275,7 +1288,8 @@ impl<'a> Tr<'a> {
             } else {
                 self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
             };
-            return self.typed_store(c, &buf, base, off, format, typed_store, name);
+            let (width, half) = typed_store;
+            return self.typed_store(c, &buf, base, off, format, width, half, name);
         }
         for j in 0..n {
             let valid = self.in_range(&buf, off, j as u64);
@@ -1299,6 +1313,88 @@ impl<'a> Tr<'a> {
         Ok(Some(out))
     }
 
+    /// The component count of a `*_format_` opcode suffix and whether its data are halves
+    /// (`d16_` prefixes them: components converted to halves, two per dword).
+    fn format_width(suffix: &str) -> Option<(usize, bool)> {
+        let (suffix, half) = match suffix.strip_prefix("d16_") {
+            Some(r) => (r, true),
+            None => (suffix, false),
+        };
+        let n = match suffix {
+            "x" => 1,
+            "xy" => 2,
+            "xyz" => 3,
+            "xyzw" => 4,
+            _ => return None,
+        };
+        Some((n, half))
+    }
+
+    /// The destination words of a d16 load: each component converted to f16, two per dword (a
+    /// lone last component leaves the high half zero). `numeric` is the format's numeric field.
+    fn half_words(&mut self, comps: Vec<u32>, numeric: u32) -> R<Vec<Opd<Gen>>> {
+        let tu = self.g.t_u32();
+        let sixteen = self.g.k(16);
+        let zero = self.g.k(0);
+        let mut words = Vec::new();
+        for pair in comps.chunks(2) {
+            let lo = self.half_bits_of(pair[0], numeric);
+            let hi = match pair.get(1) {
+                Some(&h) => self.half_bits_of(h, numeric),
+                None => zero,
+            };
+            let hi = self.g.op(Op::ShiftLeftLogical, tu, &[hi, sixteen]);
+            let word = self.g.op(Op::BitwiseOr, tu, &[lo, hi]);
+            words.push(Opd::V(word));
+        }
+        Ok(words)
+    }
+
+    /// The f16 bits of one component of a d16 load: the decoded value is f32 bits for the
+    /// normalized and float formats, an integer for the integer ones.
+    fn half_bits_of(&mut self, bits: u32, numeric: u32) -> u32 {
+        let (tf, tu, tb) = (self.g.t_f32(), self.g.t_u32(), self.g.t_bool());
+        let float = self.g.pack_half_rte(bits);
+        let uint = self.g.op(Op::ConvertUToF, tf, &[bits]);
+        let uint = self.g.as_bits(uint);
+        let uint = self.g.pack_half_rte(uint);
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let signed = self.g.op(Op::Bitcast, ti, &[bits]);
+        let sint = self.g.op(Op::ConvertSToF, tf, &[signed]);
+        let sint = self.g.as_bits(sint);
+        let sint = self.g.pack_half_rte(sint);
+        let two = self.g.k(2);
+        let three = self.g.k(3);
+        let is_uint = self.g.op(Op::IEqual, tb, &[numeric, two]);
+        let is_sint = self.g.op(Op::IEqual, tb, &[numeric, three]);
+        let v = self.g.select(is_uint, uint, float);
+        let _ = tu;
+        self.g.select(is_sint, sint, v)
+    }
+
+    /// Component `j` of a format store's data: a d16 store holds two halves per data dword, so
+    /// the half is unpacked to the f32 bits the component conversion takes.
+    fn store_data(&mut self, c: &Ctx<Gen>, j: usize, half: bool, name: &str) -> R<u32> {
+        let at = if half { j / 2 } else { j };
+        let Some(&d) = c.srcs[0].get(at) else {
+            return bad(&format!("{name} with too few data dwords"));
+        };
+        let d = self.bits_of(d);
+        if !half {
+            return Ok(d);
+        }
+        let tu = self.g.t_u32();
+        let x = if j.is_multiple_of(2) {
+            d
+        } else {
+            let sh = self.g.k(16);
+            self.g.op(Op::ShiftRightLogical, tu, &[d, sh])
+        };
+        let mask = self.g.k(0xffff);
+        let x = self.g.op(Op::BitwiseAnd, tu, &[x, mask]);
+        Ok(self.g.unpack_half(x))
+    }
+
     /// `buffer_store_format_x..xyzw`: the value converted into the format's field and written
     /// back into the containing dword (the rest of the dword keeps its bytes: a store writes
     /// only the format's components, as the hardware does).
@@ -1311,6 +1407,7 @@ impl<'a> Tr<'a> {
         off: u32,
         format: u32,
         width: usize,
+        half: bool,
         name: &str,
     ) -> R<Option<Vec<Opd<Gen>>>> {
         // the format's fields: components (bits 0-2), log2 of the component size (3-4, PACKED
@@ -1346,9 +1443,7 @@ impl<'a> Tr<'a> {
         let eight = self.g.k(8);
         let zero_u = self.g.k(0);
         for j in 0..width {
-            let Some(&d) = c.srcs[0].get(j) else {
-                return bad(&format!("{name} with too few data dwords"));
-            };
+            let value = self.store_data(c, j, half, name)?;
             let jj = self.g.k(j as u32);
             let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
             let skip = self.g.op(Op::IMul, tu, &[jj, size]);
@@ -1364,7 +1459,6 @@ impl<'a> Tr<'a> {
             let wide = self.g.op(Op::ISub, tu, &[thirty_two, bits]);
             let mask = self.g.op(Op::ShiftRightLogical, tu, &[all, wide]);
             let mask = self.g.select(packed, packed_mask, mask);
-            let value = self.bits_of(d);
             let raw = self.typed_store_value(value, log2, numeric, mask);
             let field_bits = self.g.op(Op::BitwiseAnd, tu, &[raw, mask]);
             let field_bits = self.g.op(Op::ShiftLeftLogical, tu, &[field_bits, shift]);
