@@ -365,6 +365,7 @@ pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     tables: &BTreeSet<u16>,
     lanes: &HashMap<usize, LaneUse>,
+    buffer_descriptor_words: bool,
 ) -> Result<Analysis, SpirvError> {
     let mut a = Analysis {
         table_loads: HashMap::new(),
@@ -404,6 +405,12 @@ pub(in crate::shader::spirv) fn analyze(
                 a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
             } else if name == "s_load_dwordx4" {
                 a.numeric.insert(i.dsts[2].1);
+                if buffer_descriptor_words {
+                    // The FFX native (FSPX) code reads the high address and format words of a
+                    // buffer descriptor as numbers; our replay answers them as zero.
+                    a.numeric.insert(i.dsts[1].1);
+                    a.numeric.insert(i.dsts[3].1);
+                }
             }
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset

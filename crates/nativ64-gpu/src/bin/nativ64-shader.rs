@@ -1423,6 +1423,7 @@ mod linked_stats_tests {
             payload.extend(words.into_iter().flat_map(u32::to_le_bytes));
             let record = Record {
                 entry: gfx10::ENTRY as u32,
+                from_fspx: false,
                 at: 0,
                 code_offset: 0,
                 code_size: payload.len() as u64,

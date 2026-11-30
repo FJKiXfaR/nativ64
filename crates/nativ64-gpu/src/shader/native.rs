@@ -207,6 +207,10 @@ pub struct Record {
     /// has a 24-byte prologue; an unpacked FSPX program starts at its own code, after
     /// `s_inst_prefetch`).
     pub entry: u32,
+    /// The program came from an unpacked FSPX container rather than an XBCH entry: its
+    /// descriptors are ones the native path does not model (buffer words the FFX code reads
+    /// as numbers).
+    pub from_fspx: bool,
     pub code_offset: u64,
     pub code_size: u64,
     pub flags: u32,
@@ -416,6 +420,7 @@ impl NativeProgram {
         let cs = Record {
             at: 0,
             entry: 4,
+            from_fspx: true,
             code_offset: skip as u64,
             code_size: (fspx.code.len() - skip) as u64,
             flags: if fspx.wave64 { 0 } else { 0x20 },
@@ -562,6 +567,7 @@ fn decode_record(p: &[u8], at: u64, stage: Stage) -> Result<Record, ShaderError>
     Ok(Record {
         at: r,
         entry: crate::shader::gfx10::ENTRY as u32,
+        from_fspx: false,
         code_offset,
         code_size,
         flags: w(0x14)?,

@@ -651,6 +651,7 @@ fn pc_relative_loads_use_bounded_constant_arrays() {
             thread_ids: 0,
             used: Vec::new(),
             lds_bytes: 0,
+            from_fspx: false,
         });
         let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
         validate(&t.words);

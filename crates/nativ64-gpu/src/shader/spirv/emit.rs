@@ -770,7 +770,12 @@ fn build<'a>(
     let stage = match io {
         Some(io) => Some(stage::Stage::new(
             io,
-            resource::analyze(f, io.tables(), &s.masks.lanes)?,
+            resource::analyze(
+                f,
+                io.tables(),
+                &s.masks.lanes,
+                matches!(io, StageIo::Compute(c) if c.from_fspx),
+            )?,
         )),
         None => None,
     };

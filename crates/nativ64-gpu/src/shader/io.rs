@@ -193,6 +193,9 @@ pub struct CsIo {
     pub used: Vec<CsUsed>,
     /// LDS size in bytes.
     pub lds_bytes: u32,
+    /// The program came from an unpacked FSPX container (its buffer descriptors' words are
+    /// read as numbers by the FFX code).
+    pub from_fspx: bool,
 }
 
 /// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
@@ -638,6 +641,7 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         thread_ids: d.thread_id_vgprs(),
         used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
+        from_fspx: rec.from_fspx,
     })
 }
 
