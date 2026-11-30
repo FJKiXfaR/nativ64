@@ -79,8 +79,11 @@ const _: () = assert!(std::mem::size_of::<Thumbprint>() == 24);
 const _: () = assert!(std::mem::size_of::<SecurityInformation>() == 24);
 const _: () = assert!(std::mem::size_of::<ConnectivityHint>() == 16);
 
-/// `XNetworkingConnectivityLevelHint::InternetAccess`.
-pub const CONNECTIVITY_INTERNET: u32 = 3;
+/// `XNetworkingConnectivityLevelHint::None`: the title has no network access through this
+/// runtime (its HTTP layer has no TLS), so a title's online paths see an offline console. The
+/// ordinary host network is not offered: the crash reporter's upload path in the shipped client
+/// library crashes when it is told the network is up while every request fails.
+pub const CONNECTIVITY_NONE: u32 = 0;
 /// `XNetworkingConnectivityCostHint::Unrestricted`.
 pub const COST_UNRESTRICTED: u32 = 1;
 /// `IF_TYPE_ETHERNET_CSMACD`.
@@ -323,8 +326,8 @@ unsafe extern "win64" fn verify_server_certificate(
     E_NOTIMPL
 }
 
-/// `XNetworkingGetConnectivityHint(out)`: the host's ordinary internet access, reported as the
-/// console's Windows API would (internet level, unrestricted cost, Ethernet).
+/// `XNetworkingGetConnectivityHint(out)`: no network for the title (see [`CONNECTIVITY_NONE`]);
+/// the cost and interface still describe the host's connection.
 ///
 /// # Safety
 /// `out` is NULL or valid for one `ConnectivityHint`.
@@ -333,10 +336,10 @@ unsafe extern "win64" fn connectivity_hint(_this: *mut c_void, out: *mut Connect
         return E_INVALIDARG;
     }
     let hint = ConnectivityHint {
-        connectivity_level: CONNECTIVITY_INTERNET,
+        connectivity_level: CONNECTIVITY_NONE,
         connectivity_cost: COST_UNRESTRICTED,
         iana_interface_type: INTERFACE_ETHERNET,
-        network_initialized: true,
+        network_initialized: false,
         approaching_data_limit: false,
         over_data_limit: false,
         roaming: false,
@@ -534,10 +537,10 @@ mod tests {
                 roaming: true,
             };
             assert_eq!(hint(obj, &mut h), S_OK);
-            assert_eq!(h.connectivity_level, CONNECTIVITY_INTERNET);
+            assert_eq!(h.connectivity_level, CONNECTIVITY_NONE);
             assert_eq!(h.connectivity_cost, COST_UNRESTRICTED);
             assert_eq!(h.iana_interface_type, INTERFACE_ETHERNET);
-            assert!(h.network_initialized);
+            assert!(!h.network_initialized);
             assert!(!h.approaching_data_limit && !h.over_data_limit && !h.roaming);
             assert_eq!(hint(obj, std::ptr::null_mut()), E_INVALIDARG);
             // a change registration yields a token
