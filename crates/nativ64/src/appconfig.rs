@@ -168,9 +168,16 @@ mod tests {
     }
 
     #[test]
-    fn the_write_dir_has_a_file_system_behind_it() {
-        let (free, total) = free_space(&paths::write_dir());
+    fn the_host_answers_with_a_file_system_behind_a_directory() {
+        let tmp = std::env::temp_dir();
+        let (free, total) = free_space(&tmp);
         assert!(total >= free, "total {total} free {free}");
-        assert!(total > 0, "no file system info for the write dir");
+        assert!(total > 0, "no file system info for {}", tmp.display());
+        // the write directory is created on first use and lives on that file system too
+        let write = paths::write_dir();
+        std::fs::create_dir_all(&write).unwrap();
+        let (free, total) = free_space(&write);
+        assert!(total >= free, "total {total} free {free}");
+        assert!(total > 0, "no file system info for {}", write.display());
     }
 }

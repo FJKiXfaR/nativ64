@@ -85,6 +85,7 @@ pub mod vcruntime140;
 pub mod windowing;
 pub mod winhttp;
 pub mod ws2_32;
+pub mod xaccessibility;
 pub mod xapu;
 pub mod xasync;
 pub mod xaudio2_9;

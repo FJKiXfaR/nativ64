@@ -74,7 +74,12 @@ folder `write_dir()/pls` and a space info whose quota comes from
 the quota still allows (the space prompt has no UI to show, so it is refused); the HDR display
 interface (`XDisplayTryEnableHdrMode`, a second `XDisplay` api/interface pair) answers
 `XDisplayHdrModeResult_Disabled` with `S_OK` for every mode, since the host presents SDR.
-Every other API is refused and logged.
+`XAccessibility` (`xaccessibility.rs`: api 3e241977-…, interface d722b373-… on the console slot
+layout) answers the closed caption properties (the console defaults: opaque black background,
+opaque white text, transparent window, default edge and style, scale 1) with the enabled flag the
+title set through slot 4, `XHighContrastGetMode` as `Off` (a PC has no Xbox high contrast theme),
+and the speech-to-text / speech-synthesizer calls of slots 6-21 as `E_NOTIMPL` once each (there
+is no speech service to drive). Every other API is refused and logged.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its

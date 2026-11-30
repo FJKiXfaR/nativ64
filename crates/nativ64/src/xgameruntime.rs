@@ -254,7 +254,9 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     } else if *api == API_HDR && *iid == IID_HDR {
         Some(HdrObj::create(&HDR_VTBL, &HDR_IIDS, ()) as *mut c_void)
     } else {
-        crate::xuser::query(api, iid).or_else(|| crate::xasync::query(api, iid))
+        crate::xuser::query(api, iid)
+            .or_else(|| crate::xasync::query(api, iid))
+            .or_else(|| crate::xaccessibility::query(api, iid))
     }
 }
 
