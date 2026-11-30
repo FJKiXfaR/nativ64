@@ -106,7 +106,7 @@ pub fn present_source_with(
     created: &std::collections::HashMap<usize, u64>,
     draws: &std::collections::HashMap<usize, u32>,
 ) -> (usize, bool) {
-    if drawn.iter().any(|&(r, _, _)| r == presented) || drawn.is_empty() {
+    if drawn.is_empty() {
         return (presented, false);
     }
     let order = |r: usize| created.get(&r).copied().unwrap_or(0);
@@ -121,14 +121,22 @@ pub fn present_source_with(
                 .unwrap_or(presented),
             true,
         ),
-        _ => (
-            drawn
+        _ => {
+            let best = drawn
                 .iter()
                 .max_by_key(|&&(r, w, h)| (count(r), order(r), u64::from(w) * u64::from(h)))
                 .map(|&(r, _, _)| r)
-                .unwrap_or(presented),
-            true,
-        ),
+                .unwrap_or(presented);
+            let presented_drawn = drawn.iter().any(|&(r, _, _)| r == presented);
+            // the presented resource is shown when the draws wrote it and no other target has
+            // clearly more draws (a full-screen clear into the present buffer is few draws,
+            // while the UI pass over it is many)
+            if presented_drawn && count(best) <= count(presented) {
+                (presented, false)
+            } else {
+                (best, true)
+            }
+        }
     }
 }
 
