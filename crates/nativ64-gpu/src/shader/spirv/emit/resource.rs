@@ -655,9 +655,6 @@ pub(in crate::shader::spirv) struct Res {
     /// The entry materialized a `Src::CodeLo/CodeHi`: it reads its own code through the code
     /// buffer's device address in the root block.
     code: bool,
-    /// The root block's window table `(device address, records)`, loaded on first use: maps a
-    /// title virtual address to the device address of the import holding it.
-    windows: Option<(u32, u32)>,
     /// The instruction being translated has an address the program read from memory: its
     /// address is translated through the window table (`translate_va`).
     dyn_inst: bool,
@@ -705,7 +702,6 @@ impl Res {
             tmp: None,
             tmp_hi: None,
             code: false,
-            windows: None,
             dyn_inst: false,
             va_cache: None,
         }
@@ -800,16 +796,6 @@ impl<'a> Tr<'a> {
     /// The device address of the window table (root block member 5).
     fn windows_addr(&mut self) -> u32 {
         self.root_member64(5)
-    }
-
-    /// How many window records are in use (root block member 6).
-    fn window_count(&mut self) -> u32 {
-        let root = self.root();
-        let tu = self.g.t_u32();
-        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
-        let six = self.g.k(6);
-        let a = self.g.op(Op::AccessChain, p, &[root, six]);
-        self.g.op(Op::Load, tu, &[a, 2, 4])
     }
 
     /// A `u64` at a device address.
@@ -1659,8 +1645,8 @@ impl<'a> Tr<'a> {
                 return bad("a global store with too few data dwords");
             }
             let ok = self.combine(valid, c.active);
-            for j in 0..n {
-                let v = self.bits_of(c.srcs[data][j]);
+            for (j, s) in c.srcs[data].iter().take(n).enumerate() {
+                let v = self.bits_of(*s);
                 let a = self.add_k64(at, 4 * j as u64);
                 match ok {
                     Some(ok) => self.guarded(Some(ok), |t| {

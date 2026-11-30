@@ -32,6 +32,12 @@ pub const FLAG_DEPTH_STENCIL: u32 = 2;
 /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`.
 pub const FLAG_UNORDERED: u32 = 4;
 
+/// The R32_UINT/R32_SINT color targets, on unless `NATIV64_R32_INT_TARGETS=0` (the bisect
+/// switch for the regression these newly built pipelines can introduce).
+fn r32_int_targets() -> bool {
+    std::env::var("NATIV64_R32_INT_TARGETS").map_or(true, |v| v != "0")
+}
+
 fn info(format: vk::Format, aspect: vk::ImageAspectFlags, bytes: u32) -> Option<FormatInfo> {
     Some(FormatInfo {
         format,
@@ -84,12 +90,8 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         // R32_UINT / R32_SINT color targets (visibility buffers, cluster data). The switch is
         // for bisecting a regression these newly built pipelines can introduce: with 0 they are
         // refused as before.
-        42 if std::env::var("NATIV64_R32_INT_TARGETS").is_ok_and(|v| v != "0") => {
-            info(F::R32_UINT, COLOR, 4)
-        }
-        43 if std::env::var("NATIV64_R32_INT_TARGETS").is_ok_and(|v| v != "0") => {
-            info(F::R32_SINT, COLOR, 4)
-        }
+        42 if r32_int_targets() => info(F::R32_UINT, COLOR, 4),
+        43 if r32_int_targets() => info(F::R32_SINT, COLOR, 4),
         44 | 45 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         48 | 49 => info(F::R8G8_UNORM, COLOR, 2),
         51 => info(F::R8G8_SNORM, COLOR, 2),

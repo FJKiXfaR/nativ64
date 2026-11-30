@@ -542,9 +542,10 @@ impl<'g> GpuMemory<'g> {
         let align = gpu.import_alignment().max(8);
         let len = WINDOW_CAP * WINDOW_RECORD;
         let len = (len + align - 1) & !(align - 1);
-        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut raw: *mut libc::c_void = std::ptr::null_mut();
         // SAFETY: a page-aligned allocation of `len` bytes.
-        let rc = unsafe { libc::posix_memalign(&mut ptr.cast(), align, len) };
+        let rc = unsafe { libc::posix_memalign(&mut raw, align, len) };
+        let ptr: *mut u8 = raw.cast();
         if rc != 0 || ptr.is_null() {
             return None;
         }
@@ -832,6 +833,17 @@ mod tests {
     const RW: u32 = 0x04;
     const COMMIT: u32 = table::MEM_COMMIT;
     const RESERVE: u32 = table::MEM_RESERVE;
+
+    #[test]
+    fn the_window_table_is_imported_and_empty_before_imports() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&gpu);
+        let (address, count) = m.windows();
+        assert_ne!(address, 0, "the window table's device address");
+        assert_eq!(count, 0, "no imports yet");
+        let (again, _) = m.windows();
+        assert_eq!(address, again, "the table is not re-imported every call");
+    }
 
     #[test]
     fn the_import_cap_is_an_env_override_or_a_share_of_the_hosts_memory() {

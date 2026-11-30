@@ -4145,27 +4145,56 @@ pub(crate) mod stage {
         assert_eq!(count(&w, BUILT_IN, &[23]), 1); // HelperInvocation
         assert!(insts(&w).iter().any(|(op, _)| *op == 339)); // Ballot
         assert!(insts(&w).iter().any(|(op, _)| *op == 335)); // Any
-    }
-
-    #[test]
-    fn pixel_readfirstlane_includes_the_helpers_wqm_enables() {
-        // `s_wqm_b64` puts a quad's helper invocations into EXEC; the "first lane" of a
-        // readfirstlane may then be one of them, so the translation must not drop them
+                                                             // an `s_wqm` after the read does not matter: EXEC is still the entry one there
         let p = ps_blob(
             0x100,
             &["v_readfirstlane_b32 s5, v0", "[w64] s_wqm_b64 exec, exec"],
         );
-        let w = match io::translate_stage(&p, &[], None, 64) {
-            Ok(t) => t.words,
-            Err(e) => panic!("{e:?}"),
-        };
-        // QuadBroadcast (OpGroupNonUniformQuadBroadcast) expands the mask
-        assert!(insts(&w).iter().any(|(op, _)| *op == 365));
-        // and no HelperInvocation read clears them from the predicate
-        assert_eq!(count(&w, BUILT_IN, &[23]), 0);
-        // the first-lane value is a subgroup form (ballot/shuffle, or broadcast-first when
-        // the expanded EXEC is a whole-wave predicate)
-        assert!(insts(&w).iter().any(|(op, _)| [339, 345, 338].contains(op)));
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 1);
+    }
+
+    #[test]
+    fn pixel_readfirstlane_under_wqm_keeps_helpers() {
+        let p = ps_blob(
+            0x100,
+            &["[w64] s_wqm_b64 exec, exec", "v_readfirstlane_b32 s5, v0"],
+        );
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 0); // no HelperInvocation load
+    }
+
+    #[test]
+    fn pixel_readfirstlane_after_restoring_exact_exec_excludes_helpers() {
+        let p = ps_blob(
+            0x100,
+            &[
+                "[w64] s_mov_b64 s[2:3], exec",
+                "[w64] s_wqm_b64 exec, exec",
+                "[w64] s_and_b64 exec, exec, s[2:3]",
+                "v_readfirstlane_b32 s5, v0",
+            ],
+        );
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 1);
+    }
+
+    #[test]
+    fn pixel_readfirstlane_with_unproved_wqm_state_is_refused() {
+        let p = ps_blob(
+            0x100,
+            &[
+                "[w64] s_wqm_b64 exec, exec",
+                "[w64] s_not_b64 exec, exec",
+                "v_readfirstlane_b32 s5, v0",
+            ],
+        );
+        match io::translate_stage(&p, &[], None, 64) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("WQM"), "{}", u.op);
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
     }
 
     #[test]
@@ -4398,7 +4427,7 @@ pub(crate) mod stage {
         assert!(!t.memory_addresses);
         // the binary search reads the window table (root block member 5) and its count (6)
         assert!(
-            insts(&t.words).iter().any(|(op, o)| *op == 65),
+            insts(&t.words).iter().any(|(op, _o)| *op == 65),
             "no access chain for the window table"
         );
     }

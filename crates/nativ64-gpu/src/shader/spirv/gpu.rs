@@ -341,6 +341,7 @@ impl Gpu {
     /// `run_stage` with a window table: each `(start, end)` title range is mapped to the output
     /// buffer's device address, so a program that translates an address it read from memory
     /// finds it. A translated address outside every range reads 0 / drops its store.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_stage_windows(
         &self,
         words: &[u32],

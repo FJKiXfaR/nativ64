@@ -269,6 +269,7 @@ pub fn translate_stage(
 }
 
 /// [`io::translate_pair`] through the cache.
+#[allow(clippy::too_many_arguments)]
 pub fn translate_pair(
     vs_bytes: &[u8],
     ps_bytes: &[u8],

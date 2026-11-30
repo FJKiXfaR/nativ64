@@ -74,6 +74,7 @@ pub mod mfreadwrite;
 pub mod mmdevapi;
 pub mod msvcp140;
 pub mod oleaut32;
+pub mod output;
 pub mod paths;
 pub mod printf;
 pub mod process;

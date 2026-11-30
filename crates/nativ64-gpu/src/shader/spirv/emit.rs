@@ -26,7 +26,7 @@ use crate::shader::io::StageIo;
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val};
 use crate::shader::resource::{SamplerDesc, Translated};
 use crate::shader::structure::{
-    BrKind, BranchKind, Guard, LaneUse, Node, Scan, Structured, Target, WaveOp,
+    BrKind, BranchKind, ExecClass, Guard, LaneUse, Node, Scan, Structured, Target, WaveOp,
 };
 
 /// Why a program does not translate.
@@ -1130,31 +1130,33 @@ impl Tr<'_> {
                         return bad("a readfirstlane of something that is not a dword");
                     };
                     let mut pred = self.exec_pred(b, k, i)?;
-                    if self
-                        .stage
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.io(), StageIo::Pixel(_)))
-                    {
-                        // A pixel program that never enables whole-quad mode does not run
-                        // helper invocations, so drop them from "the first lane": the console's
-                        // EXEC excludes them there. A program with `s_wqm_*` does run them (the
-                        // console put them in EXEC through the expanded mask, which `wqm`
-                        // translates), so the helper lanes stay in the predicate.
-                        let wqm = self
-                            .f
-                            .blocks
+                    // Exact lanes exclude the host helpers; WQM ones keep them (the host
+                    // declares MaximallyReconvergesKHR); unproved state is refused.
+                    let exact = if self.is_pixel() {
+                        let class = i
+                            .imps
                             .iter()
-                            .flat_map(|b| &b.insts)
-                            .any(|i| i.instr.name().starts_with("s_wqm_"));
-                        if !wqm {
-                            let tb = self.g.t_bool();
-                            let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
-                            let live = self.g.bnot(helper);
-                            pred = Some(match pred {
-                                Some(e) => self.g.band(e, live),
-                                None => live,
-                            });
+                            .find(|(r, _)| *r == Reg::ExecLo)
+                            .map_or(ExecClass::Unknown, |(_, s)| self.s.masks.exec_class_of(s));
+                        if class == ExecClass::Unknown && self.s.masks.has_wqm {
+                            return Err(SpirvError::Unsupported(Unsupported {
+                                chunk: 7,
+                                op: "readfirstlane in a pixel program with unproved WQM state"
+                                    .into(),
+                            }));
                         }
+                        class != ExecClass::Wqm
+                    } else {
+                        false
+                    };
+                    if exact {
+                        let tb = self.g.t_bool();
+                        let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
+                        let live = self.g.bnot(helper);
+                        pred = Some(match pred {
+                            Some(e) => self.g.band(e, live),
+                            None => live,
+                        });
                     }
                     let r = match pred {
                         Some(e) => {
@@ -1238,6 +1240,7 @@ impl Tr<'_> {
                 }
                 Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank { hi: false }) => {
                     let bit = self.mask_bit(&srcs[0]);
+                    let bit = self.without_helpers(bit, &i.srcs[0]);
                     let r = match lane_use {
                         Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
                         Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
@@ -1252,6 +1255,8 @@ impl Tr<'_> {
                 }
                 Some(u @ (LaneUse::MaskZero { eq } | LaneUse::MasksEqual { eq })) => {
                     let (a, b) = (self.mask_bit(&srcs[0]), self.mask_bit(&srcs[1]));
+                    let a = self.without_helpers(a, &i.srcs[0]);
+                    let b = self.without_helpers(b, &i.srcs[1]);
                     let same = if matches!(u, LaneUse::MaskZero { .. }) {
                         // the mask against zero: one operand is a mask, the other all zero
                         let bit = self.g.bor(a, b);
@@ -1328,6 +1333,30 @@ impl Tr<'_> {
             }
         }
         Ok(())
+    }
+
+    fn is_pixel(&self) -> bool {
+        self.stage
+            .as_ref()
+            .is_some_and(|s| matches!(s.io(), StageIo::Pixel(_)))
+    }
+
+    /// `bit`, a lane's bit of the mask `dwords`, without the host helpers when the mask is
+    /// built from the exact EXEC of a pixel program: the console's helper lanes are not in it.
+    fn without_helpers(&mut self, bit: u32, dwords: &[Src]) -> u32 {
+        let exact = dwords
+            .iter()
+            .any(|s| self.s.masks.exec_class_of(s) == ExecClass::Exact)
+            && dwords.iter().all(|s| {
+                matches!(s, Src::Const(0)) || self.s.masks.exec_class_of(s) == ExecClass::Exact
+            });
+        if !exact || !self.is_pixel() {
+            return bit;
+        }
+        let tb = self.g.t_bool();
+        let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
+        let live = self.g.bnot(helper);
+        self.g.band(bit, live)
     }
 
     /// The lanes EXEC lets run vector instruction `k` of block `b`, as a boolean, when the
