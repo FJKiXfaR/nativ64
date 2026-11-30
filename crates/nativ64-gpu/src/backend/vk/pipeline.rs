@@ -36,6 +36,7 @@
 use super::bindless::{Bindless, Layouts};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
+use super::skip;
 use super::{log_once, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
@@ -110,6 +111,20 @@ impl<'g> Pipelines<'g> {
     ) -> &Outcome {
         let gpu = self.gpu;
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
+        let fingerprint = skip::fingerprint(pd, rect, formats);
+        if let Some(why) = skip::reason(pd, rect, formats, fingerprint) {
+            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
+            return self.map.entry(key).or_insert(Outcome::Failed(why));
+        }
+        skip::note_serial(pd.serial as usize, fingerprint);
+        if skip::log_fingerprints() {
+            let stages: Vec<&str> = pd.stages.iter().map(|s| s.name).collect();
+            eprintln!(
+                "nativ64-gpu: pipeline {} fingerprint {fingerprint:016x} stages {}",
+                pd.serial,
+                stages.join("+")
+            );
+        }
         self.map.entry(key).or_insert_with(|| {
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = std::time::Instant::now();

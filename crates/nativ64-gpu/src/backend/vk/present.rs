@@ -89,6 +89,8 @@ impl<'g> VkBackend<'g> {
     pub fn present(&mut self, resource: usize, rect: Option<Rect>, window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
+        // the input script may wait for a presented frame (`NATIV64_INPUT_WAIT_FRAME`)
+        nativ64::gameinput::note_presented_frame(self.frames);
         let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);

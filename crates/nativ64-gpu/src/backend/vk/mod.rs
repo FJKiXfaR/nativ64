@@ -26,6 +26,7 @@ mod replay;
 mod residency;
 mod rootblock;
 mod sampler;
+mod skip;
 mod staging;
 pub(crate) mod subgroup;
 mod swapchain;
