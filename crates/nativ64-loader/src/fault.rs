@@ -872,6 +872,155 @@ pub(crate) unsafe fn emulate_sse4a(code: *const u8, xmm: &mut [[u64; 2]; 16]) ->
     Some(len)
 }
 
+/// Emulates the cache write-back hints the console CPU has and this host may lack: `clwb`
+/// (`66 0f ae /6`), `clflushopt` (`66 0f ae /7`) and `clflush` (`0f ae /7`). All three are
+/// hints: x86 caches are coherent, so writing a line back or dropping it leaves no state a
+/// program can observe. The title uses them to hand CPU-written data to the GPU, which reads the
+/// same memory here, so doing nothing is exact enough for now; it may need a real flush once
+/// CPU writes land in device-local memory.
+///
+/// Returns the instruction's length, `None` when `code` is not one of them. Only memory forms
+/// are hints: `66 0f ae /6` with `modrm >> 6 == 3` is not `clwb`, and without the `66` prefix
+/// `/6` is `xsaveopt`, which is not ours to skip.
+///
+/// # Safety
+/// `code` points at the faulting instruction, readable for as many bytes as it is long; `fwd` is
+/// how many bytes are readable from it.
+pub(crate) unsafe fn emulate_cache_hint(code: *const u8, fwd: usize) -> Option<usize> {
+    let b = |i: usize| unsafe { code.add(i).read() };
+    let prefixed = fwd > 0 && b(0) == 0x66;
+    let mut at = usize::from(prefixed);
+    if fwd > at && b(at) & 0xf0 == 0x40 {
+        at += 1;
+    }
+    if fwd < at + 3 || b(at) != 0x0f || b(at + 1) != 0xae {
+        return None;
+    }
+    let modrm = b(at + 2);
+    let reg = (modrm >> 3) & 7;
+    // /6 with 66 is CLWB (without it, XSAVEOPT); /7 is CLFLUSH(OPT), the 66 form being the
+    // "optimized" one. Only a memory operand is a hint.
+    if modrm >> 6 == 3 || !matches!((prefixed, reg), (true, 6 | 7) | (false, 7)) {
+        return None;
+    }
+    let rm = modrm & 7;
+    let mut len = at + 3;
+    let sib = rm == 4;
+    if sib {
+        if fwd < len + 1 {
+            return None;
+        }
+        len += 1;
+    }
+    let disp = match modrm >> 6 {
+        0 if rm == 5 => 4,
+        0 if sib && b(len - 1) & 7 == 5 => 4,
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    len += disp;
+    (len <= fwd).then_some(len)
+}
+
+/// The base register of a cache-hint instruction: `(length, register)` for the plain `[reg]`
+/// operand the flush loops use, `None` for every other form.
+///
+/// # Safety
+/// `code` points at the faulting instruction, readable for as many bytes as it is long.
+unsafe fn cache_hint_base(code: *const u8, fwd: usize) -> Option<(usize, usize)> {
+    let len = unsafe { emulate_cache_hint(code, fwd) }?;
+    let b = |i: usize| unsafe { code.add(i).read() };
+    let mut at = usize::from(fwd > 0 && b(0) == 0x66);
+    let rex = if fwd > at && b(at) & 0xf0 == 0x40 {
+        let r = b(at);
+        at += 1;
+        r
+    } else {
+        0
+    };
+    let modrm = b(at + 2);
+    if modrm >> 6 != 0 || matches!(modrm & 7, 4 | 5) {
+        return None;
+    }
+    Some((len, usize::from(modrm & 7 | (rex & 1) << 3)))
+}
+
+/// Emulates the buffer-flushing loop compilers build around `clwb` in one trap, so a title's
+/// "write this resource back" loop does not pay a SIGILL per 64-byte line:
+///
+/// ```text
+/// top: clwb [a]              ; a = rax, r9, ... any plain base register
+///      add  a, 0x40
+///      cmp  a, b
+///      jbe  top
+/// ```
+///
+/// The hints themselves write back cache lines that are coherent here anyway, so the whole loop
+/// has no memory effect; only the arithmetic and the flags are applied, in constant time.
+/// Returns true when `code` is that loop.
+///
+/// # Safety
+/// `code` points at the faulting instruction, readable for `fwd` bytes.
+pub(crate) unsafe fn emulate_cache_hint_loop(regs: &mut Regs, code: *const u8, fwd: usize) -> bool {
+    let b = |i: usize| unsafe { code.add(i).read() };
+    let Some((len, a)) = (unsafe { cache_hint_base(code, fwd) }) else {
+        return false;
+    };
+    let add = len;
+    if fwd < add + 9 {
+        return false;
+    }
+    // add rA, 0x40: REX.W 83 /0 ib.
+    let rex_a = b(add);
+    if rex_a & 0xf8 != 0x48
+        || b(add + 1) != 0x83
+        || b(add + 2) & 0xf8 != 0xc0
+        || b(add + 3) != 0x40
+        || usize::from(b(add + 2) & 7 | (rex_a & 1) << 3) != a
+    {
+        return false;
+    }
+    // cmp rA, rB: REX.W 39 /r.
+    let cmp = add + 4;
+    let rex_c = b(cmp);
+    if rex_c & 0xf8 != 0x48 || b(cmp + 1) != 0x39 {
+        return false;
+    }
+    let modrm = b(cmp + 2);
+    if modrm >> 6 != 3 {
+        return false;
+    }
+    let rm = usize::from(modrm & 7 | (rex_c & 1) << 3);
+    let limit = usize::from((modrm >> 3) & 7 | (rex_c & 4) << 1);
+    if rm != a {
+        return false;
+    }
+    // jbe back to `code`.
+    let jbe = cmp + 3;
+    if b(jbe) != 0x76 {
+        return false;
+    }
+    let target = (code as isize + jbe as isize + 2 + b(jbe + 1) as i8 as isize) as usize;
+    if target != code as usize {
+        return false;
+    }
+    let start = regs.gpr[a];
+    let limit_value = regs.gpr[limit];
+    let end = if limit_value >= start {
+        // The loop runs once per line starting at `start` while the incremented value stays
+        // below the limit: the last pass leaves `a` just past it.
+        let passes = (limit_value - start) / 0x40 + 1;
+        start.wrapping_add(passes.wrapping_mul(0x40))
+    } else {
+        start.wrapping_add(0x40)
+    };
+    regs.gpr[a] = end;
+    regs.eflags = regs.eflags & !CMP_FLAGS | cmp_flags(end, limit_value);
+    regs.rip += (jbe + 2) as u64;
+    true
+}
+
 /// SIGILL for an instruction the console CPU has and the host lacks: emulates it and resumes.
 /// Async-signal-safe: reads and writes only registers and guest memory.
 unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
@@ -900,6 +1049,24 @@ unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
             libc::sched_yield();
         }
         g[libc::REG_RIP as usize] = (rip + 3) as i64;
+        return true;
+    }
+    // Cache write-back hints: `clwb` (`66 0f ae /6`) and `clflushopt` (`66 0f ae /7`), plus
+    // `clflush` (`0f ae /7`) for a host without it. Hints only, so they are no-ops here.
+    let off = rip as usize & 0xfff;
+    let fwd = 0x1000 - off;
+    // A whole `clwb; add; cmp; jbe` flush loop is one trap: per-instruction skipping would cost
+    // a signal per 64-byte line, which a title's resource flush loops turn into seconds.
+    if emulate_cache_hint_loop(&mut regs, rip as *const u8, fwd) {
+        for (r, i) in regs.gpr.iter().zip(GREG) {
+            g[i as usize] = *r as i64;
+        }
+        g[libc::REG_RIP as usize] = regs.rip as i64;
+        g[libc::REG_EFL as usize] = regs.eflags as i64;
+        return true;
+    }
+    if let Some(len) = emulate_cache_hint(rip as *const u8, fwd) {
+        g[libc::REG_RIP as usize] = (rip + len as u64) as i64;
         return true;
     }
     // SSE4a `extrq` / `insertq` (the console CPU is AMD; Intel hosts lack them).
