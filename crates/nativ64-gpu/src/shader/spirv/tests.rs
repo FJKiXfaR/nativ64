@@ -4965,6 +4965,39 @@ pub(crate) mod stage {
         assert_eq!(out[4], 0x0000_80ff, "stored bytes");
     }
 
+    /// Buffer atomics: one invocation, so the value 11 is added to the zero at offset 64
+    /// (the `glc` add returns 0) and then 21 (the load reads 32).
+    fn cs_buffer_atomics() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v2, 0",
+            "buffer_store_dword v2, off, s[12:15], 0 offset:64",
+            "v_mov_b32 v2, 11",
+            "buffer_atomic_add v2, off, s[12:15], 0 offset:64 glc",
+            "buffer_store_dword v2, off, s[12:15], 0",
+            "v_mov_b32 v3, 21",
+            "buffer_atomic_add v3, off, s[12:15], 0 offset:64",
+            "buffer_load_dword v4, off, s[12:15], 0 offset:64",
+            "buffer_store_dword v4, off, s[12:15], 0 offset:4",
+        ]);
+        cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1]))
+    }
+
+    #[test]
+    fn buffer_atomics_translate() {
+        translate_full(&cs_buffer_atomics(), None);
+    }
+
+    #[test]
+    fn buffer_atomics_add_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_buffer_atomics(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 4).unwrap();
+        assert_eq!(out[0], 0, "the glc add returns the old value");
+        assert_eq!(out[1], 32, "11 then 21 added to the dword");
+    }
+
     #[test]
     fn typed_loads_translate_for_built_and_loaded_buffers() {
         translate_full(&cs_typed_loads(), None);

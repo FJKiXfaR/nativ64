@@ -640,3 +640,24 @@ ff020c7e003c0038	v_mov_b32 v6, 0x38003c00
 03003ad500030200	v_min_f16 v3, v0, v1
 03004bd700030a04	v_fma_f16 v3, v0, v1, v2
 030832d500030200	v_add_f16 v3, v0, v1 op_sel:[1,0]
+0040c8e000020380	buffer_atomic_add v2, off, s[12:15], 0 glc
+0000c8e000030380	buffer_atomic_add v3, off, s[12:15], 0
+0000e8e000020380	buffer_atomic_or v2, off, s[12:15], 0
+0000c0e000020380	buffer_atomic_swap v2, off, s[12:15], 0
+4040c8e000020380	buffer_atomic_add v2, off, s[12:15], 0 offset:64 glc
+4000c8e000030380	buffer_atomic_add v3, off, s[12:15], 0 offset:64
+400030e000040380	buffer_load_dword v4, off, s[12:15], 0 offset:64
+040070e000040380	buffer_store_dword v4, off, s[12:15], 0 offset:4
+ff02047e05000000	v_mov_b32 v2, 5
+ff02067e07000000	v_mov_b32 v3, 7
+000070e000020380	buffer_store_dword v2, off, s[12:15], 0
+4050c8e000020381	buffer_atomic_add v2, v1, s[12:15], 0 offen offset:64 glc
+4010c8e000030381	buffer_atomic_add v3, v1, s[12:15], 0 offen offset:64
+401070e000020381	buffer_store_dword v2, v1, s[12:15], 0 offen offset:64
+401030e000040381	buffer_load_dword v4, v1, s[12:15], 0 offen offset:64
+001170e000040381	buffer_store_dword v4, v1, s[12:15], 0 offen offset:256
+001070e000020381	buffer_store_dword v2, v1, s[12:15], 0 offen
+001030e000040381	buffer_load_dword v4, v1, s[12:15], 0 offen
+400070e000020380	buffer_store_dword v2, off, s[12:15], 0 offset:64
+ff02047e0b000000	v_mov_b32 v2, 11
+ff02067e15000000	v_mov_b32 v3, 21

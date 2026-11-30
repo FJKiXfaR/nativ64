@@ -1179,6 +1179,9 @@ impl<'a> Tr<'a> {
             "buffer_store_dwordx2" => (false, 2),
             "buffer_store_dwordx3" => (false, 3),
             "buffer_store_dwordx4" => (false, 4),
+            // the atomics carry their data and result in the buffer instruction's slots; the
+            // data dwords come as sources and the old value as a destination (GLC)
+            n if n.starts_with("buffer_atomic_") => (false, 0),
             _ => return Ok(None),
         };
         let m = i.mem;
@@ -1220,6 +1223,9 @@ impl<'a> Tr<'a> {
             off = self.add64(off, vo);
         }
         let base = self.add64(buf.base, off);
+        if let Some(rest) = name.strip_prefix("buffer_atomic_") {
+            return self.buffer_atomic(c, &buf, base, off, rest, name);
+        }
         let mut out = Vec::new();
         if typed.is_some() {
             let format = if i.enc == Enc::Mtbuf {
@@ -1393,6 +1399,102 @@ impl<'a> Tr<'a> {
         let mask = self.g.k(0xffff);
         let x = self.g.op(Op::BitwiseAnd, tu, &[x, mask]);
         Ok(self.g.unpack_half(x))
+    }
+
+    /// `buffer_atomic_*`: a 32-bit atomic on the dword at the buffer address. GLC makes the old
+    /// value the destination (the IR says so by giving one); a store outside the buffer does
+    /// nothing. The compare-and-swap data is {new, compared} (the same order as the image
+    /// atomic). The 64-bit (`_x2`) forms, `csub` and the float atomics stay refused.
+    fn buffer_atomic(
+        &mut self,
+        c: &Ctx<Gen>,
+        buf: &Buf,
+        base: u32,
+        off: u32,
+        rest: &str,
+        name: &str,
+    ) -> R<Option<Vec<Opd<Gen>>>> {
+        use Op::*;
+        let (op, signed, ndata) = match rest {
+            "swap" => (AtomicExchange, false, 1),
+            "cmpswap" => (AtomicCompareExchange, false, 2),
+            "add" => (AtomicIAdd, false, 1),
+            "sub" => (AtomicISub, false, 1),
+            "smin" => (AtomicSMin, true, 1),
+            "umin" => (AtomicUMin, false, 1),
+            "smax" => (AtomicSMax, true, 1),
+            "umax" => (AtomicUMax, false, 1),
+            "and" => (AtomicAnd, false, 1),
+            "or" => (AtomicOr, false, 1),
+            "xor" => (AtomicXor, false, 1),
+            "inc" => (AtomicIAdd, false, 1),
+            "dec" => (AtomicISub, false, 1),
+            _ => return refuse(name),
+        };
+        if name.ends_with("_x2") {
+            return refuse(name);
+        }
+        if c.inst.dsts.len() > 1 {
+            return bad("a buffer atomic with more than one result");
+        }
+        let Some(data) = c.srcs.first() else {
+            return bad("a buffer atomic without its data");
+        };
+        if data.len() != ndata {
+            return bad("a buffer atomic whose data does not match its form");
+        }
+        let data: Vec<u32> = data.iter().map(|&d| self.bits_of(d)).collect();
+        let tu = self.g.t_u32();
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let ty = if signed { ti } else { tu };
+        let valid = self.in_range(buf, off, 0);
+        let ok = self.and(valid, c.active);
+        let ret = !c.inst.dsts.is_empty();
+        let tmp = if ret { Some(self.tmp_var()) } else { None };
+        if let Some(tmp) = tmp {
+            let zero = self.g.k(0);
+            self.g.store(tmp, zero);
+        }
+        self.guarded(Some(ok), |t| {
+            let p = t.g.t_ptr(StorageClass::PhysicalStorageBuffer, ty);
+            let ptr = t.g.op(ConvertUToPtr, p, &[base]);
+            // scope Device, semantics none (relaxed)
+            let (scope, sem) = (t.g.k(1), t.g.k(0));
+            let operand = |t: &mut Self, v: u32| -> u32 {
+                if signed {
+                    t.g.op(Bitcast, ti, &[v])
+                } else {
+                    v
+                }
+            };
+            let one = t.g.k(1);
+            let old = if rest == "inc" || rest == "dec" {
+                let v = operand(t, one);
+                t.g.op(op, ty, &[ptr, scope, sem, v])
+            } else if op == AtomicCompareExchange {
+                // the data is {new value, compared value}
+                let value = operand(t, data[0]);
+                let cmp = operand(t, data[1]);
+                t.g.op(op, ty, &[ptr, scope, sem, sem, value, cmp])
+            } else {
+                let v = operand(t, data[0]);
+                t.g.op(op, ty, &[ptr, scope, sem, v])
+            };
+            if let Some(tmp) = tmp {
+                let old = if signed {
+                    t.g.op(Bitcast, tu, &[old])
+                } else {
+                    old
+                };
+                t.g.store(tmp, old);
+            }
+            Ok(())
+        })?;
+        let Some(tmp) = tmp else {
+            return Ok(Some(Vec::new()));
+        };
+        let old = self.g.load(tu, tmp);
+        Ok(Some(vec![self.lane_result(c, 0, old)]))
     }
 
     /// `buffer_store_format_x..xyzw`: the value converted into the format's field and written

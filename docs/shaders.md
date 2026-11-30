@@ -1198,7 +1198,7 @@ it says otherwise.
    * `image_get_lod` is translated as `OpImageQueryLod` (the capability `ImageQuery` added
      when used): the first result dword is the LOD (`y`) and the second the mip array index
      (`x`) **[unverified]** (no captured pair to check the order).
-   * Still `Unsupported { chunk: 9 }` by name: MTBUF, `buffer_load_format*`, `buffer_atomic*`,
+   * Still `Unsupported { chunk: 9 }` by name: the `buffer_atomic*_x2` forms and `csub`,
      tfe / lds on MUBUF, `global_*` / `flat_*`, DS, `image_load/store/resinfo/atomic`,
      `image_gather4*`, `s_store`, `s_dcache*`. A gather cannot take a Lod operand in SPIR-V
      (`Lod` is only valid on the explicit-LOD sample opcodes and `OpImageFetch`), so
@@ -1326,6 +1326,16 @@ it says otherwise.
    forms are still refused.
    Tests: conversions run on a device (`NATIV64_SPIRV_RUN=1`: the unorm bytes, an f32, an f16
    pair and the packed fields), translation for a compute program.
+   **As built (chunk 9b, buffer atomics)** (`spirv/emit/resource.rs::buffer_atomic`). The
+   32-bit `buffer_atomic_{swap,cmpswap,add,sub,smin,umin,smax,umax,and,or,xor,inc,dec}` on the
+   dword at the buffer address, as `OpAtomic*` on the `PhysicalStorageBuffer` pointer (scope
+   Device, semantics none). GLC is the emitter's `dst`: with it the old value is the
+   destination (the IR lists it); the compare-and-swap data is {new, compared} as for the
+   image atomic. `inc`/`dec` add/subtract 1; the signed min/max bitcast the pointer and value
+   to the signed type. A store past the buffer does nothing. The 64-bit (`_x2`) forms, `csub`
+   and the float atomics (`fmin`, `fmax`, `fcmpswap`) are still refused. Tests: a compute
+   program's `glc` add returns 0 and a second add leaves 32, translated and validated then run
+   on a device; the run's fixtures are the `llvm-mc` encodings.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,
