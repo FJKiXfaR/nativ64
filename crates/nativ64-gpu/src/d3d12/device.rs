@@ -189,22 +189,18 @@ static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
         crate::d3d12::resource::create_committed_resource as *const (),
     )
     .with(
+        38,
+        crate::d3d12::footprint::get_copyable_footprints as *const (),
+    )
+    .with(
         127,
         crate::d3d12::resource::create_committed_resource3 as *const (),
     )
-    // Slot 76 is the console's `CreateCommittedResource`: the same arguments and return as
-    // slot 27, with the console resource description (PC-sized, plus console layout/flags
-    // fields). A plug-in backend (an upscaler, for instance) creates its own resources
-    // through it, so it must not be an unimplemented trap.
+    // `CreateCommittedResourceX`: the arguments of slot 27; its description goes on with console
+    // compression options, which we have no use for.
     .with(
         76,
         crate::d3d12::resource::create_committed_resource as *const (),
-    )
-    // Slot 38 is `GetCopyableFootprints`: a plug-in backend asks it for the placement of its
-    // own copyable resources.
-    .with(
-        38,
-        crate::d3d12::resource::get_copyable_footprints as *const (),
     )
     .with(74, crate::d3d12::resource::register_page_pool as *const ())
     .with(
@@ -325,6 +321,11 @@ mod tests {
             assert_eq!(create_device(n, p, &other, &mut out), E_NOINTERFACE);
             assert!(out.is_null());
         }
+    }
+
+    #[test]
+    fn console_committed_resource_slot() {
+        assert_eq!(DEVICE_TABLE.slot(76), DEVICE_TABLE.slot(27));
     }
 
     #[test]

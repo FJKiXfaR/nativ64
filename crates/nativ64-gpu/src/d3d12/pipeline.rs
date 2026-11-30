@@ -1013,6 +1013,27 @@ mod tests {
     }
 
     #[test]
+    fn console_blob_slot_answers_a_zero_word_blob() {
+        type Method = unsafe extern "win64" fn(*mut c_void, u64, u64, *mut *mut c_void) -> HRESULT;
+        // SAFETY: slot 11 holds a method of this signature.
+        let method = unsafe { std::mem::transmute::<*const (), Method>(TABLE.slot(11)) };
+        let mut out = 0x1234 as *mut c_void;
+        assert_eq!(unsafe { method(N, 0, 0, &mut out) }, S_OK);
+        assert!(!out.is_null());
+        let vt = unsafe { *(out as *const *const usize) };
+        let get_buffer: unsafe extern "win64" fn(*mut c_void) -> *mut u32 =
+            unsafe { std::mem::transmute(*vt.add(3)) };
+        assert_eq!(unsafe { *get_buffer(out) }, 0);
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(*vt.add(2)) };
+        assert_eq!(unsafe { release(out) }, 0);
+        assert_eq!(
+            unsafe { method(N, 0, 0, std::ptr::null_mut()) },
+            crate::xobj::E_POINTER
+        );
+    }
+
+    #[test]
     fn console_cache_and_debug_slots() {
         let mut out = 0x1234 as *mut c_void;
         unsafe {

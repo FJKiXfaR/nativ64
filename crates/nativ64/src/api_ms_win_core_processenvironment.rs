@@ -1,38 +1,27 @@
-//! The command line and the environment the loader runs with.
-
 use crate::api_ms_win_core_errorhandling::set_last_error;
 use crate::api_ms_win_crt_runtime::full_command_line;
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr};
+use std::sync::Mutex;
 
+const ERROR_SUCCESS: u32 = 0;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 
-/// Copies `value` (UTF-16) into `buf` the way the environment getters do.
-fn copy_wide(value: &str, buf: *mut u16, size: u32) -> u32 {
-    let units: Vec<u16> = value.encode_utf16().collect();
-    let need = units.len() as u32 + 1;
-    if buf.is_null() || size < need {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return need;
-    }
-    for (i, u) in units.iter().enumerate() {
-        unsafe { buf.add(i).write_unaligned(*u) };
-    }
-    unsafe { buf.add(units.len()).write(0) };
-    units.len() as u32
-}
+/// The title's environment variables, `(name, value)`. It starts empty (the host's variables
+/// are not the title's); names compare ignoring ASCII case.
+static VARIABLES: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
 
-/// Copies `value` (bytes) into `buf` the way the ANSI environment getters do.
-fn copy_narrow(value: &[u8], buf: *mut u8, size: u32) -> u32 {
-    let need = value.len() as u32 + 1;
-    if buf.is_null() || size < need {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return need;
+/// The name at `p`; `None` (with the last error set) when null, empty or holding a `=`.
+///
+/// # Safety
+/// `p` is null or a NUL-terminated string.
+unsafe fn variable_name<'a>(p: *const c_char) -> Option<&'a [u8]> {
+    let name = (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_bytes());
+    let name = name.filter(|n| !n.is_empty() && !n.contains(&b'='));
+    if name.is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER);
     }
-    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), buf, value.len()) };
-    unsafe { buf.add(value.len()).write(0) };
-    value.len() as u32
+    name
 }
 
 win32! {
@@ -44,60 +33,55 @@ win32! {
     Native fn GetCommandLineW() -> *const u16 {
         full_command_line().1
     }
-    Native fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32 {
-        let Some(n) = crate::handles::name_w(name) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
+    // The value's length when it fits `size` with its NUL, else the size it needs.
+    Native fn GetEnvironmentVariableA(name: *const c_char, buf: *mut u8, size: u32) -> u32 {
+        let Some(name) = variable_name(name) else {
             return 0;
         };
-        match std::env::var_os(&n) {
-            Some(v) => copy_wide(&v.to_string_lossy(), buf, size),
-            None => {
-                set_last_error(ERROR_ENVVAR_NOT_FOUND);
-                0
-            }
+        let vars = VARIABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, v)) = vars.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else {
+            set_last_error(ERROR_ENVVAR_NOT_FOUND);
+            return 0;
+        };
+        if buf.is_null() || v.len() >= size as usize {
+            return v.len() as u32 + 1;
         }
+        std::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len());
+        *buf.add(v.len()) = 0;
+        // So that a caller can tell an empty value from a failure.
+        set_last_error(ERROR_SUCCESS);
+        v.len() as u32
     }
-    Native fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32 {
-        let Some(n) = crate::handles::name_a(name) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
+    // A null value removes the variable.
+    Native fn SetEnvironmentVariableA(name: *const c_char, value: *const c_char) -> i32 {
+        let Some(name) = variable_name(name) else {
             return 0;
         };
-        match std::env::var_os(&n) {
-            Some(v) => copy_narrow(v.to_string_lossy().as_bytes(), buf, size),
-            None => {
-                set_last_error(ERROR_ENVVAR_NOT_FOUND);
-                0
-            }
-        }
-    }
-    Native fn SetEnvironmentVariableA(name: *const u8, value: *const u8) -> i32 {
-        let Some(n) = crate::handles::name_a(name) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        };
+        let mut vars = VARIABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let at = vars.iter().position(|(n, _)| n.eq_ignore_ascii_case(name));
         if value.is_null() {
-            std::env::remove_var(&n);
+            let Some(at) = at else {
+                set_last_error(ERROR_ENVVAR_NOT_FOUND);
+                return 0;
+            };
+            vars.remove(at);
             return 1;
         }
-        let Some(v) = crate::handles::name_a(value) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        };
-        std::env::set_var(&n, &v);
+        let value = CStr::from_ptr(value).to_bytes().to_vec();
+        match at {
+            Some(at) => vars[at].1 = value,
+            None => vars.push((name.to_vec(), value)),
+        }
         1
-    }
-    Native fn GetStdHandle(which: u32) -> usize {
-        crate::api_ms_win_core_console::GetStdHandle(which)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_ms_win_core_errorhandling::GetLastError;
 
     #[test]
-    fn narrow_and_wide_command_line_agree() {
+    fn narrow_and_wide_agree() {
         unsafe {
             let a = std::ffi::CStr::from_ptr(GetCommandLineA())
                 .to_str()
@@ -115,40 +99,29 @@ mod tests {
     }
 
     #[test]
-    fn environment_round_trip() {
-        let name = b"NATIV64_TEST_VAR\0";
-        let value = b"a title value\0";
+    fn environment_variables() {
+        use crate::api_ms_win_core_errorhandling::GetLastError;
+        let name = c"Nativ64_Test_Var".as_ptr();
+        let mut buf = [0xaau8; 8];
+        let p = buf.as_mut_ptr();
         unsafe {
-            assert_eq!(SetEnvironmentVariableA(name.as_ptr(), value.as_ptr()), 1);
-            let mut a = [0u8; 32];
-            let n = GetEnvironmentVariableA(name.as_ptr(), a.as_mut_ptr(), a.len() as u32);
-            assert_eq!(n as usize, value.len() - 1);
-            assert_eq!(&a[..n as usize], &value[..value.len() - 1]);
-            let mut w = [0u16; 32];
-            let n = GetEnvironmentVariableW(
-                "NATIV64_TEST_VAR"
-                    .encode_utf16()
-                    .chain([0])
-                    .collect::<Vec<_>>()
-                    .as_ptr(),
-                w.as_mut_ptr(),
-                w.len() as u32,
-            );
-            assert_eq!(String::from_utf16_lossy(&w[..n as usize]), "a title value");
-            // Removing with a NULL value.
-            assert_eq!(SetEnvironmentVariableA(name.as_ptr(), std::ptr::null()), 1);
-            assert_eq!(
-                GetEnvironmentVariableA(name.as_ptr(), a.as_mut_ptr(), a.len() as u32),
-                0
-            );
+            assert_eq!(GetEnvironmentVariableA(name, p, 8), 0);
             assert_eq!(GetLastError(), ERROR_ENVVAR_NOT_FOUND);
-            // A buffer that is too small reports the needed size.
-            SetEnvironmentVariableA(name.as_ptr(), value.as_ptr());
-            let mut small = [0u8; 4];
-            let need = GetEnvironmentVariableA(name.as_ptr(), small.as_mut_ptr(), 4);
-            assert_eq!(need as usize, value.len());
-            assert_eq!(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
-            SetEnvironmentVariableA(name.as_ptr(), std::ptr::null());
+            assert_eq!(SetEnvironmentVariableA(name, std::ptr::null()), 0);
+            assert_eq!(SetEnvironmentVariableA(name, c"value".as_ptr()), 1);
+            // Too small, NUL included: the needed size, nothing written.
+            assert_eq!(GetEnvironmentVariableA(name, p, 5), 6);
+            assert_eq!(buf[0], 0xaa);
+            let other_case = c"NATIV64_TEST_VAR".as_ptr();
+            assert_eq!(GetEnvironmentVariableA(other_case, p, 6), 5);
+            assert_eq!(&buf[..6], b"value\0");
+            assert_eq!(SetEnvironmentVariableA(other_case, c"".as_ptr()), 1);
+            assert_eq!(GetEnvironmentVariableA(name, p, 8), 0);
+            assert_eq!(GetLastError(), ERROR_SUCCESS);
+            assert_eq!(SetEnvironmentVariableA(name, std::ptr::null()), 1);
+            assert_eq!(GetEnvironmentVariableA(name, p, 8), 0);
+            assert_eq!(SetEnvironmentVariableA(c"a=b".as_ptr(), name), 0);
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
         }
     }
 }

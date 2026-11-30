@@ -40,10 +40,14 @@ APIs only (libc as its only dependency).
   topology type, sample description, deep-copied input layout and the raw description or stream.
   Nothing is compiled (G4). Null description, compute without code, unknown or overrunning stream
   subobject (logged) are E_INVALIDARG; null `out` is S_FALSE.
-- `d3d12/pipeline.rs` (console extras): `DeserializeGraphicsPipelineStateX` / `DeserializeComputePipelineStateX` (57, 67: `*out` cleared, E_NOTIMPL, warns once), `SerializePipelineStateX` (56, 66: E_ACCESSDENIED), `SetDebugFlagsX` (52: S_OK).
+- `d3d12/pipeline.rs` (console extras): `DeserializeGraphicsPipelineStateX` / `DeserializeComputePipelineStateX` (57, 67: `*out` cleared, E_NOTIMPL, warns once), `SerializePipelineStateX` (56, 66: E_ACCESSDENIED), `SetDebugFlagsX` (52: S_OK). On the pipeline object, slot 11 (a blob the upscaler DLL reads a memory need from): `*out` cleared, E_NOTIMPL, which the DLL accepts.
 - `d3d12/query.rs`: `CreateQueryHeap` (slot 39): keeps the description only; no results yet.
 - `d3d12/descriptor.rs`: `CreateSamplerX` (slot 61, `+0x1e8`) records the console's 27-word sampler as
   `View::ConsoleSampler`.
+- `d3d12/deserializer.rs`: `D3D12CreateRootSignatureDeserializer` (`d3d12_xs` export): the
+  version 1.0 description of a blob, for the upscaler DLL.
+- `d3d12/footprint.rs`: `GetCopyableFootprints` (slot 38) with the PC rules (row pitch 256,
+  placement 512, last row unpadded; depth and stencil planes copy as typeless colour).
 - `d3d12/resource.rs`: `RegisterPagePoolX` / `UnregisterPagePoolX` (slots 74, 75): pools kept as
   `(address, pages)` behind a handle (index + 1); unaligned address, zero pages or null out are
   E_INVALIDARG; nothing reads them yet.
@@ -53,7 +57,9 @@ APIs only (libc as its only dependency).
   (`DeserializeComputePipelineStateX`).
 - `d3d12/signature.rs`: `CreateCommandSignature` (slot 41): stride and argument descriptions copied;
   the root signature is not kept.
-- `d3d12/resource.rs`: `CreateCommittedResource` (slot 27) and `CreateCommittedResource3` (slot 127,
+- `d3d12/resource.rs`: `CreateCommittedResource` (slot 27; also slot 76, `+0x260`,
+  `CreateCommittedResourceX`, which the AMD upscaler DLL calls: same arguments, the console options
+  after the description are not read) and `CreateCommittedResource3` (slot 127,
   `+0x3f8`): zeroed memory sized and aligned by the console layout, taken from the host
   reservation table (2^32..2^40) so its address is the GPU address; freed with the resource.
   Heap properties and clear value are not kept; a size error is E_INVALIDARG.
