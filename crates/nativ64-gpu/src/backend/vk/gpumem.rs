@@ -570,15 +570,34 @@ impl<'g> GpuMemory<'g> {
     /// on first use; None when the address is not memory we can import, or the range runs out
     /// of what is imported.
     pub fn translate(&mut self, va: u64, len: u64) -> Option<Mapped> {
-        let (at, end) = bounds(va, len)?;
+        let debug = std::env::var_os("NATIV64_IMPORT_DEBUG").is_some();
+        let Some((at, end)) = bounds(va, len) else {
+            if debug {
+                log_once(format!("GPU memory: {va:#x} is out of bounds"));
+            }
+            return None;
+        };
         if profile::enabled() {
             crate::xmem::note_gpu_access(at, end - at);
         }
         if let Some(m) = self.hit(at, end) {
             return Some(m);
         }
-        let need = self.plan(at, end)?;
-        self.import(need.start, need.end)?;
+        let Some(need) = self.plan(at, end) else {
+            if debug {
+                log_once(format!(
+                    "GPU memory: {va:#x}..{end:#x} is not importable memory"
+                ));
+            }
+            return None;
+        };
+        let (s, e) = (need.start, need.end);
+        self.import(s, e)?;
+        if debug && self.hit(at, end).is_none() {
+            log_once(format!(
+                "GPU memory: {va:#x}..{end:#x} did not import ({s:#x}..{e:#x})"
+            ));
+        }
         self.hit(at, end)
     }
 

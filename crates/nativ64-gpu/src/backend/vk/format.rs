@@ -81,6 +81,9 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         39 if ds => info(F::D32_SFLOAT, DEPTH, 4),
         39 | 41 => info(F::R32_SFLOAT, COLOR, 4),
         40 => info(F::D32_SFLOAT, DEPTH, 4),
+        // R32_UINT / R32_SINT color targets (visibility buffers, cluster data)
+        42 => info(F::R32_UINT, COLOR, 4),
+        43 => info(F::R32_SINT, COLOR, 4),
         44 | 45 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         48 | 49 => info(F::R8G8_UNORM, COLOR, 2),
         51 => info(F::R8G8_SNORM, COLOR, 2),
@@ -231,6 +234,19 @@ pub fn vertex(dxgi: u32) -> Option<(vk::Format, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_32_bit_color_targets_map() {
+        // DXGI 42/43: R32_UINT / R32_SINT render targets (visibility and cluster buffers)
+        for (dxgi, format) in [(42, vk::Format::R32_UINT), (43, vk::Format::R32_SINT)] {
+            let f = lookup(dxgi, FLAG_RENDER_TARGET).unwrap();
+            assert_eq!((f.format, f.bytes, f.aspect), (format, 4, COLOR));
+            // the typeless (39) and float (41) forms of R32 stay color float formats
+            for t in [39, 41] {
+                assert_eq!(lookup(t, 0).unwrap().format, vk::Format::R32_SFLOAT);
+            }
+        }
+    }
 
     #[test]
     fn signed_normalized_views_keep_their_numeric_type() {
