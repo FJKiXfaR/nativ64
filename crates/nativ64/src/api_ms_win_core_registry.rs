@@ -46,6 +46,22 @@ win32! {
         }
         ERROR_FILE_NOT_FOUND
     }
+    // The extended form of RegOpenKeyW: the same empty model, plus the access/options arguments
+    // (which only a real key store would interpret).
+    Native fn RegOpenKeyExW(key: usize, subkey: *const u16, options: u32, _access: u32, result: *mut usize) -> i32 {
+        let _ = options;
+        if result.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        if !is_root(key) {
+            return ERROR_INVALID_HANDLE;
+        }
+        if empty(subkey) {
+            unsafe { *result = key };
+            return ERROR_SUCCESS;
+        }
+        ERROR_FILE_NOT_FOUND
+    }
     // Predefined keys are never really opened, so closing one is a no-op.
     Native fn RegCloseKey(key: usize) -> i32 {
         if is_root(key) { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
@@ -156,6 +172,32 @@ mod tests {
                     std::ptr::null_mut()
                 ),
                 ERROR_INVALID_HANDLE
+            );
+        }
+    }
+    #[test]
+    fn the_extended_open_follows_the_same_model() {
+        unsafe {
+            let mut k = 0usize;
+            // a NULL subkey opens the same predefined key
+            assert_eq!(
+                RegOpenKeyExW(HKLM, std::ptr::null(), 0, 0x20019, &mut k),
+                ERROR_SUCCESS
+            );
+            assert_eq!(k, HKLM);
+            // a made-up subkey does not exist
+            assert_eq!(
+                RegOpenKeyExW(HKLM, w("Software\\Nativ64").as_ptr(), 0, 0x20019, &mut k),
+                ERROR_FILE_NOT_FOUND
+            );
+            // not a predefined root / no output / empty output pointer
+            assert_eq!(
+                RegOpenKeyExW(0x1234, std::ptr::null(), 0, 0x20019, &mut k),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                RegOpenKeyExW(HKLM, std::ptr::null(), 0, 0x20019, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
             );
         }
     }

@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -82,6 +83,23 @@ pub fn set_last_error(code: u32) {
 
 win32! {
     module "api-ms-win-core-errorhandling" => "kernel32";
+    // RaiseFailFastException(EXCEPTION_POINTERS*, EXCEPTION_RECORD*, DWORD): raises the record's
+    // exception code non-continuably (STATUS_FAIL_FAST_EXCEPTION when there is no record) and, if
+    // the process somehow continues, aborts. Importer: the network middleware's fatal path.
+    Native fn RaiseFailFastException(_pointers: *const c_void, record: *const u8, _flags: u32) {
+        const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0602;
+        const EXCEPTION_NONCONTINUABLE: u32 = 1;
+        let code = if record.is_null() {
+            STATUS_FAIL_FAST_EXCEPTION
+        } else {
+            // SAFETY: an EXCEPTION_RECORD starts with its ExceptionCode.
+            unsafe { record.cast::<u32>().read_unaligned() }
+        };
+        unsafe {
+            crate::seh::nativ64_raise_exception(code, EXCEPTION_NONCONTINUABLE, 0, std::ptr::null());
+        }
+        std::process::abort();
+    }
     Native fn GetLastError() -> u32 {
         LAST_ERROR.with(|e| e.get())
     }
@@ -200,6 +218,14 @@ mod tests {
             let first = SetUnhandledExceptionFilter(f1);
             assert_eq!(SetUnhandledExceptionFilter(f2), f1);
             SetUnhandledExceptionFilter(first);
+        }
+    }
+    #[test]
+    fn fail_fast_is_registered_under_both_names() {
+        // The call itself terminates the process (that is its job), so only the binding is tested
+        // here; the child-process harness in api_ms_win_crt_runtime covers the terminating path.
+        for m in ["api-ms-win-core-errorhandling-l1-1-0.dll", "kernel32"] {
+            assert!(crate::lookup(m, "RaiseFailFastException").is_some(), "{m}");
         }
     }
 }

@@ -743,6 +743,74 @@ crate::win32! {
             }
         }
     }
+    // The ANSI twin of CreateFileW: the path is converted and opened the same way.
+    Native fn CreateFileA(path: *const u8, access: u32, share: u32, security: *const c_void, disposition: u32, flags: u32, template: usize) -> usize {
+        let _ = (share, security, flags, template);
+        let Some(p) = crate::handles::name_a(path) else {
+            set_last_error(crate::handles::ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE_VALUE;
+        };
+        match open_path(&p, access, disposition) {
+            Ok((fd, existed)) => {
+                set_last_error(if existed && matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS) {
+                    ERROR_ALREADY_EXISTS
+                } else {
+                    0
+                });
+                crate::handles::create_file_handle(fd)
+            }
+            Err(e) => {
+                set_last_error(e);
+                INVALID_HANDLE_VALUE
+            }
+        }
+    }
+    // DWORD SetFilePointer(HANDLE, LONG lDistanceToMove, PLONG lpDistanceToMoveHigh,
+    // DWORD dwMoveMethod): the 32/64-bit split form of SetFilePointerEx, returning the low half
+    // of the new position (INVALID_SET_FILE_POINTER on failure).
+    Native fn SetFilePointer(h: usize, low: u32, high: *mut i32, method: u32) -> u32 {
+        use crate::handles::ERROR_INVALID_PARAMETER as INVALID_PARAMETER;
+        const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFF;
+        const ERROR_NEGATIVE_SEEK: u32 = 131;
+        // Without a high half the distance is a signed 32-bit value.
+        let distance = if high.is_null() {
+            low as i32 as i64
+        } else {
+            ((unsafe { *high } as i64) << 32) | low as u32 as i64
+        };
+        let r = crate::handles::with_file(h, |f| {
+            let mut pos = f.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let base = match method {
+                0 => 0,
+                1 => *pos as i64,
+                2 => {
+                    let mut st: libc::stat = std::mem::zeroed();
+                    libc::fstat(f.fd.as_raw_fd(), &mut st);
+                    st.st_size
+                }
+                _ => return Err(INVALID_PARAMETER),
+            };
+            let target = base.checked_add(distance).ok_or(ERROR_NEGATIVE_SEEK)?;
+            if target < 0 {
+                return Err(ERROR_NEGATIVE_SEEK);
+            }
+            *pos = target as u64;
+            Ok(target)
+        });
+        match r {
+            Some(Ok(pos)) => {
+                if !high.is_null() {
+                    unsafe { *high = (pos >> 32) as i32 };
+                }
+                pos as u32
+            }
+            Some(Err(e)) => {
+                set_last_error(e);
+                INVALID_SET_FILE_POINTER
+            }
+            None => INVALID_SET_FILE_POINTER,
+        }
+    }
     Native fn ReadFile(h: usize, buf: *mut u8, n: u32, read: *mut u32, overlapped: *const c_void) -> i32 {
         transfer(h, buf, n, read, overlapped, false)
     }
@@ -1554,5 +1622,71 @@ mod tests {
             std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
             assert_eq!(NeedCurrentDirectoryForExePathW(std::ptr::null()), 1);
         }
+    }
+    #[test]
+    fn ansi_create_and_the_32_bit_file_pointer() {
+        let path = std::env::temp_dir().join(format!("nativ64-ansi-{}.bin", std::process::id()));
+        let mut ansi = path.to_str().unwrap().as_bytes().to_vec();
+        ansi.push(0);
+        unsafe {
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            // CreateFileA opens a host path the way CreateFileW does
+            let h = CreateFileA(
+                ansi.as_ptr(),
+                GENERIC_WRITE,
+                1,
+                std::ptr::null(),
+                CREATE_ALWAYS,
+                0,
+                0,
+            );
+            assert_ne!(h, INVALID_HANDLE_VALUE, "create: {}", last_error());
+            let data = b"0123456789";
+            let mut done = 0u32;
+            assert_eq!(
+                WriteFile(
+                    h,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut done,
+                    std::ptr::null()
+                ),
+                1
+            );
+            assert_eq!(done, 10);
+            // rewind to offset 2 and read two bytes
+            assert_eq!(SetFilePointer(h, 2, std::ptr::null_mut(), 0), 2);
+            let mut buf = [0u8; 2];
+            assert_eq!(
+                ReadFile(h, buf.as_mut_ptr(), 2, &mut done, std::ptr::null()),
+                1
+            );
+            assert_eq!(&buf, b"23");
+            // a signed 32-bit distance without a high half is negative: refused
+            assert_eq!(
+                SetFilePointer(h, 0x8000_0000, std::ptr::null_mut(), 0),
+                0xFFFF_FFFF
+            );
+            assert_eq!(last_error(), 131);
+            // with the high half provided (as input 0), 2 GiB is a valid offset and both halves
+            // come back
+            let mut high = 0i32;
+            assert_eq!(SetFilePointer(h, 0x8000_0000, &mut high, 0), 0x8000_0000);
+            assert_eq!(high, 0);
+            // asking the current position answers the same
+            high = 0;
+            assert_eq!(SetFilePointer(h, 0, &mut high, 1), 0x8000_0000);
+            assert_eq!(high, 0);
+            // a negative result and an unknown method are refusals
+            assert_eq!(
+                SetFilePointer(h, (-1i32) as u32, std::ptr::null_mut(), 0),
+                0xFFFF_FFFF
+            );
+            assert_eq!(last_error(), 131);
+            assert_eq!(SetFilePointer(h, 0, std::ptr::null_mut(), 7), 0xFFFF_FFFF);
+            assert_eq!(last_error(), 87);
+            assert_eq!(crate::api_ms_win_core_handle::CloseHandle(h), 1);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

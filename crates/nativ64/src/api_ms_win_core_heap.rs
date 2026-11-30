@@ -168,6 +168,16 @@ win32! {
         0
     }
     // Fixed local allocations are heap blocks: LMEM_FIXED (0) or LPTR (LMEM_ZEROINIT).
+    // HGLOBAL: the host has no `GlobalAlloc` (nothing imports it), so a valid HGLOBAL can never
+    // reach this. Like Windows on a pointer that is not one of its blocks, the pointer is handed
+    // back unchanged (the failure signal) with ERROR_INVALID_HANDLE and nothing is freed.
+    Native fn GlobalFree(p: *mut c_void) -> *mut c_void {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        crate::api_ms_win_core_errorhandling::set_last_error(6); // ERROR_INVALID_HANDLE
+        p
+    }
     Native fn LocalAlloc(flags: u32, size: usize) -> *mut c_void {
         unsafe { heap_alloc(flags, size, LMEM_ZEROINIT) }
     }
@@ -276,5 +286,19 @@ mod tests {
             assert_eq!(LocalAlloc(0x100, 16) as usize, 0);
             assert_eq!(last_error(), ERROR_INVALID_FLAGS);
         }
+    }
+    #[test]
+    fn global_free_refuses_foreign_pointers() {
+        assert!(unsafe { GlobalFree(std::ptr::null_mut()) }.is_null());
+        let p = unsafe { libc::malloc(16) };
+        assert!(!p.is_null());
+        // a pointer that is not one of our blocks is handed back (the failure signal) and kept
+        let back = unsafe { GlobalFree(p) };
+        assert_eq!(back, p);
+        assert_eq!(
+            unsafe { crate::api_ms_win_core_errorhandling::GetLastError() },
+            6
+        );
+        unsafe { libc::free(p) };
     }
 }
