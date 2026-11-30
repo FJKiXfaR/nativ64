@@ -207,6 +207,14 @@ pub fn set_keyboard_buttons(mask: u32) {
 /// pads that send key codes instead of `BTN_*`/ABS gamepad events show up only this way.
 static EVDEV_BUTTONS: AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The D-pad bits a pad holds on its evdev node as `ABS_HAT0X`/`ABS_HAT0Y` axes (the common form:
+/// a pad's js node often carries only the sticks and triggers, so the hat exists only here).
+static EVDEV_HAT: AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `ABS_HAT0X` / `ABS_HAT0Y` (linux/input-event-codes.h).
+const ABS_HAT0X: u32 = 0x10;
+const ABS_HAT0Y: u32 = 0x11;
+
 /// A Linux evdev key code (the physical position of a QWERTY key) as a gamepad button bit.
 pub fn key_button(code: u32) -> u32 {
     match code {
@@ -239,6 +247,30 @@ pub fn key_button(code: u32) -> u32 {
         547 => RIGHT,          // BTN_DPAD_RIGHT
         _ => 0,
     }
+}
+
+/// Applies one `EV_ABS` D-pad hat event (`ABS_HAT0X`/`ABS_HAT0Y`, value -1/0/1) to
+/// [`EVDEV_HAT`]; answers whether `code` was a hat axis.
+pub fn apply_evdev_hat(code: u32, value: i32) -> bool {
+    let (negative, positive) = match code {
+        ABS_HAT0X => (LEFT, RIGHT),
+        ABS_HAT0Y => (UP, DOWN),
+        _ => return false,
+    };
+    match value {
+        v if v < 0 => {
+            EVDEV_HAT.fetch_and(!positive, Ordering::Relaxed);
+            EVDEV_HAT.fetch_or(negative, Ordering::Relaxed);
+        }
+        v if v > 0 => {
+            EVDEV_HAT.fetch_and(!negative, Ordering::Relaxed);
+            EVDEV_HAT.fetch_or(positive, Ordering::Relaxed);
+        }
+        _ => {
+            EVDEV_HAT.fetch_and(!(negative | positive), Ordering::Relaxed);
+        }
+    }
+    true
 }
 
 /// Starts the evdev reader of a gamepad that reports keyboard codes (`NATIV64_GAMEPAD_EVDEV`,
@@ -361,6 +393,14 @@ fn spawn_evdev(path: String) {
                     let kind = u16::from_le_bytes([buf[16], buf[17]]);
                     let code = u32::from(u16::from_le_bytes([buf[18], buf[19]]));
                     let value = i32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                    if kind == 3 {
+                        // EV_ABS: the D-pad hat. The press is -1/1, the release 0.
+                        if gamepad_log() && matches!(code, ABS_HAT0X | ABS_HAT0Y) {
+                            eprintln!("nativ64: gamepad hat code {code} (value {value})");
+                        }
+                        apply_evdev_hat(code, value);
+                        continue;
+                    }
                     if kind != 1 {
                         continue;
                     }
@@ -382,6 +422,7 @@ fn spawn_evdev(path: String) {
                 }
                 // the device went away (or the pad slept): forget what it held
                 EVDEV_BUTTONS.store(0, Ordering::Relaxed);
+                EVDEV_HAT.store(0, Ordering::Relaxed);
                 // SAFETY: closing our own descriptor.
                 unsafe { libc::close(fd) };
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -716,6 +757,7 @@ impl State {
         self.script.buttons_at(seconds)
             | KEYBOARD_BUTTONS.load(Ordering::Relaxed)
             | EVDEV_BUTTONS.load(Ordering::Relaxed)
+            | EVDEV_HAT.load(Ordering::Relaxed)
             | physical().buttons
     }
 
@@ -735,6 +777,7 @@ impl State {
         *SCRIPT_AXES.lock().unwrap_or_else(|e| e.into_inner()) = Physical::REST;
         let buttons = KEYBOARD_BUTTONS.load(Ordering::Relaxed)
             | EVDEV_BUTTONS.load(Ordering::Relaxed)
+            | EVDEV_HAT.load(Ordering::Relaxed)
             | physical().buttons;
         self.push_reading(buttons, timestamp)
     }
