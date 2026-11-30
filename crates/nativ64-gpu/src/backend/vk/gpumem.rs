@@ -145,9 +145,10 @@ const PROTECTED_SUBMISSIONS: u64 = 1;
 /// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
 /// set made every submission drop windows and rewrite thousands of view records to import them
-/// again: a loading scene here had 36,000 imports and 16 s per frame with an 8 GiB cap, and
-/// 9 imports and 30 ms per frame with 24 GiB. The default is therefore a share of what the host
-/// can spare (see [`cap_default`]); `NATIV64_IMPORT_CAP_MB` overrides it, as before.
+/// again: menu frames here fell from 16 s to 30 ms when the cap went from 8 to 24 GiB. The
+/// default is therefore a share of what the host can spare (see [`cap_from`]);
+/// `NATIV64_IMPORT_CAP_MB` overrides it, as before. The asset-loading frames stay import-bound
+/// (19,000-24,000 imports per frame, ~10 s), see `docs/gpu.md`: that is the next thing to fix.
 const IMPORT_CAP_MIN: usize = 1 << 30;
 const IMPORT_CAP_MAX: usize = 32 << 30;
 
