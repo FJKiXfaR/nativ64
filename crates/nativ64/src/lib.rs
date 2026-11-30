@@ -91,6 +91,7 @@ pub mod xasync;
 pub mod xaudio2_9;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xpackage;
 pub mod xuser;
 
 pub use api_ms_win_crt_runtime::{nativ64_set_command_line, set_command_line};

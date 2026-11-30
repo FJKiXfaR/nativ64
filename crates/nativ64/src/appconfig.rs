@@ -11,12 +11,18 @@ use std::path::Path;
 use crate::paths;
 
 /// The configuration values the runtime APIs use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppConfig {
     /// `<TitleId>`, a hexadecimal 32-bit id (0 when absent).
     pub title_id: u32,
     /// `<PersistentLocalStorage><SizeMB>` in bytes (4 GiB when absent).
     pub pls_quota: u64,
+    /// The first `<Resource Language="...">`, the title's language list (en-US when absent).
+    pub language: String,
+    /// `<Identity Name="...">`, the package identity's name (empty when absent).
+    pub identity_name: String,
+    /// `<Identity Version="...">`, the package version (empty when absent).
+    pub identity_version: String,
 }
 
 impl Default for AppConfig {
@@ -24,6 +30,9 @@ impl Default for AppConfig {
         Self {
             title_id: 0,
             pls_quota: 4 << 30,
+            language: "en-US".to_string(),
+            identity_name: String::new(),
+            identity_version: String::new(),
         }
     }
 }
@@ -49,7 +58,27 @@ pub fn parse(text: &str) -> AppConfig {
     if let Some(mb) = tag(text, "SizeMB").and_then(|t| t.parse::<u64>().ok()) {
         config.pls_quota = mb.saturating_mul(1 << 20);
     }
+    if let Some(language) = attribute(text, "Resource", "Language") {
+        config.language = language.to_string();
+    }
+    if let Some(name) = attribute(text, "Identity", "Name") {
+        config.identity_name = name.to_string();
+    }
+    if let Some(version) = attribute(text, "Identity", "Version") {
+        config.identity_version = version.to_string();
+    }
     config
+}
+
+/// The first `attr="value"` of the first `<element ...>` in `text`.
+fn attribute<'a>(text: &'a str, element: &str, attr: &str) -> Option<&'a str> {
+    let start = text.find(&format!("<{element} "))?;
+    let end = text[start..].find('>')? + start;
+    let head = &text[start..end];
+    let needle = format!("{attr}=\"");
+    let from = head.find(&needle)? + needle.len();
+    let to = head[from..].find('"')? + from;
+    Some(head[from..to].trim())
 }
 
 /// The title's file, when it is in the package root.
@@ -139,6 +168,23 @@ mod tests {
         let c = parse("<TitleId>0x1a2b</TitleId><PersistentLocalStorage><SizeMB>1024</SizeMB>");
         assert_eq!(c.title_id, 0x1a2b);
         assert_eq!(c.pls_quota, 1024 << 20);
+    }
+
+    #[test]
+    fn the_identity_and_language_come_from_the_config() {
+        let text = r#"<Game>
+  <Identity Name="RockstarGamesInc.28872443D20A7" Publisher="CN=3164F9C2-2C28-4832-BBE3-A642A4EF0054" Version="1.0.2.1" />
+  <Resources><Resource Language="en-US" /><Resource Language="fr-FR" /></Resources>
+</Game>"#;
+        let c = parse(text);
+        assert_eq!(c.identity_name, "RockstarGamesInc.28872443D20A7");
+        assert_eq!(c.identity_version, "1.0.2.1");
+        assert_eq!(c.language, "en-US");
+        // absent values keep the documented defaults
+        let c = parse("<Game></Game>");
+        assert!(c.identity_name.is_empty());
+        assert!(c.identity_version.is_empty());
+        assert_eq!(c.language, "en-US");
     }
 
     #[test]

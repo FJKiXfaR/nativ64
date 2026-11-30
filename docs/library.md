@@ -86,7 +86,15 @@ its 256 MiB quota, 10-19 container/blob enumeration, 20-22 blob reads (the calle
 the GDK `XGameSaveBlob` layout), 23-29 updates (writes and deletes applied only at submit), and
 the save-files folder helpers of slots 30-32 are refused because the host has no picker UI. The
 async variants complete through `xasync` at once and their `...Result` slots take the result
-from the block, as the GDK documents for a local save. Every other API is refused and logged.
+from the block, as the GDK documents for a local save. `XPackage` (`xpackage.rs`: api
+af406016-…, interface 0b9d556e-…) reports this host's single unpacked package: the identifier is
+built from `<Identity Name="…" Version="…">` of `MicrosoftGame.Config` with the literal
+`_x64__nativ64` publisher suffix (the console identifier's publisher hash is not in the file),
+the user locale is the first `<Resource Language="…">`, the installation monitor is a fixed
+fully installed package, every chunk selector is `Ready`, a download estimate is zero, the mount
+path is the package root next to the executable, the package kind is Game, and mounting happens
+without a picker; slots the table names but the host does not need answer `E_NOTIMPL` once each.
+Every other API is refused and logged.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its
