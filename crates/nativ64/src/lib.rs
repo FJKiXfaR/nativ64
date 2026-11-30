@@ -91,6 +91,7 @@ pub mod xasync;
 pub mod xaudio2_9;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xnetworking;
 pub mod xpackage;
 pub mod xuser;
 

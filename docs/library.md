@@ -94,7 +94,14 @@ the user locale is the first `<Resource Language="…">`, the installation monit
 fully installed package, every chunk selector is `Ready`, a download estimate is zero, the mount
 path is the package root next to the executable, the package kind is Game, and mounting happens
 without a picker; slots the table names but the host does not need answer `E_NOTIMPL` once each.
-Every other API is refused and logged.
+`XNetworking` (`xnetworking.rs`: api 37e56907-…, interface bf2346b2-…, the console table) gives
+the GDK's Xbox Live multiplayer port (3074) synchronously and asynchronously, the per-URL HTTP
+security information of a host without certificate pins (TLS 1.2 and 1.3 enabled, no
+thumbprints), and a connectivity hint that reports the host's ordinary internet access
+(unrestricted cost, Ethernet). Verifying a server certificate needs the WinHTTP request handle
+TLS would create, and WinHTTP here has no TLS, so that slot answers `E_NOTIMPL` once; the
+configuration-setting and statistics slots are refused the same way. Every other API is refused
+and logged.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its
