@@ -513,9 +513,17 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   `live 2.4k (2.1 GiB)` stays — the churn is nearly one-for-one, driven by `mapped`/`decommit`
   changes (xmem remapping pool views), not by streaming and not by the cap. Each dropped import
   is imported again by the next translation that reads its range.
-- Next design for that churn (not yet implemented): translate a title address that lies in an
-  xmem pool view to a stable host address inside one import of the pool file mapping instead of
-  the view's address, so remapping a view does not invalidate the import. The pool file's pages
+- Fixed: `import` now imports the **union** of the need and every import it overlaps (to a fix
+  point, bounded by `UNION_CAP` 64 MiB), and skips the import when an existing import already is
+  that union. Extents trimmed around two different accesses (mincore residency) overlap without
+  either containing the other, so the old code replaced one with the other and back every
+  submission. On the same loading scene: imports went from 44,000 per 60 submissions (15-30 GiB)
+  to 12-32 (7-95 MiB) with `live 2.2 GiB` steady, and the frames from 10-16 s to **0.4-0.6 s**
+  (frames advanced 5,754 -> 6,188 in four minutes instead of ~30 frames). The remaining `changed`
+  drops are the xmem remaps and are cheap.
+- Next design for the remaining remap drops (not scheduled yet): translate a title address that
+  lies in an xmem pool view to a stable host address inside one import of the pool file mapping
+  instead of the view's address, so remapping a view does not invalidate the import. The pool file's pages
   alias the same page cache, so content written through a view is visible through the mapping;
   `xmem` already gathers the contiguity/hole statistics (`AccessStats`, `SEEK_DATA`) the chunked
   import (`CHUNK_SLOTS`, 256 MiB) needs.

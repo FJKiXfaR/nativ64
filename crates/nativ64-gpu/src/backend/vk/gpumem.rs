@@ -38,6 +38,8 @@ const WINDOW: usize = 8 << 20;
 /// Window over pool-backed (shared) memory: the driver pins, and so populates, all of an import,
 /// and the title commits big pools it touches sparsely, so those imports stay small.
 const POOL_WINDOW: usize = 256 << 10;
+/// Most an import grows to when it takes over the imports it overlaps (see `import`).
+const UNION_CAP: usize = 64 << 20;
 
 /// Where a title address lives on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +197,12 @@ pub struct GpuMemory<'g> {
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
+    /// Imports dropped since the last `NATIV64_IMPORT_LOG` line, by reason: a recorded
+    /// change, replaced by a bigger/adjacent import, idle, or past the cap.
+    drop_changed: u64,
+    drop_replaced: u64,
+    drop_idle: u64,
+    drop_cap: u64,
 }
 
 impl<'g> GpuMemory<'g> {
@@ -208,6 +216,10 @@ impl<'g> GpuMemory<'g> {
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
+            drop_changed: 0,
+            drop_replaced: 0,
+            drop_idle: 0,
+            drop_cap: 0,
         }
     }
 
@@ -233,14 +245,19 @@ impl<'g> GpuMemory<'g> {
     fn retire(&mut self, idle: u64, cap: usize) -> bool {
         let epoch = self.epoch;
         let before = self.imports.len();
-        let dropped = &mut self.dropped;
-        self.imports.retain(|&s, i| {
-            let keep = epoch - i.used <= idle;
-            if !keep {
-                dropped.push((s, i.end));
-            }
-            keep
-        });
+        let mut idle_dropped = 0u64;
+        {
+            let dropped = &mut self.dropped;
+            self.imports.retain(|&s, i| {
+                let keep = epoch - i.used <= idle;
+                if !keep {
+                    dropped.push((s, i.end));
+                    idle_dropped += 1;
+                }
+                keep
+            });
+        }
+        self.drop_idle += idle_dropped;
         let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS;
         let mut bytes: usize = self
             .imports
@@ -263,6 +280,7 @@ impl<'g> GpuMemory<'g> {
                 if let Some(i) = self.imports.remove(&s) {
                     bytes -= i.buffer.len;
                     self.dropped.push((s, i.end));
+                    self.drop_cap += 1;
                 }
             }
         }
@@ -295,6 +313,7 @@ impl<'g> GpuMemory<'g> {
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
         let replaced = std::mem::take(&mut self.retired);
+        self.drop_replaced += replaced.len() as u64;
         self.dropped
             .extend(replaced.iter().map(|(s, i)| (*s, i.end)));
         drop(replaced);
@@ -363,11 +382,16 @@ impl<'g> GpuMemory<'g> {
             .collect();
         eprintln!(
             "nativ64-gpu: imports over 60 submissions: made {} ({:.1} MiB), dropped {} \
-             ({:.1} MiB), live {} ({:.1} MiB); changes [{}]",
+             ({:.1} MiB: changed {}, replaced {}, idle {}, cap {}), live {} ({:.1} MiB); \
+             changes [{}]",
             MADE.swap(0, Ordering::Relaxed),
             MADE_BYTES.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64,
             DROPPED.swap(0, Ordering::Relaxed),
             DROPPED_BYTES.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            std::mem::take(&mut self.drop_changed),
+            std::mem::take(&mut self.drop_replaced),
+            std::mem::take(&mut self.drop_idle),
+            std::mem::take(&mut self.drop_cap),
             self.imports.len(),
             self.imported_bytes() as f64 / (1 << 20) as f64,
             changes.join(" "),
@@ -395,6 +419,7 @@ impl<'g> GpuMemory<'g> {
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
+        let mut changed_dropped = 0u64;
         let dropped = &mut self.dropped;
         self.imports.retain(|&start, i| {
             let hit = changes
@@ -402,9 +427,11 @@ impl<'g> GpuMemory<'g> {
                 .any(|&(a, n)| a < i.end && start < a.saturating_add(n));
             if hit {
                 dropped.push((start, i.end));
+                changed_dropped += 1;
             }
             !hit
         });
+        self.drop_changed += changed_dropped;
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
@@ -511,8 +538,32 @@ impl<'g> GpuMemory<'g> {
         Some(Need { start, end, run })
     }
 
-    /// Imports `start..end`, replacing the imports overlapping it (too small, or the run grew).
-    fn import(&mut self, start: usize, end: usize) -> Option<()> {
+    /// Imports the need `need_start..need_end`, replacing the imports overlapping it (too small,
+    /// or the run grew).
+    ///
+    /// The replacement covers the union of the need and every import it overlaps (and, to fix
+    /// point, every import overlapping that union): an access that reaches sideways into a
+    /// window whose extent was trimmed to the resident pages around a *different* access used to
+    /// replace the old import with a range covering only its own side, and the next access of the
+    /// first side replaced it back -- every submission, forever. Importing the union keeps both
+    /// sides covered, so the imports only ever grow. The union is all host-mapped memory (the
+    /// need and every overlapping import are), and it is kept small (`UNION_CAP`).
+    fn import(&mut self, need_start: usize, need_end: usize) -> Option<()> {
+        let (start, end) = match self.import_union(need_start, need_end) {
+            (start, end) if end - start <= UNION_CAP => (start, end),
+            _ => (need_start, need_end),
+        };
+        // an import that already is the union (and holds the need) is not made again: the caller
+        // reached here because the *need* was not covered, but the union can be a range that
+        // another access's import already covers
+        let covered = self
+            .imports
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(&s, i)| s == start && i.end >= end);
+        if covered {
+            return Some(());
+        }
         let old: Vec<usize> = self
             .imports
             .range(..end)
@@ -570,6 +621,33 @@ impl<'g> GpuMemory<'g> {
             },
         );
         Some(())
+    }
+
+    /// `start..end` widened to the union of every import it overlaps, to a fix point (see
+    /// `import`). Can be larger than `UNION_CAP`; the caller imports the need alone then.
+    fn import_union(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        // each pass only grows the range, so this ends; the cap is a guard against a very long
+        // chain of adjacent imports, which the caller then imports the need alone for
+        for _ in 0..64 {
+            let mut grew = false;
+            for (&s, i) in self.imports.range(..end) {
+                if i.end <= start {
+                    continue;
+                }
+                if s < start {
+                    start = s;
+                    grew = true;
+                }
+                if i.end > end {
+                    end = i.end;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        (start, end)
     }
 
     /// The host range around `at` an import may cover: the committed run of the memory table,
@@ -856,6 +934,30 @@ mod tests {
         assert_eq!(grow_resident(&r, 0, 0), (0, 2));
         assert_eq!(grow_resident(&r, 7, 7), (4, 7));
         assert_eq!(grow_resident(&[false], 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn an_import_that_reaches_sideways_takes_its_neighbours_with_it() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x4000);
+        // two overlapping extents of one window, as resident_extent computes them around two
+        // different accesses: the second import is the union of both
+        m.import(a, a + 0x2000).unwrap();
+        assert_eq!((m.imports(), m.imported_bytes()), (1, 0x2000));
+        m.import(a + 0x1000, a + 0x3000).unwrap();
+        assert_eq!((m.imports(), m.imported_bytes()), (1, 0x3000));
+        assert_eq!(m.retired(), 1);
+        // asking for the first extent again is already covered by the union: no import, no
+        // replacement (without the union it replaced the union and churned every submission)
+        m.import(a, a + 0x2000).unwrap();
+        m.import(a + 0x1000, a + 0x3000).unwrap();
+        assert_eq!((m.imports(), m.imported_bytes()), (1, 0x3000));
+        assert_eq!(m.retired(), 1);
+        table::release(a).unwrap();
+        m.sync();
     }
 
     #[test]
