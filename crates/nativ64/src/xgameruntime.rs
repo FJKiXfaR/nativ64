@@ -260,6 +260,7 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
             .or_else(|| crate::xgamesave::query(api, iid))
             .or_else(|| crate::xpackage::query(api, iid))
             .or_else(|| crate::xnetworking::query(api, iid))
+            .or_else(|| crate::xstore::query(api, iid))
     }
 }
 

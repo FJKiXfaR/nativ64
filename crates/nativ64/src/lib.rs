@@ -95,6 +95,7 @@ pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xnetworking;
 pub mod xpackage;
+pub mod xstore;
 pub mod xuser;
 
 pub use api_ms_win_crt_runtime::{nativ64_set_command_line, set_command_line};
