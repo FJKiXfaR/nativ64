@@ -505,6 +505,87 @@ impl Physical {
 }
 
 static PHYSICAL: Mutex<Physical> = Mutex::new(Physical::REST);
+
+/// A gamepad state set from a file (`NATIV64_GAMEPAD_CONTROL=<path>`), for an operator driving
+/// the title without a physical pad: lines/tokens `buttons=0x4 lx=0.5 ly=-1 lt=0.2`, re-read
+/// when the file changes. The operator's axes replace the physical ones (zero means centred).
+static CONTROL: Mutex<Option<Physical>> = Mutex::new(None);
+
+/// Reads `key=value` control tokens into a [`Physical`]; unknown keys are reported once.
+pub fn parse_control(text: &str) -> Physical {
+    let mut p = Physical::REST;
+    for token in text.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "buttons" => {
+                let v = value.trim_start_matches("0x");
+                p.buttons = u32::from_str_radix(v, 16)
+                    .ok()
+                    .or_else(|| value.parse().ok())
+                    .unwrap_or(0);
+            }
+            "lx" => p.left_x = value.parse().unwrap_or(0.0),
+            "ly" => p.left_y = value.parse().unwrap_or(0.0),
+            "rx" => p.right_x = value.parse().unwrap_or(0.0),
+            "ry" => p.right_y = value.parse().unwrap_or(0.0),
+            "lt" => p.left_trigger = value.parse().unwrap_or(0.0),
+            "rt" => p.right_trigger = value.parse().unwrap_or(0.0),
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Watches `path` and applies its contents as the controlled pad state (`NATIV64_GAMEPAD_CONTROL`).
+pub fn start_control(path: &str) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let path = path.to_string();
+    std::thread::Builder::new()
+        .name("nativ64-control".into())
+        .spawn(move || {
+            let mut last: Option<std::time::SystemTime> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    // a deleted file releases the pad
+                    if CONTROL
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .is_some()
+                    {
+                        log_once_control("released");
+                    }
+                    last = None;
+                    continue;
+                };
+                let modified = meta.modified().ok();
+                if modified == last {
+                    continue;
+                }
+                last = modified;
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let p = parse_control(&text);
+                    *CONTROL.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+                }
+            }
+        })
+        .ok();
+}
+
+/// The controlled pad state, when `NATIV64_GAMEPAD_CONTROL` is in use and the file exists.
+pub fn control() -> Option<Physical> {
+    *CONTROL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn log_once_control(what: &str) {
+    eprintln!("nativ64: gamepad control {what}");
+}
 /// Whether a parsed `NATIV64_INPUT_SCRIPT` had an entry timed in presented frames.
 static FRAME_ANCHORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -514,6 +595,7 @@ static SCRIPT_AXES: Mutex<Physical> = Mutex::new(Physical::REST);
 /// The host joystick state as last read, with the scripted axes over it.
 pub fn physical() -> Physical {
     let mut p = *PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let controlled = control();
     let s = *SCRIPT_AXES.lock().unwrap_or_else(|e| e.into_inner());
     if s.left_x != 0.0 {
         p.left_x = s.left_x;
@@ -532,6 +614,15 @@ pub fn physical() -> Physical {
     }
     if s.right_trigger != 0.0 {
         p.right_trigger = s.right_trigger;
+    }
+    if let Some(c) = controlled {
+        p.buttons |= c.buttons;
+        p.left_x = c.left_x;
+        p.left_y = c.left_y;
+        p.right_x = c.right_x;
+        p.right_y = c.right_y;
+        p.left_trigger = c.left_trigger;
+        p.right_trigger = c.right_trigger;
     }
     p
 }

@@ -512,6 +512,10 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
     formats, host subgroup size and the translator revision (`shader/cache.rs`), so a later run
     reads them instead of translating again. `NATIV64_SHADER_CACHE_LOG=1` prints each lookup and
     its time.
+- `NATIV64_SCREENSHOT_REQUEST=<file>`: an operator writes the PNG path to dump into `<file>`; the
+  next presented frame is read back and written there, then the request is removed. This is how
+  an agent (through the MCP server in `tools/mcp-game`) sees the title without frame dumps on
+  every run.
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size

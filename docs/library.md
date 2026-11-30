@@ -88,6 +88,11 @@ gamepad events** (no `BTN_*` codes in their evdev capabilities) carry no buttons
 Escape = B, X/Y, arrows, Tab/M, Q/E) into the pad's buttons. `NATIV64_GAMEPAD_LOG=1` prints every
 joystick event and key a pad sends. Both readers retry while their device is missing, so a
 controller switched on after the title starts still works. Reading callbacks are stored and never fire.
+`NATIV64_GAMEPAD_CONTROL=<file>` makes the virtual gamepad follow that file instead of a pad:
+it holds `buttons=0x4 lx=0.5 ly=-1 lt=0.2` tokens, is re-read when its modification time changes
+(5 ms poll), and its axes replace the physical ones while it exists; deleting the file releases
+the pad. That is what an operator or the `tools/mcp-game` server drives a title with.
+
 Set `NATIV64_GAMEPAD=0` before the first GameInput use to leave the physical pad
 unread (the keyboard and the scripted pad still work); with the variable unset the loader starts
 no reader either.

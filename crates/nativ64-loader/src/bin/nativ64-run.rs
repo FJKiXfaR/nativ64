@@ -40,6 +40,16 @@ fn install_gamepad() {
     }
 }
 
+/// Starts the controlled-pad reader (`NATIV64_GAMEPAD_CONTROL=<file>`), whether or not a
+/// physical pad is read: an operator drives the title's virtual gamepad from a file.
+fn install_control() {
+    if let Ok(path) = std::env::var("NATIV64_GAMEPAD_CONTROL") {
+        if !path.is_empty() {
+            nativ64::gameinput::start_control(&path);
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args.iter().any(|a| a == "--check");
@@ -118,6 +128,7 @@ fn main() -> ExitCode {
     drop(data);
     if !check {
         install_window_backend();
+        install_control();
         install_gamepad();
         let full = std::fs::canonicalize(path)
             .map_or_else(|_| path.clone(), |p| p.to_string_lossy().into_owned());

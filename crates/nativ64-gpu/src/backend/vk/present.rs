@@ -70,6 +70,18 @@ pub fn dump_wanted(frame: u64) -> bool {
             || (every > 0 && frame.is_multiple_of(every)))
 }
 
+/// The file an operator writes to ask for one screenshot (`NATIV64_SCREENSHOT_REQUEST`): its
+/// contents are the PNG path to write, and the request is removed once the frame is dumped.
+fn screenshot_request() -> Option<&'static std::path::PathBuf> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("NATIV64_SCREENSHOT_REQUEST")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_ref()
+}
+
 impl<'g> VkBackend<'g> {
     /// Dump presented images (see `dump_wanted`) as PNGs in `dir` (created when missing).
     pub fn set_dump_dir(&mut self, dir: std::path::PathBuf) {
@@ -105,6 +117,17 @@ impl<'g> VkBackend<'g> {
             log_once("PresentX of a resource nothing rendered to: nothing shown".into());
             return;
         };
+        if let Some(request) = screenshot_request() {
+            if request.exists() {
+                let out = std::fs::read_to_string(request)
+                    .ok()
+                    .map(|t| std::path::PathBuf::from(t.trim()));
+                let _ = std::fs::remove_file(request);
+                if let Some(out) = out.filter(|p| !p.as_os_str().is_empty()) {
+                    self.dump_frame_to(resource, &out);
+                }
+            }
+        }
         if let Some(dir) = self.dump.clone().filter(|_| dump_wanted(self.frames)) {
             let t = super::profile::start();
             self.dump_frame(resource, &dir);
@@ -188,6 +211,12 @@ impl<'g> VkBackend<'g> {
     }
 
     fn dump_frame(&mut self, resource: usize, dir: &Path) {
+        let path = dir.join(format!("frame_{:05}.png", self.frames));
+        self.dump_frame_to(resource, &path);
+    }
+
+    /// Dumps `resource` to `path` (one PNG).
+    fn dump_frame_to(&mut self, resource: usize, path: &Path) {
         let Some(rb) = self.read_back(resource) else {
             return;
         };
@@ -195,8 +224,10 @@ impl<'g> VkBackend<'g> {
             log_once(format!("the dump does not convert {:?}", rb.format));
             return;
         };
-        let path = dir.join(format!("frame_{:05}.png", self.frames));
-        if let Err(e) = write_png(&path, rb.width, rb.height, &rgba) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = write_png(path, rb.width, rb.height, &rgba) {
             log_once(format!("cannot write {}: {e}", path.display()));
         }
     }
