@@ -80,6 +80,7 @@ pub mod seh;
 mod slots;
 pub mod vcruntime140;
 pub mod windowing;
+pub mod winhttp;
 pub mod ws2_32;
 pub mod xapu;
 pub mod xasync;
@@ -124,6 +125,7 @@ pub static TABLES: &[&[Export]] = &[
     mfplat::EXPORTS,
     mfplat_attrs::EXPORTS,
     mfreadwrite::EXPORTS,
+    winhttp::EXPORTS,
     xaudio2_9::EXPORTS,
     crypt32::EXPORTS,
     oleaut32::EXPORTS,
