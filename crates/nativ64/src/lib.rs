@@ -51,6 +51,7 @@ pub mod api_ms_win_crt_stdio;
 pub mod api_ms_win_crt_string;
 pub mod api_ms_win_crt_time;
 pub mod api_ms_win_crt_utility;
+pub mod api_ms_win_eventing_classicprovider;
 pub mod api_ms_win_eventing_provider;
 pub mod ext_ms_win_rtcore_ntuser_message;
 pub mod ext_ms_win_rtcore_ntuser_message_ansi;
@@ -95,6 +96,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_winrt_error::EXPORTS,
     api_ms_win_core_windowserrorreporting::EXPORTS,
     api_ms_win_core_winrt_string::EXPORTS,
+    api_ms_win_eventing_classicprovider::EXPORTS,
     api_ms_win_core_errorhandling::EXPORTS,
     api_ms_win_core_errorhandling::ASM_EXPORTS,
     api_ms_win_core_fibers::EXPORTS,
