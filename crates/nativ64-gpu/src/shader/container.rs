@@ -705,7 +705,9 @@ fn parse_fspx(part: &[u8]) -> Result<FspxProgram, ShaderError> {
         match tag {
             0x41 | 0x42 => records.push(*record),
             0x43 => break,
-            _ => return Err(malformed("unknown metadata record")),
+            // A record kind we do not model ends the list we read; the program itself is
+            // still usable from the 0x41 rows before it.
+            _ => break,
         }
     }
     Ok(FspxProgram {

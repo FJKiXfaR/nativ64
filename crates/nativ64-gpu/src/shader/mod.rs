@@ -338,10 +338,29 @@ pub fn observe(stage: &str, bytes: &[u8]) {
     }
     let parsed = parse(bytes);
     if let Err(e) = &parsed {
-        eprintln!(
-            "nativ64: shader {hash:016x} ({stage}, {} bytes): {e}",
-            bytes.len()
-        );
+        // A loading burst can create thousands of these (the title's pipeline library): print
+        // the first few of each distinct error and count the rest, so the log does not become
+        // the frame time.
+        static COUNTS: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+        let text = e.to_string();
+        let n = {
+            let mut g = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(std::collections::HashMap::new);
+            let n = map.entry(text.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if n <= 3 || n.is_power_of_two() {
+            eprintln!(
+                "nativ64: shader {hash:016x} ({stage}, {} bytes): {text}{}",
+                bytes.len(),
+                if n > 3 {
+                    format!(" (x{n} such blobs)")
+                } else {
+                    String::new()
+                }
+            );
+        }
     }
     if let Some(dir) = std::env::var_os("NATIV64_DUMP_SHADERS") {
         if let Err(e) = dump(Path::new(&dir), stage, hash, bytes, &parsed) {
