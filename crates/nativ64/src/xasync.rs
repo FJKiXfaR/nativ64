@@ -549,6 +549,19 @@ pub extern "win64" fn XAsyncRun(
     if work == 0 || block.is_null() {
         return E_INVALIDARG;
     }
+    // The caller's first argument must be code of a registered image: the console's slot
+    // layout gives this slot a guest function pointer, and calling anything else faults the
+    // host (a run of the title did). Until the slot's exact signature is proven from the
+    // binary, an argument that is not guest code is refused.
+    if crate::process::image_range_of(work).is_none() {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        WARNED.get_or_init(|| {
+            eprintln!(
+                "nativ64: XAsyncRun with a work pointer outside every image ({work:#x}): refused"
+            )
+        });
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passed a code pointer of its own image and a live async block.
     let work: unsafe extern "win64" fn(*mut AsyncBlock) = unsafe { std::mem::transmute(work) };
     // SAFETY: as above.
