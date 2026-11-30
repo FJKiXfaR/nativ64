@@ -1118,12 +1118,25 @@ mod tests {
                 assert!(!obj.is_null());
                 assert_eq!(release(obj as *mut SystemObj), 0);
             }
-            // XAsyncRun (task queue slot 6) refuses a null work callback.
+            // XAsyncBegin (task queue slot 6) refuses a null block.
             let mut q = std::ptr::null_mut();
             QueryApiImpl(&xasync::PROVIDER, &xasync::PROVIDER, &mut q);
-            let run: unsafe extern "win64" fn(usize, *mut c_void, *mut c_void) -> i32 =
-                method(q, 6);
-            assert!((unsafe { run(0, std::ptr::null_mut(), std::ptr::null_mut()) }) < 0);
+            let begin: unsafe extern "win64" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+                *const u8,
+                usize,
+            ) -> i32 = method(q, 6);
+            assert!(
+                begin(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                ) < 0
+            );
             let mut obj = std::ptr::null_mut();
             assert_eq!(
                 QueryApiImpl(&xuser::PROVIDER, &xasync::PROVIDER, &mut obj),

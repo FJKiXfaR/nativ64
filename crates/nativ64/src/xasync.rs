@@ -538,39 +538,103 @@ pub fn finished(
     started
 }
 
-/// `XAsyncRun(work, context, block)` (queue slot 6): the guest work callback runs to
-/// completion and the call completes with `S_OK` and no result data. The title uses it for
-/// small one-shot tasks (its start-up flow waits on such a task before moving on).
-pub extern "win64" fn XAsyncRun(
-    work: usize,
-    _context: *mut c_void,
-    block: *mut AsyncBlock,
-) -> HRESULT {
-    if work == 0 || block.is_null() {
+/// Whether `addr` lies in an executable mapping of this process (`/proc/self/maps`): guest
+/// code lives in mappings loaded from the title's images, not in the registered image table
+/// alone, so this is the check the console's function pointers are validated with.
+fn executable(addr: usize) -> bool {
+    use std::sync::OnceLock;
+    static MAPS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+    let maps = MAPS.get_or_init(|| {
+        let mut v = Vec::new();
+        if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(range), Some(_perms)) = (it.next(), it.next()) else {
+                    continue;
+                };
+                if line
+                    .split_whitespace()
+                    .nth(1)
+                    .is_some_and(|p| p.contains('x'))
+                {
+                    if let Some((a, b)) = range.split_once('-') {
+                        if let (Ok(a), Ok(b)) =
+                            (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+                        {
+                            v.push((a, b));
+                        }
+                    }
+                }
+            }
+        }
+        v
+    });
+    maps.iter().any(|&(a, b)| addr >= a && addr < b)
+}
+
+// The guest provider table of the `XAsyncBegin` call in flight on this thread.
+thread_local! {
+    static GUEST_PROVIDER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Adapts a guest provider table (`{begin, doWork, end, cancel, cleanup}`, the console's
+/// `XAsyncProvider`) to this module's provider protocol.
+extern "win64" fn guest_provider(op: u32, data: *const ProviderData) -> HRESULT {
+    let table = GUEST_PROVIDER.with(|c| c.get());
+    if table == 0 {
         return E_INVALIDARG;
     }
-    // The caller's first argument must be code of a registered image: the console's slot
-    // layout gives this slot a guest function pointer, and calling anything else faults the
-    // host (a run of the title did). Until the slot's exact signature is proven from the
-    // binary, an argument that is not guest code is refused.
-    if crate::process::image_range_of(work).is_none() {
-        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        WARNED.get_or_init(|| {
-            eprintln!(
-                "nativ64: XAsyncRun with a work pointer outside every image ({work:#x}): refused"
-            )
-        });
+    // SAFETY: the table came from the title's `XAsyncBegin`; its slots are its own functions.
+    let slot = unsafe { (table as *const usize).add(op as usize).read() };
+    if slot == 0 || !executable(slot) {
         return E_INVALIDARG;
     }
-    // SAFETY: the title passed a code pointer of its own image and a live async block.
-    let work: unsafe extern "win64" fn(*mut AsyncBlock) = unsafe { std::mem::transmute(work) };
+    // SAFETY: a function of one of the title's images, taking the provider data.
+    let f: unsafe extern "win64" fn(*const ProviderData) -> HRESULT =
+        unsafe { std::mem::transmute(slot) };
     // SAFETY: as above.
-    unsafe { work(block) };
-    // A work callback that completed the call itself leaves a state we must not overwrite; the
-    // runtime treats a second completion through a fresh call as already finished.
-    static RUN: u8 = 0;
-    let identity: *const c_void = (&raw const RUN).cast();
-    finished(block, identity, S_OK, Vec::new())
+    unsafe { f(data) }
+}
+
+/// Queue slot 6: the title's `XAsyncBegin(block, context, identity, name, provider)` - the
+/// arguments show a block in the title's heap, a context, code as the identity, and a provider
+/// table. The call is started with the guest provider adapted to this module's protocol; the
+/// title then schedules it (`XAsyncSchedule`) and takes its result as the GDK documents.
+pub extern "win64" fn xasync_begin_guest(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
+    name: *const u8,
+    provider: usize,
+) -> HRESULT {
+    if std::env::var_os("NATIV64_XASYNC_DEBUG").is_some() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 8 || n.is_power_of_two() {
+            // SAFETY: the provider table is the title's; its first words are function pointers.
+            let words = unsafe {
+                if provider == 0 {
+                    [0; 5]
+                } else {
+                    let p = provider as *const usize;
+                    [
+                        p.read(),
+                        p.add(1).read(),
+                        p.add(2).read(),
+                        p.add(3).read(),
+                        p.add(4).read(),
+                    ]
+                }
+            };
+            eprintln!(
+                "nativ64: XAsyncBegin block {block:p} context {context:p} identity {identity:p} name {name:p} provider {provider:#x} table {words:x?}"
+            );
+        }
+    }
+    let previous = GUEST_PROVIDER.with(|c| c.replace(provider));
+    let hr = XAsyncBegin(block, context, identity, name, Some(guest_provider));
+    GUEST_PROVIDER.with(|c| c.set(previous));
+    hr
 }
 
 // Queue functions, as the provider object's methods.
@@ -795,7 +859,7 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
     m_get_status,        // 3 XAsyncGetStatus
     m_get_result_size,   // 4
     m_cancel,            // 5
-    XAsyncRun,           // XAsyncRun
+    xasync_begin_guest,  // XAsyncBegin
     m_begin,             // 7
     t::<8>(),            // (unknown)
     m_schedule,          // 9
