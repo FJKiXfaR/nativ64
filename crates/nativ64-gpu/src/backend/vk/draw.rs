@@ -102,7 +102,12 @@ impl Default for ListState {
 impl ListState {
     fn apply(&mut self, c: &Command) {
         match c {
-            Command::SetPipeline { pipeline } => self.pipeline = *pipeline,
+            Command::SetPipeline { pipeline } => {
+                if std::env::var_os("NATIV64_REPLAY_DEBUG").is_some() {
+                    eprintln!("nativ64-replay: set {}", describe_pipeline(*pipeline));
+                }
+                self.pipeline = *pipeline
+            }
             Command::ClearState { pipeline } => {
                 *self = ListState {
                     pipeline: *pipeline,
@@ -377,6 +382,23 @@ pub(super) unsafe fn pipeline_data<'a>(ptr: usize) -> Option<&'a PipelineData> {
     let obj = ptr as *mut c_void;
     (XObject::<PipelineData>::prefix(obj).iface() == Iface::PipelineState)
         .then(|| XObject::<PipelineData>::data(obj))
+}
+
+/// `#serial [stages]` of a pipeline pointer, for `NATIV64_REPLAY_DEBUG`.
+fn describe_pipeline(ptr: usize) -> String {
+    if ptr == 0 {
+        return "none".into();
+    }
+    // SAFETY: the pointer was recorded from a live pipeline object of ours (or is 0).
+    match unsafe { pipeline_data(ptr) } {
+        Some(pd) => format!(
+            "#{} graphics {} {:?}",
+            pd.serial,
+            pd.graphics.is_some(),
+            pd.stages.iter().map(|s| s.name).collect::<Vec<_>>()
+        ),
+        None => "not a pipeline".into(),
+    }
 }
 
 fn skip<T>(s: Skip) -> Result<T, Skip> {
