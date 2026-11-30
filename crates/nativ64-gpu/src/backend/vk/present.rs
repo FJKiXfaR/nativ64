@@ -87,25 +87,47 @@ fn screenshot_request() -> Option<&'static std::path::PathBuf> {
 /// controller scans out a plane resource whose relation to the render target we cannot name
 /// yet; without the fallback the window shows the empty presented surface). `None` when no
 /// draw wrote anywhere: the presented resource is shown as before.
-pub fn present_source(presented: usize, drawn: &[(usize, u32, u32)]) -> (usize, bool) {
+/// `NATIV64_PRESENT_PICK`: `newest` (default) shows the drawn target created last, `last` the
+/// one drawn last, `largest` the biggest.
+fn pick_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| match std::env::var("NATIV64_PRESENT_PICK").as_deref() {
+        Ok("last") => "last",
+        Ok("largest") => "largest",
+        _ => "newest",
+    })
+}
+
+/// As [`present_source`], with each drawn target's creation order: `newest` picks the largest
+/// order (the current screen's own target), `last` the last drawn, `largest` the biggest area.
+pub fn present_source_with(
+    presented: usize,
+    drawn: &[(usize, u32, u32)],
+    created: &std::collections::HashMap<usize, u64>,
+) -> (usize, bool) {
     if drawn.iter().any(|&(r, _, _)| r == presented) || drawn.is_empty() {
         return (presented, false);
     }
-    // Prefer the last drawn target: a UI/composite pass is recorded after the video/scene
-    // passes it covers, while the largest target is often the full-screen video behind it.
-    // `NATIV64_PRESENT_LARGEST=1` restores the plain largest-area choice for comparison.
-    static LARGEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LARGEST.get_or_init(|| std::env::var("NATIV64_PRESENT_LARGEST").is_ok_and(|v| v != "0")) {
-        return (
+    let order = |r: usize| created.get(&r).copied().unwrap_or(0);
+    match pick_mode() {
+        "last" => (drawn.last().map(|&(r, _, _)| r).unwrap_or(presented), true),
+        "largest" => (
             drawn
                 .iter()
                 .max_by_key(|&&(_, w, h)| u64::from(w) * u64::from(h))
                 .map(|&(r, _, _)| r)
                 .unwrap_or(presented),
             true,
-        );
+        ),
+        _ => (
+            drawn
+                .iter()
+                .max_by_key(|&&(r, w, h)| (order(r), u64::from(w) * u64::from(h)))
+                .map(|&(r, _, _)| r)
+                .unwrap_or(presented),
+            true,
+        ),
     }
-    (drawn.last().map(|&(r, _, _)| r).unwrap_or(presented), true)
 }
 
 impl<'g> VkBackend<'g> {
@@ -142,7 +164,8 @@ impl<'g> VkBackend<'g> {
             let line = self.memory_line();
             eprintln!("{line}");
         }
-        let (source, fallback) = present_source(resource, &self.frame_targets);
+        let (source, fallback) =
+            present_source_with(resource, &self.frame_targets, &self.created_seq);
         let rect = if fallback { None } else { rect };
         let (image, w, h) = match self.colour_image(source) {
             Some(v) => v,
@@ -322,28 +345,36 @@ mod tests {
     }
     #[test]
     fn the_presented_resource_is_shown_when_the_draws_wrote_it() {
-        use super::present_source;
-        assert_eq!(present_source(5, &[(5, 1920, 1080)]), (5, false));
+        use super::present_source_with;
+        let none = std::collections::HashMap::new();
         assert_eq!(
-            present_source(7, &[(6, 3840, 2160), (7, 1920, 1080)]),
+            present_source_with(5, &[(5, 1920, 1080)], &none),
+            (5, false)
+        );
+        assert_eq!(
+            present_source_with(7, &[(6, 3840, 2160), (7, 1920, 1080)], &none),
             (7, false)
         );
-        assert_eq!(present_source(5, &[]), (5, false));
+        assert_eq!(present_source_with(5, &[], &none), (5, false));
     }
 
     #[test]
-    fn an_empty_presented_resource_falls_back_to_the_last_drawn_target() {
-        use super::present_source;
-        // the UI/composite pass is recorded after the full-screen video it covers: the last
-        // drawn target is the one to show, even when the video target is larger
+    fn an_empty_presented_resource_falls_back_to_a_drawn_target() {
+        use super::present_source_with;
+        let none = std::collections::HashMap::new();
+        // no UI target exists yet: the largest drawn target is the best answer
         assert_eq!(
-            present_source(9, &[(4, 3840, 2160), (8, 1920, 1080)]),
-            (8, true)
-        );
-        assert_eq!(present_source(9, &[(8, 800, 600)]), (8, true));
-        assert_eq!(
-            present_source(9, &[(8, 1920, 1080), (4, 3840, 2160)]),
+            present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &none),
             (4, true)
+        );
+        assert_eq!(present_source_with(9, &[(8, 800, 600)], &none), (8, true));
+        // with a creation order the newest resource wins even when it is smaller
+        let mut created = std::collections::HashMap::new();
+        created.insert(4, 1);
+        created.insert(8, 2);
+        assert_eq!(
+            present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &created),
+            (8, true)
         );
     }
 }

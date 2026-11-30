@@ -283,6 +283,10 @@ pub struct VkBackend<'g> {
     /// (see `present_source`; the console's display controller scans out a plane resource we
     /// cannot name yet).
     pub(super) frame_targets: Vec<(usize, u32, u32)>,
+    /// Creation order of the colour targets (the newest one is usually the current screen:
+    /// a UI opened later is a newer resource than the video/logo target behind it).
+    pub(super) created_seq: std::collections::HashMap<usize, u64>,
+    pub(super) next_seq: u64,
     /// The addresses of evicted images not made again since (upload counters): at most one
     /// per address a texture was made at.
     pub(super) evicted_at: HashSet<u64>,
@@ -450,6 +454,8 @@ impl<'g> VkBackend<'g> {
             dd: Default::default(),
             evicted_at: HashSet::new(),
             frame_targets: Vec::new(),
+            created_seq: std::collections::HashMap::new(),
+            next_seq: 0,
             mem_report: None,
             image_live: 0,
             alloc_budget: u64::MAX,
@@ -639,6 +645,8 @@ impl<'g> VkBackend<'g> {
         let made = self.make_image(d, cb, desc, address);
         let out = made.as_ref().map(TitleImage::img);
         self.images.insert(res, made);
+        self.next_seq += 1;
+        self.created_seq.insert(res, self.next_seq);
         out
     }
 
