@@ -381,28 +381,35 @@ impl NativeProgram {
         }
         let mut layout = Vec::new();
         let mut used = Vec::new();
+        // A 0x41 record names one resource the program reads, in the console layout: tag, then
+        // u8 resource kind (0 SRV, 1 sampler, 2 CBV, 3 UAV), u8 root type, u16 0, u32 table
+        // offset in dwords, u32 shader register of the first descriptor, u32 view dimension
+        // (1 buffer, 4 2D, 0 root view), u8 descriptor dwords, u8 first user-data dword, u8
+        // root slot, u8 0, u32 -1, u32 0.
         for r in &fspx.records {
             if r[0] != 0x41 {
                 continue;
             }
             let w = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().expect("4 bytes"));
+            let (root_type, table_offset, register, descriptor_dwords, user_dword, root_slot) =
+                (r[5], w(8), w(12), r[20], r[21], r[22]);
             layout.push(RootLayout {
-                root_type: u32::from(r[1]),
-                table_offset: w(4),
-                user_sgprs: 1,
-                base_register: w(8),
-                first_user_dword: r[17],
-                root_slot: r[18],
+                root_type: u32::from(root_type),
+                table_offset,
+                user_sgprs: 2,
+                base_register: register,
+                first_user_dword: user_dword,
+                root_slot,
             });
             used.push(UsedResource {
-                kind: r[0],
-                root_type: r[1],
-                table_offset: w(4),
-                lower_bound: w(8),
+                kind: r[4],
+                root_type,
+                table_offset,
+                lower_bound: register,
                 stride: 0,
-                descriptor_dwords: r[16],
-                first_user_dword: r[17],
-                root_slot: r[18],
+                descriptor_dwords,
+                first_user_dword: user_dword,
+                root_slot,
             });
         }
         let user_sgprs = fspx.rsrc2 >> 1 & 0x1f;
