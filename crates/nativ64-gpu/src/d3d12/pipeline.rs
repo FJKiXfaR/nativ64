@@ -403,7 +403,6 @@ pub unsafe extern "win64" fn create_compute_x(
 }
 
 /// `E_NOTIMPL`.
-const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 /// `E_ACCESSDENIED`.
 const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 
@@ -415,18 +414,93 @@ const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 /// `out` is NULL or writable.
 pub unsafe extern "win64" fn deserialize_x(
     _this: *mut c_void,
-    _state: *const u8,
-    _iid: *const Guid,
+    desc: *const u8,
+    iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        eprintln!("nativ64: DeserializePipelineStateX: console pipeline caches are not supported");
-    });
-    if !out.is_null() {
-        *out = std::ptr::null_mut();
+    if desc.is_null() {
+        return fail(out);
     }
-    E_NOTIMPL
+    // The console description: the root signature at +0x00, then (pointer, size) pairs for the
+    // FSPX state (kind 0) at +0x08, the hash (kind 1) at +0x18, a copy of the GFX10 code
+    // (kind 6) at +0x28 with its exact size at +0x30, and the metadata (kind 7) at +0x38.
+    // SAFETY: the caller passes a readable console description.
+    let raw = unsafe { std::slice::from_raw_parts(desc, 0x48) };
+    let root = root_of(u64_at(raw, 0));
+    let pairs = [(0x08usize, 0u32), (0x18, 1), (0x28, 6), (0x38, 7)];
+    let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (at, kind) in pairs {
+        let (p, n) = (u64_at(raw, at), u64_at(raw, at + 8));
+        if p == 0 || n == 0 || n > MAX_FSPX_PART as u64 {
+            return fail(out);
+        }
+        // SAFETY: the console description promises a readable `n`-byte blob.
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) }.to_vec();
+        parts.push((kind, bytes));
+    }
+    let Some(container) = fspx_container(&parts) else {
+        return fail(out);
+    };
+    make(
+        data(
+            root,
+            vec![Stage {
+                name: "compute",
+                bytes: container,
+            }],
+            None,
+        ),
+        iid,
+        out,
+    )
+}
+
+/// Most bytes accepted from one console-description pair (the largest FSPX kind is a few KiB).
+const MAX_FSPX_PART: usize = 16 << 20;
+
+/// A `DXBC` container holding one `FSPX` program in an `ACCC` part, built from a console
+/// pipeline description's (kind, bytes) pairs: the shape the shader parser takes for such a
+/// program (container parser: header at 0x00, version at 0x14, total size at 0x18, part count at
+/// 0x1c, part offsets from 0x20, part headers of fourcc + size).
+fn fspx_container(parts: &[(u32, Vec<u8>)]) -> Option<Vec<u8>> {
+    // Build the FSPX directory: header, one entry per part, then the payloads.
+    let mut fspx = vec![0u8; 0x10 + 16 * parts.len()];
+    fspx[0..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+    let mut payload = fspx.len();
+    for (i, (kind, bytes)) in parts.iter().enumerate() {
+        let entry = 0x10 + 16 * i;
+        fspx[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
+        fspx[entry + 4..entry + 8].copy_from_slice(&(payload as u32).to_le_bytes());
+        fspx[entry + 8..entry + 12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        payload += bytes.len();
+    }
+    let mut body = fspx;
+    for (_, bytes) in parts {
+        body.extend_from_slice(bytes);
+    }
+    // One ACCC part in a DXBC header; SFI0 is the token the console containers carry.
+    let sfi0 = [0u8; 8];
+    let n = 2usize;
+    let table = 0x20 + 4 * n;
+    let accc_at = table;
+    let sfi0_at = accc_at + 8 + body.len();
+    let total = sfi0_at + 8 + sfi0.len();
+    let mut out = vec![0u8; total];
+    out[0..4].copy_from_slice(b"DXBC");
+    out[0x14] = 1; // version 1.0
+    out[0x18..0x1c].copy_from_slice(&(total as u32).to_le_bytes());
+    out[0x1c..0x20].copy_from_slice(&(n as u32).to_le_bytes());
+    out[0x20..0x24].copy_from_slice(&(accc_at as u32).to_le_bytes());
+    out[0x24..0x28].copy_from_slice(&(sfi0_at as u32).to_le_bytes());
+    out[accc_at..accc_at + 4].copy_from_slice(b"ACCC");
+    out[accc_at + 4..accc_at + 8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    out[accc_at + 8..accc_at + 8 + body.len()].copy_from_slice(&body);
+    out[sfi0_at..sfi0_at + 4].copy_from_slice(b"SFI0");
+    out[sfi0_at + 4..sfi0_at + 8].copy_from_slice(&(sfi0.len() as u32).to_le_bytes());
+    out[sfi0_at + 8..].copy_from_slice(&sfi0);
+    Some(out)
 }
 
 /// The console's `SerializePipelineStateX(pso, ...)` (device slots 56 and 66): not available in a
@@ -552,6 +626,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_console_description_becomes_a_container_the_parser_takes() {
+        let packet = {
+            let mut p = vec![0u8; 0x1c];
+            p[0x0c..0x0e].copy_from_slice(&8u16.to_le_bytes());
+            p[0x0e..0x10].copy_from_slice(&4u16.to_le_bytes());
+            p[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+            p[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
+            p[0x18..0x1c].copy_from_slice(&0x1234u32.to_le_bytes());
+            p
+        };
+        let code = vec![0x11u8, 0, 0, 0, 0x22, 0, 0, 0];
+        let mut meta = vec![0u8; 0x18 + 64];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        let meta_size = (meta.len() as u32) - 0x14;
+        meta[4..8].copy_from_slice(&meta_size.to_le_bytes());
+        meta[8..12].copy_from_slice(&2u32.to_le_bytes());
+        meta[0x18] = 0x41;
+        meta[0x18 + 32] = 0x43;
+        let container =
+            fspx_container(&[(0, packet), (1, vec![0u8; 16]), (6, code), (7, meta)]).unwrap();
+        let p = crate::shader::parse(&container).unwrap();
+        assert_eq!(p.kind, crate::shader::container::ProgramKind::Compute);
+        let cs = p.native.cs.as_ref().expect("a compute record");
+        assert_eq!(cs.vgprs, 12);
+        match &cs.data {
+            crate::shader::native::StageData::Compute(c) => assert_eq!(c.group, [8, 4, 1]),
+            other => panic!("not a compute record: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deserialize_x_builds_a_pipeline_from_the_console_description() {
+        let packet = vec![0u8; 0x1c];
+        let code = vec![0u8; 8];
+        let meta = vec![0u8; 0x18];
+        let mut desc = [0u8; 0x48];
+        let mut put = |at: usize, data: &[u8]| {
+            desc[at..at + 8].copy_from_slice(&(data.as_ptr() as u64).to_le_bytes());
+            desc[at + 8..at + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        };
+        put(0x08, &packet);
+        let hash = vec![0u8; 16];
+        put(0x18, &hash);
+        put(0x28, &code);
+        put(0x38, &meta);
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            deserialize_x(
+                std::ptr::null_mut(),
+                desc.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut out,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        let vt = unsafe { *(out as *const *const usize) };
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(*vt.add(2)) };
+        assert_eq!(unsafe { release(out) }, 0);
+    }
+
+    #[test]
     fn slot_11_answers_the_scratch_size_through_a_blob() {
         let mut out: *mut c_void = std::ptr::null_mut();
         let hr = unsafe { get_scratch_size(N, 0, 0, &mut out) };
@@ -636,14 +773,15 @@ mod tests {
     fn console_cache_and_debug_slots() {
         let mut out = 0x1234 as *mut c_void;
         unsafe {
+            // A NULL console description is invalid; the object is cleared.
             assert_eq!(
                 deserialize_x(N, std::ptr::null(), std::ptr::null(), &mut out),
-                E_NOTIMPL
+                E_INVALIDARG
             );
             assert!(out.is_null());
             assert_eq!(
                 deserialize_x(N, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
-                E_NOTIMPL
+                E_INVALIDARG
             );
             assert_eq!(serialize_x(N, N), E_ACCESSDENIED);
             assert_eq!(set_debug_flags_x(N, 7), 0);

@@ -728,10 +728,10 @@ impl Container<'_> {
 }
 
 #[cfg(test)]
-mod fspx_tests {
+pub(crate) mod fspx_tests {
     use super::*;
 
-    fn synthetic_fspx() -> Vec<u8> {
+    pub(crate) fn synthetic_fspx() -> Vec<u8> {
         // header + three 16-byte entries, then packet/code/metadata.
         let mut b = vec![0u8; 0x200];
         b[0..4].copy_from_slice(b"FSPX");

@@ -338,6 +338,67 @@ impl NativeProgram {
         })
     }
 
+    /// A native program from an unpacked `FSPX` compute program (the upscaler's shaders): the
+    /// kind-6 code becomes the payload and the single record, the kind-0 state supplies the
+    /// dispatch settings, and the kind-7 `0x41` records become the root layout and used-resource
+    /// entries. The wave32 flag sits in the record flags bit 5; FSPX has no SGPR count, so the
+    /// bound is left at the hardware maximum (the decoder scans what the code uses).
+    pub fn from_fspx(fspx: &crate::shader::container::FspxProgram) -> Result<Self, ShaderError> {
+        if fspx.code.is_empty() {
+            return Err(ShaderError::Truncated("FSPX: empty code".into()));
+        }
+        let mut layout = Vec::new();
+        let mut used = Vec::new();
+        for r in &fspx.records {
+            if r[0] != 0x41 {
+                continue;
+            }
+            let w = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().expect("4 bytes"));
+            layout.push(RootLayout {
+                root_type: u32::from(r[1]),
+                table_offset: w(4),
+                user_sgprs: 1,
+                base_register: w(8),
+                first_user_dword: r[17],
+                root_slot: r[18],
+            });
+            used.push(UsedResource {
+                kind: r[0],
+                root_type: r[1],
+                table_offset: w(4),
+                lower_bound: w(8),
+                stride: 0,
+                descriptor_dwords: r[16],
+                first_user_dword: r[17],
+                root_slot: r[18],
+            });
+        }
+        let user_sgprs = fspx.rsrc2 >> 1 & 0x1f;
+        let cs = Record {
+            at: 0,
+            code_offset: 0,
+            code_size: fspx.code.len() as u64,
+            flags: if fspx.wave64 { 0 } else { 0x20 },
+            lds_bytes: 0,
+            vgprs: u32::from(fspx.vgprs),
+            sgprs: user_sgprs + 8,
+            layout,
+            used,
+            data: StageData::Compute(CsData {
+                rsrc2: fspx.rsrc2,
+                group: fspx.threads,
+            }),
+        };
+        Ok(NativeProgram {
+            payload: fspx.code.clone(),
+            present: vec![("cs", 0)],
+            vs: None,
+            ps: None,
+            cs: Some(cs),
+            mesh: None,
+        })
+    }
+
     /// The decoded records, `(slot name, record)`, in slot order.
     pub fn records(&self) -> Vec<(&'static str, &Record)> {
         [

@@ -93,26 +93,31 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedShader, ShaderError> {
     let dxil: Dxil = match c.dxil() {
         Ok(d) => d,
         Err(e) => {
-            // Native-compiled console programs (the upscaler's compute shaders) ship an
-            // `FSPX` program in `ACCC` instead of a `DXIL` part; report that distinctly so a
-            // refusal says which form it saw.
-            if let Some(fspx) = c.fspx() {
-                let what = match fspx {
-                    Ok(p) => format!(
-                        "{} threads, wave64 {}, {} VGPRs, {} code bytes, {} metadata records",
-                        p.threads.map(|t| t.to_string()).join("x"),
-                        p.wave64,
-                        p.vgprs,
-                        p.code.len(),
-                        p.records.len()
-                    ),
-                    Err(e) => format!("unparseable: {e}"),
-                };
-                return Err(ShaderError::Unsupported(format!(
-                    "native FSPX console program ({what}): translation is not wired yet"
-                )));
-            }
-            return Err(e);
+            // Native-compiled console programs (the upscaler's compute shaders) carry an
+            // `FSPX` program in `ACCC` instead of a `DXIL` part: unpack it into the same native
+            // program the DXIL path produces, so the single translation path takes it.
+            let Some(fspx) = c.fspx() else {
+                return Err(e);
+            };
+            let fspx = match fspx {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(ShaderError::Unsupported(format!(
+                        "native FSPX console program: {e}"
+                    )))
+                }
+            };
+            let native = NativeProgram::from_fspx(&fspx)?;
+            return Ok(ParsedShader {
+                kind: ProgramKind::Compute,
+                program_version: (6, 0),
+                dxil_version: 0,
+                parts: c.parts.iter().map(|p| (p.fourcc, p.size)).collect(),
+                input_signature: c.signature(b"ISG1")?,
+                output_signature: c.signature(b"OSG1")?,
+                native,
+                native_programs: 1,
+            });
         }
     };
     let mut programs = Vec::new();
@@ -486,6 +491,32 @@ mod tests {
             (b"DXIL", dxil(kind, &entries)),
             (b"PRIV", vec![0; 12]),
         ])
+    }
+
+    #[test]
+    fn an_fspx_compute_container_parses_into_a_native_program() {
+        let fspx = super::container::fspx_tests::synthetic_fspx();
+        let blob = container(&[
+            (b"SFI0", vec![0; 8]),
+            (b"ISG1", sig(&[])),
+            (b"OSG1", sig(&[])),
+            (b"ACCC", fspx),
+        ]);
+        let p = parse(&blob).unwrap();
+        assert_eq!(p.kind, ProgramKind::Compute);
+        let cs = p.native.cs.as_ref().expect("a compute record");
+        assert_eq!(
+            cs.data,
+            StageData::Compute(super::native::CsData {
+                rsrc2: 0x1234,
+                group: [8, 4, 1]
+            })
+        );
+        assert!(!cs.wave32(), "the synthetic packet is wave64");
+        assert_eq!(cs.vgprs, 12);
+        assert_eq!(p.native.code(cs), &[0x11, 0, 0, 0, 0x22, 0, 0, 0]);
+        assert_eq!(cs.used.len(), 1);
+        assert_eq!(cs.layout.len(), 1);
     }
 
     #[test]
