@@ -202,6 +202,11 @@ impl<'g> Bindless<'g> {
                 p12.max_descriptor_set_update_after_bind_sampled_images,
                 p12.max_descriptor_set_update_after_bind_storage_images,
                 p12.max_descriptor_set_update_after_bind_samplers,
+                // the image bindings all count against the per-stage *resources* limit too:
+                // a device with a low one (lavapipe: 1,015,808 against about 1.52M declared
+                // images) fails VUID-VkPipelineLayoutCreateInfo-descriptorType-03022 without
+                // this third of it [upstream]
+                p12.max_per_stage_update_after_bind_resources / 3,
             ]
             .into_iter()
             .min()
