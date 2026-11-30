@@ -159,12 +159,12 @@ impl Module {
         id
     }
 
-    /// An array type with an independent layout. A logical Private array must not share
-    /// the ArrayStride decoration of an otherwise identical buffer-layout array.
-    pub fn array_type(&mut self, element: u32, length: u32) -> u32 {
+    /// A fresh, never deduplicated array type. Layout decorations belong to the type: a
+    /// Private or Workgroup array must not share the ArrayStride decoration of an otherwise
+    /// identical buffer-layout array.
+    pub fn fresh_array(&mut self, element: u32, len: u32) -> u32 {
         let id = self.id();
-        self.globals
-            .push(inst(Op::TypeArray, &[id, element, length]));
+        self.globals.push(inst(Op::TypeArray, &[id, element, len]));
         id
     }
 

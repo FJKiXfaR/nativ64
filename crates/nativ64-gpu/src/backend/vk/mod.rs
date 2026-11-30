@@ -88,9 +88,13 @@ impl std::error::Error for VkError {}
 
 pub type Result<T> = std::result::Result<T, VkError>;
 
-/// Attach the name of the failing call to a raw Vulkan result.
+/// Attach the name of the failing call to a raw Vulkan result; a lost device is reported first
+/// (`NATIV64_VK_FAULT`), whichever call saw it.
 fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
-    r.map_err(|e| VkError::Vk(call, e))
+    r.map_err(|e| {
+        fault::on_error(e);
+        VkError::Vk(call, e)
+    })
 }
 
 /// Opens the GPU and builds every dumped pipeline into its cache (`nativ64-precompile`).

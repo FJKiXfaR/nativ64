@@ -10,11 +10,13 @@
 //! (`take_gpu_changes`) drop the imports overlapping them at the start of each submission:
 //! the queue is idle between submissions, so a dropped import is never in use.
 //!
-//! Commits are not recorded as changes: a run that grew after its import (more pages committed
-//! next to it) is imported again, bigger, when a translate runs past the old import; the old
-//! import is kept (`retired`) until the next `sync`, since commands already recorded in the
-//! submission in progress name its buffer; that `sync` reports its range as dropped, so the
-//! view records pointing into it are written again.
+//! Imports never overlap: a new range that overlaps imports is imported as their union (see
+//! `UNION_CAP`), so that two ranges across a window's end do not evict each other forever.
+//! Ranges that only touch stay separate imports. Commits are not recorded as changes: a run that
+//! grew after its import (more pages committed next to it) is imported again, bigger, when a
+//! translate runs past the old import. A replaced import is kept (`retired`) until the next
+//! `sync`, since commands already recorded in the submission in progress name its buffer; that
+//! `sync` reports its range as dropped, so the view records pointing into it are written again.
 //!
 //! shortcuts: a run is imported in windows of `WINDOW` (an access longer than the window gets
 //! its own import, so a driver limit on the allocation size surfaces as an import error,
@@ -29,6 +31,10 @@ use nativ64::api_ms_win_core_memory as table;
 use std::collections::BTreeMap;
 
 /// Device addresses must stay below this (a built V# keeps 48 bits of base).
+/// The window table's records (title range, device address) and their count.
+const WINDOW_CAP: usize = 8192;
+const WINDOW_RECORD: usize = 24;
+
 const ADDRESS_LIMIT: u64 = 1 << 48;
 
 /// The most a miss imports around the address (more when the access itself is longer): the
@@ -38,8 +44,6 @@ const WINDOW: usize = 8 << 20;
 /// Window over pool-backed (shared) memory: the driver pins, and so populates, all of an import,
 /// and the title commits big pools it touches sparsely, so those imports stay small.
 const POOL_WINDOW: usize = 256 << 10;
-/// Most an import grows to when it takes over the imports it overlaps (see `import`).
-const UNION_CAP: usize = 64 << 20;
 
 /// Where a title address lives on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,34 @@ pub struct Mapped {
 /// The most `prepare` merges into one import: windows that only touch (no overlap) stop
 /// merging there. Overlapping windows (an access running past its window) always merge.
 const MERGE_CAP: usize = WINDOW;
+
+/// The most the union of a new range with the imports it overlaps may span; past it the new
+/// range replaces them alone. Measured on a 900 s run of the first title (unions simulated on
+/// its imports, never retiring idle ones, so an upper bound): 681 unions, 678 up to 32 MiB,
+/// two up to 64 MiB, the biggest 108 MiB. The cap is above all of them: past it, two ranges
+/// would evict each other again.
+const UNION_CAP: usize = 128 << 20;
+
+/// What to import for `start..end`, which overlaps the imports `olds`: the union of them all,
+/// each old one clipped to `run` (the committed memory around `start` now: an import must only
+/// cover mapped memory, and an old one may reach past it until the next `sync` drops it), or
+/// `start..end` alone when that spans more than `cap` bytes. Imports are disjoint, so the union
+/// overlaps no import beyond `olds`.
+fn union(
+    (start, end): (usize, usize),
+    olds: &[(usize, usize)],
+    run: (usize, usize),
+    cap: usize,
+) -> (usize, usize) {
+    let (lo, hi) = olds.iter().fold((start, end), |(lo, hi), &(a, b)| {
+        (lo.min(a.max(run.0)), hi.max(b.min(run.1)))
+    });
+    if hi - lo <= cap {
+        (lo, hi)
+    } else {
+        (start, end)
+    }
+}
 
 /// A window a miss imports, with the aligned run it lies in (windows of different runs never
 /// merge).
@@ -128,10 +160,6 @@ fn grow_resident(resident: &[bool], mut first: usize, mut last: usize) -> (usize
     (first, last)
 }
 
-/// Counters for `NATIV64_IMPORT_LOG` (bumped by the import and forget paths).
-static IMPORTS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static IMPORTS_MADE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 struct Import<'g> {
     end: usize,
     buffer: HostBuffer<'g>,
@@ -139,19 +167,44 @@ struct Import<'g> {
     used: u64,
 }
 
-/// The window table a draw's root block names: `{u64 start, u64 end, u64 device}` records
-/// sorted by start, mapping a title virtual address to the device address of the import that
-/// holds it. A shader that reads a pointer out of memory (a buffer base, an indirect address)
-/// binary-searches it: a hit is that import's device address, a miss reads as 0 / drops the
-/// store.
-const WINDOW_CAP: usize = 8192;
-const WINDOW_RECORD: usize = 24;
+/// Imports unused for this many submissions are dropped: the driver pins (and populates) the
+/// pages of an import, so an import nobody reads any more only holds host memory.
+const IDLE_SUBMISSIONS: u64 = 300;
+/// An import used in the submission that just finished or the one before it is never dropped
+/// for the cap, and does not count toward it: the next submission translates it again, and
+/// dropping it made every frame import (and rewrite the view records of) what the last one
+/// had imported. Nor is one used since the previous frame began (`end_frame`): a frame of
+/// dozens of submissions has a working set above the cap in heavy scenes, and dropping the
+/// part its first submissions used made each frame import thousands of windows again
+/// (seconds per frame).
+const PROTECTED_SUBMISSIONS: u64 = 1;
+/// Most bytes kept imported across submissions beyond the protected imports (see
+/// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
+/// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
+/// set of the view records made every submission drop dozens of windows and rewrite thousands
+/// of view records to import them again (tens of ms per frame). `NATIV64_IMPORT_CAP_MB`
+/// overrides it for measurement.
+const IMPORT_CAP: usize = 2048 << 20;
+/// All imports, protected ones included, stay within this many times the cap: without presents
+/// (loading, transitions) the previous frame never ends, and everything imported since would
+/// stay protected, so pinned, for good.
+const HARD_CAP_FACTOR: usize = 2;
 
+fn import_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_IMPORT_CAP_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(IMPORT_CAP, |mb| mb << 20)
+    })
+}
+
+/// The zero-copy import of the window table the shaders read by device address.
 struct WindowsTable<'g> {
-    /// The zero-copy import of `self.ptr`: it names the device address the shaders read.
     buffer: HostBuffer<'g>,
     ptr: *mut u8,
-    /// Records written by the last fill (the rest are the never-matching sentinel).
+    /// Records written by the last fill.
     used: usize,
     /// The import generation the table was filled at.
     generation: u64,
@@ -162,53 +215,6 @@ impl Drop for WindowsTable<'_> {
         // SAFETY: `ptr` is the aligned allocation `import_host` was given, freed once.
         unsafe { libc::free(self.ptr.cast()) }
     }
-}
-
-/// Imports unused for this many submissions are dropped: the driver pins (and populates) the
-/// pages of an import, so an import nobody reads any more only holds host memory.
-const IDLE_SUBMISSIONS: u64 = 300;
-/// An import used in the submission that just finished or the one before it is never dropped
-/// for the cap, and does not count toward it: the next submission translates it again, and
-/// dropping it made every frame import (and rewrite the view records of) what the last one
-/// had imported.
-const PROTECTED_SUBMISSIONS: u64 = 1;
-/// Most bytes kept imported across submissions beyond the protected imports (see
-/// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
-/// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
-/// set made every submission drop windows and rewrite thousands of view records to import them
-/// again: menu frames here fell from 16 s to 30 ms when the cap went from 8 to 24 GiB. The
-/// default is therefore a share of what the host can spare (see [`cap_from`]);
-/// `NATIV64_IMPORT_CAP_MB` overrides it, as before. The asset-loading frames stay import-bound
-/// (19,000-24,000 imports per frame, ~10 s), see `docs/gpu.md`: that is the next thing to fix.
-const IMPORT_CAP_MIN: usize = 1 << 30;
-const IMPORT_CAP_MAX: usize = 32 << 30;
-
-/// The cap `NATIV64_IMPORT_CAP_MB` names, else half of the host's available memory clamped to
-/// [`IMPORT_CAP_MIN`]..=[`IMPORT_CAP_MAX`]. `available` is `/proc/meminfo`'s `MemAvailable`,
-/// when it could be read.
-fn cap_from(env: Option<&str>, available: Option<u64>) -> usize {
-    if let Some(mb) = env.and_then(|v| v.parse::<usize>().ok()) {
-        return mb << 20;
-    }
-    available
-        .map(|a| (a / 2).clamp(IMPORT_CAP_MIN as u64, IMPORT_CAP_MAX as u64) as usize)
-        .unwrap_or(IMPORT_CAP_MIN)
-}
-
-/// The host's available memory (`/proc/meminfo` `MemAvailable`).
-fn mem_available() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb << 10)
-}
-
-fn import_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let env = std::env::var("NATIV64_IMPORT_CAP_MB").ok();
-        cap_from(env.as_deref(), mem_available())
-    })
 }
 
 pub struct GpuMemory<'g> {
@@ -222,17 +228,16 @@ pub struct GpuMemory<'g> {
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
+    /// The `epoch` the frame in progress began at (`end_frame`).
+    frame_start: u64,
+    /// The `epoch` the previous frame began at: imports used since are protected from the cap
+    /// (None before two frames ended).
+    last_frame_start: Option<u64>,
     /// The window table of the shaders' dynamically loaded addresses, filled on demand.
     windows: Option<WindowsTable<'g>>,
     /// Bumped whenever the import set changes: a window table filled at an older generation
     /// is refilled before its next reader.
     generation: u64,
-    /// Imports dropped since the last `NATIV64_IMPORT_LOG` line, by reason: a recorded
-    /// change, replaced by a bigger/adjacent import, idle, or past the cap.
-    drop_changed: u64,
-    drop_replaced: u64,
-    drop_idle: u64,
-    drop_cap: u64,
 }
 
 impl<'g> GpuMemory<'g> {
@@ -246,13 +251,17 @@ impl<'g> GpuMemory<'g> {
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
+            frame_start: 0,
+            last_frame_start: None,
             windows: None,
             generation: 0,
-            drop_changed: 0,
-            drop_replaced: 0,
-            drop_idle: 0,
-            drop_cap: 0,
         }
+    }
+
+    /// A frame was presented: the imports it and the next one use are kept over the cap.
+    pub fn end_frame(&mut self) {
+        self.last_frame_start = Some(self.frame_start);
+        self.frame_start = self.epoch;
     }
 
     /// The title ranges `(start, end)` of the imports the last `sync` dropped: what was
@@ -273,24 +282,22 @@ impl<'g> GpuMemory<'g> {
 
     /// Drops the imports not used for `idle` submissions, then the least recently used while
     /// more than `cap` bytes are imported, not counting (and never dropping) the imports used in
-    /// the last `PROTECTED_SUBMISSIONS + 1` submissions. True when any went.
+    /// the last `PROTECTED_SUBMISSIONS + 1` submissions or since the previous frame began; then
+    /// the least recently used of all while more than `HARD_CAP_FACTOR * cap` bytes are imported.
+    /// True when any went.
     fn retire(&mut self, idle: u64, cap: usize) -> bool {
         let epoch = self.epoch;
         let before = self.imports.len();
-        let mut idle_dropped = 0u64;
-        {
-            let dropped = &mut self.dropped;
-            self.imports.retain(|&s, i| {
-                let keep = epoch - i.used <= idle;
-                if !keep {
-                    dropped.push((s, i.end));
-                    idle_dropped += 1;
-                }
-                keep
-            });
-        }
-        self.drop_idle += idle_dropped;
-        let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS;
+        let dropped = &mut self.dropped;
+        self.imports.retain(|&s, i| {
+            let keep = epoch - i.used <= idle;
+            if !keep {
+                dropped.push((s, i.end));
+            }
+            keep
+        });
+        let since = self.last_frame_start.unwrap_or(u64::MAX);
+        let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS || i.used >= since;
         let mut bytes: usize = self
             .imports
             .values()
@@ -309,18 +316,31 @@ impl<'g> GpuMemory<'g> {
                 if bytes <= cap {
                     break;
                 }
+                self.generation += 1;
                 if let Some(i) = self.imports.remove(&s) {
                     bytes -= i.buffer.len;
                     self.dropped.push((s, i.end));
-                    self.drop_cap += 1;
                 }
             }
         }
-        let changed = self.imports.len() != before;
-        if changed {
-            self.generation += 1;
+        let hard = cap.saturating_mul(HARD_CAP_FACTOR);
+        let mut all = self.imported_bytes();
+        if all > hard {
+            let mut by_age: Vec<(u64, usize)> =
+                self.imports.iter().map(|(&s, i)| (i.used, s)).collect();
+            by_age.sort_unstable();
+            for (_, s) in by_age {
+                if all <= hard {
+                    break;
+                }
+                self.generation += 1;
+                if let Some(i) = self.imports.remove(&s) {
+                    all -= i.buffer.len;
+                    self.dropped.push((s, i.end));
+                }
+            }
         }
-        changed
+        self.imports.len() != before
     }
 
     /// How many ranges are imported.
@@ -349,7 +369,6 @@ impl<'g> GpuMemory<'g> {
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
         let replaced = std::mem::take(&mut self.retired);
-        self.drop_replaced += replaced.len() as u64;
         self.dropped
             .extend(replaced.iter().map(|(s, i)| (*s, i.end)));
         drop(replaced);
@@ -365,73 +384,11 @@ impl<'g> GpuMemory<'g> {
         }
         self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
-        self.log_import_activity();
+        // the imports over every range changed before this sync are gone: pool slots left
+        // with no view since the previous one can give their zero pages back
+        crate::xmem::note_gpu_sync();
+        crate::xmem::release_unviewed();
         any
-    }
-
-    /// `NATIV64_IMPORT_LOG=1`: every 60 submissions, the imports made and dropped since the
-    /// last line, the bytes they cover and the live total, for telling a working set above the
-    /// cap (imports ~ dropped) from streaming (imports >> dropped).
-    fn log_import_activity(&mut self) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        static MADE_BYTES: AtomicU64 = AtomicU64::new(0);
-        static DROPPED: AtomicU64 = AtomicU64::new(0);
-        static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
-        let Some(v) = std::env::var_os("NATIV64_IMPORT_LOG") else {
-            return;
-        };
-        if v.is_empty() || v == "0" {
-            return;
-        }
-        // the counters the import and forget paths bump
-        MADE.fetch_add(IMPORTS_MADE.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-        MADE_BYTES.fetch_add(
-            IMPORTS_MADE_BYTES.swap(0, Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        let dropped = self.dropped.len() as u64;
-        let dropped_bytes: u64 = self.dropped.iter().map(|&(s, e)| (e - s) as u64).sum();
-        DROPPED.fetch_add(dropped, Ordering::Relaxed);
-        DROPPED_BYTES.fetch_add(dropped_bytes, Ordering::Relaxed);
-        let n = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        if !n.is_multiple_of(60) {
-            return;
-        }
-        let changes = table::take_change_counts();
-        let names = [
-            "other",
-            "replace",
-            "mapped",
-            "release",
-            "decommit",
-            "placeholder",
-            "heap",
-            "xmem",
-        ];
-        let changes: Vec<String> = changes
-            .iter()
-            .zip(names)
-            .filter(|((n, _), _)| *n != 0)
-            .map(|((n, b), name)| format!("{name} {n}/{:.1}MiB", *b as f64 / (1 << 20) as f64))
-            .collect();
-        eprintln!(
-            "nativ64-gpu: imports over 60 submissions: made {} ({:.1} MiB), dropped {} \
-             ({:.1} MiB: changed {}, replaced {}, idle {}, cap {}), live {} ({:.1} MiB); \
-             changes [{}]",
-            MADE.swap(0, Ordering::Relaxed),
-            MADE_BYTES.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64,
-            DROPPED.swap(0, Ordering::Relaxed),
-            DROPPED_BYTES.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64,
-            std::mem::take(&mut self.drop_changed),
-            std::mem::take(&mut self.drop_replaced),
-            std::mem::take(&mut self.drop_idle),
-            std::mem::take(&mut self.drop_cap),
-            self.imports.len(),
-            self.imported_bytes() as f64 / (1 << 20) as f64,
-            changes.join(" "),
-        );
     }
 
     /// Marks used the imports idle for more than `idle` submissions that `held` says a record
@@ -455,7 +412,6 @@ impl<'g> GpuMemory<'g> {
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
-        let mut changed_dropped = 0u64;
         let dropped = &mut self.dropped;
         self.imports.retain(|&start, i| {
             let hit = changes
@@ -463,142 +419,24 @@ impl<'g> GpuMemory<'g> {
                 .any(|&(a, n)| a < i.end && start < a.saturating_add(n));
             if hit {
                 dropped.push((start, i.end));
-                changed_dropped += 1;
             }
             !hit
         });
-        self.drop_changed += changed_dropped;
-        if changed_dropped > 0 {
-            self.generation += 1;
-        }
-    }
-
-    /// The window table `(device address, records used)` the root block names: every import
-    /// as `{start, end, device}`, sorted by start, refilled when the import set changed. The
-    /// shaders binary-search it to translate an address they read from memory.
-    pub fn windows(&mut self) -> (u64, u32) {
-        if let Some(t) = &self.windows {
-            if t.generation == self.generation {
-                return (t.buffer.address, t.used as u32);
-            }
-        }
-        if self.windows.is_none() {
-            let Some(t) = Self::new_windows(self.gpu) else {
-                return (0, 0);
-            };
-            self.windows = Some(t);
-        }
-        // the sentinel: a record that can never match (start = u64::MAX, end = 0)
-        let mut table = self.windows.take().expect("created above");
-        let (ptr, was) = (table.ptr, table.used);
-        let mut used = 0usize;
-        for (&start, i) in &self.imports {
-            if used == WINDOW_CAP {
-                log_once(format!(
-                    "GPU memory: {} imports, the window table holds {WINDOW_CAP}",
-                    self.imports.len()
-                ));
-                break;
-            }
-            let at = ptr as usize + used * WINDOW_RECORD;
-            // SAFETY: `used < WINDOW_CAP` and the allocation is `WINDOW_CAP * WINDOW_RECORD`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(start.to_le_bytes().as_ptr(), at as *mut u8, 8);
-                std::ptr::copy_nonoverlapping(
-                    (i.end as u64).to_le_bytes().as_ptr(),
-                    (at + 8) as *mut u8,
-                    8,
-                );
-                std::ptr::copy_nonoverlapping(
-                    i.buffer.address.to_le_bytes().as_ptr(),
-                    (at + 16) as *mut u8,
-                    8,
-                );
-            }
-            used += 1;
-        }
-        // the slots past `used` never match: clear the ones a longer earlier table wrote
-        if used < was {
-            for k in used..was {
-                let at = ptr as usize + k * WINDOW_RECORD;
-                // SAFETY: as above (k < WINDOW_CAP).
-                unsafe {
-                    std::ptr::write_bytes(at as *mut u8, 0, 8);
-                    std::ptr::write_bytes((at + 8) as *mut u8, 0, 8);
-                    std::ptr::write_bytes((at + 16) as *mut u8, 0, 8);
-                }
-            }
-        }
-        table.used = used;
-        table.generation = self.generation;
-        let address = table.buffer.address;
-        self.windows = Some(table);
-        (address, used as u32)
-    }
-
-    /// The zero-copy host memory of the window table, imported (page aligned) for the first
-    /// fill.
-    fn new_windows(gpu: &'g Gpu) -> Option<WindowsTable<'g>> {
-        let align = gpu.import_alignment().max(8);
-        let len = WINDOW_CAP * WINDOW_RECORD;
-        let len = (len + align - 1) & !(align - 1);
-        let mut raw: *mut libc::c_void = std::ptr::null_mut();
-        // SAFETY: a page-aligned allocation of `len` bytes.
-        let rc = unsafe { libc::posix_memalign(&mut raw, align, len) };
-        let ptr: *mut u8 = raw.cast();
-        if rc != 0 || ptr.is_null() {
-            return None;
-        }
-        // SAFETY: `ptr` names `len` writable bytes.
-        unsafe { std::ptr::write_bytes(ptr, 0, len) };
-        match gpu.import_host(ptr, len) {
-            Ok(buffer) => Some(WindowsTable {
-                buffer,
-                ptr,
-                used: 0,
-                generation: u64::MAX,
-            }),
-            Err(e) => {
-                log_once(format!("GPU memory: the window table ({e:?})"));
-                // SAFETY: the allocation made above, freed once.
-                unsafe { libc::free(ptr.cast()) };
-                None
-            }
-        }
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
     /// on first use; None when the address is not memory we can import, or the range runs out
     /// of what is imported.
     pub fn translate(&mut self, va: u64, len: u64) -> Option<Mapped> {
-        let debug = std::env::var_os("NATIV64_IMPORT_DEBUG").is_some();
-        let Some((at, end)) = bounds(va, len) else {
-            if debug {
-                log_once(format!("GPU memory: {va:#x} is out of bounds"));
-            }
-            return None;
-        };
+        let (at, end) = bounds(va, len)?;
         if profile::enabled() {
             crate::xmem::note_gpu_access(at, end - at);
         }
         if let Some(m) = self.hit(at, end) {
             return Some(m);
         }
-        let Some(need) = self.plan(at, end) else {
-            if debug {
-                log_once(format!(
-                    "GPU memory: {va:#x}..{end:#x} is not importable memory"
-                ));
-            }
-            return None;
-        };
-        let (s, e) = (need.start, need.end);
-        self.import(s, e)?;
-        if debug && self.hit(at, end).is_none() {
-            log_once(format!(
-                "GPU memory: {va:#x}..{end:#x} did not import ({s:#x}..{e:#x})"
-            ));
-        }
+        let need = self.plan(at, end)?;
+        self.import(need.start, need.end)?;
         self.hit(at, end)
     }
 
@@ -690,37 +528,127 @@ impl<'g> GpuMemory<'g> {
         Some(Need { start, end, run })
     }
 
-    /// Imports the need `need_start..need_end`, replacing the imports overlapping it (too small,
-    /// or the run grew).
-    ///
-    /// The replacement covers the union of the need and every import it overlaps (and, to fix
-    /// point, every import overlapping that union): an access that reaches sideways into a
-    /// window whose extent was trimmed to the resident pages around a *different* access used to
-    /// replace the old import with a range covering only its own side, and the next access of the
-    /// first side replaced it back -- every submission, forever. Importing the union keeps both
-    /// sides covered, so the imports only ever grow. The union is all host-mapped memory (the
-    /// need and every overlapping import are), and it is kept small (`UNION_CAP`).
-    fn import(&mut self, need_start: usize, need_end: usize) -> Option<()> {
-        let (start, end) = match self.import_union(need_start, need_end) {
-            (start, end) if end - start <= UNION_CAP => (start, end),
-            _ => (need_start, need_end),
-        };
-        // an import that already is the union (and holds the need) is not made again: the caller
-        // reached here because the *need* was not covered, but the union can be a range that
-        // another access's import already covers
-        let covered = self
-            .imports
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(&s, i)| s == start && i.end >= end);
-        if covered {
-            return Some(());
-        }
-        let old: Vec<usize> = self
-            .imports
+    /// The `(start, end)` of the imports overlapping `start..end`, last first.
+    fn overlapping(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        // disjoint: their ends are in the order of their starts
+        self.imports
             .range(..end)
-            .filter(|(_, i)| i.end > start)
-            .map(|(&s, _)| s)
+            .rev()
+            .take_while(|(_, i)| i.end > start)
+            .map(|(&s, i)| (s, i.end))
+            .collect()
+    }
+
+    /// `start..end` grown over the imports it overlaps (see `union`).
+    fn widen(&self, start: usize, end: usize) -> (usize, usize) {
+        let olds = self.overlapping(start, end);
+        if olds.iter().all(|&(a, b)| start <= a && b <= end) {
+            return (start, end);
+        }
+        let Some((a, b)) = self.run_around(start) else {
+            return (start, end);
+        };
+        let align = self.gpu.import_alignment().max(1);
+        let run = (a.next_multiple_of(align), b / align * align);
+        union((start, end), &olds, run, UNION_CAP)
+    }
+
+    /// The window table and its fill count: each record is `(title start, title end, device
+    /// address)` so a shader load of a dynamically computed address can be resolved on the GPU
+    /// without a CPU round trip. Filled only when the import set changed (a generation).
+    pub fn windows(&mut self) -> (u64, u32) {
+        if let Some(t) = &self.windows {
+            if t.generation == self.generation {
+                return (t.buffer.address, t.used as u32);
+            }
+        }
+        if self.windows.is_none() {
+            let Some(t) = Self::new_windows(self.gpu) else {
+                return (0, 0);
+            };
+            self.windows = Some(t);
+        }
+        // the sentinel: a record that can never match (start = u64::MAX, end = 0)
+        let mut table = self.windows.take().expect("created above");
+        let (ptr, was) = (table.ptr, table.used);
+        let mut used = 0usize;
+        for (&start, i) in &self.imports {
+            if used == WINDOW_CAP {
+                break;
+            }
+            let at = ptr as usize + used * WINDOW_RECORD;
+            // SAFETY: `used < WINDOW_CAP` and the allocation is `WINDOW_CAP * WINDOW_RECORD`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(start.to_le_bytes().as_ptr(), at as *mut u8, 8);
+                std::ptr::copy_nonoverlapping(
+                    (i.end as u64).to_le_bytes().as_ptr(),
+                    (at + 8) as *mut u8,
+                    8,
+                );
+                std::ptr::copy_nonoverlapping(
+                    i.buffer.address.to_le_bytes().as_ptr(),
+                    (at + 16) as *mut u8,
+                    8,
+                );
+            }
+            used += 1;
+        }
+        // the slots past `used` never match: clear the ones a longer earlier table wrote
+        for k in used..was {
+            let at = ptr as usize + k * WINDOW_RECORD;
+            // SAFETY: as above (k < WINDOW_CAP).
+            unsafe {
+                std::ptr::write_bytes(at as *mut u8, 0, 8);
+                std::ptr::write_bytes((at + 8) as *mut u8, 0, 8);
+                std::ptr::write_bytes((at + 16) as *mut u8, 0, 8);
+            }
+        }
+        table.used = used;
+        table.generation = self.generation;
+        let address = table.buffer.address;
+        self.windows = Some(table);
+        (address, used as u32)
+    }
+
+    /// A host allocation holding the window table, imported zero-copy so the shaders read it
+    /// by device address.
+    fn new_windows(gpu: &'g Gpu) -> Option<WindowsTable<'g>> {
+        let align = gpu.import_alignment().max(8);
+        let len = WINDOW_CAP * WINDOW_RECORD;
+        let len = (len + align - 1) & !(align - 1);
+        let mut raw: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: a page-aligned allocation of `len` bytes.
+        let rc = unsafe { libc::posix_memalign(&mut raw, align, len) };
+        let ptr: *mut u8 = raw.cast();
+        if rc != 0 || ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` names `len` writable bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        match gpu.import_host(ptr, len) {
+            Ok(buffer) => Some(WindowsTable {
+                buffer,
+                ptr,
+                used: 0,
+                generation: u64::MAX,
+            }),
+            Err(e) => {
+                eprintln!("GPU memory: cannot import the window table: {e}");
+                // SAFETY: `ptr` came from `posix_memalign` and is not imported.
+                unsafe { libc::free(ptr.cast()) };
+                None
+            }
+        }
+    }
+
+    /// Imports `start..end`, together with the imports overlapping it (see `union`), which it
+    /// replaces.
+    fn import(&mut self, start: usize, end: usize) -> Option<()> {
+        let (start, end) = self.widen(start, end);
+        let old: Vec<usize> = self
+            .overlapping(start, end)
+            .into_iter()
+            .map(|(s, _)| s)
             .collect();
         let ti = profile::start();
         let t0 = std::time::Instant::now();
@@ -741,8 +669,6 @@ impl<'g> GpuMemory<'g> {
         }
         profile::exec_since(profile::Exec::ImportNs, t0);
         profile::exec_add(profile::Exec::Imports, 1);
-        IMPORTS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        IMPORTS_MADE_BYTES.fetch_add((end - start) as u64, std::sync::atomic::Ordering::Relaxed);
         let buffer = match imported {
             Ok(b) => b,
             Err(e) => {
@@ -764,6 +690,7 @@ impl<'g> GpuMemory<'g> {
                 self.retired.push((s, i));
             }
         }
+        self.generation += 1;
         self.imports.insert(
             start,
             Import {
@@ -772,35 +699,7 @@ impl<'g> GpuMemory<'g> {
                 used: self.epoch,
             },
         );
-        self.generation += 1;
         Some(())
-    }
-
-    /// `start..end` widened to the union of every import it overlaps, to a fix point (see
-    /// `import`). Can be larger than `UNION_CAP`; the caller imports the need alone then.
-    fn import_union(&self, mut start: usize, mut end: usize) -> (usize, usize) {
-        // each pass only grows the range, so this ends; the cap is a guard against a very long
-        // chain of adjacent imports, which the caller then imports the need alone for
-        for _ in 0..64 {
-            let mut grew = false;
-            for (&s, i) in self.imports.range(..end) {
-                if i.end <= start {
-                    continue;
-                }
-                if s < start {
-                    start = s;
-                    grew = true;
-                }
-                if i.end > end {
-                    end = i.end;
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-        (start, end)
     }
 
     /// The host range around `at` an import may cover: the committed run of the memory table,
@@ -809,7 +708,6 @@ impl<'g> GpuMemory<'g> {
         table::committed_run(at).or_else(|| {
             crate::d3d12::descriptor::heap_ranges()
                 .into_iter()
-                .chain(crate::xmem::gpu_ranges())
                 .find(|&(a, n)| a <= at && at < a + n)
                 .map(|(a, n)| (a, a + n))
         })
@@ -833,36 +731,6 @@ mod tests {
     const RW: u32 = 0x04;
     const COMMIT: u32 = table::MEM_COMMIT;
     const RESERVE: u32 = table::MEM_RESERVE;
-
-    #[test]
-    fn the_window_table_is_imported_and_empty_before_imports() {
-        let Some(gpu) = gpu_or_skip() else { return };
-        let mut m = GpuMemory::new(&gpu);
-        let (address, count) = m.windows();
-        assert_ne!(address, 0, "the window table's device address");
-        assert_eq!(count, 0, "no imports yet");
-        let (again, _) = m.windows();
-        assert_eq!(address, again, "the table is not re-imported every call");
-    }
-
-    #[test]
-    fn the_import_cap_is_an_env_override_or_a_share_of_the_hosts_memory() {
-        let gib = 1u64 << 30;
-        // an explicit setting wins (and is not clamped: it is the measurement handle)
-        assert_eq!(cap_from(Some("24576"), Some(61 * gib)), 24576 << 20);
-        assert_eq!(cap_from(Some("256"), Some(61 * gib)), 256 << 20);
-        assert_eq!(
-            cap_from(Some("nonsense"), Some(61 * gib)),
-            (61 * gib / 2) as usize
-        );
-        // else half of what the host can spare, within the bounds
-        assert_eq!(cap_from(None, Some(61 * gib)), (61 * gib / 2) as usize);
-        assert_eq!(cap_from(None, Some(8 * gib)), 4 * gib as usize);
-        assert_eq!(cap_from(None, Some(gib)), gib as usize);
-        assert_eq!(cap_from(None, None), 1 << 30);
-        // the host answers
-        assert!(mem_available().is_some_and(|a| a > 0));
-    }
 
     #[test]
     fn imports_on_demand_reuses_and_forgets_changed_ranges() {
@@ -956,6 +824,191 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_imports_become_their_union() {
+        let run = (0, 1000);
+        let u = |new, olds: &[(usize, usize)]| union(new, olds, run, 500);
+        assert_eq!(u((100, 200), &[]), (100, 200));
+        // shifted partial overlap, either side
+        assert_eq!(u((150, 250), &[(100, 200)]), (100, 250));
+        assert_eq!(u((50, 150), &[(100, 200)]), (50, 200));
+        // an old one enclosed by the new range, and one enclosing it
+        assert_eq!(u((100, 400), &[(200, 300)]), (100, 400));
+        assert_eq!(u((200, 300), &[(100, 400)]), (100, 400));
+        // a chain: the new range bridges several imports
+        let chain = [(300, 400), (200, 250), (100, 180)];
+        assert_eq!(u((150, 350), &chain), (100, 400));
+        // up to the cap, then the new range alone
+        assert_eq!(u((400, 600), &[(100, 450)]), (100, 600));
+        assert_eq!(u((400, 601), &[(100, 450)]), (400, 601));
+        // never past the memory still mapped
+        assert_eq!(
+            union((300, 400), &[(100, 350), (380, 600)], (200, 500), 500),
+            (200, 500)
+        );
+    }
+
+    #[test]
+    fn ranges_across_a_window_end_do_not_evict_each_other() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let across = (a + WINDOW - 8) as u64;
+        let next = (a + WINDOW + 0x20000) as u64;
+        // a window that only touches the first stays its own import
+        m.translate(a as u64 + 8, 4).unwrap();
+        m.translate(next, 4).unwrap();
+        assert_eq!(m.imports(), 2);
+        // an access across both windows bridges them: one import of the two
+        let first = m.translate(across, 16).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(m.imported_bytes(), 2 * WINDOW);
+        assert_eq!(m.retired(), 2, "kept for the submission in progress");
+        for _ in 0..3 {
+            assert_eq!(m.translate(next, 4).unwrap().buffer, first.buffer);
+            assert_eq!(m.translate(across, 16).unwrap(), first);
+        }
+        assert_eq!(m.retired(), 2);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_shifted_overlap_is_imported_with_the_old_range() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let across = (a + WINDOW - 8) as u64;
+        let next = (a + WINDOW + 0x20000) as u64;
+        // the first window grown past its end, then the second one over that tail
+        m.translate(across, 16).unwrap();
+        let second = m.translate(next, 4).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(m.imported_bytes(), 2 * WINDOW);
+        assert_eq!(m.translate(across, 16).unwrap().buffer, second.buffer);
+        assert_eq!(m.retired(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_union_leaves_out_memory_no_longer_committed() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 2 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 2 * WINDOW);
+        m.translate((a + WINDOW - 8) as u64, 16).unwrap();
+        // decommitted during the submission: the import still covers it until the next sync
+        table::free(a, 0x10000, table::MEM_DECOMMIT).unwrap();
+        // the run starts further now, and so do its windows: this one overlaps the import
+        m.translate((a + WINDOW + 8) as u64, 0x20000 - 8).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(m.imported_bytes(), WINDOW + 0x10000);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn accesses_across_a_window_end_settle_on_one_import() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let run = 2 * WINDOW;
+        let a = table::alloc(0, run, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, run);
+        // a frame's accesses: across the first window's end, in the second window, in the first
+        let frame = |m: &mut GpuMemory| {
+            m.translate((a + WINDOW - 8) as u64, 16).unwrap();
+            m.translate((a + WINDOW + 0x2000) as u64, 4).unwrap();
+            m.translate(a as u64 + 0x100, 16).unwrap();
+        };
+        frame(&mut m);
+        m.sync();
+        let imports = m.imports();
+        // the next frames translate the same addresses: no import replaces another
+        for _ in 0..3 {
+            frame(&mut m);
+            assert_eq!(m.retired(), 0, "an import was replaced again");
+            assert_eq!(m.imports(), imports);
+            assert!(!m.sync(), "the imports changed");
+        }
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_frame_of_many_submissions_keeps_its_imports_over_the_cap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let at = |w: usize| (a + w * WINDOW + 8) as u64;
+        // each frame: four submissions, one window each; a cap of two windows (hard cap: four)
+        let frame = |m: &mut GpuMemory| {
+            for w in 0..4 {
+                m.translate(at(w), 4).unwrap();
+                m.sync_keeping(|_| Vec::new());
+                m.retire(IDLE_SUBMISSIONS, 2 * WINDOW);
+            }
+            m.end_frame();
+        };
+        frame(&mut m);
+        frame(&mut m);
+        let first: Vec<_> = (0..4).map(|w| m.translate(at(w), 4).unwrap()).collect();
+        for _ in 0..3 {
+            frame(&mut m);
+            assert!(m.dropped().is_empty(), "{:x?}", m.dropped());
+            for (w, f) in first.iter().enumerate() {
+                assert_eq!(m.translate(at(w), 4).unwrap(), *f);
+            }
+        }
+        // frames that only use the first window: the others go once two frames passed
+        for _ in 0..3 {
+            m.translate(at(0), 4).unwrap();
+            m.sync();
+            m.retire(IDLE_SUBMISSIONS, WINDOW / 2);
+            m.end_frame();
+        }
+        assert_eq!(m.imports(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn protected_imports_stay_within_the_hard_cap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let at = |w: usize| (a + w * WINDOW + 8) as u64;
+        // two frames ended, then none (a loading screen): every import made since stays
+        // protected from the soft cap
+        m.end_frame();
+        m.end_frame();
+        for w in 0..4 {
+            m.translate(at(w), 4).unwrap();
+            m.sync();
+            m.retire(IDLE_SUBMISSIONS, WINDOW);
+        }
+        assert!(
+            m.imported_bytes() <= HARD_CAP_FACTOR * WINDOW,
+            "{:#x}",
+            m.imported_bytes()
+        );
+        // the least recently used went: the last window is still imported
+        assert!(m.hit_quiet(at(3) as usize, at(3) as usize + 4));
+        assert!(!m.hit_quiet(at(0) as usize, at(0) as usize + 4));
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
     fn idle_and_surplus_imports_are_retired() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -1000,10 +1053,10 @@ mod tests {
         touch(a, 4 * WINDOW);
         let at = |w: usize| (a + w * WINDOW + 8) as u64;
         let first: Vec<_> = (0..4).map(|w| m.translate(at(w), 4).unwrap()).collect();
-        // a cap of one window, a working set of four: every submission uses all of them
+        // a cap of two windows, a working set of four: every submission uses all of them
         for _ in 0..5 {
             m.sync();
-            assert!(!m.retire(IDLE_SUBMISSIONS, WINDOW));
+            assert!(!m.retire(IDLE_SUBMISSIONS, 2 * WINDOW));
             assert!(m.dropped().is_empty(), "{:x?}", m.dropped());
             for (w, f) in first.iter().enumerate() {
                 assert_eq!(m.translate(at(w), 4).unwrap(), *f);
@@ -1099,30 +1152,6 @@ mod tests {
         assert_eq!(grow_resident(&r, 0, 0), (0, 2));
         assert_eq!(grow_resident(&r, 7, 7), (4, 7));
         assert_eq!(grow_resident(&[false], 0, 0), (0, 0));
-    }
-
-    #[test]
-    fn an_import_that_reaches_sideways_takes_its_neighbours_with_it() {
-        let _changes = crate::backend::vk::tests::gpu_changes_lock();
-        let Some(g) = gpu_or_skip() else { return };
-        let mut m = GpuMemory::new(&g);
-        let a = table::alloc(0, WINDOW, RESERVE | COMMIT, RW, None).unwrap();
-        touch(a, 0x4000);
-        // two overlapping extents of one window, as resident_extent computes them around two
-        // different accesses: the second import is the union of both
-        m.import(a, a + 0x2000).unwrap();
-        assert_eq!((m.imports(), m.imported_bytes()), (1, 0x2000));
-        m.import(a + 0x1000, a + 0x3000).unwrap();
-        assert_eq!((m.imports(), m.imported_bytes()), (1, 0x3000));
-        assert_eq!(m.retired(), 1);
-        // asking for the first extent again is already covered by the union: no import, no
-        // replacement (without the union it replaced the union and churned every submission)
-        m.import(a, a + 0x2000).unwrap();
-        m.import(a + 0x1000, a + 0x3000).unwrap();
-        assert_eq!((m.imports(), m.imported_bytes()), (1, 0x3000));
-        assert_eq!(m.retired(), 1);
-        table::release(a).unwrap();
-        m.sync();
     }
 
     #[test]

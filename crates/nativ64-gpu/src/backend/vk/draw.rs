@@ -618,12 +618,24 @@ impl<'g> VkBackend<'g> {
         // SAFETY: the pointer was recorded from a live pipeline object of ours (or is 0).
         match (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
             Some(pd) => {
-                let stages: Vec<String> = pd
-                    .stages
-                    .iter()
-                    .map(|s| format!("{}={:016x}", s.name, crate::shader::fnv1a64(&s.bytes)))
-                    .collect();
-                format!("#{} [{}]", pd.serial, stages.join(" "))
+                // A checkpoint note (`NATIV64_VK_FAULT`) asks for every draw: hash the stages
+                // once per pipeline. Only reached under that variable or `NATIV64_TRACE_DRAWS`
+                // (one string per pipeline the title builds, which it keeps too).
+                static SEEN: std::sync::Mutex<BTreeMap<u64, String>> =
+                    std::sync::Mutex::new(BTreeMap::new());
+                let mut seen = SEEN.lock().unwrap();
+                seen.entry(pd.serial)
+                    .or_insert_with(|| {
+                        let stages: Vec<String> = pd
+                            .stages
+                            .iter()
+                            .map(|s| {
+                                format!("{}={:016x}", s.name, crate::shader::fnv1a64(&s.bytes))
+                            })
+                            .collect();
+                        format!("#{} [{}]", pd.serial, stages.join(" "))
+                    })
+                    .clone()
             }
             None => "none".into(),
         }

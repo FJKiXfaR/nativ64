@@ -95,11 +95,7 @@ APIs only (libc as its only dependency).
   the console). `MEM_DECOMMIT`/`MEM_RELEASE` are `mmap(PROT_NONE)`/`munmap`. The CRT heap and the
   default `XMemAlloc` are glibc: thresholds are fixed (`xmem::return_big_blocks_to_the_host`) so
   blocks of 1 MiB or more are `munmap`ped by `free`. The GPU keeps host-pointer imports
-  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past the import
-  cap — by default half of the host's `MemAvailable`, clamped to 1..=32 GiB, counting only
-  imports not used in the last two submissions; a low cap churns imports and view records per
-  frame, and raising it from 8 to 24 GiB cut the menu frames from 16 s to 30 ms, though the
-  asset-loading frames stay import-bound either way, see the note below `WINDOW`) and
+  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB, counting only imports not used in the last two submissions: a lower cap churned dozens of imports and view records per frame) and
   placed images (dropped when memory under them changes). The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
@@ -169,16 +165,6 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
 - **Presentation** is `PresentX(planes, Plane *, params)` on a queue: a frame token and a list
   of resources per plane. Pacing is the title's frame-interval calls, the token being the frame
   number.
-
-**Resolved (G3, the blank screen):** the title renders (e.g. the Rockstar logo splash and the
-account-picker menu) into a 3840x2160 colour target, while the resource `PresentX` names
-(1920x1080) is never a draw target and stays all-zero - on the console the display controller
-scans out a plane resource and scales it, and no copy/resolve/display-plane command reaches the
-replay stream for the named one. `present_source` therefore shows the presented resource when
-the frame's draws wrote it, else the largest colour target they wrote (logged once: "PresentX:
-0x... was not drawn this frame; showing the largest rendered target 0x... (3840x2160)"). The
-window now shows the title's real frames; the PLM/display-plane call that names the scanned-out
-resource is still to be found (decompile) so the fallback can go away.
 
 ## Design
 
@@ -574,54 +560,12 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   sets a checkpoint before each draw and dispatch, noted with the frame, the pipeline and the
   root block; when a fence wait fails (a GPU fault, NVIDIA Xid 13) it prints the checkpoints the
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
+  An MMU fault that keeps the device: `kill -s RTMIN+2 <pid>` prints the draws before the last
+  marker set and their pipelines (a later lost device still prints its own report).
 - `NATIV64_VA_LOG=1` (or a path) appends every host import and host buffer with its GPU address and
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
-- `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default: half of
-  `MemAvailable`, clamped to 1..=32 GiB).
-- `NATIV64_IMPORT_LOG=1` logs every 60 submissions the imports made and dropped with their
-  bytes and the live total, and the recorded memory changes by call site (`replace`, `mapped`,
-  `release`, `decommit`, `placeholder`, `heap`, `xmem`). Measured on the world-loading scene:
-  20,900 imports (15.2 GiB) made and 20,944 (15.2 GiB) dropped per 60 submissions while only
-  `live 2.4k (2.1 GiB)` stays — the churn is nearly one-for-one, driven by `mapped`/`decommit`
-  changes (xmem remapping pool views), not by streaming and not by the cap. Each dropped import
-  is imported again by the next translation that reads its range.
-- Fixed: `import` now imports the **union** of the need and every import it overlaps (to a fix
-  point, bounded by `UNION_CAP` 64 MiB), and skips the import when an existing import already is
-  that union. Extents trimmed around two different accesses (mincore residency) overlap without
-  either containing the other, so the old code replaced one with the other and back every
-  submission. On the same loading scene: imports went from 44,000 per 60 submissions (15-30 GiB)
-  to 12-32 (7-95 MiB) with `live 2.2 GiB` steady, and the frames from 10-16 s to **0.4-0.6 s**
-  (frames advanced 5,754 -> 6,188 in four minutes instead of ~30 frames). The remaining `changed`
-  drops are the xmem remaps and are cheap.
-- Next design for the remaining remap drops (not scheduled yet): translate a title address that
-  lies in an xmem pool view to a stable host address inside one import of the pool file mapping
-  instead of the view's address, so remapping a view does not invalidate the import. The pool file's pages
-  alias the same page cache, so content written through a view is visible through the mapping;
-  `xmem` already gathers the contiguity/hole statistics (`AccessStats`, `SEEK_DATA`) the chunked
-  import (`CHUNK_SLOTS`, 256 MiB) needs.
-- Known bottleneck (unfinished): asset-loading frames make 19,000-24,000 host-pointer imports
-  of `POOL_WINDOW` (256 KiB) windows each, about 10 s per frame at 24 GiB (6-7 s of it in
-  `import_host`), because the streaming set is new pages every frame. The next steps are larger
-  pool windows (fewer driver calls for the same pages) and coalescing the misses of a whole
-  submission, measured on the same loading scene.
-- Offline prewarm (a run pays translations and driver compiles once, not every start):
-  - `NATIV64_DUMP_PIPELINES=<dir>` writes each pipeline description (`N64PIPE1`: the stages'
-    bytecode, fixed state, root signature model and varied target formats) the first time it is
-    used. Diagnostic: without the switch nothing is written.
-  - `nativ64-precompile <dir>` opens the GPU and builds every dump into the driver's
-    `VkPipelineCache` (`NATIV64_PIPELINE_CACHE`, default `$XDG_CACHE_HOME/nativ64/pipelines.bin`)
-    without the title.
-  - `NATIV64_PIPELINE_CACHE=<file>` seeds a run's `VkPipelineCache` from that file (written back
-    when the GPU is dropped; nothing is read or written per frame).
-  - `NATIV64_SHADER_CACHE=<dir>` (or `1` for `$XDG_CACHE_HOME/nativ64/shaders`) caches the
-    translated SPIR-V modules, their samplers and flags, keyed by the stage bytecode, target
-    formats, host subgroup size and the translator revision (`shader/cache.rs`), so a later run
-    reads them instead of translating again. `NATIV64_SHADER_CACHE_LOG=1` prints each lookup and
-    its time.
-- `NATIV64_SCREENSHOT_REQUEST=<file>`: an operator writes the PNG path to dump into `<file>`; the
-  next presented frame is read back and written there, then the request is removed. This is how
-  an agent (through the MCP server in `tools/mcp-game`) sees the title without frame dumps on
-  every run.
+- `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048; all imports,
+  those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size
@@ -667,13 +611,3 @@ Design and chunk plan: [`docs/shaders.md`](shaders.md).
 
 Later: indirect execution, queries, tiled resources (page pools), compressed
 DirectStorage, the BVH builder, async overlap of CPU and GPU.
-
-## Descriptor view table (chunk 9a, updated)
-
-The view table mirrors the descriptor registry as a buffer of records the shaders read by
-address. Records are written lazily: `ViewTable::update` writes the views registered since the
-last call. A record also remembers the title address range it resolved to, so a memory change
-(which can move imports) only re-records the records whose range overlaps the changed ranges;
-before that, every change rewrote the whole table - during a load that was 13 000+ records a
-frame, about 200 ms. Views whose memory is not committed yet stay on a retry list that is tried
-on the next memory change or every 30 submissions.

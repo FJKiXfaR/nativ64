@@ -607,12 +607,6 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   where EXEC is proved, else the first lane of the EXEC guard (`BallotFindLSB` + `Shuffle`). It
   is the first lane of the host subgroup, so the wave rule refuses it ("the first active lane")
   unless the subgroup width equals the wave width. Guarded reads use a safe shuffle index
-<<<<<<< ours
-  and fall back to broadcast-first when EXEC is empty. Pixel reads exclude helpers unless the
-  program uses `s_wqm_b32`/`s_wqm_b64`: those sections explicitly enable whole-quad mode, so
-  the helper invocations are in EXEC and the "first lane" may be one of them (the `s_wqm`
-  expansion itself is translated, see below).
-=======
   and fall back to broadcast-first when EXEC is empty. In a pixel program each EXEC value has
   a provenance (`ExecClass`, `structure/uniform.rs`): the entry EXEC and anything that narrows
   it (`and`, `v_cmpx`, `andn2` of it) is Exact, `s_wqm` is Wqm, and the rest is Unknown. An
@@ -621,7 +615,6 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   lanes); an Unknown one is refused when the program has an `s_wqm`. Ballots, counts, ranks
   and mask compares whose mask is Exact also drop the helpers; Wqm and Unknown masks keep
   them (known gap for Unknown). Whole-wave sections set EXEC to all ones and keep helpers.
->>>>>>> theirs
 - Sharper uniformity: `s_mov exec, X` where `X` is a scalar copy of an EXEC value gives the
   lanes of that value back (`within`), so the masks uniform over the saved EXEC stay uniform
   over the restored one. Copies retain their origin dword and EXEC definition; a wave64
@@ -673,7 +666,11 @@ fp16 declarations need no producer. Ambiguous signatures, inconsistent
 fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, a
 high-half read without the packed bit and standalone fp16 PS reads remain `Unsupported`.
 f16 interpolation without the fp16 input flag is refused because it reads raw parameter bits
-on the console.
+on the console: either half would need raw P0/P10/P20 words and, when flat, delta terms
+the hardware documentation does not pin down (**[unverified]**). A high-half read of an fp16
+input without 0x10 is refused separately, since its upper half may be invalid
+(**[unverified]**). Neither shape occurs in the shader corpus (every high read is on a 0x1a
+input) nor in game runs since unpaired packed inputs transport both halves.
 The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
 checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
 f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
@@ -1561,7 +1558,11 @@ it says otherwise.
      and `xmem` (alias / unmap of physical pages) record every range they decommit,
      release or remap (`take_gpu_changes() -> Vec<(usize, usize)>`, cheap when empty); at the
      start of each `execute` the backend drops the imports overlapping a changed range (the
-     queue is idle between submits: every `ExecuteCommandLists` waits). A device address
+     queue is idle between submits: every `ExecuteCommandLists` waits). Imports never
+     overlap: a miss whose range overlaps imports imports their union (clipped to the
+     committed run, at most 128 MiB; ranges that only touch stay apart), so that two ranges
+     across a window's end do not evict each other; the replaced imports live until the
+     submission is done. A device address
      must stay below 2^48 (a Built V# keeps 16 high bits): checked at import.
      Not covered: an address the program reads from memory (a pointer stored in a buffer),
      which reaches the GPU untranslated: `Translated` gains `memory_addresses: bool`, set when

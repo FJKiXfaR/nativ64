@@ -191,7 +191,10 @@ pub fn decode(bytes: &[u8]) -> Option<(PipelineData, bool, Vec<u32>)> {
             "domain" => "domain",
             _ => return None,
         };
-        stages.push(Stage { name, bytes });
+        stages.push(Stage {
+            name,
+            bytes: bytes.into(),
+        });
     }
     let graphics = if r.u8()? != 0 {
         let target_formats = r.u32s()?;
