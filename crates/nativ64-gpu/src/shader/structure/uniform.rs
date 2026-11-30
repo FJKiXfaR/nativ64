@@ -19,6 +19,9 @@ pub enum LaneUse {
     RowShift { amount: u8, zero: bool },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
+    /// `v_readlane s, v, lane` at a constant lane of a value the lanes may disagree on: the
+    /// value that console lane holds (a subgroup shuffle, wave32 only).
+    ReadLane { lane: u8 },
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
     /// the first lane EXEC lets run. A host subgroup narrower than the wave has its own first
     /// lane (`dependence.rs`).
@@ -643,6 +646,11 @@ pub(super) fn lane_use(
         }
         if uniform(src(0)) {
             return Some(LaneUse::Copy);
+        }
+        if f.wave32 {
+            if let Some(lane) = lane_of(src(1)) {
+                return Some(LaneUse::ReadLane { lane });
+            }
         }
         return matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v))
             .then_some(LaneUse::ReadHostLane);

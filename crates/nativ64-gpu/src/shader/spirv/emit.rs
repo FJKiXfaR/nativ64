@@ -1129,6 +1129,21 @@ impl Tr<'_> {
                     continue;
                 }
                 Some(LaneUse::WaveSkip) => continue,
+                // a constant lane of a per-lane value: the subgroup shuffle of that lane
+                Some(LaneUse::ReadLane { lane }) => {
+                    if !i.instr.wave32 {
+                        return bad("a constant-lane v_readlane in a wave64 program");
+                    }
+                    let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
+                    else {
+                        return bad("a v_readlane of something that is not a dword");
+                    };
+                    let lane = self.g.k(u32::from(lane));
+                    let r = self.g.shuffle(x, lane);
+                    let (reg, val) = i.dsts[0];
+                    self.write(reg, val, Opd::V(r))?;
+                    continue;
+                }
                 // the first lane EXEC lets run: the host's first active invocation, or, where
                 // the instruction runs under a narrower guard, the first one whose guard holds
                 // the host subgroup is half the wave: through workgroup memory

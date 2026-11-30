@@ -4639,6 +4639,25 @@ pub(crate) mod stage {
         insts(w).iter().filter(|i| i.0 == op).count()
     }
 
+    /// A `v_readlane` at a constant lane of a per-lane value is a subgroup shuffle (a wave32
+    /// program; a wave64 one still keeps it a cross-lane use).
+    #[test]
+    fn a_constant_lane_readlane_is_a_subgroup_shuffle() {
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.flags = 0x20; // wave32
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mbcnt_lo_u32_b32 v9, -1, 0",
+            "v_readlane_b32 s3, v9, 3",
+            "buffer_store_dword v9, off, s[12:15], 0",
+        ]);
+        // the shuffle speaks the host subgroup's lanes, so it needs the wave's own width
+        let t = io::translate_stage(&cs_blob(&lines, &c), &[], None, 32)
+            .unwrap_or_else(|e| panic!("{e}"));
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, 345), 1); // OpGroupNonUniformShuffle
+    }
+
     /// `OpLoad`s with `Aligned n`: the 64-bit ones read the root block's addresses.
     fn aligned_loads(w: &[u32], n: u32) -> usize {
         insts(w)

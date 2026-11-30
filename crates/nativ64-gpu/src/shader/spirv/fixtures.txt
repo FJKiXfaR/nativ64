@@ -1058,3 +1058,8 @@ f9ff85bf	s_cbranch_scc1 -7
 0502087e	v_mov_b32_e32 v4, s5
 030016cc00030a04	v_dot4_i32_i8 v3, v0, v1, v2
 035016cc00030a0c	v_dot4_i32_i8 v3, v0, v1, v2 op_sel:[0,1,0] op_sel_hi:[1,0,1]
+030060d708070102	v_readlane_b32 s3, v8, 3
+090065d700000102	v_mbcnt_lo_u32_b32 v9, s0, 0
+090065d7c1000102	v_mbcnt_lo_u32_b32 v9, -1, 0
+030060d709070102	v_readlane_b32 s3, v9, 3
+000072e000090380	buffer_store_dword v9, off, s[12:15], 0
