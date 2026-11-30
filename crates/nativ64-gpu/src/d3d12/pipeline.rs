@@ -709,6 +709,92 @@ pub unsafe extern "win64" fn create_stream(
     make(data(root, stages, graphics), iid, out)
 }
 
+/// The stream offset of the subobject of `kind`, if the stream carries one.
+fn subobject_at(s: &[u8], kind: u32) -> Option<usize> {
+    let mut at = 0;
+    while at + 4 <= s.len() {
+        let k = u32_at(s, at);
+        let (len, _) = subobject(k)?;
+        if k == kind {
+            return Some(at);
+        }
+        at += len;
+    }
+    None
+}
+
+/// `ID3D12DeviceX::CreateDerivedPipelineState(base, count, records, riid, out)` (device slot
+/// 55): a pipeline derived from a stream-created base by patching its state. `count` records of
+/// 0x14c bytes follow, each a u32 tag and its payload at +4: 0 depth-stencil (0x34),
+/// 1 rasterizer (0x2c), 2 blend (0x148), 3 sample mask (4), 5 stencil read/write masks (bytes at
+/// payload +0x10/+0x11, overlaid on the depth-stencil subobject). A state the base's stream does
+/// not carry is appended. Only a base created through slot 86 (a stream copy is kept) can be
+/// derived from; anything else is `E_INVALIDARG`.
+///
+/// # Safety
+/// `base` is NULL or a live pipeline; `records` names `count` readable records; `iid` and `out`
+/// are NULL or valid.
+pub unsafe extern "win64" fn create_derived(
+    _this: *mut c_void,
+    base: *mut c_void,
+    count: u32,
+    records: *const u8,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if base.is_null() || records.is_null() || count == 0 || count > 4 {
+        return fail(out);
+    }
+    if XObject::<PipelineData>::prefix(base).iface() != Iface::PipelineState {
+        return fail(out);
+    }
+    let d = XObject::<PipelineData>::data(base);
+    let Some(g) = d.graphics.as_ref().filter(|g| g.stream) else {
+        eprintln!("nativ64: CreateDerivedPipelineState: the base is not a stream pipeline");
+        return fail(out);
+    };
+    let mut raw = g.raw.clone();
+    const RECORD: usize = 0x14c;
+    for i in 0..count as usize {
+        // SAFETY: the caller promises `count` readable records.
+        let rec = unsafe { std::slice::from_raw_parts(records.add(i * RECORD), RECORD) };
+        let tag = u32::from_le_bytes(rec[0..4].try_into().expect("4 bytes"));
+        let (sub, payload, payload_len) = match tag {
+            0 => (11u32, &rec[4..4 + 0x34], 0x34usize),
+            1 => (10, &rec[4..4 + 0x2c], 0x2c),
+            2 => (8, &rec[4..4 + 0x148], 0x148),
+            3 => (9, &rec[4..4 + 4], 4),
+            5 => {
+                // overlay the two stencil masks on the depth-stencil subobject
+                let Some(o) = subobject_at(&raw, 11) else {
+                    return fail(out);
+                };
+                raw[o + 4 + 0x10] = rec[4 + 0x10];
+                raw[o + 4 + 0x11] = rec[4 + 0x11];
+                continue;
+            }
+            _ => {
+                eprintln!("nativ64: CreateDerivedPipelineState: record tag {tag}");
+                return fail(out);
+            }
+        };
+        let Some(o) = subobject_at(&raw, sub) else {
+            // a state the base did not carry: append it to the stream
+            let len = 4 + payload_len;
+            raw.resize(raw.len() + len, 0);
+            let at = raw.len() - len;
+            raw[at..at + 4].copy_from_slice(&sub.to_le_bytes());
+            raw[at + 4..at + 4 + payload_len].copy_from_slice(payload);
+            continue;
+        };
+        let n = payload_len.min(subobject(sub).map_or(4, |(l, _)| l.saturating_sub(4)));
+        raw[o + 4..o + 4 + n].copy_from_slice(&payload[..n]);
+    }
+    // The same creation path the base went through (slot 86's entry).
+    let desc = [raw.len(), raw.as_ptr() as usize];
+    create_stream(_this, &desc as *const [usize; 2], iid, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,6 +827,58 @@ mod tests {
         match &cs.data {
             crate::shader::native::StageData::Compute(c) => assert_eq!(c.group, [8, 4, 1]),
             other => panic!("not a compute record: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_derived_patches_a_stream_base_state() {
+        // A minimal graphics stream: root signature, a vertex shader, topology, rasterizer,
+        // render-target formats and sample description.
+        let code = [0u8; 8];
+        let mut stream = Vec::new();
+        let mut sub = |kind: u32, bytes: &[u8]| {
+            stream.extend_from_slice(&kind.to_le_bytes());
+            stream.extend_from_slice(bytes);
+        };
+        sub(0, &[0u8; 12]); // root signature (16 bytes total)
+        let mut vs = [0u8; 20];
+        vs[4..12].copy_from_slice(&(code.as_ptr() as u64).to_le_bytes());
+        vs[12..20].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        sub(1, &vs);
+        sub(14, &0u32.to_le_bytes());
+        sub(10, &[0x11u8; 44]); // rasterizer
+        sub(15, &[0u8; 36]);
+        sub(17, &[0u8; 12]);
+        let mut base = N;
+        let desc = [stream.len(), stream.as_ptr() as usize];
+        unsafe {
+            assert_eq!(
+                create_stream(N, &desc as *const [usize; 2], &PIPELINE_IIDS[0], &mut base),
+                S_OK
+            );
+        }
+        let mut rec = vec![0u8; 2 * 0x14c];
+        rec[0..4].copy_from_slice(&1u32.to_le_bytes()); // rasterizer record
+        for b in &mut rec[4..4 + 0x2c] {
+            *b = 0xAA;
+        }
+        rec[0x14c..0x14c + 4].copy_from_slice(&3u32.to_le_bytes()); // sample mask
+        rec[0x14c + 4..0x14c + 8].copy_from_slice(&0x5555u32.to_le_bytes());
+        let mut derived = N;
+        unsafe {
+            assert_eq!(
+                create_derived(N, base, 2, rec.as_ptr(), &PIPELINE_IIDS[0], &mut derived),
+                S_OK
+            );
+            let d = pipe(derived);
+            let g = d.graphics.as_ref().expect("a graphics pipeline");
+            let o = subobject_at(&g.raw, 10).expect("the rasterizer subobject");
+            assert_eq!(g.raw[o + 4], 0xAA);
+            assert_eq!(g.raw[o + 4 + 0x2b], 0xAA);
+            let m = subobject_at(&g.raw, 9).expect("the sample mask subobject");
+            assert_eq!(u32_at(&g.raw, m + 4), 0x5555);
+            assert_eq!(XObject::<PipelineData>::release(derived), 0);
+            assert_eq!(XObject::<PipelineData>::release(base), 0);
         }
     }
 

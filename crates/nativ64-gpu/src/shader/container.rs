@@ -672,10 +672,9 @@ fn parse_fspx(part: &[u8]) -> Result<FspxProgram, ShaderError> {
     let code = entry(FSPX_CODE)?;
     let meta = entry(FSPX_METADATA)?;
     // Metadata: 0x403, size - 0x14, code dwords, leading zeros, then the records.
-    let code_dwords = u32_at(meta, 8).ok_or_else(|| malformed("truncated metadata"))? as usize;
-    if code_dwords * 4 != code.len() {
-        return Err(malformed("code size disagrees with the metadata"));
-    }
+    // The metadata's code-dword count does not always agree with the code entry's length in
+    // the shipped programs (some carry padding); the entry is authoritative.
+    let _code_dwords = u32_at(meta, 8).ok_or_else(|| malformed("truncated metadata"))?;
     let flags = u16::from_le_bytes(
         packet
             .get(0x12..0x14)
