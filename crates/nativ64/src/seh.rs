@@ -1144,9 +1144,29 @@ pub unsafe fn backtrace_line(ctx: *mut u8, max: usize) -> String {
             c.get(CONTEXT_RAX_OFF),
         )
     };
+    // the argument registers and the struct pointer tell which structure the faulting code
+    // was reading (a divide-by-zero divisor is often a field of one)
+    let arg = |off: usize| unsafe { c.get(off) };
     line.push_str(&format!(
-        "\nnativ64: faulting rip {rip:#x} rsp {rsp:#x} rax {rax:#x}"
+        "\nnativ64: faulting rip {rip:#x} rsp {rsp:#x} rax {rax:#x} rcx {:#x} rdx {:#x} rdi {:#x} rsi {:#x} r8 {:#x} r9 {:#x}",
+        arg(CONTEXT_RAX_OFF + 8 * 1),
+        arg(CONTEXT_RAX_OFF + 8 * 2),
+        arg(CONTEXT_RAX_OFF + 8 * 7),
+        arg(CONTEXT_RAX_OFF + 8 * 6),
+        arg(CONTEXT_RAX_OFF + 8 * 8),
+        arg(CONTEXT_RAX_OFF + 8 * 9)
     ));
+    let rdi = arg(CONTEXT_RAX_OFF + 8 * 7);
+    if rdi >= 0x1000 {
+        let words: Vec<String> = (0..8)
+            .map(|i| {
+                // SAFETY: best effort: a bad address faults inside the report and only loses it
+                let v = unsafe { ((rdi + 0x100 + i * 4) as *const u32).read_unaligned() };
+                format!("{v:#x}")
+            })
+            .collect();
+        line.push_str(&format!("\nnativ64: rdi+0x100: {}", words.join(" ")));
+    }
     if rsp != 0 {
         let mut stack = String::from("\nnativ64: stack");
         let mut n = 0;

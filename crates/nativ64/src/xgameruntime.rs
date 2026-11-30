@@ -238,6 +238,69 @@ extern "win64" fn event_write(_this: *mut c_void) -> i32 {
 static EVENT_VTBL: Table<4> = table!(4; event_write);
 
 /// The answer to a request for an API: the system, feature, event, user and task queue APIs exist.
+/// `XSystemGetAnalyticsInfo`'s result (`XSystem.h`): two `XVersion`s (four u16 each) and two
+/// 64-byte NUL-terminated strings. Facts: the console's OS build 10.0.25398.0, family
+/// "Windows.Xbox", form "Xbox Series X" / "Xbox Series S" (the virtual console is one).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnalyticsInfo {
+    pub os_version: [u16; 4],
+    pub hosting_os_version: [u16; 4],
+    pub family: [u8; 64],
+    pub form: [u8; 64],
+}
+
+const _: () = assert!(std::mem::size_of::<AnalyticsInfo>() == 144);
+
+fn fixed64(text: &str) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let bytes = text.as_bytes();
+    out[..bytes.len().min(63)].copy_from_slice(&bytes[..bytes.len().min(63)]);
+    out
+}
+
+/// Slot 3 of the analytics interface: `XSystemGetAnalyticsInfo(*info)` (sret).
+///
+/// The object is handed out by `QueryApiImpl` (api/iid below), and its one method fills the
+/// 144-byte structure: `this` first as for the other table objects, then the result pointer.
+///
+/// # Safety
+/// `out` is NULL or writable for [`AnalyticsInfo`].
+pub unsafe extern "win64" fn get_analytics_info(
+    _this: *mut c_void,
+    out: *mut AnalyticsInfo,
+) -> *mut AnalyticsInfo {
+    if out.is_null() {
+        return out;
+    }
+    // SAFETY: checked non-null; the title passes room for the whole structure.
+    unsafe {
+        out.write(AnalyticsInfo {
+            os_version: [10, 0, 25398, 0],
+            hosting_os_version: [10, 0, 25398, 0],
+            family: fixed64("Windows.Xbox"),
+            form: fixed64(match crate::output::DEVICE_TYPE {
+                6 => "Xbox Series S",
+                _ => "Xbox Series X",
+            }),
+        })
+    };
+    out
+}
+
+/// The analytics api/interface (`XSystemGetAnalyticsInfo` lives on it, slot 3).
+pub const API_ANALYTICS: Guid = Guid::new(
+    0xb884_675d,
+    0xb738,
+    0x4a9c,
+    [0x81, 0x5d, 0x9a, 0x9a, 0x1e, 0x0c, 0x6c, 0x9b],
+);
+static ANALYTICS_IIDS: [Guid; 1] = [API_ANALYTICS];
+const ANALYTICS_SLOTS: usize = 4;
+static ANALYTICS_VTBL: Table<ANALYTICS_SLOTS> = table!(ANALYTICS_SLOTS;
+    get_analytics_info, // 3
+);
+
 fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     if *api == API_SYSTEM && *iid == IID_SYSTEM {
         Some(SystemObj::create(&SYSTEM_VTBL, &SYSTEM_IIDS, ()) as *mut c_void)
@@ -251,6 +314,8 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
         Some(GameObj::create(&GAME_VTBL, &GAME_IIDS, ()) as *mut c_void)
     } else if *api == API_PLS && *iid == IID_PLS {
         Some(PlsObj::create(&PLS_VTBL, &PLS_IIDS, ()) as *mut c_void)
+    } else if *api == API_ANALYTICS && *iid == API_ANALYTICS {
+        Some(new_object(&ANALYTICS_VTBL, &ANALYTICS_IIDS))
     } else if *api == API_HDR && *iid == IID_HDR {
         Some(HdrObj::create(&HDR_VTBL, &HDR_IIDS, ()) as *mut c_void)
     } else {
@@ -1076,5 +1141,17 @@ mod tests {
                 E_API_NOT_FOUND
             );
         }
+    }
+    #[test]
+    fn the_analytics_info_is_the_console_identity() {
+        let mut info = std::mem::MaybeUninit::<AnalyticsInfo>::zeroed();
+        let out = unsafe { get_analytics_info(std::ptr::null_mut(), info.as_mut_ptr()) };
+        assert_eq!(out, info.as_mut_ptr());
+        // SAFETY: filled by the call above.
+        let info = unsafe { info.assume_init() };
+        assert_eq!(info.os_version, [10, 0, 25398, 0]);
+        assert_eq!(&info.family[..11], b"Windows.Xbo");
+        assert!(info.form.starts_with(b"Xbox Series "));
+        assert_eq!(std::mem::size_of::<AnalyticsInfo>(), 144);
     }
 }
