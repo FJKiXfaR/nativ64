@@ -63,8 +63,18 @@ answers the same GUID as api and interface (as the shipped client library asks f
 `XLaunchUri(user, uri)` is refused with `E_NOTIMPL` (there is no shell to hand a URI to), slot 4
 `XDisplayAcquireTimeoutDeferral(out)` hands out one dummy deferral handle and `S_OK`, and slot 5
 `XDisplayCloseTimeoutDeferralHandle(handle)` closes it silently: a long load cannot be kept from
-dimming the host's screen, but a title that defers it stops retrying. Every other API is refused
-and logged.
+dimming the host's screen, but a title that defers it stops retrying.
+
+Three more APIs the shipped client library asks for are answered:
+`XGame` gives `XGameGetXboxTitleId` from `<TitleId>` of `MicrosoftGame.Config` beside the
+executable (0 when the file is absent, which is what the console runtime answers for a title
+without one) and ignores the launch requests; `XPersistentLocalStorage` gives the title the
+folder `write_dir()/pls` and a space info whose quota comes from
+`<PersistentLocalStorage><SizeMB>` (4 GiB when absent) with the host's free space bounded by what
+the quota still allows (the space prompt has no UI to show, so it is refused); the HDR display
+interface (`XDisplayTryEnableHdrMode`, a second `XDisplay` api/interface pair) answers
+`XDisplayHdrModeResult_Disabled` with `S_OK` for every mode, since the host presents SDR.
+Every other API is refused and logged.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its

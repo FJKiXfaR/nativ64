@@ -59,6 +59,7 @@ pub mod ext_ms_win_rtcore_ntuser_message_ansi;
 pub mod ext_ms_win_rtcore_ntuser_window;
 pub mod ext_ms_win_rtcore_ntuser_window_ansi;
 
+mod appconfig;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;

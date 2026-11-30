@@ -247,6 +247,12 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
         Some(new_object(&EVENT_VTBL, &EVENT_IIDS))
     } else if *api == API_DISPLAY && *iid == API_DISPLAY {
         Some(DisplayObj::create(&DISPLAY_VTBL, &DISPLAY_IIDS, ()) as *mut c_void)
+    } else if *api == API_GAME && *iid == IID_GAME {
+        Some(GameObj::create(&GAME_VTBL, &GAME_IIDS, ()) as *mut c_void)
+    } else if *api == API_PLS && *iid == IID_PLS {
+        Some(PlsObj::create(&PLS_VTBL, &PLS_IIDS, ()) as *mut c_void)
+    } else if *api == API_HDR && *iid == IID_HDR {
+        Some(HdrObj::create(&HDR_VTBL, &HDR_IIDS, ()) as *mut c_void)
     } else {
         crate::xuser::query(api, iid).or_else(|| crate::xasync::query(api, iid))
     }
@@ -338,6 +344,316 @@ static DISPLAY_VTBL: DisplayVtbl = DisplayVtbl {
     launch_uri: display_launch_uri,
     acquire: display_acquire,
     close: display_close,
+};
+
+/// The game API (`XGame*`): the title's Xbox id and the launch calls a single-title host does not
+/// take. The shipped `libHttpClient.GDK.dll` asks for it as api 973a344e-… / interface
+/// 2549f142-… and calls slot 3 (the address of the pair is at 0x1800bd320, the interface at
+/// 0x1800bd338 in that file); the GDK table puts `XGameGetXboxTitleId` there, with the launch
+/// methods at slots 4 and 5.
+pub const API_GAME: Guid = Guid::new(
+    0x973a_344e,
+    0x24bf,
+    0x4d0f,
+    [0x84, 0x57, 0x56, 0xc5, 0x34, 0x89, 0x2b, 0x29],
+);
+pub const IID_GAME: Guid = Guid::new(
+    0x2549_f142,
+    0x6419,
+    0x4a06,
+    [0x97, 0xb5, 0x93, 0x1a, 0xab, 0x7c, 0x2f, 0x34],
+);
+static GAME_IIDS: [Guid; 1] = [IID_GAME];
+
+type GameObj = ComObject<GameVtbl, ()>;
+
+/// `XGameGetXboxTitleId(out)`: the title id of `MicrosoftGame.Config` (0 and `S_OK` when the
+/// file is not beside the executable, which is what the console runtime answers for a title
+/// without one).
+///
+/// # Safety
+/// `out` is NULL or valid for one u32.
+unsafe extern "win64" fn game_title_id(_this: *mut GameObj, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: as above.
+    unsafe { *out = crate::appconfig::config().title_id };
+    S_OK
+}
+
+/// `XLaunchNewGame(exe, args, user)`: a single-title host has nothing to launch; the call
+/// returns no status at all (its GDK prototype is void), so ignoring it is the whole behaviour.
+///
+/// # Safety
+/// `exe` and `args` are NULL or NUL-terminated strings.
+unsafe extern "win64" fn game_launch_new(
+    _this: *mut GameObj,
+    exe: *const u8,
+    args: *const u8,
+    _user: *mut c_void,
+) {
+    let text = |p: *const u8| {
+        if p.is_null() {
+            String::new()
+        } else {
+            // SAFETY: as above.
+            std::ffi::CStr::from_ptr(p.cast())
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "nativ64: XLaunchNewGame({}, {}) ignored: a single title runs",
+            text(exe),
+            text(args)
+        );
+    }
+}
+
+/// `XLaunchRestartOnCrash(args, reserved)`: the host restarts the title itself when wanted, so
+/// the request is accepted and has no further effect.
+///
+/// # Safety
+/// `args` is unused.
+unsafe extern "win64" fn game_restart_on_crash(
+    _this: *mut GameObj,
+    _args: *const u8,
+    _reserved: u32,
+) -> i32 {
+    S_OK
+}
+
+/// Slots 0-2 are `IUnknown`, 3 the title id, 4 the launch and 5 the restart request.
+#[repr(C)]
+struct GameVtbl {
+    unknown: IUnknownVtbl<GameVtbl, ()>,
+    title_id: unsafe extern "win64" fn(*mut GameObj, *mut u32) -> i32,
+    launch_new: unsafe extern "win64" fn(*mut GameObj, *const u8, *const u8, *mut c_void),
+    restart_on_crash: unsafe extern "win64" fn(*mut GameObj, *const u8, u32) -> i32,
+}
+
+static GAME_VTBL: GameVtbl = GameVtbl {
+    unknown: IUnknownVtbl {
+        query_interface: query_interface::<GameVtbl, ()>,
+        add_ref: add_ref::<GameVtbl, ()>,
+        release: release::<GameVtbl, ()>,
+    },
+    title_id: game_title_id,
+    launch_new: game_launch_new,
+    restart_on_crash: game_restart_on_crash,
+};
+
+/// The persistent local storage API (`XPersistentLocalStorage*`): the host folder a title may
+/// keep data in across runs, and its quota. The shipped client asks for api
+/// f4faf4d4-… / interface 41a4e10c-… and calls slots 3-8 (the GDK table names them: path size,
+/// path, space info, the two async space-prompt calls and a drive mount).
+pub const API_PLS: Guid = Guid::new(
+    0xf4fa_f4d4,
+    0x2d04,
+    0x4fce,
+    [0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84],
+);
+pub const IID_PLS: Guid = Guid::new(
+    0x41a4_e10c,
+    0x5a7e,
+    0x41d9,
+    [0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6],
+);
+static PLS_IIDS: [Guid; 1] = [IID_PLS];
+
+/// `XPersistentLocalStorageSpaceInfo` (`XPersistentLocalStorage.h`, four u64 fields in this
+/// order): the host's free bytes bounded by the quota still unused, the used and quota bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlsSpaceInfo {
+    pub available_free_bytes: u64,
+    pub total_free_bytes: u64,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+type PlsObj = ComObject<PlsVtbl, ()>;
+
+fn pls_path() -> String {
+    crate::appconfig::pls_dir().to_string_lossy().into_owned()
+}
+
+/// `XPersistentLocalStorageGetPathSize(out)`: the path's length including its terminator.
+///
+/// # Safety
+/// `out` is NULL or valid for one usize.
+unsafe extern "win64" fn pls_path_size(_this: *mut PlsObj, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: as above.
+    unsafe { *out = pls_path().len() + 1 };
+    S_OK
+}
+
+/// `XPersistentLocalStorageGetPath(size, buffer, used)`: the path as a C string.
+///
+/// # Safety
+/// `buffer` is NULL or valid for `size` bytes; `used` is NULL or valid.
+unsafe extern "win64" fn pls_path_at(
+    _this: *mut PlsObj,
+    size: usize,
+    buffer: *mut u8,
+    used: *mut usize,
+) -> i32 {
+    let mut path = pls_path().into_bytes();
+    path.push(0);
+    // SAFETY: as above.
+    unsafe { write_cstr(&path, size, buffer, used) }
+}
+
+/// `XPersistentLocalStorageGetSpaceInfo(out)`: host free space bounded by the title's quota.
+///
+/// # Safety
+/// `out` is NULL or valid for one `PlsSpaceInfo`.
+unsafe extern "win64" fn pls_space_info(_this: *mut PlsObj, out: *mut PlsSpaceInfo) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let quota = crate::appconfig::config().pls_quota;
+    let dir = crate::appconfig::pls_dir();
+    let used = crate::appconfig::used_bytes(&dir);
+    let (avail, total) = crate::appconfig::free_space(&dir);
+    let remaining = quota.saturating_sub(used);
+    // A host that cannot tell leaves the remaining quota as the free figure, as the storage
+    // APIs do when the file system query fails.
+    let (avail, total) = if total == 0 {
+        (quota, quota)
+    } else {
+        (avail, total)
+    };
+    let info = PlsSpaceInfo {
+        available_free_bytes: avail.min(remaining),
+        total_free_bytes: total.min(remaining),
+        used_bytes: used,
+        total_bytes: quota,
+    };
+    // SAFETY: as above.
+    unsafe { *out = info };
+    S_OK
+}
+
+/// `XPersistentLocalStoragePromptUserForSpaceAsync`: there is no prompt to show and no way for a
+/// title to ask the host for more quota; refused, and the caller keeps its current space.
+///
+/// # Safety
+/// Unused (the async block is not touched).
+unsafe extern "win64" fn pls_prompt_async(
+    _this: *mut PlsObj,
+    _bytes: u64,
+    _block: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+/// `XPersistentLocalStoragePromptUserForSpaceResult`: nothing was prompted.
+///
+/// # Safety
+/// Unused (the async block is not touched).
+unsafe extern "win64" fn pls_prompt_result(_this: *mut PlsObj, _block: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+/// Slots 0-2 are `IUnknown`, then the methods the GDK table puts at slots 3-7.
+#[repr(C)]
+struct PlsVtbl {
+    unknown: IUnknownVtbl<PlsVtbl, ()>,
+    path_size: unsafe extern "win64" fn(*mut PlsObj, *mut usize) -> i32,
+    path: unsafe extern "win64" fn(*mut PlsObj, usize, *mut u8, *mut usize) -> i32,
+    space_info: unsafe extern "win64" fn(*mut PlsObj, *mut PlsSpaceInfo) -> i32,
+    prompt_async: unsafe extern "win64" fn(*mut PlsObj, u64, *mut c_void) -> i32,
+    prompt_result: unsafe extern "win64" fn(*mut PlsObj, *mut c_void) -> i32,
+}
+
+static PLS_VTBL: PlsVtbl = PlsVtbl {
+    unknown: IUnknownVtbl {
+        query_interface: query_interface::<PlsVtbl, ()>,
+        add_ref: add_ref::<PlsVtbl, ()>,
+        release: release::<PlsVtbl, ()>,
+    },
+    path_size: pls_path_size,
+    path: pls_path_at,
+    space_info: pls_space_info,
+    prompt_async: pls_prompt_async,
+    prompt_result: pls_prompt_result,
+};
+
+/// The HDR display API: a second XDisplay interface (`XDisplayTryEnableHdrMode`). The shipped
+/// client asks for api 03f0fe74-… / interface 35f07670-… (in libHttpClient.GDK.dll the pair is
+/// at 0x1800bd290/0x1800bd2a8) and calls slot 4 with a mode in edx and an out result in r8; the
+/// GDK table names it and nothing else.
+pub const API_HDR: Guid = Guid::new(
+    0x03f0_fe74,
+    0xfdd9,
+    0x4e5c,
+    [0xb6, 0x30, 0xf9, 0x33, 0x9c, 0x47, 0xac, 0xc5],
+);
+pub const IID_HDR: Guid = Guid::new(
+    0x35f0_7670,
+    0x706e,
+    0x4bfb,
+    [0x94, 0x76, 0x09, 0x07, 0x98, 0xc5, 0xeb, 0xf3],
+);
+static HDR_IIDS: [Guid; 1] = [IID_HDR];
+
+/// `XDisplayHdrMode`: `Automatic` (0), `Enable` (1), `Disable` (2) (`XDisplay.h`).
+type HdrObj = ComObject<HdrVtbl, ()>;
+
+/// Slots the GDK table does not name are traps (the title does not call them).
+extern "win64" fn hdr_trap<const SLOT: usize>() -> i32 {
+    static SEEN_TRAPS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    let first = SEEN_TRAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(SLOT);
+    if first {
+        eprintln!("nativ64: unimplemented XDisplay HDR method, slot {SLOT}");
+    }
+    E_NOTIMPL
+}
+
+/// `XDisplayTryEnableHdrMode(mode, out)`: the host presents SDR, so every mode leaves the display
+/// in `XDisplayHdrModeResult_Disabled` (0) and the call succeeds; the title keeps rendering SDR
+/// without retrying an HDR mode the display cannot take.
+///
+/// # Safety
+/// `out` is NULL or valid for one u32 result.
+unsafe extern "win64" fn hdr_try_enable(_this: *mut HdrObj, _mode: u32, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: as above.
+    unsafe { *out = 0 };
+    S_OK
+}
+
+/// Slots 0-2 are `IUnknown`, 3 an unnamed method, 4 the HDR try, 5+ unnamed.
+#[repr(C)]
+struct HdrVtbl {
+    unknown: IUnknownVtbl<HdrVtbl, ()>,
+    slot3: extern "win64" fn() -> i32,
+    try_enable: unsafe extern "win64" fn(*mut HdrObj, u32, *mut u32) -> i32,
+    slot5: extern "win64" fn() -> i32,
+}
+
+static HDR_VTBL: HdrVtbl = HdrVtbl {
+    unknown: IUnknownVtbl {
+        query_interface: query_interface::<HdrVtbl, ()>,
+        add_ref: add_ref::<HdrVtbl, ()>,
+        release: release::<HdrVtbl, ()>,
+    },
+    slot3: hdr_trap::<3>,
+    try_enable: hdr_try_enable,
+    slot5: hdr_trap::<5>,
 };
 
 static SEEN: Mutex<Option<HashSet<(Guid, Guid)>>> = Mutex::new(None);
@@ -517,6 +833,104 @@ mod tests {
                 QueryApiImpl(&API_DISPLAY, &API_FEATURE, &mut obj),
                 E_API_NOT_FOUND
             );
+        }
+    }
+
+    #[test]
+    fn game_api_gives_the_title_id_and_ignores_launching() {
+        unsafe {
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&API_GAME, &IID_GAME, &mut obj), S_OK);
+            let o = obj as *mut GameObj;
+            let id: unsafe extern "win64" fn(*mut GameObj, *mut u32) -> i32 = method(obj, 3);
+            let mut title = 0u32;
+            assert_eq!(id(o, &mut title), S_OK);
+            // the tests have no MicrosoftGame.Config beside the process: the documented 0
+            assert_eq!(title, crate::appconfig::config().title_id);
+            assert_eq!(id(o, std::ptr::null_mut()), E_INVALIDARG);
+            let launch: unsafe extern "win64" fn(*mut GameObj, *const u8, *const u8, *mut c_void) =
+                method(obj, 4);
+            launch(o, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+            let restart: unsafe extern "win64" fn(*mut GameObj, *const u8, u32) -> i32 =
+                method(obj, 5);
+            assert_eq!(restart(o, std::ptr::null(), 0), S_OK);
+            assert_eq!(release(o), 0);
+            // an interface GUID that is not the GDK's is refused
+            assert_eq!(
+                QueryApiImpl(&API_GAME, &API_GAME, &mut obj),
+                E_API_NOT_FOUND
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_local_storage_reports_path_and_quota() {
+        unsafe {
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&API_PLS, &IID_PLS, &mut obj), S_OK);
+            let o = obj as *mut PlsObj;
+            let size: unsafe extern "win64" fn(*mut PlsObj, *mut usize) -> i32 = method(obj, 3);
+            let path: unsafe extern "win64" fn(*mut PlsObj, usize, *mut u8, *mut usize) -> i32 =
+                method(obj, 4);
+            let mut needed = 0usize;
+            assert_eq!(size(o, &mut needed), S_OK);
+            let expected = crate::appconfig::pls_dir().to_string_lossy().into_owned();
+            assert_eq!(needed, expected.len() + 1);
+            let mut buf = vec![0xffu8; needed];
+            let mut used = 0usize;
+            assert_eq!(path(o, needed, buf.as_mut_ptr(), &mut used), S_OK);
+            assert_eq!(used, needed);
+            assert_eq!(&buf[..needed - 1], expected.as_bytes());
+            assert_eq!(buf[needed - 1], 0);
+            // a short buffer reports the needed size and writes nothing
+            let mut small = [0xffu8; 4];
+            assert_eq!(
+                path(o, 4, small.as_mut_ptr(), &mut used),
+                E_BUFFER_TOO_SMALL
+            );
+            assert_eq!(used, needed);
+            assert_eq!(small, [0xff; 4]);
+            assert_eq!(path(o, 4, std::ptr::null_mut(), &mut used), E_POINTER);
+            // the space info is bounded by the configured quota
+            let space: unsafe extern "win64" fn(*mut PlsObj, *mut PlsSpaceInfo) -> i32 =
+                method(obj, 5);
+            let mut info = PlsSpaceInfo {
+                available_free_bytes: 0,
+                total_free_bytes: 0,
+                used_bytes: 0,
+                total_bytes: 0,
+            };
+            assert_eq!(space(o, &mut info), S_OK);
+            assert_eq!(info.total_bytes, crate::appconfig::config().pls_quota);
+            assert!(info.available_free_bytes <= info.total_bytes);
+            assert!(info.total_free_bytes <= info.total_bytes);
+            assert_eq!(space(o, std::ptr::null_mut()), E_INVALIDARG);
+            // no prompt can be shown
+            let prompt: unsafe extern "win64" fn(*mut PlsObj, u64, *mut c_void) -> i32 =
+                method(obj, 6);
+            assert_eq!(prompt(o, 1 << 30, std::ptr::null_mut()), E_NOTIMPL);
+            let result: unsafe extern "win64" fn(*mut PlsObj, *mut c_void) -> i32 = method(obj, 7);
+            assert_eq!(result(o, std::ptr::null_mut()), E_NOTIMPL);
+            assert_eq!(release(o), 0);
+        }
+    }
+
+    #[test]
+    fn hdr_mode_stays_disabled_on_an_sdr_host() {
+        unsafe {
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&API_HDR, &IID_HDR, &mut obj), S_OK);
+            let o = obj as *mut HdrObj;
+            let try_enable: unsafe extern "win64" fn(*mut HdrObj, u32, *mut u32) -> i32 =
+                method(obj, 4);
+            for mode in 0..=2u32 {
+                let mut result = 0xffff_ffffu32;
+                assert_eq!(try_enable(o, mode, &mut result), S_OK, "mode {mode}");
+                // XDisplayHdrModeResult_Disabled
+                assert_eq!(result, 0);
+            }
+            assert_eq!(try_enable(o, 1, std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(release(o), 0);
         }
     }
 
