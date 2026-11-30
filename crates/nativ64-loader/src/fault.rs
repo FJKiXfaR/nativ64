@@ -254,6 +254,18 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
             (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64,
         )
     };
+    // Registers a host crash report scans for guest return addresses; read before the ucontext
+    // is reused below.
+    let regs: [u64; 6] = unsafe {
+        [
+            (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64,
+            (*uc).uc_mcontext.gregs[libc::REG_RDI as usize] as u64,
+            (*uc).uc_mcontext.gregs[libc::REG_RSI as usize] as u64,
+            (*uc).uc_mcontext.gregs[libc::REG_RDX as usize] as u64,
+            (*uc).uc_mcontext.gregs[libc::REG_RCX as usize] as u64,
+            (*uc).uc_mcontext.gregs[libc::REG_RBX as usize] as u64,
+        ]
+    };
     if let Some((status, args, n, back)) = classify(sig, code, err, addr) {
         if dispatchable(rip - back) && unsafe { divert_to_dispatch(uc, status, args, n, back) } {
             return;
@@ -270,6 +282,37 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
     say(format_args!(
         "nativ64: fatal {name} ({sig}) at address {addr:#x}, rip {rip:#x}"
     ));
+    // A fault outside every guest image is host code or a jump into data: the machine stack
+    // then has no guest frames, but the registers the caller used (and the guest thread's own
+    // stack, which is a plain host stack too) still hold return addresses of the guest chain.
+    // Report those, so a host crash still names the guest frames that led to it.
+    if nativ64::process::image_base_of(rip as usize).is_none() {
+        let mut chain = String::from("nativ64: guest chain");
+        let mut n = 0;
+        for reg in regs {
+            if reg < 0x10000 {
+                continue;
+            }
+            let mut i = 0;
+            while i < 256 && n < 16 {
+                // SAFETY: best effort: an unreadable word faults inside the report only.
+                let v = unsafe { ((reg as *const usize).add(i)).read_unaligned() };
+                i += 1;
+                // `image_base_of` only knows the guest images the loader registered.
+                let Some(base) = nativ64::process::image_base_of(v) else {
+                    continue;
+                };
+                if v == rip as usize {
+                    continue;
+                }
+                chain.push_str(&format!(" image+{:#x}", v - base));
+                n += 1;
+            }
+        }
+        if n > 0 {
+            say(format_args!("{chain}"));
+        }
+    }
     say_location(rip);
     say_host_location(rip);
     let rsp = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64 };
