@@ -1608,6 +1608,18 @@ unsafe extern "win64" fn get_current_reading(
     }
     let entry = (*this).data.poll();
     let wanted = selects_pad(kinds, dev) || selects_keyboard(kinds, dev);
+    if std::env::var_os("NATIV64_INPUT_DEBUG").is_some() {
+        static SEEN: std::sync::Mutex<Vec<(u32, usize, bool)>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (kinds, dev as usize, wanted);
+        if !seen.contains(&key) {
+            eprintln!(
+                "nativ64-input: current reading kinds {kinds:#x} device {dev:p} answers {wanted} buttons {:#x}",
+                entry.buttons
+            );
+            seen.push(key);
+        }
+    }
     if kinds & KIND_KEYBOARD != 0 {
         kb_log("current reading (keyboard)");
     }
