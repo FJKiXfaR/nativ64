@@ -68,6 +68,7 @@ pub mod gameinput;
 pub mod handles;
 pub mod mfplat;
 pub mod mfplat_attrs;
+pub mod mfreadwrite;
 pub mod mmdevapi;
 pub mod msvcp140;
 pub mod oleaut32;
@@ -82,6 +83,7 @@ pub mod windowing;
 pub mod ws2_32;
 pub mod xapu;
 pub mod xasync;
+pub mod xaudio2_9;
 pub mod xgameruntime;
 pub mod xuser;
 
@@ -121,6 +123,8 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_threadpool::EXPORTS,
     mfplat::EXPORTS,
     mfplat_attrs::EXPORTS,
+    mfreadwrite::EXPORTS,
+    xaudio2_9::EXPORTS,
     crypt32::EXPORTS,
     oleaut32::EXPORTS,
     api_ms_win_core_threadpool_legacy::EXPORTS,

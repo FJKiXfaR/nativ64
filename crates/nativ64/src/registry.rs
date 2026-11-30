@@ -115,6 +115,12 @@ pub fn lookup_ordinal(module: &str, ordinal: u16) -> Option<&'static Export> {
                 .1
         }
         "oleaut32" => crate::oleaut32::ORDINALS.iter().find(|o| o.0 == ordinal)?.1,
+        "xaudio2_9" => {
+            crate::xaudio2_9::ORDINALS
+                .iter()
+                .find(|o| o.0 == ordinal)?
+                .1
+        }
         _ => return None,
     };
     lookup(&m, name)

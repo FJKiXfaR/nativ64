@@ -895,6 +895,173 @@ static MEDIA_TYPE_VTBL: MediaTypeVtbl = MediaTypeVtbl {
 static ATTRIBUTES_IIDS: &[Guid] = &[crate::com::IID_IUNKNOWN];
 static MEDIA_TYPE_IIDS: &[Guid] = &[crate::com::IID_IUNKNOWN];
 
+// ---------------------------------------------------------------- IMFSourceResolver
+
+/// The source resolver's published vtable order (mfidl.idl): the two synchronous creators, the
+/// four asynchronous begin/end pairs, and the cancel.
+#[repr(C)]
+pub struct SourceResolverVtbl {
+    unknown: IUnknownVtbl<SourceResolverVtbl, ()>,
+    create_object_from_url: unsafe extern "win64" fn(
+        *mut c_void,
+        *const u16,
+        u32,
+        *mut c_void,
+        *mut i32,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    create_object_from_byte_stream: unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        *const u16,
+        u32,
+        *mut c_void,
+        *mut i32,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    begin_create_object_from_url: unsafe extern "win64" fn(
+        *mut c_void,
+        *const u16,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> HRESULT,
+    end_create_object_from_url:
+        unsafe extern "win64" fn(*mut c_void, usize, *mut i32, *mut *mut c_void) -> HRESULT,
+    begin_create_object_from_byte_stream: unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        *const u16,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> HRESULT,
+    end_create_object_from_byte_stream:
+        unsafe extern "win64" fn(*mut c_void, usize, *mut i32, *mut *mut c_void) -> HRESULT,
+    cancel_object_creation: unsafe extern "win64" fn(*mut c_void, usize) -> HRESULT,
+}
+
+/// The source resolver cannot resolve anything on this host: there is no media-source or byte
+/// stream layer to hand out (the same reason `CreateObjectFromURL` fails for a scheme whose
+/// handler is absent). Every method reports `E_NOTIMPL` after checking its required pointers.
+unsafe extern "win64" fn resolver_not_implemented() -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn resolver_create_from_url(
+    _this: *mut c_void,
+    url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    obj_type: *mut i32,
+    object: *mut *mut c_void,
+) -> HRESULT {
+    if url.is_null() || obj_type.is_null() || object.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *object = std::ptr::null_mut() };
+    resolver_not_implemented()
+}
+
+unsafe extern "win64" fn resolver_create_from_stream(
+    _this: *mut c_void,
+    stream: usize,
+    _url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    obj_type: *mut i32,
+    object: *mut *mut c_void,
+) -> HRESULT {
+    if stream == 0 || obj_type.is_null() || object.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *object = std::ptr::null_mut() };
+    resolver_not_implemented()
+}
+
+unsafe extern "win64" fn resolver_begin_from_url(
+    _this: *mut c_void,
+    url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    cookie: *mut *mut c_void,
+    _callback: *mut c_void,
+    _state: *mut c_void,
+) -> HRESULT {
+    if url.is_null() || cookie.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *cookie = std::ptr::null_mut() };
+    resolver_not_implemented()
+}
+
+unsafe extern "win64" fn resolver_end_from_url(
+    _this: *mut c_void,
+    result: usize,
+    obj_type: *mut i32,
+    object: *mut *mut c_void,
+) -> HRESULT {
+    if result == 0 || obj_type.is_null() || object.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *object = std::ptr::null_mut() };
+    resolver_not_implemented()
+}
+
+unsafe extern "win64" fn resolver_begin_from_stream(
+    _this: *mut c_void,
+    stream: usize,
+    _url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    cookie: *mut *mut c_void,
+    _callback: *mut c_void,
+    _state: *mut c_void,
+) -> HRESULT {
+    if stream == 0 || cookie.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *cookie = std::ptr::null_mut() };
+    resolver_not_implemented()
+}
+
+unsafe extern "win64" fn resolver_end_from_stream(
+    _this: *mut c_void,
+    result: usize,
+    obj_type: *mut i32,
+    object: *mut *mut c_void,
+) -> HRESULT {
+    if result == 0 || obj_type.is_null() || object.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *object = std::ptr::null_mut() };
+    resolver_not_implemented()
+}
+
+unsafe extern "win64" fn resolver_cancel(_this: *mut c_void, cookie: usize) -> HRESULT {
+    if cookie == 0 {
+        return E_INVALIDARG;
+    }
+    E_NOTIMPL
+}
+
+static SOURCE_RESOLVER_VTBL: SourceResolverVtbl = SourceResolverVtbl {
+    unknown: IUnknownVtbl::new(),
+    create_object_from_url: resolver_create_from_url,
+    create_object_from_byte_stream: resolver_create_from_stream,
+    begin_create_object_from_url: resolver_begin_from_url,
+    end_create_object_from_url: resolver_end_from_url,
+    begin_create_object_from_byte_stream: resolver_begin_from_stream,
+    end_create_object_from_byte_stream: resolver_end_from_stream,
+    cancel_object_creation: resolver_cancel,
+};
+
+static SOURCE_RESOLVER_IIDS: &[Guid] = &[crate::com::IID_IUNKNOWN];
+
 crate::win32! {
     module "mfplat";
 
@@ -904,6 +1071,15 @@ crate::win32! {
             return E_POINTER;
         }
         let object = ComObject::create(&ATTRIBUTES_VTBL, ATTRIBUTES_IIDS, Attributes::new());
+        unsafe { *out = object.cast() };
+        S_OK
+    }
+    // HRESULT MFCreateSourceResolver(IMFSourceResolver **ppIUnknown) -> the resolver object
+    Native fn MFCreateSourceResolver(out: *mut *mut c_void) -> HRESULT {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        let object = ComObject::create(&SOURCE_RESOLVER_VTBL, SOURCE_RESOLVER_IIDS, ());
         unsafe { *out = object.cast() };
         S_OK
     }
@@ -1019,6 +1195,57 @@ mod tests {
             assert_eq!(delete_item(p, &key2), S_OK);
             assert_eq!(get_u32(p, &key2, &mut value), MF_E_ATTRIBUTENOTFOUND);
             // release
+            release(p);
+        }
+    }
+
+    #[test]
+    fn the_source_resolver_refuses_to_resolve() {
+        let mut object = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(MFCreateSourceResolver(std::ptr::null_mut()), E_POINTER);
+            assert_eq!(MFCreateSourceResolver(&mut object), S_OK);
+            let p = object as usize;
+            let url: Vec<u16> = "file:///x".encode_utf16().chain([0]).collect();
+            // CreateObjectFromURL is the first method (slot 3)
+            let create: unsafe extern "win64" fn(
+                usize,
+                *const u16,
+                u32,
+                *mut c_void,
+                *mut i32,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(slot(p, 3));
+            let mut kind = 0i32;
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(
+                create(
+                    p,
+                    url.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    &mut out
+                ),
+                E_NOTIMPL
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                create(
+                    p,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
+            // CancelObjectCreation is the last method (slot 9)
+            let cancel: unsafe extern "win64" fn(usize, usize) -> HRESULT =
+                std::mem::transmute(slot(p, 9));
+            assert_eq!(cancel(p, 0), E_INVALIDARG);
+            assert_eq!(cancel(p, 0x1234), E_NOTIMPL);
             release(p);
         }
     }
