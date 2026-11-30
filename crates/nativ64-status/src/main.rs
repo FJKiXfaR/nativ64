@@ -18,6 +18,7 @@ fn statuses() -> BTreeMap<String, &'static str> {
         ("ws2_32", nativ64::ws2_32::ORDINALS),
         ("gameinput", nativ64::gameinput::ORDINALS),
         ("oleaut32", nativ64::oleaut32::ORDINALS),
+        ("xaudio2_9", nativ64::xaudio2_9::ORDINALS),
     ] {
         for &(ordinal, _name) in ordinals {
             if nativ64::lookup_ordinal(module, ordinal).is_some() {
@@ -75,6 +76,11 @@ mod tests {
             "an ordinal import resolves through the ordinal table"
         );
         assert_eq!(m.get("gameinput!#1"), Some(&"native"));
+        assert_eq!(
+            m.get("xaudio2_9!#1"),
+            Some(&"native"),
+            "the XAudio2 engine factory resolves by ordinal"
+        );
     }
 
     #[test]
