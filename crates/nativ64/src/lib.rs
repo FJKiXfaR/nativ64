@@ -22,6 +22,7 @@ pub mod api_ms_win_core_libraryloader;
 pub mod api_ms_win_core_localization;
 pub mod api_ms_win_core_localization_obsolete;
 pub mod api_ms_win_core_memory;
+pub mod api_ms_win_core_namedpipe;
 pub mod api_ms_win_core_processenvironment;
 pub mod api_ms_win_core_processthreads;
 pub mod api_ms_win_core_profile;
@@ -108,6 +109,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_localization::EXPORTS,
     api_ms_win_core_localization_obsolete::EXPORTS,
     api_ms_win_core_memory::EXPORTS,
+    api_ms_win_core_namedpipe::EXPORTS,
     api_ms_win_core_registry::EXPORTS,
     api_ms_win_core_rtlsupport::EXPORTS,
     api_ms_win_core_rtlsupport::ASM_EXPORTS,
