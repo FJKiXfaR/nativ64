@@ -48,6 +48,26 @@ fn pick_format(offered: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR>
 
 /// The extent to use: the surface's own when it has one, else the requested size clamped to
 /// what the surface allows.
+/// The present mode `NATIV64_PRESENT_MODE` asks for (`fifo`, `mailbox`, `immediate`), when the
+/// surface supports it; a presentation that can block on a hidden window is a bisection axis, so
+/// `immediate`/`mailbox` never throttle. FIFO is the default (and the fallback when the switch
+/// names an unsupported mode).
+fn pick_present_mode(supported: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+    static WANT: std::sync::OnceLock<Option<vk::PresentModeKHR>> = std::sync::OnceLock::new();
+    let want = *WANT.get_or_init(|| {
+        let text = std::env::var("NATIV64_PRESENT_MODE").ok()?;
+        Some(match text.trim().to_ascii_lowercase().as_str() {
+            "mailbox" => vk::PresentModeKHR::MAILBOX,
+            "immediate" => vk::PresentModeKHR::IMMEDIATE,
+            _ => vk::PresentModeKHR::FIFO,
+        })
+    });
+    match want {
+        Some(mode) if supported.contains(&mode) => mode,
+        _ => vk::PresentModeKHR::FIFO,
+    }
+}
+
 fn pick_extent(caps: &vk::SurfaceCapabilitiesKHR, want: (u32, u32)) -> vk::Extent2D {
     if caps.current_extent.width != u32::MAX {
         return caps.current_extent;
@@ -204,6 +224,12 @@ impl Swapchain<'_> {
                     1 << caps.supported_composite_alpha.as_raw().trailing_zeros(),
                 )
             };
+            let supported = vk_try(
+                "vkGetPhysicalDeviceSurfacePresentModesKHR",
+                self.surf_fn
+                    .get_physical_device_surface_present_modes(g.phys, self.surface),
+            )?;
+            let present_mode = pick_present_mode(&supported);
             let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
             if !caps.supported_usage_flags.contains(usage) {
                 return Err(VkError::NoDevice(
@@ -222,7 +248,7 @@ impl Swapchain<'_> {
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(alpha)
-                .present_mode(vk::PresentModeKHR::FIFO)
+                .present_mode(present_mode)
                 .clipped(true)
                 .old_swapchain(old);
             let _ = g.device.device_wait_idle();
@@ -457,6 +483,17 @@ impl Drop for Swapchain<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_present_mode_falls_back_to_fifo() {
+        // whatever the surface supports and whatever the switch names, an unsupported mode falls
+        // back to FIFO; an empty list can only be FIFO
+        assert_eq!(super::pick_present_mode(&[]), ash::vk::PresentModeKHR::FIFO);
+        assert_eq!(
+            super::pick_present_mode(&[ash::vk::PresentModeKHR::FIFO]),
+            ash::vk::PresentModeKHR::FIFO
+        );
+    }
+
     use super::*;
 
     fn fmt(f: vk::Format) -> vk::SurfaceFormatKHR {
