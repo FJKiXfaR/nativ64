@@ -538,6 +538,28 @@ pub fn finished(
     started
 }
 
+/// `XAsyncRun(work, context, block)` (queue slot 6): the guest work callback runs to
+/// completion and the call completes with `S_OK` and no result data. The title uses it for
+/// small one-shot tasks (its start-up flow waits on such a task before moving on).
+pub extern "win64" fn XAsyncRun(
+    work: usize,
+    _context: *mut c_void,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    if work == 0 || block.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title passed a code pointer of its own image and a live async block.
+    let work: unsafe extern "win64" fn(*mut AsyncBlock) = unsafe { std::mem::transmute(work) };
+    // SAFETY: as above.
+    unsafe { work(block) };
+    // A work callback that completed the call itself leaves a state we must not overwrite; the
+    // runtime treats a second completion through a fresh call as already finished.
+    static RUN: u8 = 0;
+    let identity: *const c_void = (&raw const RUN).cast();
+    finished(block, identity, S_OK, Vec::new())
+}
+
 // Queue functions, as the provider object's methods.
 
 pub extern "win64" fn XTaskQueueCreate(
@@ -760,7 +782,7 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
     m_get_status,        // 3 XAsyncGetStatus
     m_get_result_size,   // 4
     m_cancel,            // 5
-    t::<6>(),            // XAsyncRun
+    XAsyncRun,           // XAsyncRun
     m_begin,             // 7
     t::<8>(),            // (unknown)
     m_schedule,          // 9

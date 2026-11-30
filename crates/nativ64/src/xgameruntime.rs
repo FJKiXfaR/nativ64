@@ -1118,11 +1118,12 @@ mod tests {
                 assert!(!obj.is_null());
                 assert_eq!(release(obj as *mut SystemObj), 0);
             }
-            // A slot nobody implemented logs and answers E_NOTIMPL (task queue slot 6).
+            // XAsyncRun (task queue slot 6) refuses a null work callback.
             let mut q = std::ptr::null_mut();
             QueryApiImpl(&xasync::PROVIDER, &xasync::PROVIDER, &mut q);
-            let run: extern "win64" fn(*mut c_void) -> i32 = method(q, 6);
-            assert_eq!(run(q), E_NOTIMPL);
+            let run: unsafe extern "win64" fn(usize, *mut c_void, *mut c_void) -> i32 =
+                method(q, 6);
+            assert!((unsafe { run(0, std::ptr::null_mut(), std::ptr::null_mut()) }) < 0);
             let mut obj = std::ptr::null_mut();
             assert_eq!(
                 QueryApiImpl(&xuser::PROVIDER, &xasync::PROVIDER, &mut obj),
