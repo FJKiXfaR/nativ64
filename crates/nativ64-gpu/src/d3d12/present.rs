@@ -105,6 +105,22 @@ pub(crate) unsafe fn present_x(
         }
     }
     let plane = planes;
+    // first plane: identify every word that names one of our resources (the console layout is
+    // only partly decoded; knowing which word holds the displayed 4K target settles it)
+    if st.frames == 0 {
+        for w in 0..PLANE_SIZE / 8 {
+            let v = plane.add(w * 8).cast::<u64>().read_unaligned();
+            if v < 0x1000 {
+                continue;
+            }
+            if let Some(d) = desc_of(v as *mut c_void) {
+                eprintln!(
+                    "nativ64: PresentX plane word {w} = {v:#x} is a resource {}x{} format {}",
+                    d.width, d.height, d.format
+                );
+            }
+        }
+    }
     let token = plane.cast::<u64>().read_unaligned();
     let count = plane.add(8).cast::<u32>().read_unaligned();
     let resources = plane.add(0x10).cast::<*mut *mut c_void>().read_unaligned();

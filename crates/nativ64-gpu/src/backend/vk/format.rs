@@ -57,16 +57,24 @@ fn block(format: vk::Format, bytes: u32) -> Option<FormatInfo> {
 }
 
 /// The Vulkan side of DXGI format `dxgi` for a resource created with `flags`.
+/// `format` as its sRGB twin, when it has one (8-bit colour targets).
+fn srgb(format: vk::Format) -> Option<vk::Format> {
+    Some(match format {
+        vk::Format::R8G8B8A8_UNORM => vk::Format::R8G8B8A8_SRGB,
+        vk::Format::B8G8R8A8_UNORM => vk::Format::B8G8R8A8_SRGB,
+        _ => return None,
+    })
+}
+
 pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
     use vk::Format as F;
     let ds = flags & FLAG_DEPTH_STENCIL != 0;
-    match dxgi {
+    let info = match dxgi {
         1 | 2 => info(F::R32G32B32A32_SFLOAT, COLOR, 16),
         3 => info(F::R32G32B32A32_UINT, COLOR, 16),
         9 | 10 => info(F::R16G16B16A16_SFLOAT, COLOR, 8),
         11 => info(F::R16G16B16A16_UNORM, COLOR, 8),
         13 => info(F::R16G16B16A16_SNORM, COLOR, 8),
-        3 => info(F::R32G32B32A32_UINT, COLOR, 16),
         4 => info(F::R32G32B32A32_SINT, COLOR, 16),
         6 => info(F::R32G32B32_SFLOAT, COLOR, 12),
         7 => info(F::R32G32B32_UINT, COLOR, 12),
@@ -127,7 +135,17 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         97 | 98 => block(F::BC7_UNORM_BLOCK, 16),
         99 => block(F::BC7_SRGB_BLOCK, 16),
         _ => None,
+    }?;
+    // NATIV64_RT_SRGB=1: create 8-bit colour targets as their sRGB twin so the hardware
+    // encodes the fragment output on write (what the console's display controller does at
+    // scan-out; vkCmdBlitImage does not convert the transfer function). For checking the
+    // washed-out look of the 4K target the present fallback shows.
+    if flags & FLAG_RENDER_TARGET != 0 && std::env::var("NATIV64_RT_SRGB").is_ok_and(|v| v != "0") {
+        if let Some(f) = srgb(info.format) {
+            return Some(FormatInfo { format: f, ..info });
+        }
     }
+    Some(info)
 }
 
 /// ClearRenderTargetView accepts numeric floats, even for integer targets. Vulkan requires

@@ -151,7 +151,12 @@ impl Gpu {
             cur: 0,
             want: size,
             stale: true,
-            source_srgb: super::format::is_srgb(source),
+            // NATIV64_PRESENT_SRGB=1 asks the compositor for an sRGB swapchain even when the
+            // presented target is UNORM: the host compositor then applies the transfer
+            // function the console's display controller applies at scan-out. Under test
+            // (whether vkCmdBlitImage converts the transfer function at all).
+            source_srgb: super::format::is_srgb(source)
+                || std::env::var("NATIV64_PRESENT_SRGB").is_ok_and(|v| v != "0"),
         };
         // From here `Drop` cleans up whatever exists.
         // SAFETY: valid handles.
