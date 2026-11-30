@@ -134,6 +134,28 @@ impl PipelineData {
 // methods past the PC's last (GetCachedBlob) and a short table made those calls read past the
 // end of our vtable into whatever static data followed it. Give it the console's full span;
 // the slots we do not implement stay the per-interface traps (`SlotTable::new`).
+/// Console-only slot 11 (`+0x58`): the upscaler's compute path asks a fresh pipeline for the
+/// size of its compute scratch and reads the answer through an `ID3DBlob`'s buffer
+/// (`GetBufferPointer`, slot 3, times 1024). No program of it uses scratch
+/// (`COMPUTE_PGM_RSRC2.SCRATCH_EN` is clear), so the blob holds one zero dword: the caller then
+/// skips the scratch buffer and the list call that binds it.
+///
+/// # Safety
+/// `out` is NULL or points at one writable pointer.
+pub unsafe extern "win64" fn get_scratch_size(
+    _this: *mut c_void,
+    _a: usize,
+    _b: usize,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return crate::xobj::E_POINTER;
+    }
+    // SAFETY: checked non-null.
+    unsafe { *out = crate::d3d12::blob::create(vec![0u8; 4]) };
+    crate::xobj::S_OK
+}
+
 /// The console slots past the PC pipeline state's methods: callers may use them (console
 /// interfaces are longer); a clean `E_NOTIMPL` lets them fall back instead of stopping the
 /// process. They are logged once when first called.
@@ -149,7 +171,9 @@ macro_rules! console_slots {
 static TABLE: SlotTable<64> = console_slots!(
     with_child_methods(SlotTable::new(Iface::PipelineState).with_iunknown::<PipelineData>());
     9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
-);
+
+)
+.with(11, get_scratch_size as *const ());
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
@@ -526,6 +550,24 @@ pub unsafe extern "win64" fn create_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_11_answers_the_scratch_size_through_a_blob() {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { get_scratch_size(N, 0, 0, &mut out) };
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        // ID3DBlob: slot 3 is GetBufferPointer, and the dword behind it is zero.
+        let vt = unsafe { *(out as *const *const usize) };
+        let get_buffer: unsafe extern "win64" fn(*mut c_void) -> *mut u32 =
+            unsafe { std::mem::transmute(*vt.add(3)) };
+        let p = unsafe { get_buffer(out) };
+        assert_eq!(unsafe { *p }, 0);
+        // release it the way the caller does
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(*vt.add(2)) };
+        assert_eq!(unsafe { release(out) }, 0);
+    }
 
     #[test]
     fn the_console_slot_span_of_a_pipeline_state_is_covered() {
