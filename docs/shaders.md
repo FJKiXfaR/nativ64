@@ -1302,8 +1302,17 @@ it says otherwise.
    (`R10G10B10A2`, hardware name `2_10_10_10`) is decoded. Not decoded (a built or loaded
    buffer reads 0, an MTBUF is refused): the other packed ones (10_11_11, 11_11_10...),
    scaled and BGRA formats.
-   The `d16` forms and typed stores are still refused. Tests: conversions run on a device
-   (`NATIV64_SPIRV_RUN=1`), translation for loaded buffers, records in the backend.
+   **As built (chunk 9b, typed buffer stores)** (`spirv/emit/resource.rs::typed_store`).
+   `buffer_store_format_x..xyzw` write their components converted from the program's values
+   into the buffer's format (built buffers: V# word 3; MTBUF: the instruction format), with the
+   same addressing and bounds as the raw stores: each field is read-modify-written in the dword
+   that holds it, so the bytes of the other components keep their value. Conversions are the
+   inverse of the loads (unorm and snorm scale by the field's maximum, rounded to nearest; f32
+   keeps its bits; an f16 field is packed from the value; integers keep their bits; the packed
+   10_10_10_2 layout splits into 10, 10, 10 and 2 bits); a format that decodes to nothing (code
+   0, scaled/BGRA/other packed layouts) writes no component. The `d16` forms are still refused.
+   Tests: conversions run on a device (`NATIV64_SPIRV_RUN=1`: the unorm bytes, an f32, an f16
+   pair and the packed fields), translation for a compute program.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,

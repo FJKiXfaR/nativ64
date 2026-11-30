@@ -1157,14 +1157,18 @@ impl<'a> Tr<'a> {
     fn mubuf(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
-        // `[t]buffer_load_format_x..xyzw`: the components converted from a format
-        let typed = name
-            .strip_prefix('t')
-            .unwrap_or(name)
+        // `[t]buffer_load_format_x..xyzw`: the components converted from a format;
+        // `buffer_store_format_x..xyzw`: the components written in the buffer's format
+        let bare = name.strip_prefix('t').unwrap_or(name);
+        let typed = bare
             .strip_prefix("buffer_load_format_")
+            .and_then(|c| ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == c));
+        let typed_store = bare
+            .strip_prefix("buffer_store_format_")
             .and_then(|c| ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == c));
         let (load, n) = match name {
             _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
+            _ if typed_store.is_some() => (false, typed_store.unwrap_or(0) + 1),
             "buffer_load_dword" => (true, 1),
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
@@ -1260,6 +1264,19 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
+        if let Some(typed_store) = typed_store {
+            let format = if i.enc == Enc::Mtbuf {
+                // the instruction's format overrides the resource's
+                let code = unified_typed(m.format);
+                if code == 0 {
+                    return refuse(&format!("{name} of format {}", m.format));
+                }
+                self.g.k(code)
+            } else {
+                self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
+            };
+            return self.typed_store(c, &buf, base, off, format, typed_store, name);
+        }
         for j in 0..n {
             let valid = self.in_range(&buf, off, j as u64);
             let a = self.add_k64(base, 4 * j as u64);
@@ -1280,6 +1297,145 @@ impl<'a> Tr<'a> {
             }
         }
         Ok(Some(out))
+    }
+
+    /// `buffer_store_format_x..xyzw`: the value converted into the format's field and written
+    /// back into the containing dword (the rest of the dword keeps its bytes: a store writes
+    /// only the format's components, as the hardware does).
+    #[allow(clippy::too_many_arguments)]
+    fn typed_store(
+        &mut self,
+        c: &Ctx<Gen>,
+        buf: &Buf,
+        base: u32,
+        off: u32,
+        format: u32,
+        width: usize,
+        name: &str,
+    ) -> R<Option<Vec<Opd<Gen>>>> {
+        // the format's fields: components (bits 0-2), log2 of the component size (3-4, PACKED
+        // for one dword of 10, 10, 10 and 2 bits) and numeric type (5-7)
+        let tu = self.g.t_u32();
+        let tb = self.g.t_bool();
+        let field = |t: &mut Self, shift: u32, mask: u32| {
+            let s = t.g.k(shift);
+            let m = t.g.k(mask);
+            let x = t.g.op(Op::ShiftRightLogical, tu, &[format, s]);
+            t.g.op(Op::BitwiseAnd, tu, &[x, m])
+        };
+        let count = field(self, 0, 7);
+        let log2 = field(self, 3, 3);
+        let numeric = field(self, 5, 7);
+        let packed_k = self.g.k(PACKED);
+        let packed = self.g.op(Op::IEqual, tb, &[log2, packed_k]);
+        let one = self.g.k(1);
+        let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+        let four = self.g.k(4);
+        let size = self.g.select(packed, four, size);
+        let three = self.g.k(3);
+        let all = self.g.k(u32::MAX);
+        let thirty_two = self.g.k(32);
+        let wide = self.g.op(Op::ISub, tu, &[thirty_two, log2]);
+        let _narrow = self.g.op(Op::ShiftRightLogical, tu, &[all, wide]);
+        let packed_mask = if width == 4 {
+            self.g.k(0x3)
+        } else {
+            self.g.k(0x3ff)
+        };
+        let clear = self.g.k(!3);
+        let eight = self.g.k(8);
+        let zero_u = self.g.k(0);
+        for j in 0..width {
+            let Some(&d) = c.srcs[0].get(j) else {
+                return bad(&format!("{name} with too few data dwords"));
+            };
+            let jj = self.g.k(j as u32);
+            let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
+            let skip = self.g.op(Op::IMul, tu, &[jj, size]);
+            let skip = self.g.select(packed, zero_u, skip);
+            let dword = self.g.op(Op::BitwiseAnd, tu, &[skip, clear]);
+            let byte = self.g.op(Op::BitwiseAnd, tu, &[skip, three]);
+            let byte_shift = self.g.op(Op::IMul, tu, &[byte, eight]);
+            let packed_shift = self.g.k(if j == 3 { 30 } else { 10 * j as u32 });
+            let shift = self.g.select(packed, packed_shift, byte_shift);
+            let packed_bits = self.g.k(if j == 3 { 2 } else { 10 });
+            let bits_unpacked = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+            let bits = self.g.select(packed, packed_bits, bits_unpacked);
+            let wide = self.g.op(Op::ISub, tu, &[thirty_two, bits]);
+            let mask = self.g.op(Op::ShiftRightLogical, tu, &[all, wide]);
+            let mask = self.g.select(packed, packed_mask, mask);
+            let value = self.bits_of(d);
+            let raw = self.typed_store_value(value, log2, numeric, mask);
+            let field_bits = self.g.op(Op::BitwiseAnd, tu, &[raw, mask]);
+            let field_bits = self.g.op(Op::ShiftLeftLogical, tu, &[field_bits, shift]);
+            let mask = self.g.op(Op::ShiftLeftLogical, tu, &[mask, shift]);
+            let clear_mask = self.g.op(Op::Not, tu, &[mask]);
+            let dword64 = self.zext(dword);
+            let a = self.add64(base, dword64);
+            let end = self.add64(off, dword64);
+            let end = self.add_k64(end, 4);
+            let valid = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+            let ok = self.and(valid, c.active);
+            let ok = self.and(present, Some(ok));
+            let word = self.guarded_load(a, ok)?;
+            let cleared = self.g.op(Op::BitwiseAnd, tu, &[word, clear_mask]);
+            let updated = self.g.op(Op::BitwiseOr, tu, &[cleared, field_bits]);
+            self.guarded(Some(ok), |t| {
+                t.bda_store_u32(a, updated);
+                Ok(())
+            })?;
+        }
+        Ok(Some(Vec::new()))
+    }
+
+    /// The bits a typed store writes for one component: the program's value converted to the
+    /// format's numeric type. `log2` and `numeric` are the format's runtime fields, `mask` the
+    /// field's mask (its maximum for unorm, twice its half for snorm).
+    fn typed_store_value(&mut self, value: u32, log2: u32, numeric: u32, mask: u32) -> u32 {
+        let tu = self.g.t_u32();
+        let tb = self.g.t_bool();
+        let tf = self.g.t_f32();
+        let f = self.g.as_f32(value);
+        let maxf = self.g.op(Op::ConvertUToF, tf, &[mask]);
+        // unorm: clamp to [0, 1] times the maximum, rounded to nearest
+        let zero_f = self.g.fconst(0.0);
+        let one_f = self.g.fconst(1.0);
+        let neg_one = self.g.fconst(-1.0);
+        let half_f = self.g.fconst(0.5);
+        let a = self.g.ext(tf, GL::FMax, &[f, zero_f]);
+        let f01 = self.g.ext(tf, GL::FMin, &[a, one_f]);
+        let scaled = self.g.op(Op::FMul, tf, &[f01, maxf]);
+        let scaled = self.g.op(Op::FAdd, tf, &[scaled, half_f]);
+        let unorm = self.g.op(Op::ConvertFToU, tu, &[scaled]);
+        // snorm: clamp to [-1, 1] times half the maximum, rounded, two's complement in the bits
+        let one = self.g.k(1);
+        let half = self.g.op(Op::ShiftRightLogical, tu, &[mask, one]);
+        let half = self.g.op(Op::ConvertUToF, tf, &[half]);
+        let a = self.g.ext(tf, GL::FMax, &[f, neg_one]);
+        let f11 = self.g.ext(tf, GL::FMin, &[a, one_f]);
+        let scaled = self.g.op(Op::FMul, tf, &[f11, half]);
+        let scaled = self.g.op(Op::FAdd, tf, &[scaled, half_f]);
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let snorm = self.g.op(Op::ConvertFToS, ti, &[scaled]);
+        let snorm = self.g.op(Op::Bitcast, tu, &[snorm]);
+        // float: f32 bits as they are, an f16 field packed from the value
+        let half_bits = {
+            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
+            let v = self.g.op(Op::CompositeConstruct, v2, &[f, zero_f]);
+            let packed = self.g.ext(tu, GL::PackHalf2x16, &[v]);
+            let k = self.g.k(0xffff);
+            self.g.op(Op::BitwiseAnd, tu, &[packed, k])
+        };
+        let is_half = self.g.op(Op::IEqual, tb, &[log2, one]);
+        let float = self.g.select(is_half, half_bits, value);
+        // integers store their bits; the caller masks them to the field
+        let mut raw = value;
+        for (kind, candidate) in [(0u32, unorm), (1, snorm), (4, float)] {
+            let k = self.g.k(kind);
+            let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
+            raw = self.g.select(is, candidate, raw);
+        }
+        raw
     }
 
     // -----------------------------------------------------------------------------------

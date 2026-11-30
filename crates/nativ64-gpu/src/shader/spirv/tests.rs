@@ -4816,6 +4816,56 @@ pub(crate) mod stage {
         cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))
     }
 
+    /// Format stores: the values converted into 8_8_8_8_UNORM, 32_FLOAT, 16_16_FLOAT and the
+    /// packed 2_10_10_10_UNORM layout, written into the root buffer.
+    fn cs_typed_stores() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            // 8_8_8_8_UNORM (the legacy V# code the typed-load test uses): 1, 0.5, 0, 0
+            "s_mov_b32 s15, 0x1038fac",
+            "v_mov_b32 v2, 1.0",
+            "v_mov_b32 v3, 0.5",
+            "v_mov_b32 v4, 0",
+            "v_mov_b32 v5, 0",
+            "buffer_store_format_xyzw v[2:5], off, s[12:15], 0",
+            // 32_FLOAT (unified format 21): one f32 1.0
+            "s_mov_b32 s15, 0x1016000",
+            "v_mov_b32 v8, 1.0",
+            "buffer_store_format_x v8, off, s[12:15], 0 offset:16",
+            // 16_16_FLOAT (unified format 70): 1.0 and 0.5 as two f16 in one dword
+            "s_mov_b32 s15, 0x1047000",
+            "v_mov_b32 v9, 0.5",
+            "buffer_store_format_xy v[8:9], off, s[12:15], 0 offset:24",
+            // 2_10_10_10_UNORM (unified format 49): 1023, 512, 1023, 0
+            "s_mov_b32 s15, 0x1032000",
+            "v_mov_b32 v10, 1.0",
+            "v_mov_b32 v11, 0",
+            "buffer_store_format_xyzw v[8:11], off, s[12:15], 0 offset:32",
+        ]);
+        cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))
+    }
+
+    #[test]
+    fn typed_stores_translate() {
+        translate_full(&cs_typed_stores(), None);
+    }
+
+    #[test]
+    fn typed_stores_convert_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_typed_stores(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 12).unwrap();
+        // 1.0, 0.5, 0 and 0 as 8_8_8_8_UNORM: ff, 80, 00, 00
+        assert_eq!(out[0], 0x0000_80ff, "unorm bytes");
+        // one f32 1.0
+        assert_eq!(out[4], 1.0f32.to_bits(), "f32 component");
+        // two f16: 1.0 then 0.5
+        assert_eq!(out[6], 0x3800_3c00, "f16 pair");
+        // packed 2_10_10_10_UNORM: 1023, 512, 1023, 0
+        assert_eq!(out[8], 0x3ff8_03ff, "packed fields");
+    }
+
     #[test]
     fn typed_loads_translate_for_built_and_loaded_buffers() {
         translate_full(&cs_typed_loads(), None);
