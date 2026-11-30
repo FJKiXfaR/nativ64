@@ -170,12 +170,14 @@ pub fn present_source_with(
                 .map(|&(r, _, _)| r)
                 .unwrap_or(presented);
             let presented_drawn = drawn.iter().any(|&(r, _, _)| r == presented);
-            // The presented resource wins as soon as the frame drew into it (or when the draw
-            // counts are unknown): a loading screen or an in-world frame is drawn there
-            // directly, and another target with more draws is often a cleared render target
-            // that would show up blank. Only a presented resource with an explicit zero draw
-            // count is the placeholder the title fills from a UI pass.
-            if presented_drawn && draws.get(&presented).copied() != Some(0) {
+            let max_draws = drawn.iter().map(|&(r, _, _)| count(r)).max().unwrap_or(0);
+            // The presented resource wins when the frame drew into it at least as much as into
+            // any other target (or when the draw counts are unknown): a loading screen or an
+            // in-world frame is drawn there directly. A target drawn far more is the screen
+            // itself (a UI pass composes into its own 4K target and the presented resource is
+            // the title's placeholder or an empty composite).
+            let presented_count = draws.get(&presented).copied();
+            if presented_drawn && presented_count.is_none_or(|c| c >= max_draws) {
                 (presented, false)
             } else {
                 (best, true)
@@ -255,9 +257,14 @@ impl<'g> VkBackend<'g> {
         if *PRESENT_LOG.get_or_init(|| std::env::var("NATIV64_PRESENT_LOG").is_ok_and(|v| v != "0"))
         {
             eprintln!(
-                "nativ64-present: frame {} presented {resource:#x} shown {source:#x} {w}x{h} fallback {fallback} targets {:?}",
+                "nativ64-present: frame {} presented {resource:#x} shown {source:#x} {w}x{h} fallback {fallback} targets {:?} draws presented {} {:?}",
                 self.frames,
-                self.frame_targets.iter().map(|t| t.0).collect::<Vec<_>>()
+                self.frame_targets.iter().map(|t| t.0).collect::<Vec<_>>(),
+                self.frame_draws.get(&resource).copied().unwrap_or(0),
+                self.frame_targets
+                    .iter()
+                    .map(|t| self.frame_draws.get(&t.0).copied().unwrap_or(0))
+                    .collect::<Vec<_>>()
             );
         }
         if fallback {
@@ -453,6 +460,16 @@ mod tests {
         // more draws is often a cleared one (the loading frames were showing it as blank)
         let mut draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         draws.insert(4, 10);
+        draws.insert(9, 3);
+        // the 4K target received far more draws: it is the screen, the presented resource is
+        // the smaller composite (the UI screens showed blank when the presented one won)
+        assert_eq!(
+            present_source_with(9, &[(4, 3840, 2160), (9, 1920, 1080)], &none, &draws),
+            (4, true)
+        );
+        // equal counts keep the presented resource
+        let mut draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        draws.insert(4, 3);
         draws.insert(9, 3);
         assert_eq!(
             present_source_with(9, &[(4, 3840, 2160), (9, 1920, 1080)], &none, &draws),

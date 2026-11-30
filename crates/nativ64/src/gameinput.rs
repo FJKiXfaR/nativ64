@@ -981,6 +981,18 @@ impl State {
             .filter(|r| matches!(r.kind, Kind::Reading))
             .map(|r| (r.token, r.context, r.callback))
             .collect();
+        if !targets.is_empty() && std::env::var_os("NATIV64_INPUT_DEBUG").is_some() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 40 {
+                eprintln!(
+                    "nativ64-input: reading callback #{n} to {} registration(s), buttons {:#x} sequence {}",
+                    targets.len(),
+                    entry.buttons,
+                    entry.sequence
+                );
+            }
+        }
         for (token, context, callback) in targets {
             let reading = new_reading(entry);
             // SAFETY: the callback the title registered, with its own context and a reading of
@@ -1337,6 +1349,30 @@ const READING_SLOTS: usize = 25;
 type ReadingObject = ComObject<Table<READING_SLOTS>, Entry>;
 type Reading = *mut ReadingObject;
 
+/// `NATIV64_INPUT_DEBUG`: counts the API entries the title uses, at powers of two.
+fn gi_count(what: &str) {
+    if std::env::var_os("NATIV64_INPUT_DEBUG").is_none() {
+        return;
+    }
+    use std::sync::Mutex;
+    static COUNTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `what` is a `'static` literal at every call site.
+    let what: &'static str = unsafe { std::mem::transmute::<&str, &'static str>(what) };
+    match c.iter_mut().find(|(k, _)| *k == what) {
+        Some((_, n)) => {
+            *n += 1;
+            if n.is_power_of_two() {
+                eprintln!("nativ64-input: {what} calls {n}");
+            }
+        }
+        None => {
+            c.push((what, 1));
+            eprintln!("nativ64-input: {what} calls 1");
+        }
+    }
+}
+
 /// A new reading object (one reference) for `entry`.
 fn new_reading(entry: Entry) -> *mut c_void {
     ReadingObject::create(&READING_VTBL, &[], entry) as *mut c_void
@@ -1349,9 +1385,11 @@ fn release_reading(reading: *mut c_void) {
 }
 
 extern "win64" fn reading_kind(_: Reading) -> u32 {
+    gi_count("reading_kind");
     PAD_KINDS | KIND_KEYBOARD
 }
 extern "win64" fn reading_sequence(this: Reading, kind: u32) -> u64 {
+    gi_count("reading_sequence");
     if kind & (PAD_KINDS | KIND_KEYBOARD) != 0 {
         // SAFETY: a reading we handed out.
         unsafe { (*this).data.sequence }
@@ -1399,8 +1437,18 @@ extern "win64" fn ui_navigation(this: Reading, out: *mut u32) -> bool {
 }
 
 extern "win64" fn gamepad_state(this: Reading, out: *mut PadState) -> bool {
+    gi_count("gamepad_state");
     if out.is_null() {
         return false;
+    }
+    if std::env::var_os("NATIV64_INPUT_DEBUG").is_some() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a reading we handed out.
+        let buttons = unsafe { (*this).data.buttons };
+        if n < 30 || buttons != 0 {
+            eprintln!("nativ64-input: gamepad_state #{n} buttons {buttons:#x}",);
+        }
     }
     // SAFETY: a reading we handed out; `out` has room for the state.
     let p = physical();
@@ -1603,6 +1651,7 @@ unsafe extern "win64" fn get_current_reading(
     dev: *mut c_void,
     out: Out,
 ) -> HRESULT {
+    gi_count("get_current_reading");
     if !dev.is_null() && dev != device() && dev != keyboard_device() {
         return fail(out, E_INVALIDARG);
     }
@@ -1664,6 +1713,7 @@ unsafe extern "win64" fn get_next_reading(
     dev: *mut c_void,
     out: Out,
 ) -> HRESULT {
+    gi_count("get_next_reading");
     relative(this, reference, kinds, dev, out, true)
 }
 unsafe extern "win64" fn get_previous_reading(
@@ -1673,6 +1723,7 @@ unsafe extern "win64" fn get_previous_reading(
     dev: *mut c_void,
     out: Out,
 ) -> HRESULT {
+    gi_count("get_previous_reading");
     relative(this, reference, kinds, dev, out, false)
 }
 /// The last reading made at or before `time` (microseconds on the timestamp clock).
@@ -1725,6 +1776,7 @@ unsafe extern "win64" fn register_reading_callback(
     callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
+    gi_count("register_reading_callback");
     (*this).data.register(Kind::Reading, context, callback, out);
     kb_log("reading callback");
     start_reading_poller(this);
