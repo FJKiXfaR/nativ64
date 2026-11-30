@@ -173,6 +173,31 @@ fn skip_shader(pd: &PipelineData) -> Option<&'static str> {
         .map(|st| st.name)
 }
 
+/// Whether `NATIV64_SKIP_FINGERPRINT` names this pipeline's fingerprint (`<hex,...>`): the
+/// description hash `draw::fingerprint` computes, which does not move between runs, unlike a
+/// serial.
+fn skip_fingerprint(fingerprint: u64) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("NATIV64_SKIP_FINGERPRINT")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .contains(&fingerprint)
+}
+
+/// Whether `NATIV64_LOG_FINGERPRINTS` asks every created pipeline to be named with its stable
+/// description hash (the key of `NATIV64_SKIP_FINGERPRINT`).
+fn log_fingerprints() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_LOG_FINGERPRINTS").is_some())
+}
+
 impl<'g> Pipelines<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
@@ -213,6 +238,19 @@ impl<'g> Pipelines<'g> {
             return self.map.entry(key).or_insert(Outcome::Failed(why));
         }
         let fingerprint = super::draw::fingerprint(pd, rect, formats);
+        if log_fingerprints() {
+            let stages: Vec<&str> = pd.stages.iter().map(|s| s.name).collect();
+            eprintln!(
+                "nativ64-gpu: pipeline {} fingerprint {fingerprint:016x} stages {}",
+                pd.serial,
+                stages.join("+")
+            );
+        }
+        if skip_fingerprint(fingerprint) {
+            let why = format!("skipped (NATIV64_SKIP_FINGERPRINT names {fingerprint:016x})");
+            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
+            return self.map.entry(key).or_insert(Outcome::Failed(why));
+        }
         super::draw::note_serial(pd.serial as usize, fingerprint);
         if super::draw::bad_pipeline(fingerprint) {
             let why = "skipped (an earlier creation or its draws lost the device)".to_string();

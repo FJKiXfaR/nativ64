@@ -386,6 +386,8 @@ fn mesh_quarantine_on() -> bool {
     })
 }
 
+/// `NATIV64_SKIP_FINGERPRINT=<hash[,hash...]>`: the description hash `draw::fingerprint` prints
+/// for a run (`NATIV64_LOG_PIPELINES`), stable across runs where serials move.
 /// `NATIV64_SKIP_STAGE=<stage[,stage...]>` (mesh, pixel, vertex, compute): the companion that
 /// skips every pipeline with that stage, for a hang bisection where serials differ between runs.
 /// `NATIV64_SKIP_PIPELINE=<serial[,serial...]>`: leave out the draws of those pipelines in
