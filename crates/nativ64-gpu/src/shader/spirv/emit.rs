@@ -1032,11 +1032,56 @@ impl Tr<'_> {
         Ok(())
     }
 
+    /// `s_wqm_b32`/`s_wqm_b64`: the whole-quad-mode mask of the source: lane `l` of the result
+    /// is set iff any lane of `l`'s quad is set in the source (`s_wqm`'s documented purpose: it
+    /// lets the helper invocations of a quad run where a pixel shader needs neighbouring lanes).
+    /// Each result dword is written as a mask, so later `readfirstlane`/branch decisions see the
+    /// expanded EXEC.
+    fn wqm(&mut self, i: &Inst) -> R<()> {
+        let words = if i.instr.name().ends_with("_b64") {
+            2
+        } else {
+            1
+        };
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        for k in 0..words {
+            let Some(&src) = i.srcs.first().and_then(|s| s.get(k)) else {
+                return bad("an s_wqm without its source dwords");
+            };
+            let x = self.read(src)?;
+            let x = match x {
+                Opd::B(b) => b,
+                Opd::V(v) => {
+                    let zero = self.g.k(0);
+                    self.g.op(Op::INotEqual, tb, &[v, zero])
+                }
+            };
+            let (one, zero) = (self.g.k(1), self.g.k(0));
+            let x = self.g.select(x, one, zero);
+            let mut any = self.g.quad_broadcast(x, 0);
+            for lane in 1..4 {
+                let q = self.g.quad_broadcast(x, lane);
+                let or = self.g.op(Op::BitwiseOr, tu, &[any, q]);
+                any = or;
+            }
+            let any = self.g.op(Op::INotEqual, tb, &[any, zero]);
+            let Some(&(reg, val)) = i.dsts.get(k) else {
+                return bad("an s_wqm without its destination dwords");
+            };
+            self.write(reg, val, Opd::B(any))?;
+        }
+        Ok(())
+    }
+
     fn code(&mut self, b: usize) -> R<()> {
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
             let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
+            if i.instr.name().starts_with("s_wqm_") {
+                self.wqm(i)?;
+                continue;
+            }
             match lane_use {
                 // a spill slot is one scalar variable per lane used; EXEC does not gate it
                 Some(LaneUse::SlotWrite { vgpr, lane }) => {
@@ -1090,28 +1135,26 @@ impl Tr<'_> {
                         .as_ref()
                         .is_some_and(|s| matches!(s.io(), StageIo::Pixel(_)))
                     {
-                        // WQM provenance is not tracked yet. Do not drop helpers when the
-                        // console may have explicitly enabled them through WQM.
-                        if self
+                        // A pixel program that never enables whole-quad mode does not run
+                        // helper invocations, so drop them from "the first lane": the console's
+                        // EXEC excludes them there. A program with `s_wqm_*` does run them (the
+                        // console put them in EXEC through the expanded mask, which `wqm`
+                        // translates), so the helper lanes stay in the predicate.
+                        let wqm = self
                             .f
                             .blocks
                             .iter()
                             .flat_map(|b| &b.insts)
-                            .any(|i| i.instr.name().starts_with("s_wqm_"))
-                        {
-                            return Err(SpirvError::Unsupported(Unsupported {
-                                chunk: 7,
-                                op: "readfirstlane in a pixel program with unproved WQM state"
-                                    .into(),
-                            }));
+                            .any(|i| i.instr.name().starts_with("s_wqm_"));
+                        if !wqm {
+                            let tb = self.g.t_bool();
+                            let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
+                            let live = self.g.bnot(helper);
+                            pred = Some(match pred {
+                                Some(e) => self.g.band(e, live),
+                                None => live,
+                            });
                         }
-                        let tb = self.g.t_bool();
-                        let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
-                        let live = self.g.bnot(helper);
-                        pred = Some(match pred {
-                            Some(e) => self.g.band(e, live),
-                            None => live,
-                        });
                     }
                     let r = match pred {
                         Some(e) => {

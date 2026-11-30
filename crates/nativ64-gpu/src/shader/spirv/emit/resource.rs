@@ -528,12 +528,16 @@ pub(in crate::shader::spirv) fn analyze(
         _ => false,
     };
     let used_as_number = || refuse("the words of a loaded descriptor used as numbers");
+    let debug_refusal = std::env::var_os("NATIV64_REFUSAL_DEBUG").is_some();
     // a loaded word that only a descriptor operand may hold
     let is_loaded =
         |s: &Src| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v));
     for blk in &f.blocks {
         for p in &blk.phis {
             if !a.loaded.contains(&p.dst) && p.args.iter().any(|(_, s)| is_loaded(s)) {
+                if debug_refusal {
+                    eprintln!("refusal: loaded descriptor word in phi {:?}", p.dst);
+                }
                 return used_as_number();
             }
         }
@@ -541,12 +545,22 @@ pub(in crate::shader::spirv) fn analyze(
             let n = i.srcs.len();
             for (j, s) in i.srcs.iter().enumerate() {
                 if s.iter().any(is_loaded) && !descriptor_operand(i, j, n) {
+                    if debug_refusal {
+                        eprintln!(
+                            "refusal: loaded descriptor word: {} at +{:#x} operand {j}/{n}",
+                            i.instr.name(),
+                            i.instr.at
+                        );
+                    }
                     return used_as_number();
                 }
             }
         }
         if let Term::Branch { cond, .. } = &blk.term {
             if cond.iter().any(|(_, s)| is_loaded(s)) {
+                if debug_refusal {
+                    eprintln!("refusal: loaded descriptor word in a branch condition");
+                }
                 return used_as_number();
             }
         }
@@ -647,6 +661,11 @@ pub(in crate::shader::spirv) struct Res {
     /// The instruction being translated has an address the program read from memory: its
     /// address is translated through the window table (`translate_va`).
     dyn_inst: bool,
+    /// A per-invocation cache of the last translated window: function variables holding
+    /// `(va >> 12, its device page base, whether the last translate hit)`. A shader that walks
+    /// one buffer touches the same window every time: the hit path is a compare and an add
+    /// instead of the 13-load search.
+    va_cache: Option<(u32, u32, u32)>,
 }
 
 impl Res {
@@ -688,6 +707,7 @@ impl Res {
             code: false,
             windows: None,
             dyn_inst: false,
+            va_cache: None,
         }
     }
 }
@@ -801,11 +821,79 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Load, t64, &[ptr, 2, 8])
     }
 
+    /// `(device address, valid)` of a title virtual address, through the per-invocation cache:
+    /// a value in the same page as the last translated one reuses its window, the rest goes to
+    /// the table search. The cache is updated with every result (a page that missed stays
+    /// "no window" in the result because the search runs again next time the value changes
+    /// pages).
+    fn translate_va(&mut self, va: u32) -> (u32, u32) {
+        let (t64, tb) = (self.t64(), self.g.t_bool());
+        let (page_var, base_var, valid_cache) = match self.res().va_cache {
+            Some((p, b, v)) => (p, b, v),
+            None => {
+                let p = self.tmp_var_of(t64);
+                let b = self.tmp_var_of(t64);
+                let v = self.tmp_var_of(tb);
+                let zero = self.k64(0);
+                let no = self.g.kb(false);
+                self.g.store(p, zero);
+                self.g.store(b, zero);
+                self.g.store(v, no);
+                self.res().va_cache = Some((p, b, v));
+                (p, b, v)
+            }
+        };
+        let (twelve, page_mask) = (self.k64(12), self.k64(!0xfff));
+        let page = self.g.op(Op::ShiftRightLogical, t64, &[va, twelve]);
+        let cached = self.g.load(t64, page_var);
+        let same = self.g.op(Op::IEqual, tb, &[page, cached]);
+        let was_valid = self.g.load(tb, valid_cache);
+        let hit = self.g.op(Op::LogicalAnd, tb, &[same, was_valid]);
+        let cached_base = self.g.load(t64, base_var);
+        let mask12 = self.k64(0xfff);
+        let off = self.g.op(Op::BitwiseAnd, t64, &[va, mask12]);
+        let fast = {
+            let t64 = self.t64();
+            self.g.op(Op::IAdd, t64, &[cached_base, off])
+        };
+        // the slow path runs the table search and writes its result into the function
+        // variables; both paths store the cache before the merge
+        let dev_var = self.tmp_var_of(t64);
+        let valid_var = self.tmp_var_of(tb);
+        let (then, slow, next) = (self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.op0(Op::SelectionMerge, &[next, 0]);
+        self.g.term(Op::BranchConditional, &[hit, then, slow]);
+        self.g.label(then);
+        self.g.store(dev_var, fast);
+        let yes = self.g.kb(true);
+        self.g.store(valid_var, yes);
+        if !self.g.terminated {
+            self.g.branch(next);
+        }
+        self.g.label(slow);
+        let (dev, ok) = self.translate_va_search(va);
+        self.g.store(dev_var, dev);
+        self.g.store(valid_var, ok);
+        if !self.g.terminated {
+            self.g.branch(next);
+        }
+        self.g.label(next);
+        let dev = self.g.load(t64, dev_var);
+        let ok = self.g.load(tb, valid_var);
+        // cache the page, its device page base and whether it hit: a miss leaves the page
+        // cached but invalid, so the next access to the same page runs the search again
+        let base = self.g.op(Op::BitwiseAnd, t64, &[dev, page_mask]);
+        self.g.store(page_var, page);
+        self.g.store(base_var, base);
+        self.g.store(valid_cache, ok);
+        (dev, ok)
+    }
+
     /// `(device address, valid)` of a title virtual address: a branchless binary search of the
     /// root block's window table (`{start, end, device}` records sorted by start; unused slots
     /// have `start = u64::MAX`). A miss reads as device address 0 and `valid` false, so the
     /// caller's guarded load reads 0 / its store is dropped.
-    fn translate_va(&mut self, va: u32) -> (u32, u32) {
+    fn translate_va_search(&mut self, va: u32) -> (u32, u32) {
         let (t64, tu, tb) = (self.t64(), self.g.t_u32(), self.g.t_bool());
         let win = self.windows_addr();
         let stride = self.k64(24);
@@ -2430,10 +2518,10 @@ impl<'a> Tr<'a> {
         if is_vertex && !explicit {
             return refuse("image_sample in a vertex stage");
         }
-        if matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) && !explicit {
-            // quad derivatives need DerivativeGroupLinearKHR (an extension and a device check)
-            return refuse("image_sample with implicit derivatives in a compute program");
-        }
+        // A compute or mesh program has no quad derivatives: the console's sample there runs
+        // as the explicit level 0 form (the ISA derives the LOD from the stage: derivatives
+        // of a non-pixel stage are zero). [unverified: no captured compute sample to compare]
+        let lod0 = matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) && !explicit;
         let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
         if gather {
             // one channel, four texels
@@ -2522,7 +2610,7 @@ impl<'a> Tr<'a> {
                 tf,
                 &[si, coord, dref, 2, lod],
             )
-        } else if !explicit {
+        } else if !explicit && !lod0 {
             self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
         } else if grad {
             let mut d = [0; 2];
@@ -2542,7 +2630,7 @@ impl<'a> Tr<'a> {
             self.g
                 .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 4, d[0], d[1]])
         } else {
-            let lod = if zero_lod {
+            let lod = if zero_lod || lod0 {
                 self.g.fconst(0.0)
             } else {
                 self.address_f32(addr, m.a16, at_coord, ncoord)
@@ -3412,6 +3500,13 @@ impl<'a> Tr<'a> {
             return Ok(());
         }
         if self.lane_ifs > 0 {
+            if std::env::var_os("NATIV64_REFUSAL_DEBUG").is_some() {
+                eprintln!(
+                    "refusal: s_barrier under {} lane branches (stage {:?})",
+                    self.lane_ifs,
+                    matches!(self.io(), StageIo::Compute(_))
+                );
+            }
             return refuse("s_barrier under a per-lane branch");
         }
         // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory

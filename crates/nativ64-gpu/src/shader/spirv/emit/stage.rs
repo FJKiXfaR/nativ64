@@ -843,6 +843,12 @@ impl<'a> Tr<'a> {
             return unsupported("a pixel input that is not a generic attribute");
         }
         if high && (!a.fp16 || !a.pack2) {
+            if std::env::var_os("NATIV64_REFUSAL_DEBUG").is_some() {
+                eprintln!(
+                    "refusal: high half: {name} attr {attr} chan {chan} high {high} fp16 {} pack2 {} half {:?} usage {} loc {:?} flat {}",
+                    a.fp16, a.pack2, a.half, a.usage, a.location, a.flat
+                );
+            }
             return unsupported("the high half of an input without a packed fp16 pair");
         }
         if a.pack2 && !a.fp16 {

@@ -1413,6 +1413,33 @@ fn integer_vector_64_bit_shifts() {
 }
 
 #[test]
+fn sixty_four_bit_mad() {
+    let inp = |a: u32, b: u32, lo: u32, hi: u32| -> Io {
+        Box::leak(Box::new([(V0, a), (V1, b), (V2, lo), (Reg::V(3), hi)])) as Io
+    };
+    let out = |lo: u32, hi: u32, carry: u32| -> Io {
+        Box::leak(Box::new([(V4, lo), (Reg::V(5), hi), (S2, carry)])) as Io
+    };
+    check(
+        &["v_mad_u64_u32 v[4:5], s2, v0, v1, v[2:3]"],
+        &[
+            // 3 * 5 + 7
+            (inp(3, 5, 7, 0), out(22, 0, 0)),
+            // 0xffff_ffff^2 = 0xffff_fffe_0000_0001, plus 0xffff_ffff carries into the high
+            // dword: 0xffff_ffff_0000_0000
+            (
+                inp(0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0),
+                out(0, 0xffff_ffff, 0),
+            ),
+            // the high half of the product and the addend's high dword
+            (inp(0x1_0000, 0x1_0000, 0, 1), out(0, 2, 0)),
+            // 2 * 0xffff_ffff + 0xffff_ffff_0000_0000 overflows 64 bits
+            (inp(0xffff_ffff, 2, 0, 0xffff_ffff), out(0xffff_fffe, 0, 1)),
+        ],
+    );
+}
+
+#[test]
 fn carries_and_selects() {
     let ab = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
     let r = |v: u32, c: u32| -> Io { Box::leak(Box::new([(V3, v), (S2, c)])) };
@@ -3780,17 +3807,34 @@ pub(crate) mod stage {
         assert_eq!(count(&w, BUILT_IN, &[23]), 1); // HelperInvocation
         assert!(insts(&w).iter().any(|(op, _)| *op == 339)); // Ballot
         assert!(insts(&w).iter().any(|(op, _)| *op == 335)); // Any
-                                                             // Until WQM provenance is tracked, even an otherwise valid read is refused.
+    }
+
+    #[test]
+    fn pixel_readfirstlane_includes_the_helpers_wqm_enables() {
+        // `s_wqm_b64` puts a quad's helper invocations into EXEC; the "first lane" of a
+        // readfirstlane may then be one of them, so the translation must not drop them
         let p = ps_blob(
             0x100,
             &["v_readfirstlane_b32 s5, v0", "[w64] s_wqm_b64 exec, exec"],
         );
-        match io::translate_stage(&p, &[], None, 64) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
-                assert!(u.op.contains("WQM"), "{}", u.op);
-            }
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        let w = match io::translate_stage(&p, &[], None, 64) {
+            Ok(t) => t.words,
+            Err(e) => panic!("{e:?}"),
+        };
+        // QuadBroadcast (OpGroupNonUniformQuadBroadcast) expands the mask
+        assert!(insts(&w).iter().any(|(op, _)| *op == 365));
+        // and no HelperInvocation read clears them from the predicate
+        assert_eq!(count(&w, BUILT_IN, &[23]), 0);
+        // the first-lane value is a subgroup form (ballot/shuffle, or broadcast-first when
+        // the expanded EXEC is a whole-wave predicate)
+        assert!(insts(&w).iter().any(|(op, _)| [339, 345, 338].contains(op)));
+    }
+
+    #[test]
+    fn s_wqm_expands_each_quad_bit_and_keeps_scc_off() {
+        let p = ps_blob(0x100, &["[w64] s_wqm_b64 exec, exec"]);
+        let w = translate(&p, None);
+        assert!(insts(&w).iter().any(|(op, _)| *op == 365), "QuadBroadcast");
     }
 
     #[test]

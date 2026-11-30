@@ -787,3 +787,6 @@ ff02107e00900000	v_mov_b32 v8, 0x9000
 008030dc08007d09	global_load_dword v9, v[8:9], off
 ff02147e10000000	v_mov_b32 v10, 0x10
 008070dc0a090000	global_store_dword v10, v9, s[0:1]
+040276d500030a04	v_mad_u64_u32 v[4:5], s2, v0, v1, v[2:3]
+0502107e	v_mov_b32_e32 v8, s5
+0502127e	v_mov_b32_e32 v9, s5

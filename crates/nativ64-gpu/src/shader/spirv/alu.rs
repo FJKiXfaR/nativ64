@@ -2199,6 +2199,26 @@ impl<K: Backend> X<'_, K> {
                 };
                 Ok(Res::v(self.and_k(r, 0xffff)))
             }
+            "v_mad_u64_u32" => {
+                // dst = src0 * src1 + src2, a 32x32 -> 64 product added to a 64-bit value;
+                // the VOP3b scalar destination gets the carry out of the 64-bit sum
+                let (a, b) = (self.v(0)?, self.v(1)?);
+                let (clo, chi) = (self.vk(2, 0)?, self.vk(2, 1)?);
+                let lo = self.ib(IBin::Mul, a, b);
+                let hi = self.ib(IBin::UMulHi, a, b);
+                let s0 = self.ib(IBin::Add, lo, clo);
+                let c0 = self.ic(ICmp::ULt, s0, lo);
+                let t = self.ib(IBin::Add, hi, chi);
+                let c1 = self.ic(ICmp::ULt, t, hi);
+                let cv = self.bv(c0);
+                let s1 = self.ib(IBin::Add, t, cv);
+                let c2 = self.ic(ICmp::ULt, s1, t);
+                let carry = self.b.bor(c1, c2);
+                Ok(Res {
+                    data: vec![Opd::V(s0), Opd::V(s1), Opd::B(carry)],
+                    scc: None,
+                })
+            }
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
                 let amt = self.v(0)?;
                 let (lo, hi) = (self.vk(1, 0)?, self.vk(1, 1)?);

@@ -513,6 +513,15 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
     if m.lanes.contains_key(&i.at) {
         return None;
     }
+    // a readlane of a value that is the same in every lane is a copy
+    if i.name().starts_with("v_readlane")
+        && matches!(
+            inst.srcs.first().and_then(|s| s.first()),
+            Some(Src::Val(v)) if m.uniform_vals[v.0 as usize] == Some(Dom::Full)
+        )
+    {
+        return None;
+    }
     if i.dpp.is_some() {
         return Some(format!("{} (dpp)", i.name()));
     }
