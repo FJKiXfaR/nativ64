@@ -395,6 +395,8 @@ pub static VOP3P: [Option<OpInfo>; 128] = build(&[
     (0x10, OpInfo { name: "v_pk_mul_f16", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1)], flags: 0 }),
     (0x11, OpInfo { name: "v_pk_min_f16", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1)], flags: 0 }),
     (0x12, OpInfo { name: "v_pk_max_f16", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1)], flags: 0 }),
+    (0x16, OpInfo { name: "v_dot4_i32_i8", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1), Slot::Src2(1)], flags: 0 }),
+    (0x17, OpInfo { name: "v_dot4_u32_u8", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1), Slot::Src2(1)], flags: 0 }),
     (0x20, OpInfo { name: "v_fma_mix_f32", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1), Slot::Src2(1)], flags: 458832 }),
     (0x21, OpInfo { name: "v_fma_mixlo_f16", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1), Slot::Src2(1)], flags: 458832 }),
     (0x22, OpInfo { name: "v_fma_mixhi_f16", slots: &[Slot::VDst(1), Slot::Src0(1), Slot::Src1(1), Slot::Src2(1)], flags: 458832 }),

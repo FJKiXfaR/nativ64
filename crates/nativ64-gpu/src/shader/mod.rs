@@ -503,6 +503,26 @@ mod tests {
         let bytes = std::fs::read(path).expect("the blob path");
         let p = parse(&bytes).expect("the FSPX container parses");
         eprintln!("fspx: {}", p.summary());
+        if std::env::var_os("NATIV64_FSPX_DISASM").is_some() {
+            let cs = p.native.cs.as_ref().expect("a compute record");
+            let code = p.native.code(cs);
+            let mut at = 0usize;
+            for i in 0..64 {
+                match crate::shader::gfx10::decode_wave(code, at, cs.wave32()) {
+                    Ok(ins) => {
+                        eprintln!(
+                            "fspx disasm {i} +{at:#x}: {}",
+                            crate::shader::gfx10::disasm_instr(&ins)
+                        );
+                        at += ins.len;
+                    }
+                    Err(e) => {
+                        eprintln!("fspx disasm {i} +{at:#x}: {e:?}");
+                        break;
+                    }
+                }
+            }
+        }
         match super::io::translate_stage(&p, &[], None, 32) {
             Ok(t) => eprintln!("fspx: translated to {} words", t.words.len()),
             Err(e) => panic!("the FSPX program does not translate: {e}"),

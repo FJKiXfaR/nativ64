@@ -347,6 +347,34 @@ impl NativeProgram {
         if fspx.code.is_empty() {
             return Err(ShaderError::Truncated("FSPX: empty code".into()));
         }
+        // A 36-byte prologue of three 12-byte VOP3 words (opcode 0x180 alias) comes first; it
+        // carries the shader hash in literals and is a hardware no-op, so translation starts
+        // after it. A 24-byte variant leaves only the first two words.
+        let word = |at: usize| {
+            fspx.code
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+        };
+        let prologue_word =
+            |w: u32, second: u32| w >> 16 & 0x3ff == 0x180 && second & 0xfffe_0100 == 0x03fe_0100;
+        let skip = {
+            let (w0, w1) = (word(0), word(4));
+            let (w3, w4) = (word(12), word(16));
+            let (w6, w7) = (word(24), word(28));
+            let two = matches!((w0, w1, w3, w4), (Some(a), Some(b), Some(c), Some(d))
+                if prologue_word(a, b) && prologue_word(c, d));
+            let three = two && matches!((w6, w7), (Some(a), Some(b)) if prologue_word(a, b));
+            if three {
+                36
+            } else if two {
+                24
+            } else {
+                0
+            }
+        };
+        if fspx.code.len() <= skip {
+            return Err(ShaderError::Truncated("FSPX: code is all prologue".into()));
+        }
         let mut layout = Vec::new();
         let mut used = Vec::new();
         for r in &fspx.records {
@@ -376,8 +404,8 @@ impl NativeProgram {
         let user_sgprs = fspx.rsrc2 >> 1 & 0x1f;
         let cs = Record {
             at: 0,
-            code_offset: 0,
-            code_size: fspx.code.len() as u64,
+            code_offset: skip as u64,
+            code_size: (fspx.code.len() - skip) as u64,
             flags: if fspx.wave64 { 0 } else { 0x20 },
             lds_bytes: 0,
             vgprs: u32::from(fspx.vgprs),
@@ -696,6 +724,45 @@ pub(super) mod tests {
     }
 
     /// A payload with a VS record (`vs`) and/or a PS record (`ps`), 0x2000 bytes.
+    #[test]
+    fn the_fspx_hash_prologue_is_skipped() {
+        use std::ffi::c_void;
+        let prologue = |literal: u32| {
+            let mut w = vec![0u8; 12];
+            // a VOP3 alias word (opcode 0x180) followed by the shape the parser checks
+            w[0..4].copy_from_slice(&0xd580_0000u32.to_le_bytes());
+            w[4..8].copy_from_slice(&0x03fe_0100u32.to_le_bytes());
+            w[8..12].copy_from_slice(&literal.to_le_bytes());
+            w
+        };
+        let code_word = 0xbfa0_0000u32; // s_inst_prefetch, the first real instruction
+        let make = |third: bool| {
+            let mut code = prologue(0x1111_1111);
+            code.extend(prologue(0x2222_2222));
+            if third {
+                code.extend(prologue(0x3333_3333));
+            }
+            code.extend(code_word.to_le_bytes());
+            crate::shader::container::FspxProgram {
+                wave64: true,
+                vgprs: 8,
+                threads: [8, 8, 1],
+                rsrc2: 0,
+                code,
+                records: Vec::new(),
+            }
+        };
+        for (third, skip) in [(true, 36usize), (false, 24usize)] {
+            let p = NativeProgram::from_fspx(&make(third)).unwrap();
+            let cs = p.cs.as_ref().expect("a compute record");
+            assert_eq!(cs.code_offset, skip as u64);
+            assert_eq!(cs.code_size as usize, 4);
+            let c: *mut c_void = std::ptr::null_mut();
+            let _ = c;
+            assert_eq!(p.code(cs), code_word.to_le_bytes());
+        }
+    }
+
     pub fn payload(vs: bool, ps: bool) -> Vec<u8> {
         payload_all(vs, ps, false, false)
     }
