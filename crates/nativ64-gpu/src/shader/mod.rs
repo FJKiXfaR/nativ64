@@ -321,6 +321,40 @@ impl ParsedShader {
 /// Blobs already seen this run (parsed once, logged once, dumped once).
 static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+/// A census of the blobs seen this run (`NATIV64_SHADER_STATS=1`): how many distinct blobs
+/// per stage, how many are FSPX programs, and how the parse went. Printed at power-of-two
+/// counts so a load burst of tens of thousands of blobs stays one line per doubling.
+fn census(stage: &str, len: usize, parsed: &Result<ParsedShader, ShaderError>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static FSPX: AtomicU64 = AtomicU64::new(0);
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let failed = parsed.is_err();
+    if failed {
+        FAILED.fetch_add(1, Ordering::Relaxed);
+    }
+    let fspx = match parsed {
+        Ok(p) => {
+            p.native.cs.as_ref().is_some_and(|c| c.from_fspx)
+                || p.parts.iter().any(|(f, _)| f == b"ACCC")
+        }
+        Err(e) => e.to_string().contains("FSPX"),
+    };
+    if fspx {
+        FSPX.fetch_add(1, Ordering::Relaxed);
+    }
+    if n.is_power_of_two() || LINES.load(Ordering::Relaxed) == 0 {
+        LINES.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "nativ64: shader census: {n} distinct blobs (last {stage} {len} B), FSPX {} , failed {}",
+            FSPX.load(Ordering::Relaxed),
+            FAILED.load(Ordering::Relaxed)
+        );
+    }
+}
+
 /// Records `hash` as seen; true the first time.
 fn first_time(hash: u64) -> bool {
     SEEN.lock()
@@ -337,6 +371,9 @@ pub fn observe(stage: &str, bytes: &[u8]) {
         return;
     }
     let parsed = parse(bytes);
+    if std::env::var_os("NATIV64_SHADER_STATS").is_some_and(|v| v != "0") {
+        census(stage, bytes.len(), &parsed);
+    }
     if let Err(e) = &parsed {
         // A loading burst can create thousands of these (the title's pipeline library): print
         // the first few of each distinct error and count the rest, so the log does not become
