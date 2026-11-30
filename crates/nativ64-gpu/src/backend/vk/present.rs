@@ -91,12 +91,21 @@ pub fn present_source(presented: usize, drawn: &[(usize, u32, u32)]) -> (usize, 
     if drawn.iter().any(|&(r, _, _)| r == presented) || drawn.is_empty() {
         return (presented, false);
     }
-    let largest = drawn
-        .iter()
-        .max_by_key(|&&(_, w, h)| u64::from(w) * u64::from(h))
-        .map(|&(r, _, _)| r)
-        .unwrap_or(presented);
-    (largest, true)
+    // Prefer the last drawn target: a UI/composite pass is recorded after the video/scene
+    // passes it covers, while the largest target is often the full-screen video behind it.
+    // `NATIV64_PRESENT_LARGEST=1` restores the plain largest-area choice for comparison.
+    static LARGEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LARGEST.get_or_init(|| std::env::var("NATIV64_PRESENT_LARGEST").is_ok_and(|v| v != "0")) {
+        return (
+            drawn
+                .iter()
+                .max_by_key(|&&(_, w, h)| u64::from(w) * u64::from(h))
+                .map(|&(r, _, _)| r)
+                .unwrap_or(presented),
+            true,
+        );
+    }
+    (drawn.last().map(|&(r, _, _)| r).unwrap_or(presented), true)
 }
 
 impl<'g> VkBackend<'g> {
@@ -323,13 +332,18 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_presented_resource_falls_back_to_the_largest_rendered_target() {
+    fn an_empty_presented_resource_falls_back_to_the_last_drawn_target() {
         use super::present_source;
-        // the title renders its UI into the 4K target while PresentX names an empty 1080p one
+        // the UI/composite pass is recorded after the full-screen video it covers: the last
+        // drawn target is the one to show, even when the video target is larger
         assert_eq!(
             present_source(9, &[(4, 3840, 2160), (8, 1920, 1080)]),
-            (4, true)
+            (8, true)
         );
         assert_eq!(present_source(9, &[(8, 800, 600)]), (8, true));
+        assert_eq!(
+            present_source(9, &[(8, 1920, 1080), (4, 3840, 2160)]),
+            (4, true)
+        );
     }
 }

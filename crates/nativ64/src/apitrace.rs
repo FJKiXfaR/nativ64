@@ -45,10 +45,38 @@ fn thread_id() -> u64 {
 /// An API call in progress; dropping it clears the record.
 pub struct Guard;
 
+/// `NATIV64_API_LOG=<substring>`: print each API call whose name contains it (once per thread
+/// and call, so a stream of `GetCurrentReading` does not bury the interesting calls).
+fn log_filter(name: &'static str) -> bool {
+    static FILTER: OnceLock<Option<String>> = OnceLock::new();
+    let f = FILTER.get_or_init(|| {
+        std::env::var("NATIV64_API_LOG")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
+    match f {
+        Some(filter) => {
+            if !name.contains(filter.as_str()) {
+                return false;
+            }
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<(&'static str, u64)>>> =
+                OnceLock::new();
+            SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((name, thread_id()))
+        }
+        None => false,
+    }
+}
+
 /// Record `name` as the calling thread's current API (a no-op unless `NATIV64_API_WATCH`).
 pub fn enter(name: &'static str) -> Guard {
     if on() {
         calls().insert(thread_id(), name);
+    }
+    if log_filter(name) {
+        eprintln!("nativ64-api: {name}");
     }
     Guard
 }
