@@ -316,6 +316,89 @@ impl Image {
                 desc += 20;
             }
         }
+        // Delay-load imports (data directory 13): the loader resolves them eagerly instead of
+        // through a delay-load stub. The image promises to call them only after its
+        // entry/DllMain has run; mapping and registering the modules first is the same thing a
+        // delay stub would do on the first call, and it keeps the host side free of generated
+        // per-import thunks.
+        let delay = pe.dirs[DIR_DELAY];
+        if delay.rva != 0 {
+            let mut desc = delay.rva as usize;
+            loop {
+                let mem = self.mem();
+                if desc + 32 > mem.len() {
+                    return Err(LoadError::RvaOutOfBounds(desc as u32));
+                }
+                let attrs = rd_u32(mem, desc, "delay import descriptor")?;
+                let name_rva = rd_u32(mem, desc + 4, "delay import descriptor")?;
+                let int_rva = rd_u32(mem, desc + 16, "delay import descriptor")?;
+                let iat_rva = rd_u32(mem, desc + 12, "delay import descriptor")?;
+                if name_rva == 0 && int_rva == 0 && iat_rva == 0 {
+                    break;
+                }
+                if attrs & 1 == 0 {
+                    // VA-based descriptors predate the RVA form; no observed image uses them.
+                    eprintln!("nativ64-loader: VA-based delay import descriptor ignored");
+                    break;
+                }
+                let module = self.cstr(name_rva)?;
+                let dll = ctx.ensure(&module)?;
+                let table = if int_rva != 0 { int_rva } else { iat_rva } as usize;
+                for i in 0.. {
+                    let mem = self.mem();
+                    let at = table + i * 8;
+                    let slot = iat_rva as usize + i * 8;
+                    if at + 8 > mem.len() || slot + 8 > mem.len() {
+                        return Err(LoadError::RvaOutOfBounds(at as u32));
+                    }
+                    let thunk = rd_u64(mem, at, "delay import thunk")?;
+                    if thunk == 0 {
+                        break;
+                    }
+                    let by_ordinal = thunk >> 63 != 0;
+                    let name = if by_ordinal {
+                        format!("#{}", thunk & 0xffff)
+                    } else {
+                        self.cstr((thunk as u32).wrapping_add(2))?
+                    };
+                    let from_dll = dll.and_then(|d| {
+                        let r = if by_ordinal {
+                            ExportRef::Ordinal((thunk & 0xffff) as u16)
+                        } else {
+                            ExportRef::Name(&name)
+                        };
+                        ctx.dlls[d].exports.get(r)
+                    });
+                    let found = from_dll.or_else(|| {
+                        if by_ordinal {
+                            nativ64::lookup_ordinal(&module, (thunk & 0xffff) as u16)
+                        } else {
+                            nativ64::lookup(&module, &name)
+                                .or_else(|| nativ64_gpu::lookup(&module, &name))
+                        }
+                        .map(|e| e.addr as u64)
+                    });
+                    let idx = self.imports.len();
+                    let shown = format!("{module}!{name}");
+                    self.imports.push(ImportEntry {
+                        module: module.clone(),
+                        name,
+                        resolved: found.is_some(),
+                    });
+                    match found {
+                        Some(a) => {
+                            if trace {
+                                traced.push((slot, shown, a));
+                            } else {
+                                self.mem()[slot..slot + 8].copy_from_slice(&a.to_le_bytes());
+                            }
+                        }
+                        None => pending.push((slot, idx)),
+                    }
+                }
+                desc += 32;
+            }
+        }
         if !traced.is_empty() {
             let entries: Vec<(String, u64)> = traced.iter().map(|t| (t.1.clone(), t.2)).collect();
             let page = TracePage::new(&entries)?;

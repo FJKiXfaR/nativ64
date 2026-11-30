@@ -17,6 +17,12 @@ const NAME1: usize = 0x180;
 const NAME2: usize = 0x1a0;
 const DLL: usize = 0x1c0;
 const RELOC: usize = 0x200;
+// Delay-load import pieces
+const DELAY_DIR: usize = 0x220;
+const DELAY_DLL: usize = 0x250;
+const DELAY_INT: usize = 0x270;
+const DELAY_IAT: usize = 0x280;
+const DELAY_NAME: usize = 0x290;
 
 fn put16(b: &mut [u8], o: usize, v: u16) {
     b[o..o + 2].copy_from_slice(&v.to_le_bytes());
@@ -50,6 +56,8 @@ fn build_pe() -> Vec<u8> {
     put32(&mut f, opt + 108, 16);
     put32(&mut f, opt + 112 + 8, (TEXT_RVA + IMPORT_DIR) as u32);
     put32(&mut f, opt + 112 + 8 + 4, 40);
+    put32(&mut f, opt + 112 + 13 * 8, (TEXT_RVA + DELAY_DIR) as u32);
+    put32(&mut f, opt + 112 + 13 * 8 + 4, 32);
     put32(&mut f, opt + 112 + 5 * 8, (TEXT_RVA + RELOC) as u32);
     put32(&mut f, opt + 112 + 5 * 8 + 4, 12);
     let sh = opt + 240;
@@ -74,6 +82,14 @@ fn build_pe() -> Vec<u8> {
     t[NAME1 + 2..NAME1 + 2 + 18].copy_from_slice(b"GetCurrentThreadId");
     t[NAME2 + 2..NAME2 + 2 + 18].copy_from_slice(b"NoSuchFunction_xyz");
     t[DLL..DLL + 12].copy_from_slice(b"KERNEL32.dll");
+    // delay-load descriptor: attrs (RVA-based), DLL name, INT, IAT, one name import
+    put32(t, DELAY_DIR, 1);
+    put32(t, DELAY_DIR + 4, (TEXT_RVA + DELAY_DLL) as u32);
+    put32(t, DELAY_DIR + 12, (TEXT_RVA + DELAY_IAT) as u32);
+    put32(t, DELAY_DIR + 16, (TEXT_RVA + DELAY_INT) as u32);
+    put64(t, DELAY_INT, (TEXT_RVA + DELAY_NAME) as u64);
+    t[DELAY_DLL..DELAY_DLL + 12].copy_from_slice(b"KERNEL32.dll");
+    t[DELAY_NAME + 2..DELAY_NAME + 2 + 20].copy_from_slice(b"GetCurrentProcessId");
     // one block for page 0x1000: a DIR64 entry for PTR_SLOT, then padding
     put32(t, RELOC, TEXT_RVA as u32);
     put32(t, RELOC + 4, 12);
@@ -124,11 +140,14 @@ fn maps_relocates_and_binds() {
     // known import points at nativ64's function
     let e = nativ64::lookup("kernel32", "GetCurrentThreadId").unwrap();
     assert_eq!(rd64(&img, TEXT_RVA + IAT), e.addr as u64);
+    // the delay-load import is bound eagerly to nativ64's function
+    let delay = nativ64::lookup("kernel32", "GetCurrentProcessId").unwrap();
+    assert_eq!(rd64(&img, TEXT_RVA + DELAY_IAT), delay.addr as u64);
     // unknown import goes to a stub, and is listed
     let stub = rd64(&img, TEXT_RVA + IAT + 8);
     assert_ne!(stub, 0);
     assert_ne!(stub, e.addr as u64);
-    assert_eq!(img.imports.len(), 2);
+    assert_eq!(img.imports.len(), 3);
     let un: Vec<_> = img.unresolved().map(|i| i.display()).collect();
     assert_eq!(un, ["KERNEL32.dll!NoSuchFunction_xyz"]);
     // stub starts with `mov ecx, imm32`
