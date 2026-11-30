@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use super::device::E_INVALIDARG;
 use crate::xobj::{HRESULT, S_OK};
 
 /// `NATIV64_FRAME_DEBUG`: the first calls of each entry point, with the values the title
@@ -170,25 +171,46 @@ pub unsafe extern "win64" fn wait_frame_event(
     hr
 }
 
-/// Slot 81: `GetFrameStatisticsX(token, kinds, *count, out)`: no statistics, `*count = 0`.
+/// Slot 81: `GetFrameStatisticsX(token, kinds, count in/out, statistics)`: one record
+/// `{ u32 kind; …; i64 origin qpc @0x10; i64 flip qpc @0x18 }` (another loader's documented
+/// console layout).`count` is in/out: zero in asks only for the count, zero room is an error.
+/// The times come from the same monotonic clock the pacing uses, a 60 Hz interval apart, so a
+/// title that derives durations from them never divides by a zero interval.
 ///
 /// # Safety
 /// `count` is NULL or writable.
 pub unsafe extern "win64" fn get_frame_statistics(
     _this: *mut c_void,
     _token: u64,
-    _kinds: u32,
+    kinds: u32,
     count: *mut u32,
-    _out: *mut u8,
+    out: *mut u8,
 ) -> HRESULT {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    if debug(&CALLS) {
-        eprintln!("nativ64-frame: GetFrameStatisticsX token {_token} kinds {_kinds}");
+    if count.is_null() {
+        return E_INVALIDARG;
     }
-    if !count.is_null() {
-        *count = 0;
+    let room = unsafe { *count };
+    unsafe { *count = 1 };
+    if room < 1 || out.is_null() {
+        // a count query (or no room) writes only the count
+        return E_INVALIDARG;
+    }
+    let flip = frame_micros() as i64 + 16_667;
+    let origin = flip - 16_667; // one 60 Hz interval: the previous origin
+                                // SAFETY: the title passed room for the record it asked about.
+    unsafe {
+        (out as *mut u32).write_unaligned(kinds);
+        (out.add(0x10) as *mut i64).write_unaligned(origin);
+        (out.add(0x18) as *mut i64).write_unaligned(flip);
     }
     S_OK
+}
+
+/// Microseconds since the first frame-statistics call (a consistent monotonic clock, as the
+/// record's qpc fields are only compared and subtracted).
+fn frame_micros() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 #[cfg(test)]
@@ -239,12 +261,12 @@ mod tests {
             let mut count = 5;
             assert_eq!(
                 get_frame_statistics(N, 1, 1, &mut count, std::ptr::null_mut()),
-                S_OK
+                E_INVALIDARG
             );
-            assert_eq!(count, 0);
+            assert_eq!(count, 1, "one record is reported");
             assert_eq!(
                 get_frame_statistics(N, 1, 1, std::ptr::null_mut(), std::ptr::null_mut()),
-                S_OK
+                E_INVALIDARG
             );
         }
     }
@@ -257,5 +279,17 @@ mod tests {
         assert!(b > a);
         next_tick(1, Duration::ZERO);
         assert_eq!(last(1).load(Ordering::Relaxed), b);
+    }
+    #[test]
+    fn the_frame_statistics_record_has_ordered_nonzero_times() {
+        let mut count = 1u32;
+        let mut record = [0u8; 0x20];
+        let hr = unsafe { get_frame_statistics(N, 1, 7, &mut count, record.as_mut_ptr()) };
+        assert_eq!((hr, count), (S_OK, 1));
+        let kind = u32::from_ne_bytes(record[0..4].try_into().unwrap());
+        let origin = i64::from_ne_bytes(record[0x10..0x18].try_into().unwrap());
+        let flip = i64::from_ne_bytes(record[0x18..0x20].try_into().unwrap());
+        assert_eq!(kind, 7);
+        assert!(flip > 0 && origin >= 0 && flip > origin, "{origin} {flip}");
     }
 }

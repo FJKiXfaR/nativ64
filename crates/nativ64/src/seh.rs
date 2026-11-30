@@ -1149,7 +1149,7 @@ pub unsafe fn backtrace_line(ctx: *mut u8, max: usize) -> String {
     let arg = |off: usize| unsafe { c.get(off) };
     line.push_str(&format!(
         "\nnativ64: faulting rip {rip:#x} rsp {rsp:#x} rax {rax:#x} rcx {:#x} rdx {:#x} rdi {:#x} rsi {:#x} r8 {:#x} r9 {:#x}",
-        arg(CONTEXT_RAX_OFF + 8 * 1),
+        arg(CONTEXT_RAX_OFF + 8),
         arg(CONTEXT_RAX_OFF + 8 * 2),
         arg(CONTEXT_RAX_OFF + 8 * 7),
         arg(CONTEXT_RAX_OFF + 8 * 6),
