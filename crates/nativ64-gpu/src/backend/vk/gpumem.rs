@@ -126,6 +126,10 @@ fn grow_resident(resident: &[bool], mut first: usize, mut last: usize) -> (usize
     (first, last)
 }
 
+/// Counters for `NATIV64_IMPORT_LOG` (bumped by the import and forget paths).
+static IMPORTS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IMPORTS_MADE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Import<'g> {
     end: usize,
     buffer: HostBuffer<'g>,
@@ -306,7 +310,68 @@ impl<'g> GpuMemory<'g> {
         }
         self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
+        self.log_import_activity();
         any
+    }
+
+    /// `NATIV64_IMPORT_LOG=1`: every 60 submissions, the imports made and dropped since the
+    /// last line, the bytes they cover and the live total, for telling a working set above the
+    /// cap (imports ~ dropped) from streaming (imports >> dropped).
+    fn log_import_activity(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        static MADE_BYTES: AtomicU64 = AtomicU64::new(0);
+        static DROPPED: AtomicU64 = AtomicU64::new(0);
+        static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+        let Some(v) = std::env::var_os("NATIV64_IMPORT_LOG") else {
+            return;
+        };
+        if v.is_empty() || v == "0" {
+            return;
+        }
+        // the counters the import and forget paths bump
+        MADE.fetch_add(IMPORTS_MADE.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        MADE_BYTES.fetch_add(
+            IMPORTS_MADE_BYTES.swap(0, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        let dropped = self.dropped.len() as u64;
+        let dropped_bytes: u64 = self.dropped.iter().map(|&(s, e)| (e - s) as u64).sum();
+        DROPPED.fetch_add(dropped, Ordering::Relaxed);
+        DROPPED_BYTES.fetch_add(dropped_bytes, Ordering::Relaxed);
+        let n = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if !n.is_multiple_of(60) {
+            return;
+        }
+        let changes = table::take_change_counts();
+        let names = [
+            "other",
+            "replace",
+            "mapped",
+            "release",
+            "decommit",
+            "placeholder",
+            "heap",
+            "xmem",
+        ];
+        let changes: Vec<String> = changes
+            .iter()
+            .zip(names)
+            .filter(|((n, _), _)| *n != 0)
+            .map(|((n, b), name)| format!("{name} {n}/{:.1}MiB", *b as f64 / (1 << 20) as f64))
+            .collect();
+        eprintln!(
+            "nativ64-gpu: imports over 60 submissions: made {} ({:.1} MiB), dropped {} \
+             ({:.1} MiB), live {} ({:.1} MiB); changes [{}]",
+            MADE.swap(0, Ordering::Relaxed),
+            MADE_BYTES.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            DROPPED.swap(0, Ordering::Relaxed),
+            DROPPED_BYTES.swap(0, Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            self.imports.len(),
+            self.imported_bytes() as f64 / (1 << 20) as f64,
+            changes.join(" "),
+        );
     }
 
     /// Marks used the imports idle for more than `idle` submissions that `held` says a record
@@ -473,6 +538,8 @@ impl<'g> GpuMemory<'g> {
         }
         profile::exec_since(profile::Exec::ImportNs, t0);
         profile::exec_add(profile::Exec::Imports, 1);
+        IMPORTS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IMPORTS_MADE_BYTES.fetch_add((end - start) as u64, std::sync::atomic::Ordering::Relaxed);
         let buffer = match imported {
             Ok(b) => b,
             Err(e) => {

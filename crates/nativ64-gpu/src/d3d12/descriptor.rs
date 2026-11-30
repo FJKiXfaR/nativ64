@@ -93,7 +93,7 @@ impl Drop for Memory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|r| *r != range);
-        nativ64::api_ms_win_core_memory::note_change(range.0, range.1);
+        nativ64::api_ms_win_core_memory::note_change_tag(range.0, range.1, 6);
         // SAFETY: allocated with this layout.
         unsafe { std::alloc::dealloc(self.at, self.layout) };
     }

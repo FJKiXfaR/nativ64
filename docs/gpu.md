@@ -506,6 +506,19 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default: half of
   `MemAvailable`, clamped to 1..=32 GiB).
+- `NATIV64_IMPORT_LOG=1` logs every 60 submissions the imports made and dropped with their
+  bytes and the live total, and the recorded memory changes by call site (`replace`, `mapped`,
+  `release`, `decommit`, `placeholder`, `heap`, `xmem`). Measured on the world-loading scene:
+  20,900 imports (15.2 GiB) made and 20,944 (15.2 GiB) dropped per 60 submissions while only
+  `live 2.4k (2.1 GiB)` stays — the churn is nearly one-for-one, driven by `mapped`/`decommit`
+  changes (xmem remapping pool views), not by streaming and not by the cap. Each dropped import
+  is imported again by the next translation that reads its range.
+- Next design for that churn (not yet implemented): translate a title address that lies in an
+  xmem pool view to a stable host address inside one import of the pool file mapping instead of
+  the view's address, so remapping a view does not invalidate the import. The pool file's pages
+  alias the same page cache, so content written through a view is visible through the mapping;
+  `xmem` already gathers the contiguity/hole statistics (`AccessStats`, `SEEK_DATA`) the chunked
+  import (`CHUNK_SLOTS`, 256 MiB) needs.
 - Known bottleneck (unfinished): asset-loading frames make 19,000-24,000 host-pointer imports
   of `POOL_WINDOW` (256 KiB) windows each, about 10 s per frame at 24 GiB (6-7 s of it in
   `import_host`), because the streaming set is new pages every frame. The next steps are larger

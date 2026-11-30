@@ -907,7 +907,7 @@ nativ64::win32! {
                     -1,
                     0,
                 );
-                nativ64::api_ms_win_core_memory::note_change(a, PHYSICAL_PAGE);
+                nativ64::api_ms_win_core_memory::note_change_tag(a, PHYSICAL_PAGE, 7);
             }
             if let Some(fd) = p.fd {
                 // Reused slots start zeroed.

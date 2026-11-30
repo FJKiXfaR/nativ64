@@ -351,12 +351,53 @@ pub fn watch_gpu_changes() {
 /// Records that the memory at `addr..addr + len` changed under whatever the GPU imported
 /// (a no-op until [`watch_gpu_changes`]). Also used by owners of memory outside the table.
 pub fn note_change(addr: usize, len: usize) {
+    note_change_tag(addr, len, 0);
+}
+
+/// The call sites of [`note_change`], for `NATIV64_IMPORT_LOG` to say which memory
+/// bookkeeping drives the GPU import churn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChangeTag {
+    Other = 0,
+    ReplacePlaceholder = 1,
+    MarkMapped = 2,
+    Release = 3,
+    Decommit = 4,
+    Placeholder = 5,
+    DescriptorHeap = 6,
+    XmemRemap = 7,
+}
+
+/// `note_change` with the call site recorded, for the GPU backend's `NATIV64_IMPORT_LOG`
+/// report (which memory bookkeeping drives the import churn).
+pub fn note_change_tag(addr: usize, len: usize, tag: u8) {
     if len != 0 && WATCHED.load(std::sync::atomic::Ordering::Relaxed) {
+        let n = usize::from(tag.min(7));
+        CHANGE_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CHANGE_BYTES[n].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
         CHANGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((addr, len));
     }
+}
+
+/// Per [`ChangeTag`]: the changes recorded and their bytes, since the last
+/// [`take_change_counts`].
+static CHANGE_COUNTS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static CHANGE_BYTES: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The per-tag `(count, bytes)` of [`note_change_tag`] since the last call.
+pub fn take_change_counts() -> [(u64, u64); 8] {
+    std::array::from_fn(|i| {
+        (
+            CHANGE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed),
+            CHANGE_BYTES[i].swap(0, std::sync::atomic::Ordering::Relaxed),
+        )
+    })
 }
 
 /// The `(address, length)` ranges recorded since the last call; empty (and cheap) mostly.
@@ -547,7 +588,7 @@ pub fn replace_placeholder(base: usize, size: usize, protect: u32) -> Result<usi
         PAGE_NOACCESS
     };
     drop(t);
-    note_change(base, size);
+    note_change_tag(base, size, 1);
     Ok(base)
 }
 
@@ -563,7 +604,7 @@ pub fn mark_mapped(addr: usize, len: usize, protect: u32) -> Result<(), u32> {
     }
     region.set((addr - b) / PAGE, (end - b) / PAGE, protect as u16);
     drop(t);
-    note_change(addr, len);
+    note_change_tag(addr, len, 2);
     Ok(())
 }
 
@@ -581,7 +622,7 @@ pub fn release(base: usize) -> Result<(), u32> {
     // SAFETY: the whole mapping `alloc` made.
     unsafe { libc::munmap(base as *mut c_void, r.size) };
     drop(t);
-    note_change(base, r.size);
+    note_change_tag(base, r.size, 3);
     Ok(())
 }
 
@@ -623,7 +664,7 @@ pub fn free(addr: usize, size: usize, kind: u32) -> Result<(), u32> {
             }
             region.set((start - b) / PAGE, (end - b) / PAGE, 0);
             drop(t);
-            note_change(start, end - start);
+            note_change_tag(start, end - start, 4);
             Ok(())
         }
         _ => Err(ERROR_INVALID_PARAMETER),
@@ -663,7 +704,7 @@ fn placeholder(addr: usize, size: usize) -> Result<(), u32> {
             .insert(end, Region::from_pages(alloc_protect, tail));
     }
     drop(t);
-    note_change(addr, size);
+    note_change_tag(addr, size, 5);
     Ok(())
 }
 
@@ -1162,6 +1203,31 @@ mod tests {
         assert!(ch.contains(&(a + 0x2000, 0x1000)), "{ch:x?}");
         release(a).unwrap();
         assert!(take_gpu_changes().contains(&(a, 0x10000)));
+    }
+
+    #[test]
+    fn changes_are_counted_by_call_site() {
+        watch_gpu_changes();
+        // drain what earlier tests in this process recorded
+        let _ = take_gpu_changes();
+        let _ = take_change_counts();
+        let a = alloc(0, 0x10000, MEM_RESERVE, 0x04, None).unwrap();
+        let _ = take_gpu_changes();
+        let _ = take_change_counts();
+        note_change_tag(a, 0x1000, ChangeTag::MarkMapped as u8);
+        note_change_tag(a + 0x1000, 0x3000, ChangeTag::MarkMapped as u8);
+        note_change_tag(a, 0x10000, ChangeTag::Decommit as u8);
+        note_change(a + 0x2000, 0x2000);
+        let counts = take_change_counts();
+        assert_eq!(counts[ChangeTag::MarkMapped as usize], (2, 0x4000));
+        assert_eq!(counts[ChangeTag::Decommit as usize], (1, 0x10000));
+        assert_eq!(counts[ChangeTag::Other as usize], (1, 0x2000));
+        assert_eq!(counts[ChangeTag::Release as usize], (0, 0));
+        // the ranges are the ordinary ones
+        assert_eq!(take_gpu_changes().len(), 4);
+        release(a).unwrap();
+        let _ = take_gpu_changes();
+        let _ = take_change_counts();
     }
 
     /// The runs as a scan of the page states finds them.
