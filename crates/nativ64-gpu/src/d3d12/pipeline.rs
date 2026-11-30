@@ -750,7 +750,12 @@ pub unsafe extern "win64" fn create_derived(
     }
     let d = XObject::<PipelineData>::data(base);
     let Some(g) = d.graphics.as_ref().filter(|g| g.stream) else {
-        eprintln!("nativ64: CreateDerivedPipelineState: the base is not a stream pipeline");
+        eprintln!(
+            "nativ64: CreateDerivedPipelineState: the base is not a stream pipeline (graphics {}, stages {:?}, root {})",
+            d.graphics.is_some(),
+            d.stages.iter().map(|s| s.name).collect::<Vec<_>>(),
+            d.root.is_some()
+        );
         return fail(out);
     };
     let mut raw = g.raw.clone();
