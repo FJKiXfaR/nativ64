@@ -284,7 +284,17 @@ fn words(block: *mut AsyncBlock) -> (&'static AtomicUsize, &'static AtomicUsize)
 }
 
 fn status(block: *mut AsyncBlock) -> HRESULT {
-    words(block).0.load(Ordering::Acquire) as u32 as i32
+    let hr = words(block).0.load(Ordering::Acquire) as u32 as i32;
+    // `NATIV64_ASYNC_LOG=1`: what the title waits on (a block polled with a status), and
+    // whether it has completed (hr >= 0). Capped so one hot loop does not bury the rest.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if *ON.get_or_init(|| std::env::var("NATIV64_ASYNC_LOG").is_ok_and(|v| v != "0"))
+        && N.fetch_add(1, Ordering::Relaxed) < 600
+    {
+        eprintln!("nativ64-async: status {block:p} -> {hr:#x}");
+    }
+    hr
 }
 
 /// Ends the call on `block`: removed, its provider cleans up.
