@@ -130,7 +130,11 @@ impl PipelineData {
     }
 }
 
-static TABLE: SlotTable<8> =
+// The console's pipeline-state interface is longer than the PC one: console code calls
+// methods past the PC's last (GetCachedBlob) and a short table made those calls read past the
+// end of our vtable into whatever static data followed it. Give it the console's full span;
+// the slots we do not implement stay the per-interface traps (`SlotTable::new`).
+static TABLE: SlotTable<64> =
     with_child_methods(SlotTable::new(Iface::PipelineState).with_iunknown::<PipelineData>());
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -508,6 +512,23 @@ pub unsafe extern "win64" fn create_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_console_slot_span_of_a_pipeline_state_is_covered() {
+        // Console code calls methods past the PC pipeline state's last one; a table shorter
+        // than the console's span makes such a call run through whatever static data follows.
+        assert_eq!(
+            std::mem::size_of_val(&TABLE),
+            64 * std::mem::size_of::<*const ()>(),
+            "the pipeline-state vtable covers the console's 64 slots"
+        );
+        assert!(!TABLE.slot(63).is_null(), "the last console slot is a trap");
+        assert_ne!(
+            TABLE.slot(11),
+            TABLE.slot(12),
+            "the slots past the PC methods are distinct per-interface traps"
+        );
+    }
     use crate::d3d12::object::S_FALSE;
     use crate::xobj::{E_NOINTERFACE, S_OK};
 
