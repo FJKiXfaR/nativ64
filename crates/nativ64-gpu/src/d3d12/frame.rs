@@ -17,6 +17,14 @@ use std::time::{Duration, Instant};
 
 use crate::xobj::{HRESULT, S_OK};
 
+/// `NATIV64_FRAME_DEBUG`: the first calls of each entry point, with the values the title
+/// passes (the pacing model's inputs). The counters are per-run.
+fn debug(n: &'static std::sync::atomic::AtomicU64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_FRAME_DEBUG").is_ok_and(|v| v != "0"))
+        && n.fetch_add(1, Ordering::Relaxed) < 400
+}
+
 /// What a wait returns when its time is up first.
 pub const TIMEOUT: HRESULT = 1;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -62,6 +70,12 @@ pub unsafe extern "win64" fn set_frame_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if debug(&CALLS) {
+        eprintln!(
+            "nativ64-frame: SetFrameIntervalX length_us {length_us} period {_period} flags {_flags}"
+        );
+    }
     let interval = match length_us {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
@@ -91,6 +105,12 @@ pub unsafe extern "win64" fn schedule_frame_event(
     _list: *const u8,
     _flags: u32,
 ) -> HRESULT {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if debug(&CALLS) {
+        eprintln!(
+            "nativ64-frame: ScheduleFrameEventX kind {_kind} offset {_offset} flags {_flags}"
+        );
+    }
     S_OK
 }
 
@@ -135,6 +155,12 @@ pub unsafe extern "win64" fn wait_frame_event(
         std::thread::sleep(wait);
         S_OK
     };
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if debug(&CALLS) {
+        eprintln!(
+            "nativ64-frame: WaitFrameEventX kind {kind} timeout_ms {timeout_ms} flags {flags} -> {hr} wait {wait:?}"
+        );
+    }
     if kind == ORIGIN && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         if !token.is_null() {
@@ -155,6 +181,10 @@ pub unsafe extern "win64" fn get_frame_statistics(
     count: *mut u32,
     _out: *mut u8,
 ) -> HRESULT {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if debug(&CALLS) {
+        eprintln!("nativ64-frame: GetFrameStatisticsX token {_token} kinds {_kinds}");
+    }
     if !count.is_null() {
         *count = 0;
     }

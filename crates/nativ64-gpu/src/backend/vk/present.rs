@@ -142,6 +142,15 @@ impl<'g> VkBackend<'g> {
                 return;
             }
         };
+        static PRESENT_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PRESENT_LOG.get_or_init(|| std::env::var("NATIV64_PRESENT_LOG").is_ok_and(|v| v != "0"))
+        {
+            eprintln!(
+                "nativ64-present: frame {} presented {resource:#x} shown {source:#x} {w}x{h} fallback {fallback} targets {:?}",
+                self.frames,
+                self.frame_targets.iter().map(|t| t.0).collect::<Vec<_>>()
+            );
+        }
         if fallback {
             log_once(format!(
                 "PresentX: {resource:#x} was not drawn this frame; showing the largest rendered \
