@@ -58,8 +58,13 @@ needs). The user and task queue objects are `Table<N>`s of untyped slots built w
 slot with no method is `slot_trap::<AREA, SLOT>` which logs the area and slot once and answers
 `E_NOTIMPL`. The system API answers the console id (38 characters plus the terminator, the size
 a title allocates) and the sandbox id (`RETAIL`); its other slots are traps that name the slot
-and stop the run, so every run reports the next one to implement. Every other API is refused and
-logged.
+and stop the run, so every run reports the next one to implement. The display API (`XDisplay`)
+answers the same GUID as api and interface (as the shipped client library asks for it): slot 3
+`XLaunchUri(user, uri)` is refused with `E_NOTIMPL` (there is no shell to hand a URI to), slot 4
+`XDisplayAcquireTimeoutDeferral(out)` hands out one dummy deferral handle and `S_OK`, and slot 5
+`XDisplayCloseTimeoutDeferralHandle(handle)` closes it silently: a long load cannot be kept from
+dimming the host's screen, but a title that defers it stops retrying. Every other API is refused
+and logged.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its

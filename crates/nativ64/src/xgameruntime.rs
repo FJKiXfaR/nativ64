@@ -245,10 +245,100 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
         Some(new_object(&FEATURE_VTBL, &FEATURE_IIDS))
     } else if *api == API_EVENT && *iid == API_EVENT {
         Some(new_object(&EVENT_VTBL, &EVENT_IIDS))
+    } else if *api == API_DISPLAY && *iid == API_DISPLAY {
+        Some(DisplayObj::create(&DISPLAY_VTBL, &DISPLAY_IIDS, ()) as *mut c_void)
     } else {
         crate::xuser::query(api, iid).or_else(|| crate::xasync::query(api, iid))
     }
 }
+
+/// The display API (`XDisplay*`): the runtime's interface for keeping the screen on during a
+/// long operation and for handing a URI to the platform.
+///
+/// The title's GDK client library asks for it with this GUID as both api and interface and calls
+/// three methods of it (reverse-engineered from the shipped `libHttpClient.GDK.dll`, which
+/// `lea`s this GUID at 0x1800bd350 and calls the acquired object's vtable slots 3, 4 and 5):
+///
+/// * slot 3 with `(user handle, URI)` (function at 0x1800650ec),
+/// * slot 4 with one out pointer, then releases the object (0x18006020c),
+/// * slot 5 with one handle, then releases the object (0x180060298).
+pub const API_DISPLAY: Guid = Guid::new(
+    0x1b33_9674,
+    0x328d,
+    0x4283,
+    [0xa2, 0x00, 0x31, 0x71, 0xf1, 0x8d, 0x36, 0x39],
+);
+static DISPLAY_IIDS: [Guid; 1] = [API_DISPLAY];
+
+/// The deferral handle a "display timeout deferral" gets: there is nothing to defer on the host,
+/// so one dummy handle is all a title can hold (and closing it does nothing).
+pub const DISPLAY_DEFERRAL: usize = 1;
+
+type DisplayObj = ComObject<DisplayVtbl, ()>;
+
+/// `XLaunchUri(user, uri)`: the host has no shell to hand a URI to, so the call is refused.
+///
+/// # Safety
+/// `uri` is NULL or a NUL-terminated string.
+unsafe extern "win64" fn display_launch_uri(
+    _this: *mut DisplayObj,
+    _user: *mut c_void,
+    uri: *const u8,
+) -> i32 {
+    let text = if uri.is_null() {
+        String::new()
+    } else {
+        // SAFETY: as above.
+        std::ffi::CStr::from_ptr(uri.cast())
+            .to_string_lossy()
+            .into_owned()
+    };
+    if first_request(API_DISPLAY, API_DISPLAY) {
+        eprintln!("nativ64: XLaunchUri({text}) refused: no shell on the host");
+    }
+    E_NOTIMPL
+}
+
+/// `XDisplayAcquireTimeoutDeferral(out)`: a dummy handle, so a title stops asking the system to
+/// keep the screen on while it loads.
+///
+/// # Safety
+/// `out` is NULL or valid for one handle.
+unsafe extern "win64" fn display_acquire(this: *mut DisplayObj, out: *mut usize) -> i32 {
+    let _ = this;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: as above.
+    unsafe { *out = DISPLAY_DEFERRAL };
+    S_OK
+}
+
+/// `XDisplayCloseTimeoutDeferralHandle(handle)`: nothing was deferred, nothing to close.
+///
+/// # Safety
+/// `this` is our display object (unused).
+unsafe extern "win64" fn display_close(_this: *mut DisplayObj, _handle: usize) {}
+
+/// Slots 0-2 are `IUnknown`, 3-5 are the display methods above.
+#[repr(C)]
+struct DisplayVtbl {
+    unknown: IUnknownVtbl<DisplayVtbl, ()>,
+    launch_uri: unsafe extern "win64" fn(*mut DisplayObj, *mut c_void, *const u8) -> i32,
+    acquire: unsafe extern "win64" fn(*mut DisplayObj, *mut usize) -> i32,
+    close: unsafe extern "win64" fn(*mut DisplayObj, usize),
+}
+
+static DISPLAY_VTBL: DisplayVtbl = DisplayVtbl {
+    unknown: IUnknownVtbl {
+        query_interface: query_interface::<DisplayVtbl, ()>,
+        add_ref: add_ref::<DisplayVtbl, ()>,
+        release: release::<DisplayVtbl, ()>,
+    },
+    launch_uri: display_launch_uri,
+    acquire: display_acquire,
+    close: display_close,
+};
 
 static SEEN: Mutex<Option<HashSet<(Guid, Guid)>>> = Mutex::new(None);
 
@@ -394,6 +484,39 @@ mod tests {
             assert_eq!(QueryApiImpl(&API_EVENT, &API_EVENT, &mut obj), S_OK);
             let write: extern "win64" fn(*mut c_void) -> i32 = method(obj, 3);
             assert_eq!(write(obj), S_OK);
+        }
+    }
+
+    #[test]
+    fn display_api_defers_the_screen_timeout() {
+        unsafe {
+            let mut obj = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&API_DISPLAY, &API_DISPLAY, &mut obj), S_OK);
+            assert!(!obj.is_null());
+            let o = obj as *mut DisplayObj;
+            // Slot 4 is XDisplayAcquireTimeoutDeferral(out): a handle for the title.
+            let acquire: unsafe extern "win64" fn(*mut DisplayObj, *mut usize) -> i32 =
+                method(obj, 4);
+            let mut handle = 0usize;
+            assert_eq!(acquire(o, &mut handle), S_OK);
+            assert_eq!(handle, DISPLAY_DEFERRAL);
+            assert_eq!(acquire(o, std::ptr::null_mut()), E_INVALIDARG);
+            // Slot 5 is XDisplayCloseTimeoutDeferralHandle(handle): closing cannot fail.
+            let close: unsafe extern "win64" fn(*mut DisplayObj, usize) = method(obj, 5);
+            close(o, handle);
+            // Slot 3 is XLaunchUri(user, uri): refused, the host has no shell.
+            let launch: unsafe extern "win64" fn(*mut DisplayObj, *mut c_void, *const u8) -> i32 =
+                method(obj, 3);
+            let uri = b"https://example.invalid/\0";
+            assert_eq!(launch(o, std::ptr::null_mut(), uri.as_ptr()), E_NOTIMPL);
+            assert_eq!(launch(o, std::ptr::null_mut(), std::ptr::null()), E_NOTIMPL);
+            // IUnknown answers, and the object releases like the shipped client expects.
+            assert_eq!(release(o), 0);
+            // The interface GUID has to match the api GUID, as the client asks for it.
+            assert_eq!(
+                QueryApiImpl(&API_DISPLAY, &API_FEATURE, &mut obj),
+                E_API_NOT_FOUND
+            );
         }
     }
 
