@@ -770,7 +770,7 @@ pub fn host_composes_waves(rec: &Record) -> bool {
 /// subgroup being a console wave whose lanes 32..63 were not launched, or (compute and mesh)
 /// every such operation can be exchanged between the halves; the result is then the offsets to
 /// exchange (`Structured::exchange`), empty otherwise. Else a narrower subgroup misses lanes;
-/// a wider one mixes independent console waves.
+/// a wider one mixes independent console waves. Stage entry points use `refuse_stage_wave`.
 pub fn refuse_wave(
     func: &ir::Func,
     st: &structure::Structured,
@@ -814,6 +814,17 @@ pub fn refuse_wave(
             d.what, d.at
         ),
     }))
+}
+
+/// Applies `refuse_wave` with the stage's launch topology. Vertex and pixel stages keep the
+/// host-composed partial-wave model; compute and mesh need exchanges between their halves.
+pub fn refuse_stage_wave(
+    func: &ir::Func,
+    st: &structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+) -> Result<HashSet<usize>, SpirvError> {
+    refuse_wave(func, st, subgroup_size, host_composes_waves(rec))
 }
 
 /// Translates one vertex, pixel, compute or mesh program to its entry point (`Vertex`,
