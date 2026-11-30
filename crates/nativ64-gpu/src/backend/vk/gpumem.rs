@@ -808,6 +808,7 @@ impl<'g> GpuMemory<'g> {
         table::committed_run(at).or_else(|| {
             crate::d3d12::descriptor::heap_ranges()
                 .into_iter()
+                .chain(crate::xmem::gpu_ranges())
                 .find(|&(a, n)| a <= at && at < a + n)
                 .map(|(a, n)| (a, a + n))
         })

@@ -81,9 +81,15 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         39 if ds => info(F::D32_SFLOAT, DEPTH, 4),
         39 | 41 => info(F::R32_SFLOAT, COLOR, 4),
         40 => info(F::D32_SFLOAT, DEPTH, 4),
-        // R32_UINT / R32_SINT color targets (visibility buffers, cluster data)
-        42 => info(F::R32_UINT, COLOR, 4),
-        43 => info(F::R32_SINT, COLOR, 4),
+        // R32_UINT / R32_SINT color targets (visibility buffers, cluster data). The switch is
+        // for bisecting a regression these newly built pipelines can introduce: with 0 they are
+        // refused as before.
+        42 if std::env::var("NATIV64_R32_INT_TARGETS").is_ok_and(|v| v != "0") => {
+            info(F::R32_UINT, COLOR, 4)
+        }
+        43 if std::env::var("NATIV64_R32_INT_TARGETS").is_ok_and(|v| v != "0") => {
+            info(F::R32_SINT, COLOR, 4)
+        }
         44 | 45 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         48 | 49 => info(F::R8G8_UNORM, COLOR, 2),
         51 => info(F::R8G8_SNORM, COLOR, 2),

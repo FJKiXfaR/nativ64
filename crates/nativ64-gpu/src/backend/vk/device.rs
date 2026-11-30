@@ -285,7 +285,8 @@ impl Gpu {
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
                     bc: have.core.texture_compression_bc != 0,
                     geometry: have.core.geometry_shader != 0,
-                    dual_src_blend: have.core.dual_src_blend != 0,
+                    dual_src_blend: have.core.dual_src_blend != 0
+                        && !std::env::var("NATIV64_NO_DUAL_SOURCE").is_ok_and(|v| v == "1"),
                     float16: have.f12.shader_float16 != 0 && float16_rte,
                     varying_locations: (limits.max_vertex_output_components / 4)
                         .min(limits.max_fragment_input_components / 4)

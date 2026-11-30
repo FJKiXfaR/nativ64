@@ -705,6 +705,47 @@ pub const GPU_ALLOC_ATTRIBUTES: u64 = 0x0080_0000 | CLASS_GPU;
 /// free(ptr, attributes), .. }`. Zero until the base registers it.
 static HOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The live GPU-class `XMemAlloc`ations: `(address, length)`. Their memory is a title virtual
+/// address a root descriptor or a shader may name, but it comes from the title's own allocator
+/// (its pool, not the `VirtualAlloc`/`XMemVirtualAlloc` calls the memory table records), so the
+/// GPU backend reads this list to import it (`GpuMemory::run_around`).
+static GPU_RANGES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The `(address, length)` of every live GPU-class `XMemAlloc`ation, for the GPU backend.
+pub fn gpu_ranges() -> Vec<(usize, usize)> {
+    GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn register_gpu_range(address: *mut c_void, size: usize, attributes: u64) {
+    if address.is_null() || size == 0 || attributes & CLASS_GPU == 0 {
+        return;
+    }
+    // NATIV64_XMEM_GPU_RANGES=0 disables the listing (a bisect switch: with the list the
+    // dispatches whose root descriptors name these allocations stop being skipped, and one of
+    // them hung the GPU on the first try)
+    if std::env::var("NATIV64_XMEM_GPU_RANGES").is_ok_and(|v| v == "0") {
+        return;
+    }
+    GPU_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((address as usize, size));
+}
+
+fn unregister_gpu_range(address: *mut c_void, attributes: u64) {
+    if address.is_null() || attributes & CLASS_GPU == 0 {
+        return;
+    }
+    let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = ranges.iter().position(|&(a, _)| a == address as usize) {
+        let (at, len) = ranges.remove(k);
+        drop(ranges);
+        // the GPU's imports over it name memory that may go: have them dropped like any other
+        // range the title changed (the table does not know these allocations)
+        nativ64::api_ms_win_core_memory::note_change(at, len);
+    }
+}
+
 /// The title's heap (`malloc`, and the default `XMemAlloc`) is glibc's, whose mmap threshold
 /// grows to 32 MiB as big blocks are freed: later big blocks then come from the arenas and a
 /// free leaves them in the process. Fixed thresholds (which also stop the growth) make every
@@ -741,7 +782,7 @@ fn alloc_with(table: *const usize, size: usize, attributes: u64) -> *mut c_void 
     let hook = (!table.is_null())
         .then(|| unsafe { table.read() })
         .filter(|&f| f != 0);
-    match hook {
+    let address = match hook {
         Some(f) => {
             // SAFETY: the table's first entry is the title's `void *(size, attributes)`.
             let f: unsafe extern "win64" fn(usize, u64) -> *mut c_void =
@@ -749,7 +790,9 @@ fn alloc_with(table: *const usize, size: usize, attributes: u64) -> *mut c_void 
             unsafe { f(size, attributes) }
         }
         None => default_alloc(size, attributes),
-    }
+    };
+    register_gpu_range(address, size, attributes);
+    address
 }
 
 /// `XMemFree`: through the title's free hook when it has one, else the default allocator.
@@ -766,6 +809,7 @@ fn free_with(table: *const usize, address: *mut c_void, attributes: u64) {
     let hook = (!table.is_null())
         .then(|| unsafe { table.add(1).read() })
         .filter(|&f| f != 0);
+    unregister_gpu_range(address, attributes);
     match hook {
         Some(f) => {
             // SAFETY: the table's second entry is the title's `void (ptr, attributes)`.
@@ -1469,6 +1513,26 @@ mod tests {
         assert_eq!(p as usize, 0x1000 ^ attrs as usize);
         free_with(table.as_ptr(), 0x1234 as *mut c_void, attrs);
         assert_eq!(FREED.load(Ordering::SeqCst), 0x1234);
+    }
+
+    #[test]
+    fn gpu_class_allocations_are_listed_for_the_backend() {
+        let attrs = GPU_ALLOC_ATTRIBUTES | 16 << ALIGNMENT_SHIFT;
+        let p = alloc_with(std::ptr::null(), 0x2000, attrs);
+        assert!(!p.is_null());
+        assert!(
+            gpu_ranges()
+                .iter()
+                .any(|&(a, n)| a == p as usize && n == 0x2000),
+            "the GPU-class allocation is not listed"
+        );
+        // a non-GPU allocation is not
+        let cpu = alloc_with(std::ptr::null(), 0x1000, 16 << ALIGNMENT_SHIFT);
+        assert!(!cpu.is_null());
+        assert!(!gpu_ranges().iter().any(|&(a, _)| a == cpu as usize));
+        free_with(std::ptr::null(), cpu, 16 << ALIGNMENT_SHIFT);
+        free_with(std::ptr::null(), p, attrs);
+        assert!(!gpu_ranges().iter().any(|&(a, _)| a == p as usize));
     }
 
     #[test]

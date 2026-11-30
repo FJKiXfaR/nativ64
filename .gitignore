@@ -12,5 +12,11 @@ MicrosoftGame.Config
 reports/
 __pycache__/
 
+# Run logs, debug dumps and shader/SPIR-V dumps never go to the remote
+*.log
+logs/
+/1/
+*.spv
+
 # Rust
 target/
