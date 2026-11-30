@@ -1764,6 +1764,18 @@ impl Builder<'_> {
             return Ok(self.arg(reg));
         }
         if strict {
+            if std::env::var_os("NATIV64_IR_DEBUG").is_some() {
+                let defined: Vec<usize> = self
+                    .vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.reg == reg)
+                    .map(|(i, _)| i)
+                    .collect();
+                eprintln!(
+                    "ir debug: undefined read {reg} at +{at:#x}; values of it so far: {defined:?}"
+                );
+            }
             Err(bad(at, IrErrorKind::UndefinedRead(reg)))
         } else {
             Ok(Src::Undef)

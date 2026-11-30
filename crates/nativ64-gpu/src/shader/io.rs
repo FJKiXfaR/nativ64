@@ -9,7 +9,6 @@ use std::fmt;
 use std::ops::Range;
 
 use super::container::{ProgramKind, SigElement, Signature};
-use super::gfx10;
 use super::ir::{self, EntryRegs, IrError, PS_INPUT_DWORDS};
 use super::native::{PsInput, Record, StageData, VsInput, VsOutput};
 use super::resource::Translated;
@@ -863,7 +862,7 @@ fn translate_stage_blend_on(
     refuse_entry(rec).map_err(StageError::Spirv)?;
     let code = stage_code(p, rec);
     let regs = EntryRegs::from_stage(rec);
-    let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
+    let func = ir::build(&code, rec.entry as usize, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
     st.exchange = refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec))
         .map_err(StageError::Spirv)?;

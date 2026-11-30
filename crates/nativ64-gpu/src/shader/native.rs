@@ -203,6 +203,10 @@ pub enum StageData {
 pub struct Record {
     /// Payload offset of the record.
     pub at: usize,
+    /// Byte offset in the code where the program's entry starts (the console's native format
+    /// has a 24-byte prologue; an unpacked FSPX program starts at its own code, after
+    /// `s_inst_prefetch`).
+    pub entry: u32,
     pub code_offset: u64,
     pub code_size: u64,
     pub flags: u32,
@@ -404,10 +408,15 @@ impl NativeProgram {
         let user_sgprs = fspx.rsrc2 >> 1 & 0x1f;
         let cs = Record {
             at: 0,
+            entry: 4,
             code_offset: skip as u64,
             code_size: (fspx.code.len() - skip) as u64,
             flags: if fspx.wave64 { 0 } else { 0x20 },
-            lds_bytes: 0,
+            // The FSPX state carries no decoded LDS size yet; the programs do use LDS, and the
+            // Vulkan-guaranteed 32 KiB is above every offset a program of this family uses, so
+            // the structurer may map `ds_*` accesses. Refine from RSRC2's LDS_SIZE once its
+            // field position is pinned.
+            lds_bytes: 32 * 1024,
             vgprs: u32::from(fspx.vgprs),
             sgprs: user_sgprs + 8,
             layout,
@@ -545,6 +554,7 @@ fn decode_record(p: &[u8], at: u64, stage: Stage) -> Result<Record, ShaderError>
     };
     Ok(Record {
         at: r,
+        entry: crate::shader::gfx10::ENTRY as u32,
         code_offset,
         code_size,
         flags: w(0x14)?,
