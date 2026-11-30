@@ -199,6 +199,12 @@ static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
         76,
         crate::d3d12::resource::create_committed_resource as *const (),
     )
+    // Slot 38 is `GetCopyableFootprints`: a plug-in backend asks it for the placement of its
+    // own copyable resources.
+    .with(
+        38,
+        crate::d3d12::resource::get_copyable_footprints as *const (),
+    )
     .with(74, crate::d3d12::resource::register_page_pool as *const ())
     .with(
         75,
