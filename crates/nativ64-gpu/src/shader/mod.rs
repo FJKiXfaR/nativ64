@@ -90,7 +90,31 @@ impl ParsedShader {
 /// container and list their slots, with no record.
 pub fn parse(bytes: &[u8]) -> Result<ParsedShader, ShaderError> {
     let c = Container::parse(bytes)?;
-    let dxil: Dxil = c.dxil()?;
+    let dxil: Dxil = match c.dxil() {
+        Ok(d) => d,
+        Err(e) => {
+            // Native-compiled console programs (the upscaler's compute shaders) ship an
+            // `FSPX` program in `ACCC` instead of a `DXIL` part; report that distinctly so a
+            // refusal says which form it saw.
+            if let Some(fspx) = c.fspx() {
+                let what = match fspx {
+                    Ok(p) => format!(
+                        "{} threads, wave64 {}, {} VGPRs, {} code bytes, {} metadata records",
+                        p.threads.map(|t| t.to_string()).join("x"),
+                        p.wave64,
+                        p.vgprs,
+                        p.code.len(),
+                        p.records.len()
+                    ),
+                    Err(e) => format!("unparseable: {e}"),
+                };
+                return Err(ShaderError::Unsupported(format!(
+                    "native FSPX console program ({what}): translation is not wired yet"
+                )));
+            }
+            return Err(e);
+        }
+    };
     let mut programs = Vec::new();
     for e in dxil.xdat.iter().filter(|e| e.kind == XDAT_NATIVE) {
         programs.push(NativeProgram::parse(dxil.entry(e))?);

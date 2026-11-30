@@ -595,3 +595,210 @@ pub(super) mod tests {
         assert!(matches!(run(d), Some(ShaderError::BadOffset(_))));
     }
 }
+
+/// A native console program (`FSPX`): the layout of the AMD FidelityFX upscaler's compute
+/// shaders, which a container carries in place of a `DXIL` part (in an `ACCC` part).
+///
+/// Layout as observed in such blobs: `"FSPX"`, u32 version (1), u32 entry count, u32 size,
+/// then 16-byte entries from 0x10 (`u32 kind, u32 offset, u32 size, u32 0`). Kind 0 holds the
+/// pipeline registers (`+0x0c` u16 thread-group size, `+0x12` u16 flags with bit 4 for wave32,
+/// `+0x14` `COMPUTE_PGM_RSRC1`, `+0x18` `COMPUTE_PGM_RSRC2`), kind 6 the GFX10 code, kind 7 the
+/// program metadata (u32 0x403, size, code dwords, then 32-byte records).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FspxProgram {
+    /// Runs 64 lanes per wave (the flags word's wave32 bit is clear).
+    pub wave64: bool,
+    /// VGPRs the program uses, from RSRC1's granularity (4 per granule wave64, 8 wave32).
+    pub vgprs: u16,
+    /// Thread-group size from the packet, `[x, y, z]`.
+    pub threads: [u32; 3],
+    /// `COMPUTE_PGM_RSRC2`.
+    pub rsrc2: u32,
+    /// GFX10 machine code, as stored.
+    pub code: Vec<u8>,
+    /// Raw metadata records (`0x41` resources, `0x42` views, `0x43` the trailing hash); kept
+    /// for the root-parameter/descriptor analysis that translates the program.
+    pub records: Vec<[u8; 32]>,
+}
+
+const FSPX_VERSION: u32 = 1;
+const FSPX_HEADER: usize = 0x10;
+const FSPX_ENTRY: usize = 16;
+const FSPX_PACKET: u32 = 0;
+const FSPX_CODE: u32 = 6;
+const FSPX_METADATA: u32 = 7;
+const FSPX_RECORDS: usize = 0x18;
+const FSPX_RECORD: usize = 32;
+const FSPX_MAX_ENTRIES: u32 = 64;
+const FSPX_MAX_UNPACKED: usize = 16 << 20;
+
+/// Parses an `ACCC` part holding one native console program, or `None` when the part is not
+/// `FSPX` (a PC container's `ACCC`, if any, would be).
+pub fn fspx_program(part: &[u8]) -> Option<Result<FspxProgram, ShaderError>> {
+    if !part.starts_with(b"FSPX") {
+        return None;
+    }
+    Some(parse_fspx(part))
+}
+
+fn parse_fspx(part: &[u8]) -> Result<FspxProgram, ShaderError> {
+    let malformed = |why: &str| ShaderError::Unsupported(format!("FSPX: {why}"));
+    if u32_at(part, 4) != Some(FSPX_VERSION) {
+        return Err(malformed("unknown version"));
+    }
+    let count = u32_at(part, 8).ok_or_else(|| malformed("truncated header"))?;
+    if count > FSPX_MAX_ENTRIES {
+        return Err(malformed("implausible entry count"));
+    }
+    let entry = |kind: u32| -> Result<&[u8], ShaderError> {
+        for i in 0..count as usize {
+            let at = FSPX_HEADER + FSPX_ENTRY * i;
+            if u32_at(part, at) == Some(kind) {
+                let (offset, size) = (
+                    u32_at(part, at + 4).ok_or_else(|| malformed("truncated entry"))? as usize,
+                    u32_at(part, at + 8).ok_or_else(|| malformed("truncated entry"))? as usize,
+                );
+                if size > FSPX_MAX_UNPACKED {
+                    return Err(malformed("entry too large"));
+                }
+                return part
+                    .get(offset..offset + size)
+                    .ok_or_else(|| malformed("entry outside the part"));
+            }
+        }
+        Err(malformed("missing entry"))
+    };
+    let packet = entry(FSPX_PACKET)?;
+    let code = entry(FSPX_CODE)?;
+    let meta = entry(FSPX_METADATA)?;
+    // Metadata: 0x403, size - 0x14, code dwords, leading zeros, then the records.
+    let code_dwords = u32_at(meta, 8).ok_or_else(|| malformed("truncated metadata"))? as usize;
+    if code_dwords * 4 != code.len() {
+        return Err(malformed("code size disagrees with the metadata"));
+    }
+    let flags = u16::from_le_bytes(
+        packet
+            .get(0x12..0x14)
+            .ok_or_else(|| malformed("truncated packet"))?
+            .try_into()
+            .expect("2 bytes"),
+    );
+    let wave64 = flags & (1 << 4) == 0;
+    let rsrc1 = u32_at(packet, 0x14).ok_or_else(|| malformed("truncated packet"))?;
+    let rsrc2 = u32_at(packet, 0x18).ok_or_else(|| malformed("truncated packet"))?;
+    let granules = (rsrc1 & 0x3f) + 1;
+    let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
+    let threads = |i: usize| -> Result<u32, ShaderError> {
+        let at = 0x0c + 2 * i;
+        let word = packet
+            .get(at..at + 2)
+            .ok_or_else(|| malformed("truncated packet"))?;
+        Ok(u16::from_le_bytes(word.try_into().expect("2 bytes")) as u32)
+    };
+    let mut records = Vec::new();
+    for record in meta
+        .get(FSPX_RECORDS..)
+        .unwrap_or(&[])
+        .as_chunks::<FSPX_RECORD>()
+        .0
+    {
+        let tag = record[0];
+        match tag {
+            0x41 | 0x42 => records.push(*record),
+            0x43 => break,
+            _ => return Err(malformed("unknown metadata record")),
+        }
+    }
+    Ok(FspxProgram {
+        wave64,
+        vgprs,
+        threads: [threads(0)?, threads(1)?, threads(2)?],
+        rsrc2,
+        code: code.to_vec(),
+        records,
+    })
+}
+
+impl Container<'_> {
+    /// The native console program in the `ACCC` part, when the container carries one instead
+    /// of a `DXIL` part (native-compiled compute shaders).
+    pub fn fspx(&self) -> Option<Result<FspxProgram, ShaderError>> {
+        fspx_program(self.part(b"ACCC")?)
+    }
+}
+
+#[cfg(test)]
+mod fspx_tests {
+    use super::*;
+
+    fn synthetic_fspx() -> Vec<u8> {
+        // header + three 16-byte entries, then packet/code/metadata.
+        let mut b = vec![0u8; 0x200];
+        b[0..4].copy_from_slice(b"FSPX");
+        b[4..8].copy_from_slice(&1u32.to_le_bytes()); // version
+        b[8..12].copy_from_slice(&3u32.to_le_bytes()); // entries
+        let entries = [(0u32, 0x40u32, 0x1cu32), (6, 0x60, 8), (7, 0x70, 0x50)];
+        for (i, (kind, off, size)) in entries.iter().enumerate() {
+            let at = 0x10 + 16 * i;
+            b[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&off.to_le_bytes());
+            b[at + 8..at + 12].copy_from_slice(&size.to_le_bytes());
+        }
+        // packet: thread group 8 x 4 x 1, flags 0 (wave64), RSRC1 granules = 2, RSRC2.
+        let p = 0x40;
+        b[p + 0x0c..p + 0x0e].copy_from_slice(&8u16.to_le_bytes());
+        b[p + 0x0e..p + 0x10].copy_from_slice(&4u16.to_le_bytes());
+        b[p + 0x10..p + 0x12].copy_from_slice(&1u16.to_le_bytes());
+        b[p + 0x14..p + 0x18].copy_from_slice(&2u32.to_le_bytes());
+        b[p + 0x18..p + 0x1c].copy_from_slice(&0x1234u32.to_le_bytes());
+        // code: two dwords.
+        b[0x60..0x68].copy_from_slice(&[0x11, 0, 0, 0, 0x22, 0, 0, 0]);
+        // metadata: 0x403, size-0x14, code dwords; then a 0x41 record and the 0x43 hash.
+        let m = 0x70;
+        b[m..m + 4].copy_from_slice(&0x403u32.to_le_bytes());
+        b[m + 4..m + 8].copy_from_slice(&(0x50u32 - 0x14).to_le_bytes());
+        b[m + 8..m + 12].copy_from_slice(&2u32.to_le_bytes());
+        let r = m + FSPX_RECORDS;
+        b[r] = 0x41;
+        b[r + 32] = 0x43;
+        b
+    }
+
+    #[test]
+    fn a_native_program_parses_its_packet_code_and_records() {
+        let blob = synthetic_fspx();
+        let p = fspx_program(&blob).unwrap().unwrap();
+        assert!(p.wave64);
+        assert_eq!(p.vgprs, 12, "three granules of four VGPRs");
+        assert_eq!(p.threads, [8, 4, 1]);
+        assert_eq!(p.rsrc2, 0x1234);
+        assert_eq!(p.code.len(), 8);
+        assert_eq!(p.records.len(), 1, "the 0x41 record before the hash");
+    }
+
+    #[test]
+    fn a_part_that_is_not_fspx_is_none() {
+        assert!(fspx_program(b"DXIL....").is_none());
+        // a truncated FSPX header is reported, not treated as another part
+        assert!(fspx_program(b"FSPX").unwrap().is_err());
+    }
+
+    #[test]
+    fn a_container_without_dxil_can_carry_the_native_program() {
+        let fspx = synthetic_fspx();
+        let mut blob = vec![0u8; 0x30 + fspx.len()];
+        blob[0..4].copy_from_slice(b"DXBC");
+        blob[0x14] = 1; // container version 1.0
+        let total = blob.len() as u32;
+        blob[0x18..0x1c].copy_from_slice(&total.to_le_bytes());
+        blob[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
+        let part_at = 0x28;
+        blob[0x20..0x24].copy_from_slice(&(part_at as u32).to_le_bytes());
+        blob[part_at..part_at + 4].copy_from_slice(b"ACCC");
+        blob[part_at + 4..part_at + 8].copy_from_slice(&(fspx.len() as u32).to_le_bytes());
+        blob[part_at + 8..].copy_from_slice(&fspx);
+        let c = Container::parse(&blob).unwrap();
+        assert!(c.dxil().is_err());
+        assert!(c.fspx().unwrap().is_ok());
+    }
+}
