@@ -1090,6 +1090,60 @@ impl<K: Backend> X<'_, K> {
         Ok(Res::v(self.b.pack_half(r)))
     }
 
+    /// A half of a packed 16-bit integer source, selected like the f16 pairs (`op_sel` /
+    /// `op_sel_hi` name the other half); the modifier sign bits must be zero.
+    fn packed_u16_src(&mut self, i: usize, hi: bool) -> R<K::V> {
+        let m = self.mods;
+        if m.neg != 0 || m.abs != 0 || m.clamp {
+            return Err(self.un());
+        }
+        let raw = self.v(i)?;
+        let pick = if hi {
+            m.opsel_hi >> i & 1
+        } else {
+            m.opsel >> i & 1
+        };
+        let other = pick != 0;
+        let high = if hi { !other } else { other };
+        Ok(if high {
+            self.shr_k(raw, 16)
+        } else {
+            self.and_k(raw, 0xffff)
+        })
+    }
+
+    /// `v_pk_add/sub/mul_lo/min/max/mad_u16`: each unsigned 16-bit half of the result is the
+    /// same operation on the halves of the sources (wrapping where the op wraps).
+    fn packed_u16(&mut self, name: &str) -> R<Res<K>> {
+        let nsrc = if name == "v_pk_mad_u16" { 3 } else { 2 };
+        let m = self.mods;
+        if m.neg != 0 || m.abs != 0 || m.clamp {
+            return Err(self.un());
+        }
+        let mut word = self.k(0);
+        for hi in [false, true] {
+            let mut vals = Vec::new();
+            for i in 0..nsrc {
+                vals.push(self.packed_u16_src(i, hi)?);
+            }
+            let r = match name {
+                "v_pk_add_u16" => self.ib(IBin::Add, vals[0], vals[1]),
+                "v_pk_sub_u16" => self.ib(IBin::Sub, vals[0], vals[1]),
+                "v_pk_mul_lo_u16" => self.ib(IBin::Mul, vals[0], vals[1]),
+                "v_pk_min_u16" => self.ib(IBin::UMin, vals[0], vals[1]),
+                "v_pk_max_u16" => self.ib(IBin::UMax, vals[0], vals[1]),
+                _ => {
+                    let p = self.ib(IBin::Mul, vals[0], vals[1]);
+                    self.ib(IBin::Add, p, vals[2])
+                }
+            };
+            let h = self.and_k(r, 0xffff);
+            let h = if hi { self.shl_k(h, 16) } else { h };
+            word = self.ib(IBin::Or, word, h);
+        }
+        Ok(Res::v(word))
+    }
+
     /// `v_dot4_i32_i8` / `v_dot4_u32_u8` and their `c` forms: the sum of the four byte
     /// products (plus the destination for the `c` form). `op_sel`/`op_sel_hi` either select
     /// every source's low half (0, 0) or exchange the two 16-bit halves of the second source
@@ -2792,6 +2846,8 @@ impl<K: Backend> X<'_, K> {
                 self.packed_f16(name)
             }
             "v_pk_fmac_f16" => self.packed_fmac_f16(),
+            "v_pk_add_u16" | "v_pk_sub_u16" | "v_pk_mul_lo_u16" | "v_pk_min_u16"
+            | "v_pk_max_u16" | "v_pk_mad_u16" => self.packed_u16(name),
             "v_dot4_i32_i8" | "v_dot4_u32_u8" => self.dot4(name, false),
             "v_dot4c_i32_i8" | "v_dot4c_u32_u8" => self.dot4(name, true),
             "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" | "v_fma_f16" => {

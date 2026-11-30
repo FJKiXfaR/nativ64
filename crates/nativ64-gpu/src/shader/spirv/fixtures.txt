@@ -1063,3 +1063,6 @@ f9ff85bf	s_cbranch_scc1 -7
 090065d7c1000102	v_mbcnt_lo_u32_b32 v9, -1, 0
 030060d709070102	v_readlane_b32 s3, v9, 3
 000072e000090380	buffer_store_dword v9, off, s[12:15], 0
+03000acc00030200	v_pk_add_u16 v3, v0, v1
+030009cc00030a04	v_pk_mad_u16 v3, v0, v1, v2
+030001cc00030200	v_pk_mul_lo_u16 v3, v0, v1

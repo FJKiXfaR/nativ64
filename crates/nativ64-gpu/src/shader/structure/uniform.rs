@@ -43,6 +43,11 @@ pub enum LaneUse {
     /// A DPP16 `row_mirror` / `row_half_mirror`: lane `k` of each row of 16 reads the source
     /// of the row's mirror image, whole or within each half of it.
     RowMirror { half: bool },
+    /// `v_permlane16_b32` / `v_permlanex16_b32`: lane `k` reads another lane of its 32-lane
+    /// wave, picked by a 4-bit field of a control word (its own 16-lane row, or the other one
+    /// with x16). `fi` takes the inactive lanes' value when the target lane is inactive, else
+    /// the destination keeps its value (`bound` replaces it with zero).
+    PermLane { x16: bool, fi: bool, bound: bool },
     /// `s_bcnt1_i32` of a lane mask: the number of invocations (of the host's active set)
     /// whose bit is set.
     BallotCount,
@@ -580,6 +585,18 @@ pub(super) fn lane_use(
     let n = i.name();
     if let Some(sel) = quad_sel(i) {
         return Some(LaneUse::Quad { sel });
+    }
+    if n == "v_permlane16_b32" || n == "v_permlanex16_b32" {
+        // the shuffle below speaks the host subgroup's lanes: only a wave32 program's 32-lane
+        // wave maps onto one
+        if f.wave32 && !(i.mods.abs != 0 || i.mods.neg != 0 || i.mods.clamp) {
+            return Some(LaneUse::PermLane {
+                x16: n == "v_permlanex16_b32",
+                fi: i.mods.opsel & 1 != 0,
+                bound: i.mods.opsel & 2 != 0,
+            });
+        }
+        return None;
     }
     if let Some(d) = i.dpp {
         let whole = |s: Src| match s {

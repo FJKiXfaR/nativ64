@@ -1261,6 +1261,77 @@ impl Tr<'_> {
                 srcs[0][0] = Opd::V(self.g.shuffle(x, target));
                 wave = Wave::Source;
             }
+            if let Some(LaneUse::PermLane { x16, fi, bound }) = lane_use {
+                let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
+                    return bad("a permute of something that is not a dword");
+                };
+
+                let ty = self.g.t_bool();
+                let tu = self.g.t_u32();
+                let Some(lane) = self.lane_index(i.instr.wave32)? else {
+                    return bad("a lane permute without the lane index");
+                };
+                let fifteen = self.g.k(15);
+                let row = self.g.op(Op::BitwiseAnd, tu, &[lane, fifteen]);
+                let eight = self.g.k(8);
+                let lo8 = self.g.op(Op::ULessThan, ty, &[row, eight]);
+                let c1 = self.dword_of(srcs.get(1).and_then(|d| d.first()).copied());
+                let c2 = self.dword_of(srcs.get(2).and_then(|d| d.first()).copied());
+                let w = self.g.select(lo8, c1, c2);
+                let seven = self.g.k(7);
+                let q = self.g.op(Op::BitwiseAnd, tu, &[lane, seven]);
+                let two = self.g.k(2);
+                let shift = self.g.op(Op::ShiftLeftLogical, tu, &[q, two]);
+                let nsel = self.g.op(Op::ShiftRightLogical, tu, &[w, shift]);
+                let nsel = self.g.op(Op::BitwiseAnd, tu, &[nsel, fifteen]);
+                let not31 = self.g.k(!31u32);
+                let base = self.g.op(Op::BitwiseAnd, tu, &[lane, not31]);
+                let sixteen = self.g.k(16);
+                let mut row = self.g.op(Op::BitwiseAnd, tu, &[lane, sixteen]);
+                if x16 {
+                    let x = self.g.op(Op::BitwiseXor, tu, &[row, sixteen]);
+                    row = self.g.op(Op::BitwiseAnd, tu, &[x, sixteen]);
+                }
+                let target = self.g.op(Op::BitwiseOr, tu, &[base, row]);
+                let target = self.g.op(Op::BitwiseOr, tu, &[target, nsel]);
+                let v = self.g.shuffle(x, target);
+                let ok = if fi {
+                    self.g.kb(true)
+                } else {
+                    match self.exec_pred(b, k, i)? {
+                        Some(pred) => {
+                            let bits = self.g.ballot(pred);
+                            let word = self.g.op(Op::CompositeExtract, tu, &[bits, 0]);
+                            let bit = self.g.op(Op::ShiftRightLogical, tu, &[word, target]);
+                            let one = self.g.k(1);
+                            let bit = self.g.op(Op::BitwiseAnd, tu, &[bit, one]);
+                            let zero = self.g.k(0);
+                            self.g.op(Op::INotEqual, ty, &[bit, zero])
+                        }
+                        None => self.g.kb(true),
+                    }
+                };
+                let old = match i.imps.iter().find(|(r, _)| *r == i.dsts[0].0) {
+                    Some(&(_, s)) => self.read(s)?,
+                    None => Opd::V(v),
+                };
+                let old = match old {
+                    Opd::V(x) => x,
+                    Opd::B(b) => {
+                        let (one, zero) = (self.g.k(1), self.g.k(0));
+                        self.g.select(b, one, zero)
+                    }
+                };
+                let zero = self.g.k(0);
+                let r = if bound {
+                    self.g.select(ok, v, zero)
+                } else {
+                    self.g.select(ok, v, old)
+                };
+                let (reg, val) = i.dsts[0];
+                self.write(reg, val, Opd::V(r))?;
+                continue;
+            }
             if let Some(LaneUse::Quad { sel }) = lane_use {
                 let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
                     return bad("a quad operation on something that is not a dword");
@@ -1438,6 +1509,18 @@ impl Tr<'_> {
                 self.g.op(Op::INotEqual, tb, &[v, z])
             }
         }))
+    }
+
+    /// An operand as a 32-bit dword (a lane-mask bit becomes 0 or 1); zero when absent.
+    fn dword_of(&mut self, o: Option<Opd<Gen>>) -> u32 {
+        match o {
+            Some(Opd::V(v)) => v,
+            Some(Opd::B(b)) => {
+                let (one, zero) = (self.g.k(1), self.g.k(0));
+                self.g.select(b, one, zero)
+            }
+            None => self.g.k(0),
+        }
     }
 
     /// The lane's bit of a lane mask operand (its dwords are all the lane's bit; zeros

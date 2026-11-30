@@ -1260,6 +1260,30 @@ fn packed_half_ops() {
 }
 
 #[test]
+fn packed_integer_ops() {
+    let two = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
+    let three = |a: u32, b: u32, c: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b), (V2, c)])) };
+    let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
+    let (a, b) = (0x0001_ffff, 0x8000_0001);
+    // each half wraps on its own: 0xffff + 1 = 0, 1 + 0x8000 = 0x8001
+    check(
+        &["v_pk_add_u16 v3, v0, v1"],
+        &[(two(a, b), one(0x8001_0000))],
+    );
+    // 0xffff * 1 = 0xffff, 1 * 0x8000 = 0x8000 (the low product's carries stay out)
+    check(
+        &["v_pk_mul_lo_u16 v3, v0, v1"],
+        &[(two(a, b), one(0x8000_ffff))],
+    );
+    let c = 0x0002_0003;
+    // 0xffff*1 + 3 = 2, 1*0x8000 + 2 = 0x8002
+    check(
+        &["v_pk_mad_u16 v3, v0, v1, v2"],
+        &[(three(a, b, c), one(0x8002_0002))],
+    );
+}
+
+#[test]
 fn dot4_products() {
     // a bytes 1, -2, 3, -4; b bytes 2, 3, -1, 1; accumulator 0x10
     let a = 0xfc03_fe01;

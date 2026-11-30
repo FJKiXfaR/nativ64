@@ -668,10 +668,17 @@ impl<'g> VkBackend<'g> {
         let Some(pd) = (unsafe { pipeline_data(ptr) }) else {
             return skip(Skip::State("the bound object is not a pipeline".into()));
         };
-        if pd.graphics.is_none() || pd.stages.iter().any(|s| s.name == "mesh") != mesh {
+        if pd.graphics.is_none() {
             return skip(Skip::State(
-                "the bound pipeline does not match the draw kind".into(),
+                "the bound pipeline has no graphics state".into(),
             ));
+        }
+        if pd.stages.iter().any(|s| s.name == "mesh") != mesh {
+            return skip(Skip::State(if mesh {
+                "the bound pipeline is not a mesh pipeline".into()
+            } else {
+                "the bound pipeline is a mesh pipeline".into()
+            }));
         }
         if self.draw.bindless().is_none() {
             return skip(Skip::State("no bindless descriptor set".into()));

@@ -70,7 +70,8 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
         | LaneUse::Quad { .. }
-        | LaneUse::RowMirror { .. } => None,
+        | LaneUse::RowMirror { .. }
+        | LaneUse::PermLane { .. } => None,
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip => None,
         LaneUse::BallotCount => Some("a lane count of a mask"),
