@@ -1172,6 +1172,27 @@ impl Tr<'_> {
                 _ => None,
             };
             match lane_use {
+                Some(LaneUse::RowShift { amount, zero }) => {
+                    let Some(x) = dword(&srcs, 0) else {
+                        return bad("a DPP row shift of something that is not a dword");
+                    };
+                    let Some(old) = i
+                        .imps
+                        .iter()
+                        .find(|(r, _)| *r == i.dsts[0].0)
+                        .map(|(_, s)| *s)
+                    else {
+                        return bad("a DPP row shift without its old destination");
+                    };
+                    let old = self.read(old)?;
+                    let old = self.bits_of(old);
+                    wave = Wave::Result(Opd::V(self.row_shift(x, old, amount, zero)?));
+                }
+                Some(LaneUse::MaskDword) => {
+                    let bit = self.mask_bit(&srcs[0]);
+                    let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
+                    wave = Wave::Result(Opd::V(self.g.select(bit, ones, zero)));
+                }
                 Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank { hi: false }) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let r = match lane_use {

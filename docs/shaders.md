@@ -544,6 +544,15 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   `QuadBroadcast`, `QuadSwap`, or a select over broadcasts on the host lane's low two bits.
   Helper invocations get no special handling beyond what the host's quad operations give
   **[unverified on a device]**.
+- **Uniform mask dwords read as numbers**. `v_mov_b32` may copy a mask proven uniform over
+  every bit of its dword (for example `s_cselect_b32 ..., -1, 0` on a scalar condition).
+  Materialize `0xffffffff` or zero, rather than the lane's boolean as 1 or zero. An
+  EXEC-derived mask or a vector comparison still needs its other bits and stays refused.
+- **DPP16 `v_mov_b32 row_shr` outside reductions**. Full row/bank masks, whole-wave EXEC
+  and no lane-divergent region permit a shuffle within each row of 16. A missing source
+  gives zero with `bound_ctrl`, otherwise the old destination. Only compute/mesh groups
+  divisible by 16 and host subgroups of at least 16 lanes are accepted; partial EXEC,
+  partial row/bank masks, modifiers and graphics-stage row shifts stay refused.
 - **Masks as data** (item 7). `s_bcnt1` = ballot bit count; `s_ff1` read only by `v_readlane` =
   `BallotFindLSB` then `Shuffle`; `v_mbcnt` of a mask = exclusive ballot count; `s_cmp_eq/lg`
   of a mask with zero or with a mask = `Any` / `All`. In a program that reads the console lane
@@ -1887,7 +1896,12 @@ it says otherwise.
      d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
      (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
      `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:
-     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_get_lod`
+     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component).
+     `image_gather4_lz_o`: 2D and 2D array, a signed six-bit offset per byte of the
+     first address dword, then coordinates (`a16`/`d16` supported). Constant VGPR copies
+     proven written for the sampling lanes become `ConstOffset`, restricted to Vulkan's
+     portable [-8, 7] range. Dynamic offsets, larger offsets and cubes remain refused.
+     `image_get_lod`
      (pixel programs: implicit derivatives): `OpImageQueryLod` on the sampled image, channels
      {clamped level, unclamped level, 0, 0} as D3D's `CalculateLevelOfDetail` and
      `...Unclamped`; an array's layer and the cube face are not part of the coordinate (a cube

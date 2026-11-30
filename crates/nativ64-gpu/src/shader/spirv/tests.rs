@@ -159,6 +159,10 @@ fn lane_inst(
         .map(|&(r, d)| Ok((r, rd(&st.env, d)?)))
         .collect::<Result<Vec<_>, SpirvError>>()?;
     let mut wave = Wave::None;
+    if s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::MaskDword) {
+        let bit = as_u32(srcs[0][0]) != 0;
+        wave = Wave::Result(Opd::V(if bit { u32::MAX } else { 0 }));
+    }
     match swap {
         Some(Swap::Result(x)) => wave = Wave::Result(Opd::V(x)),
         Some(Swap::Source(x)) => {
@@ -339,6 +343,23 @@ fn interp_wave(
                         let (reg, val) = i.dsts[0];
                         st.env.insert(val, Opd::V(xs[first]));
                         st.out.insert((reg, false), xs[first]);
+                    }
+                }
+                Some(LaneUse::RowShift { amount, zero }) => {
+                    let xs: Vec<_> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    let old = i.imps.iter().find(|(r, _)| *r == i.dsts[0].0).unwrap().1;
+                    for (n, st) in sts.iter_mut().enumerate() {
+                        let x = if n % 16 >= usize::from(amount) {
+                            xs[n - usize::from(amount)]
+                        } else if zero {
+                            0
+                        } else {
+                            as_u32(rd(&st.env, old)?)
+                        };
+                        lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
                     }
                 }
                 Some(LaneUse::Quad { sel }) => {
@@ -2443,6 +2464,57 @@ fn a_probe_has_no_lane_index_in_a_vertex_or_pixel_program() {
 }
 
 #[test]
+fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
+    let lines = [
+        "s_cmp_gt_u32 s0, s1",
+        "s_cselect_b32 s2, -1, 0",
+        "v_mov_b32 v1, s2",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    assert_eq!(lane_uses(&lines), [LaneUse::MaskDword]);
+    assert!(crate::shader::structure::wave_dependence(&fun, &st).is_none());
+    module_of(&fun).unwrap();
+    for (a, b, expected) in [(9, 8, u32::MAX), (8, 9, 0)] {
+        for host in [4, 8, 32] {
+            for out in lock(&fun, &st, 32, host, |_| {
+                vec![(Reg::S(0), a), (Reg::S(1), b)]
+            }) {
+                assert_eq!(get(&out, Reg::V(1)), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lane_mask_copied_to_a_vgpr_still_needs_its_other_bits() {
+    // A vector comparison and an EXEC-derived word can have different bits in one dword.
+    assert_eq!(
+        first_cross_lane(&["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo",]),
+        "v_mov_b32"
+    );
+    assert_eq!(
+        first_cross_lane(&[
+            "s_cmp_gt_u32 s0, s1",
+            "s_cselect_b32 s2, -1, 0",
+            "s_and_b32 s2, exec_lo, s2",
+            "v_mov_b32 v1, s2",
+        ]),
+        "v_mov_b32"
+    );
+    // a partial constant mask is not all-ones or all-zeros: no uniform expansion
+    assert_eq!(
+        first_cross_lane(&[
+            "s_cmp_gt_u32 s0, s1",
+            "s_cselect_b32 s2, -1, 0",
+            "s_and_b32 s3, s2, 0xffff",
+            "v_cndmask_b32 v0, v1, v2, s3",
+            "v_mov_b32 v1, s3",
+        ]),
+        "v_mov_b32"
+    );
+}
+
+#[test]
 fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
     let lines = [
         "[w64] v_mov_b32 v9, s0",
@@ -4137,6 +4209,62 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn image_gather4_lz_o_keeps_signed_offsets_separate_from_coordinates() {
+        for gather in [
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+            "image_gather4_lz_o v[4:7], [v1, v2, v3], s[0:7], s[12:15] dmask:0x4 dim:SQ_RSRC_IMG_2D",
+            "image_gather4_lz_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_gather4_lz_o v[4:5], v[1:2], s[0:7], s[12:15] dmask:0x8 dim:SQ_RSRC_IMG_2D a16 d16",
+        ] {
+            for (mov, xy) in [
+                ("v_mov_b32 v1, 0x3e01", [1, -2]),
+                ("v_mov_b32 v1, 0x738", [-8, 7]),
+            ] {
+                let words = translate(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[mov, gather])), None);
+                let insts = insts(&words);
+                let g = &insts.iter().find(|(op, _)| *op == OP_IMAGE_GATHER).unwrap().1;
+                assert_eq!(g[5], 8); // ConstOffset
+                let off = &insts.iter().find(|(op, o)| *op == 44 && o[1] == g[6]).unwrap().1;
+                for (id, expected) in off[2..].iter().zip(xy) {
+                    let k = &insts.iter().find(|(op, o)| *op == 43 && o[1] == *id).unwrap().1;
+                    assert_eq!(k[2], expected as u32);
+                    assert!(insts.iter().any(|(op, o)| *op == 21 && *o == [k[0], 32, 1]));
+                }
+                assert!(!insts.iter().any(|(op, o)| *op == 17 && o[0] == 25));
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_constant_gather_offset_is_followed() {
+        let gather =
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D";
+        let words = translate(
+            &ps_tables(&ps_after(
+                &TEX_CONST_SAMPLER,
+                &["v_mov_b32 v2, 0x3e01", "v_mov_b32 v1, v2", gather],
+            )),
+            None,
+        );
+        assert_eq!(count_op(&words, OP_IMAGE_GATHER), 1);
+    }
+
+    #[test]
+    fn gather_offsets_that_need_more_support_stay_refused_by_name() {
+        let gather =
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D";
+        for (body, reason) in [
+            (vec!["v_mov_b32 v1, 8", gather], "outside -8..7"),
+            (vec!["v_mov_b32 v1, s8", gather], "nonconstant texel offset"),
+            (vec!["s_mov_b32 exec_lo, 0", "v_mov_b32 v1, 0x3e01", "s_mov_b32 exec_lo, -1", gather], "nonconstant texel offset"),
+            (vec!["v_mov_b32 v1, 0x3e01", "image_gather4_lz_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE"], "on dimension 3"),
+        ] {
+            let (_, op) = refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &body)));
+            assert!(op.contains("image_gather4_lz_o") && op.contains(reason), "{op}");
+        }
+    }
+
+    #[test]
     fn image_sample_d_samples_with_explicit_gradients() {
         for sample in [
             "image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -4987,6 +5115,20 @@ pub(crate) mod stage {
         let t = translate_full(&ps_tables(&ps_after(&[], &lines)), None);
         assert!(t.storage_images);
         assert_eq!(count_op(&t.words, 241), 1); // OpAtomicOr
+    }
+
+    #[test]
+    fn dpp_row_shifts_require_complete_rows_in_compute_or_mesh() {
+        let row = "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1";
+        for lanes in [16, 32, 64] {
+            let p = cs_blob(&["v_mov_b32 v1, 0", row], &CsSpec::new(0, [lanes, 1, 1]));
+            let words = translate(&p, None);
+            assert_eq!(count_op(&words, 345), 1); // GroupNonUniformShuffle
+        }
+        let p = cs_blob(&["v_mov_b32 v1, 0", row], &CsSpec::new(0, [8, 1, 1]));
+        assert!(refused(&p).1.contains("not divisible by 16"));
+        let p = ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[row]));
+        assert!(refused(&p).1.contains("outside compute or mesh"));
     }
 
     #[test]
@@ -6110,6 +6252,92 @@ fn dpp_quad_perm_swaps_the_source_then_runs_the_instruction() {
     let out = lock(&fun, &s, 8, 8, |l| vec![(Reg::V(0), 10 + l)]);
     let got: Vec<u32> = out.iter().map(|o| get(o, Reg::V(1))).collect();
     assert_eq!(got, [11, 10, 13, 12, 15, 14, 17, 16]);
+}
+
+#[test]
+fn full_exec_dpp_right_shifts_keep_their_16_lane_rows() {
+    for (asm, amount, zero) in [
+        (
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf",
+            1,
+            false,
+        ),
+        (
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            1,
+            true,
+        ),
+        (
+            "v_mov_b32_dpp v2, v1 row_shr:15 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            15,
+            true,
+        ),
+        (
+            "[w64] v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf",
+            1,
+            false,
+        ),
+        (
+            "[w64] v_mov_b32_dpp v2, v1 row_shr:15 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            15,
+            true,
+        ),
+    ] {
+        let (fun, st) = wave_ok(&[asm]);
+        assert_eq!(lane_uses(&[asm]), [LaneUse::RowShift { amount, zero }]);
+        module_of(&fun).unwrap();
+        for host in [16, 32, 64] {
+            assert!(crate::shader::io::refuse_wave(&fun, &st, host, false).is_ok());
+            for (n, out) in lock(&fun, &st, 64, host as usize, |l| {
+                vec![(Reg::V(1), 100 + l), (Reg::V(2), 900 + l)]
+            })
+            .iter()
+            .enumerate()
+            {
+                let expected = if n % 16 >= usize::from(amount) {
+                    100 + n as u32 - u32::from(amount)
+                } else if zero {
+                    0
+                } else {
+                    900 + n as u32
+                };
+                assert_eq!(
+                    get(out, Reg::V(2)),
+                    expected,
+                    "{asm}, lane {n}, host {host}"
+                );
+            }
+        }
+        for host in [4, 8] {
+            assert!(crate::shader::io::refuse_wave(&fun, &st, host, false).is_err());
+        }
+    }
+}
+
+#[test]
+fn dpp_row_shifts_under_partial_exec_or_partial_row_masks_stay_refused() {
+    assert_eq!(
+        first_cross_lane(&[
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ]),
+        "v_mov_b32 (dpp)"
+    );
+    assert_eq!(
+        first_cross_lane(&["v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf",]),
+        "v_mov_b32 (dpp)"
+    );
+    assert_eq!(
+        first_cross_lane(&[
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "s_cbranch_execz 3",
+            "s_mov_b32 exec_lo, -1",
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ]),
+        "v_mov_b32 (dpp)"
+    );
 }
 
 #[test]
