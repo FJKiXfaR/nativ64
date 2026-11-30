@@ -3897,6 +3897,57 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_descriptor_word_spilled_to_a_vgpr_lane_is_still_the_descriptor() {
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre.extend(["v_writelane_b32 v20, s0, 0", "v_readlane_b32 s0, v20, 0"]);
+        let t = translate_full(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])), None);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+        // a slot that also holds a word of user data: the spill reads the word as a number
+        pre.insert(6, "v_writelane_b32 v20, s8, 0");
+        let (chunk, op) = refused(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
+    fn image_get_lod_queries_the_level_of_the_sampled_image() {
+        const OP_IMAGE_QUERY_LOD: u32 = 105;
+        for sample in [
+            "image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            "image_get_lod v[4:5], v[1:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_get_lod v4, v[2:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+        ] {
+            let t = translate_full(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
+            let q = insts(&t.words);
+            let q: Vec<_> = q
+                .iter()
+                .filter(|(op, _)| *op == OP_IMAGE_QUERY_LOD)
+                .collect();
+            assert_eq!(q.len(), 1, "{sample}");
+            // the coordinate is a 2-vector: an array's layer is not part of it
+            let coord = q[0].1[3];
+            let ty = insts(&t.words)
+                .into_iter()
+                .find(|(op, o)| *op != 54 && o.get(1) == Some(&coord))
+                .map(|(_, o)| o[0])
+                .unwrap();
+            let vec = insts(&t.words)
+                .into_iter()
+                .find(|(op, o)| *op == 23 && o[0] == ty)
+                .map(|(_, o)| o[2]);
+            assert_eq!(vec, Some(2), "{sample}");
+        }
+        // implicit derivatives: not in a vertex stage
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend(VREGS);
+        lines.push("image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D");
+        lines.extend(VS_EXPORT);
+        let (chunk, op) = refused(&vs_with(&lines, one_table));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("vertex stage"), "{op}");
+    }
+
+    #[test]
     fn image_sample_with_a_loaded_texture_and_a_constant_sampler() {
         let t = translate_full(
             &ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[SAMPLE_2D])),
@@ -4144,11 +4195,32 @@ pub(crate) mod stage {
         let lines = vs_lines(&[
             "s_mov_b32 s9, 0",
             "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-            "s_and_b32 s5, s2, 0xff",
+            "s_and_b32 s5, s3, 0xff",
         ]);
         let (chunk, op) = refused(&vs_with(&lines, one_table));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
+    fn the_record_count_of_a_loaded_buffer_comes_from_its_view_record() {
+        let program = |used: &'static str| {
+            vs_with(
+                &vs_lines(&[
+                    "s_mov_b32 s9, 0",
+                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    used,
+                    "v_mov_b32 v4, s10",
+                    "exp pos0, v4, v4, v4, v4 done",
+                ]),
+                one_table,
+            )
+        };
+        let t = translate_full(&program("s_lshr_b32 s10, s2, 4"), None);
+        let none = translate_full(&program("s_mov_b32 s10, 0"), None);
+        // the record's kind, size and stride, and size / stride rounded up
+        assert!(count_op(&t.words, 61) >= count_op(&none.words, 61) + 3);
+        assert!(count_op(&t.words, 134) >= 1); // OpUDiv
     }
 
     #[test]
@@ -4585,6 +4657,75 @@ pub(crate) mod stage {
         lines[9] = "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("no used-resource row"), "{op}");
+    }
+
+    const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+    const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+    const OP_ATOMIC_UMIN: u32 = 237;
+
+    #[test]
+    fn image_atomics_go_through_a_texel_pointer_of_an_r32ui_image() {
+        let umin = "image_atomic_umin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm";
+        let t = translate_full(&cs_image_copy(&[umin]), None);
+        let w = &t.words;
+        assert!(t.storage_images);
+        assert_eq!(count_op(w, OP_IMAGE_TEXEL_POINTER), 1);
+        assert_eq!(count_op(w, OP_ATOMIC_UMIN), 1);
+        // OpTypeImage %uint 2D, non-arrayed, storage, R32ui
+        assert!(insts(w)
+            .iter()
+            .any(|(op, o)| *op == 25 && o[2] == 1 && o[3..] == [0, 0, 0, 2, 33]));
+        // the store's array and the atomic's alias binding 1
+        assert_eq!(count(w, BINDING, &[1]), 2);
+        // glc: the old value comes back; cmpswap takes {new, compared}
+        let t = translate_full(
+            &cs_image_copy(&[
+                "image_atomic_umin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc",
+                "image_atomic_cmpswap v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
+            ]),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_ATOMIC_UMIN), 1);
+        assert_eq!(count_op(&t.words, OP_ATOMIC_COMPARE_EXCHANGE), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_TEXEL_POINTER), 2);
+    }
+
+    #[test]
+    fn unsupported_image_atomics_are_refused_by_name() {
+        // 64-bit
+        let (_, op) = refused_cs(&cs_image_copy(&[
+            "image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        ]));
+        assert!(op.contains("64-bit image_atomic_umax"), "{op}");
+        // signed: the table's refusal
+        let (chunk, op) = refused_cs(&cs_image_copy(&[
+            "image_atomic_smin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ]));
+        assert_eq!((chunk, op.as_str()), (9, "image_atomic_smin"));
+        // on the slot the rows call an SRV
+        let (_, op) = refused_cs(&cs_image_copy(&[
+            "image_atomic_umin v8, [v0, v1], s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ]));
+        assert!(
+            op.contains("image_atomic_umin on a resource of kind 0"),
+            "{op}"
+        );
+    }
+
+    #[test]
+    fn a_pixel_image_atomic_takes_its_slot_as_a_uav() {
+        // a pixel program has no used-resource rows: only a UAV takes an atomic
+        let lines = [
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v8, 0",
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_waitcnt lgkmcnt(0)",
+            "image_atomic_or v8, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let t = translate_full(&ps_tables(&ps_after(&[], &lines)), None);
+        assert!(t.storage_images);
+        assert_eq!(count_op(&t.words, 241), 1); // OpAtomicOr
     }
 
     #[test]

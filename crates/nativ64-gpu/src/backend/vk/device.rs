@@ -13,8 +13,8 @@
 use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
 use ash::{
-    ext::external_memory_host, ext::memory_budget, ext::mesh_shader, khr, vk, Device, Entry,
-    Instance,
+    ext::conservative_rasterization, ext::external_memory_host, ext::memory_budget,
+    ext::mesh_shader, khr, vk, Device, Entry, Instance,
 };
 use std::sync::Mutex;
 
@@ -75,6 +75,9 @@ pub(super) struct Caps {
     pub float16: bool,
     /// Shared vec4 varying locations, capped at the translator's portable ceiling.
     pub varying_locations: u32,
+    /// `VK_EXT_conservative_rasterization` is enabled: D3D12's conservative rasterization
+    /// becomes overestimation.
+    pub conservative: bool,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -234,7 +237,7 @@ impl Gpu {
                         instance.get_physical_device_properties(phys).limits,
                     )
                 };
-                let caps = Caps {
+                let mut caps = Caps {
                     max_anisotropy: (have.core.sampler_anisotropy != 0)
                         .then_some(limits.max_sampler_anisotropy),
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
@@ -244,12 +247,17 @@ impl Gpu {
                     varying_locations: (limits.max_vertex_output_components / 4)
                         .min(limits.max_fragment_input_components / 4)
                         .min(32),
+                    conservative: false,
                 };
                 // SAFETY: a valid device of this instance.
-                let memory_budget = unsafe { instance.enumerate_device_extension_properties(phys) }
-                    .unwrap_or_default()
+                let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
+                    .unwrap_or_default();
+                let memory_budget = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
+                caps.conservative = have_exts
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 let subgroups = Subgroups::query(&instance, phys);
                 let (pipeline_cache, cache_note) = load_pipeline_cache(&device);
                 log_once(format!("pipeline cache: {cache_note}"));
@@ -350,7 +358,7 @@ impl Gpu {
             .queue_priorities(&prio)];
         // Everything `missing` checked, plus the optional features the pipelines use when they
         // are there (clip distances, sample shading, wireframe, depth bounds, anisotropy,
-        // geometry shaders).
+        // geometry shaders, vertex and fragment stores and atomics).
         let have_f = Features::query(instance, phys);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(true)
@@ -365,9 +373,9 @@ impl Gpu {
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
             .geometry_shader(have_f.core.geometry_shader != 0);
-        let core = core.vertex_pipeline_stores_and_atomics(
-            have_f.core.vertex_pipeline_stores_and_atomics != 0,
-        );
+        let core = core
+            .vertex_pipeline_stores_and_atomics(have_f.core.vertex_pipeline_stores_and_atomics != 0)
+            .fragment_stores_and_atomics(have_f.core.fragment_stores_and_atomics != 0);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_float16(have_f.f12.shader_float16 != 0)
@@ -414,6 +422,12 @@ impl Gpu {
             .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME))
         {
             exts.push(memory_budget::NAME.as_ptr());
+        }
+        if have
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME))
+        {
+            exts.push(conservative_rasterization::NAME.as_ptr());
         }
         let reconverge = Subgroups::query(instance, phys).max_reconvergence;
         if reconverge {

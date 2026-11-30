@@ -20,6 +20,7 @@ use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
+use crate::shader::structure::LaneUse;
 
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
@@ -42,10 +43,11 @@ pub(in crate::shader::spirv) struct Analysis {
     /// Every value that holds a dword of a loaded descriptor (the loads' results, and copies
     /// and phis of them).
     loaded: HashSet<Val>,
-    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load): the
-    /// program may compute with them (a texture's size).
+    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load) or
+    /// word 2 of a buffer descriptor (a 4-dword load): the program may compute with them (a
+    /// texture's size, a buffer's `num_records`).
     numeric: HashSet<Val>,
-    /// The table loads whose words 1 to 3 the program computes with: they are read from the
+    /// The table loads whose numeric words the program computes with: they are read from the
     /// view table.
     numeric_loads: HashSet<(usize, usize)>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
@@ -279,6 +281,7 @@ fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
 pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     tables: &BTreeSet<u16>,
+    lanes: &HashMap<usize, LaneUse>,
 ) -> Result<Analysis, SpirvError> {
     let mut a = Analysis {
         table_loads: HashMap::new(),
@@ -313,6 +316,8 @@ pub(in crate::shader::spirv) fn analyze(
             a.loaded.extend(i.dsts.iter().map(|d| d.1));
             if name == "s_load_dwordx8" {
                 a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
+            } else if name == "s_load_dwordx4" {
+                a.numeric.insert(i.dsts[2].1);
             }
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset
@@ -333,7 +338,32 @@ pub(in crate::shader::spirv) fn analyze(
         a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
         return Ok(a);
     }
-    // copies and phis of loaded dwords are loaded dwords
+    // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
+    // every write of which is a loaded descriptor dword passes it on like a copy.
+    let mut slot_writes: HashMap<(u16, u8), Vec<Src>> = HashMap::new();
+    let mut slot_reads: Vec<(Val, (u16, u8))> = Vec::new();
+    for i in f.blocks.iter().flat_map(|blk| &blk.insts) {
+        match lanes.get(&i.instr.at) {
+            Some(&LaneUse::SlotWrite { vgpr, lane }) => {
+                if let Some(&s) = i.srcs.first().and_then(|s| s.first()) {
+                    slot_writes.entry((vgpr, lane)).or_default().push(s);
+                }
+            }
+            Some(&LaneUse::SlotRead { vgpr, lane }) => {
+                if let Some(d) = i.dsts.first() {
+                    slot_reads.push((d.1, (vgpr, lane)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let spilled = |a: &Analysis, slot: &(u16, u8)| {
+        slot_writes.get(slot).is_some_and(|w| {
+            w.iter()
+                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v)))
+        })
+    };
+    // copies, phis and spill slots of loaded dwords are loaded dwords
     loop {
         let before = (a.loaded.len(), a.origin.len(), a.numeric.len());
         for blk in &f.blocks {
@@ -379,10 +409,30 @@ pub(in crate::shader::spirv) fn analyze(
                 }
             }
         }
+        for (dst, slot) in &slot_reads {
+            if a.loaded.contains(dst) || !spilled(&a, slot) {
+                continue;
+            }
+            a.loaded.insert(*dst);
+            let mut from = slot_writes[slot].iter().map(|s| match s {
+                Src::Val(v) => a.origin.get(v).copied(),
+                _ => None,
+            });
+            if let Some(Some(o)) = from.next() {
+                if from.all(|x| x == Some(o)) {
+                    a.origin.insert(*dst, o);
+                }
+            }
+        }
         if (a.loaded.len(), a.origin.len(), a.numeric.len()) == before {
             break;
         }
     }
+    // the write of a loaded dword to its spill slot is a copy
+    let spill_copy = |i: &Inst| match lanes.get(&i.instr.at) {
+        Some(&LaneUse::SlotWrite { vgpr, lane }) => spilled(&a, &(vgpr, lane)),
+        _ => false,
+    };
     let used_as_number = || refuse("the words of a loaded descriptor used as numbers");
     // a loaded word that only a descriptor operand may hold
     let is_loaded =
@@ -393,7 +443,7 @@ pub(in crate::shader::spirv) fn analyze(
                 return used_as_number();
             }
         }
-        for i in blk.insts.iter().filter(|i| !is_copy(i)) {
+        for i in blk.insts.iter().filter(|i| !is_copy(i) && !spill_copy(i)) {
             let n = i.srcs.len();
             for (j, s) in i.srcs.iter().enumerate() {
                 if s.iter().any(is_loaded) && !descriptor_operand(i, j, n) {
@@ -476,6 +526,8 @@ pub(in crate::shader::spirv) struct Res {
     sampler_array: Option<u32>,
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
+    /// The same binding seen as `R32ui` images for the atomics, by image dimension.
+    atomic_images: BTreeMap<u8, (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
     /// Static samplers: set 1, binding k = `samplers[k]`.
@@ -494,10 +546,11 @@ impl Res {
         (
             !self.textures.is_empty()
                 || !self.images.is_empty()
+                || !self.atomic_images.is_empty()
                 || self.sampler_array.is_some()
                 || !self.samplers.is_empty(),
             self.analysis.memory_addresses,
-            !self.images.is_empty(),
+            !self.images.is_empty() || !self.atomic_images.is_empty(),
         )
     }
 
@@ -508,6 +561,7 @@ impl Res {
             textures: BTreeMap::new(),
             sampler_array: None,
             images: BTreeMap::new(),
+            atomic_images: BTreeMap::new(),
             lds: None,
             formats: None,
             samplers: Vec::new(),
@@ -617,21 +671,24 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Load, t, &[a, 2, 8])
     }
 
+    /// The `Function` variable a guarded access writes its result to.
+    fn tmp_var(&mut self) -> u32 {
+        if let Some(v) = self.res().tmp {
+            return v;
+        }
+        let tu = self.g.t_u32();
+        let pf = self.g.t_ptr(StorageClass::Function, tu);
+        let v = self.g.m.id();
+        self.g
+            .locals
+            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+        self.res().tmp = Some(v);
+        v
+    }
+
     /// The value at `addr` when `valid`, else 0.
     fn guarded_load(&mut self, addr: u32, valid: u32) -> R<u32> {
-        let tmp = match self.res().tmp {
-            Some(v) => v,
-            None => {
-                let tu = self.g.t_u32();
-                let pf = self.g.t_ptr(StorageClass::Function, tu);
-                let v = self.g.m.id();
-                self.g
-                    .locals
-                    .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
-                self.res().tmp = Some(v);
-                v
-            }
-        };
+        let tmp = self.tmp_var();
         let tu = self.g.t_u32();
         let zero = self.g.k(0);
         self.g.store(tmp, zero);
@@ -697,6 +754,35 @@ impl<'a> Tr<'a> {
             let zero = self.g.k(0);
             self.g.op(Op::Select, tu, &[is_texture, w, zero])
         })
+    }
+
+    /// Word 2 of the buffer descriptor of the registry index `index` names, from its view
+    /// record (kind 1): the console's `num_records`, the size in bytes for a raw view (stride
+    /// 0), else in elements of the stride (rounded up: a constant buffer's 16-byte rows);
+    /// all ones for an unbounded size, 0 for a record of another kind.
+    fn num_records(&mut self, index: u32) -> u32 {
+        let rec = self.record(index);
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        let kind = self.bda_u32(rec);
+        let at = self.add_k64(rec, 16);
+        let size = self.bda_u32(at);
+        let at = self.add_k64(rec, 20);
+        let stride = self.bda_u32(at);
+        let (zero, one, all) = (self.g.k(0), self.g.k(1), self.g.k(u32::MAX));
+        // (size + stride - 1) / stride in 64 bits, a stride of 0 dividing by 1
+        let raw = self.g.op(Op::IEqual, tb, &[stride, zero]);
+        let div = self.g.select(raw, one, stride);
+        let (s64, d64) = (self.zext(size), self.zext(div));
+        let t64 = self.t64();
+        let up = self.g.op(Op::IAdd, t64, &[s64, d64]);
+        let k1 = self.k64(1);
+        let up = self.g.op(Op::ISub, t64, &[up, k1]);
+        let q = self.g.op(Op::UDiv, t64, &[up, d64]);
+        let q = self.g.op(Op::UConvert, tu, &[q]);
+        let unbounded = self.g.op(Op::IEqual, tb, &[size, all]);
+        let q = self.g.select(unbounded, all, q);
+        let is_buf = self.g.op(Op::IEqual, tb, &[kind, one]);
+        self.g.select(is_buf, q, zero)
     }
 
     /// The address of view record `index`.
@@ -947,6 +1033,7 @@ impl<'a> Tr<'a> {
             Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
+            Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
             _ => Ok(None),
@@ -1026,7 +1113,13 @@ impl<'a> Tr<'a> {
             let index = self.g.select(tagged, raw, null);
             out.push(Opd::V(index));
             if self.res().analysis.numeric_loads.contains(&(b, k)) {
-                out.extend(self.texture_words(index).map(Opd::V));
+                if n == 8 {
+                    out.extend(self.texture_words(index).map(Opd::V));
+                } else {
+                    let zero = self.g.k(0);
+                    let records = self.num_records(index);
+                    out.extend([Opd::V(zero), Opd::V(records)]);
+                }
             }
             while out.len() < n {
                 out.push(Opd::V(self.g.k(0)));
@@ -1402,11 +1495,14 @@ impl<'a> Tr<'a> {
             "image_gather4_lz" => (true, true),
             // explicit gradients, no level
             "image_sample_d" => (true, false),
+            // the level an implicit sample would take
+            "image_get_lod" => (false, false),
             _ => return Ok(None),
         };
         let grad = name == "image_sample_d";
         let gather = name == "image_gather4_lz";
         let cmp = name == "image_sample_c_lz";
+        let query = name == "image_get_lod";
         let m = i.img;
         if m.tfe || m.lwe || m.unorm {
             return refuse(&format!("{name} with tfe, lwe or unorm"));
@@ -1499,6 +1595,10 @@ impl<'a> Tr<'a> {
         for k in 0..ncoord {
             cs.push(self.address_f32(addr, m.a16, at_coord, k));
         }
+        // the level of an array's image takes no layer
+        if query && m.dim == 5 {
+            cs.pop();
+        }
         let coord = if m.dim == 3 {
             self.cube_direction(cs[0], cs[1], cs[2])
         } else if cs.len() == 1 {
@@ -1511,7 +1611,17 @@ impl<'a> Tr<'a> {
             self.g.op(Op::CompositeConstruct, tv, &cs)
         };
         let v4 = self.vec4(Class::Float);
-        let res = if gather {
+        let res = if query {
+            // x the level the sampler's clamps give, y the unclamped one (as D3D's
+            // CalculateLevelOfDetail and ...Unclamped); z and w read 0
+            self.g.m.capability(Capability::ImageQuery);
+            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
+            let q = self.g.op(Op::ImageQueryLod, v2, &[si, coord]);
+            let x = self.g.op(Op::CompositeExtract, tf, &[q, 0]);
+            let y = self.g.op(Op::CompositeExtract, tf, &[q, 1]);
+            let zero = self.g.fconst(0.0);
+            self.g.op(Op::CompositeConstruct, v4, &[x, y, zero, zero])
+        } else if gather {
             let comp = self.g.k(chans[0]);
             self.g.op(Op::ImageGather, v4, &[si, coord, comp])
         } else if cmp {
@@ -1759,6 +1869,164 @@ impl<'a> Tr<'a> {
 
     fn image_store(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         self.image_ls(c, true)
+    }
+
+    /// The storage-image array of this dimension seen as `R32ui` images (set 0, binding 1,
+    /// aliasing `storage_array`'s): atomics need a 32-bit integer format and sampled type.
+    fn atomic_array(&mut self, dim: u8) -> (u32, u32) {
+        if let Some(&t) = self.res().atomic_images.get(&dim) {
+            return t;
+        }
+        let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
+        for cap in [
+            Capability::RuntimeDescriptorArray,
+            Capability::StorageImageArrayNonUniformIndexing,
+            Capability::ShaderNonUniform,
+        ] {
+            self.g.m.capability(cap);
+        }
+        if d == 0 {
+            self.g.m.capability(Capability::Image1D);
+        }
+        let tu = self.g.t_u32();
+        // sampled 2 (storage), format R32ui (33)
+        let img = self
+            .g
+            .m
+            .global(Op::TypeImage, None, &[tu, d, 0, arrayed, 0, 2, 33]);
+        let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
+        let var = self.global(StorageClass::UniformConstant, arr);
+        self.g
+            .m
+            .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
+        self.g.m.decorate(var, Decoration::Binding, &[BIND_STORAGE]);
+        self.g.m.name(var, &format!("atomic_images_dim{dim}"));
+        self.res().atomic_images.insert(dim, (var, img));
+        (var, img)
+    }
+
+    /// `image_atomic_*` of the unsigned and bitwise operations on a UAV: an atomic on the
+    /// texel pointer of the `R32ui` image the registry index in the slot names, its old value
+    /// returned with glc. The signed, wrapping and float forms are left to the table.
+    fn image_atomic(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        let name = i.name();
+        let op = match name.strip_prefix("image_atomic_") {
+            Some("swap") => Op::AtomicExchange,
+            Some("cmpswap") => Op::AtomicCompareExchange,
+            Some("add") => Op::AtomicIAdd,
+            Some("sub") => Op::AtomicISub,
+            Some("umin") => Op::AtomicUMin,
+            Some("umax") => Op::AtomicUMax,
+            Some("and") => Op::AtomicAnd,
+            Some("or") => Op::AtomicOr,
+            Some("xor") => Op::AtomicXor,
+            _ => return Ok(None),
+        };
+        let cmp = op == Op::AtomicCompareExchange;
+        let m = i.img;
+        if m.d16 || m.tfe || m.lwe {
+            return refuse(&format!("{name} with d16, tfe or lwe"));
+        }
+        let ndata = 1 + usize::from(cmp);
+        // a dmask of twice the data dwords is a 64-bit atomic (an `R64ui` image)
+        if u32::from(m.dmask) == (1 << (2 * ndata)) - 1 {
+            return refuse(&format!("a 64-bit {name}"));
+        }
+        if u32::from(m.dmask) != (1 << ndata) - 1 {
+            return refuse(&format!("{name} with dmask {:#x}", m.dmask));
+        }
+        let dim = match m.dim {
+            0 | 1 | 2 | 5 => m.dim,
+            d => return refuse(&format!("{name} on dimension {d}")),
+        };
+        let (_, _, ncoord) = Self::image_dim(dim).expect("a dimension that was checked");
+        if c.srcs.len() != 3 || c.srcs[2].len() < 8 || c.srcs[0].len() != ndata {
+            return bad("an image atomic whose operands do not match its form");
+        }
+        if c.inst.dsts.len() > 1 {
+            return bad("an image atomic with more than one result");
+        }
+        let addr = &c.srcs[1];
+        let words = if m.a16 {
+            (ncoord as usize).div_ceil(2)
+        } else {
+            ncoord as usize
+        };
+        if addr.len() != words {
+            return refuse(&format!("{name} with an address of {} dwords", addr.len()));
+        }
+        // the slot: a UAV, as only a UAV takes an atomic; a used-resource row that says
+        // otherwise is refused
+        let first = match c.inst.srcs[2].first() {
+            Some(Src::Val(v)) => Some(*v),
+            _ => None,
+        };
+        let origin = first.and_then(|v| self.res().analysis.origin.get(&v).copied());
+        let loaded = first.is_some_and(|v| self.res().analysis.loaded.contains(&v));
+        if origin.is_none() && !loaded {
+            return refuse("an image that is not loaded from a table slot at a constant offset");
+        }
+        if let Some(kind) = origin.and_then(|(sgpr, off)| self.io().descriptor_kind(sgpr, off)) {
+            if kind != 3 {
+                return refuse(&format!("{name} on a resource of kind {kind}"));
+            }
+        }
+        let tu = self.g.t_u32();
+        let mut comps = Vec::new();
+        for k in 0..ncoord as usize {
+            let w = self.bits_of(addr[if m.a16 { k / 2 } else { k }]);
+            comps.push(if m.a16 {
+                let sh = self.g.k(16 * (k as u32 % 2));
+                let x = self.g.op(Op::ShiftRightLogical, tu, &[w, sh]);
+                let mask = self.g.k(0xffff);
+                self.g.op(Op::BitwiseAnd, tu, &[x, mask])
+            } else {
+                w
+            });
+        }
+        let coord = if ncoord == 1 {
+            comps[0]
+        } else {
+            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
+            self.g.op(Op::CompositeConstruct, tv, &comps)
+        };
+        let data: Vec<u32> = c.srcs[0].iter().map(|&d| self.bits_of(d)).collect();
+        let index = self.bits_of(c.srcs[2][0]);
+        self.non_uniform(index);
+        let (var, img) = self.atomic_array(dim);
+        let pimg = self.g.t_ptr(StorageClass::UniformConstant, img);
+        let pimg = self.g.op(Op::AccessChain, pimg, &[var, index]);
+        self.non_uniform(pimg);
+        let ret = !c.inst.dsts.is_empty();
+        let tmp = if ret { Some(self.tmp_var()) } else { None };
+        if let Some(tmp) = tmp {
+            let zero = self.g.k(0);
+            self.g.store(tmp, zero);
+        }
+        self.guarded(c.active, |t| {
+            let pt = t.g.t_ptr(StorageClass::Image, tu);
+            let sample = t.g.k(0);
+            let texel = t.g.op(Op::ImageTexelPointer, pt, &[pimg, coord, sample]);
+            t.non_uniform(texel);
+            // scope Device, relaxed
+            let (scope, sem) = (t.g.k(1), t.g.k(0));
+            let old = if cmp {
+                // the data is {new value, compared value}
+                t.g.op(op, tu, &[texel, scope, sem, sem, data[0], data[1]])
+            } else {
+                t.g.op(op, tu, &[texel, scope, sem, data[0]])
+            };
+            if let Some(tmp) = tmp {
+                t.g.store(tmp, old);
+            }
+            Ok(())
+        })?;
+        let Some(tmp) = tmp else {
+            return Ok(Some(Vec::new()));
+        };
+        let old = self.g.load(tu, tmp);
+        Ok(Some(vec![self.lane_result(c, 0, old)]))
     }
 
     // -----------------------------------------------------------------------------------

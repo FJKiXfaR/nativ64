@@ -1276,8 +1276,17 @@ it says otherwise.
    (bits 28-31); format, swizzle, tiling and depth bits are 0 (**[unverified]**: the public
    `SQ_IMG_RSRC_WORD*` layout, matching the shifts the programs apply to words 1 to 3). A
    table load whose words 1 to 3 are computed with reads them from the record (0 for a
-   record of another kind); dword 0 stays the registry index. Words 0 and 4 to 7, and the
-   words of a 4-dword descriptor, used as numbers are still refused. Unordered texture views
+   record of another kind); dword 0 stays the registry index. Word 2 of a 4-dword
+   descriptor (`num_records`: corpus mesh/ps/vs programs clamp or compare against a buffer's
+   size, `s_cselect`, `s_add`, `s_lshr`) is computed from a kind-1 record: the size in bytes
+   for a stride of 0, else the size divided by the stride rounded up (a CBV's 16-byte rows,
+   a structured or typed view's elements), all ones for an unbounded size, 0 for another
+   kind (**[unverified]**: an S# word 2 read as a number would read 0). Words 0 and 4 to 7,
+   and words 0, 1 and 3 of a 4-dword descriptor, used as numbers are still refused. A spill
+   slot (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane: corpus ps 85
+   `v_writelane_b32` of word 0) every write of which is a loaded dword passes it on like a
+   copy (origin kept when all writes share it); a slot mixing it with other values is still
+   a use as a number. Unordered texture views
    have no such record yet.
    **As built (chunk 9b, typed buffer loads)** (`resource.rs::typed_code`,
    `spirv/emit/resource.rs`). `buffer_load_format_x..xyzw` and `tbuffer_load_format_x..xyzw`
@@ -1366,7 +1375,9 @@ it says otherwise.
      Fixed state parsed from `GraphicsState.raw` (description and stream forms, same reader
      as the formats): blend per target (independent or not, logic op refused), write masks,
      alpha-to-coverage, sample mask, rasterizer (fill, cull, front CCW, depth bias / clamp /
-     slope, depth clip → `depthClampEnable = !clip`, conservative refused), depth-stencil,
+     slope, depth clip → `depthClampEnable = !clip`, conservative → overestimation with
+     `VK_EXT_conservative_rasterization` (no extra size; refused without the extension;
+     **[unverified]** against the console's tier), depth-stencil,
      IB strip cut. Formats → dynamic rendering formats (`format::lookup`). Vertex input from
      `input_layout`: each element matched with the VS input of the same semantic name and
      index (ISG1 row = location), binding = input slot, rate per class / step rate (step
@@ -1438,7 +1449,8 @@ it says otherwise.
      address can be reused), not by `shader::note_pipeline`'s id. Fixed state comes from
      `pipeline_state::fixed_state` (both raw forms; absent subobjects default as in D3D12).
      Refused with a reason (logged once, draws skipped as `pipeline`): stages other than VS and
-     PS, compute, a blend logic operation, dual-source factors, conservative rasterization,
+     PS, compute, a blend logic operation, dual-source factors, conservative rasterization
+     (later: only without the extension),
      more than one sample, patch topology types, instance step rates above 1, vertex formats
      without a mapping, a stage that needs images or reads untranslated addresses. Static
      rather than dynamic: cull mode, front face (`FrontCounterClockwise` false is `CLOCKWISE`
@@ -1768,8 +1780,24 @@ it says otherwise.
      UINT/SINT d16 would need u16 packing, not `PackHalf2x16`: refuse when integer images
      arrive. A load through a descriptor with no constant origin (runtime-indexed, or a phi of
      two slots) is an SRV fetch in a vertex or pixel program, which has no used-resource rows
-     **[unverified]**; it is refused when the program also writes images. `image_gather4_lz`:
-     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_sample_d`:
+     **[unverified]**; it is refused when the program also writes images. `image_atomic_*`
+     (swap, cmpswap, add, sub, umin, umax, and, or, xor; 1D, 2D, 3D, 2D array, `a16`) →
+     `OpImageTexelPointer` + the atomic (scope Device, relaxed) on `atomic_images[]`, a second
+     view of binding 1 per dim with sampled type u32 and format `R32ui` (Vulkan requires a
+     32-bit integer format for image atomics); cmpswap data = {new, compared}; glc returns the
+     old value. The slot is a UAV: a used row of another kind is refused, no row (vertex and
+     pixel programs, run-time slots) is taken as one, since only a UAV takes an atomic. Refused:
+     64-bit atomics (dmask twice the data, `R64ui` and `shaderImageInt64Atomics` needed: corpus
+     ps `image_atomic_umax` dmask 0x3), signed min/max (an `R32i` view), inc/dec (wrapping, no
+     SPIR-V op), float, d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
+     (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
+     `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:
+     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_get_lod`
+     (pixel programs: implicit derivatives): `OpImageQueryLod` on the sampled image, channels
+     {clamped level, unclamped level, 0, 0} as D3D's `CalculateLevelOfDetail` and
+     `...Unclamped`; an array's layer and the cube face are not part of the coordinate (a cube
+     takes its direction). **[unverified]**: Vulkan's level is relative to the view's base
+     level, the console's may not be. `image_sample_d`:
      explicit gradients on 1D, 2D, 2D array and 3D (cube refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
      `ds_read2*` b32/b64) → a `Workgroup` u32 array of the record's LDS size (address in bytes
      + offset, / 4; out of range: write dropped, read 0); `s_barrier` →
