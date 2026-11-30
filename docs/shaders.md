@@ -607,8 +607,10 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   where EXEC is proved, else the first lane of the EXEC guard (`BallotFindLSB` + `Shuffle`). It
   is the first lane of the host subgroup, so the wave rule refuses it ("the first active lane")
   unless the subgroup width equals the wave width. Guarded reads use a safe shuffle index
-  and fall back to broadcast-first when EXEC is empty. Pixel reads exclude helpers; programs
-  containing WQM are refused until the EXEC WQM state is proved at the read.
+  and fall back to broadcast-first when EXEC is empty. Pixel reads exclude helpers unless the
+  program uses `s_wqm_b32`/`s_wqm_b64`: those sections explicitly enable whole-quad mode, so
+  the helper invocations are in EXEC and the "first lane" may be one of them (the `s_wqm`
+  expansion itself is translated, see below).
 - Sharper uniformity: `s_mov exec, X` where `X` is a scalar copy of an EXEC value gives the
   lanes of that value back (`within`), so the masks uniform over the saved EXEC stay uniform
   over the restored one. Copies retain their origin dword and EXEC definition; a wave64
@@ -1328,7 +1330,8 @@ it says otherwise.
      9-bit fields at bits 0, 10, 20 of the `exp prim` dword, bit 31 (null primitive) gives
      the degenerate triangle (0, 0, 0).
    * **Resources** as in 9a; also `image_load` (the used rows give the kind) and LDS;
-     `image_sample` with implicit derivatives is refused.
+     `image_sample` with implicit derivatives translates as the explicit LOD 0 form (a mesh
+     stage has no quad derivatives).
    * **Barriers.** A program with no `ds_*`, store or atomic shares nothing between its
      threads: its `s_barrier`s (one sits under thread 0's branch, on the empty-group path)
      only order the allocation and the exports, and are dropped. With shared memory they are
@@ -1983,9 +1986,10 @@ it says otherwise.
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
    `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
-   **`image_sample` with implicit derivatives** (Vulkan wants `DerivativeGroupLinearKHR` in
-   compute; 7 programs failed `spirv-val` on it before the refusal; lane-linear quads, the HLSL
-   meaning, are the likely fix). Not wired: the console lane index (`LocalInvocationIndex % 64`)
+   **`image_sample` with implicit derivatives** in a compute or mesh program: now translated as
+   the explicit LOD 0 form (a non-pixel stage's derivatives are zero, so the console's LOD is
+   0) **[unverified]**: Vulkan's `DerivativeGroupLinearKHR` is not used; no captured compute
+   sample exists to compare against. Not wired: the console lane index (`LocalInvocationIndex % 64`)
    for `v_mbcnt` and the other wave ops stay refused as chunk 7. Tests: spirv-val'd synthetic
    blobs, and (with `NATIV64_SPIRV_RUN=1`, lavapipe) real dispatches through `Gpu::run_stage`
    (ids, an LDS mirror through a barrier, a 2D `a16` fetch stored to a 3D image). cs 1e32f251
@@ -2063,7 +2067,10 @@ it says otherwise.
   decoded yet. `PackHalf2x16` rounds as the host does (llvmpipe: to nearest even);
   `v_mad_f32` / `v_mac_f32` are `OpFMul` + `OpFAdd` without `NoContraction`, so a driver may
   fuse them.
-- `s_wqm` is a move in the probe; in a pixel shader it is a quad-wise OR (chunk 8).
+- `s_wqm_b32`/`s_wqm_b64`: each result dword is the quad-expansion of the source's nibbles
+  (a quad's four lanes are all set when any was) written as a mask - the documented whole-quad
+  mode, not the `s_mov` it was aliased to. The emitter writes it as a mask so `readfirstlane`
+  and branch decisions see the expanded EXEC.
 - Wave32 bit (record +0x14 bit 5) and the VS system VGPR layout are VIctory's readings, not
   confirmed by the corpus (all wave64, VS reads only v0).
 - Root-layout and used-resource tables have up to a few hundred entries (the chunk 1 cap of 64
