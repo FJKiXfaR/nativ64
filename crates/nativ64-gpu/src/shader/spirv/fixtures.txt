@@ -1056,3 +1056,5 @@ f8ff85bf	s_cbranch_scc1 -8
 f9ff85bf	s_cbranch_scc1 -7
 040085bf	s_cbranch_scc1 4
 0502087e	v_mov_b32_e32 v4, s5
+030016cc00030a04	v_dot4_i32_i8 v3, v0, v1, v2
+035016cc00030a0c	v_dot4_i32_i8 v3, v0, v1, v2 op_sel:[0,1,0] op_sel_hi:[1,0,1]

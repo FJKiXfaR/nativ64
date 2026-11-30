@@ -750,6 +750,13 @@ fn lower(i: &Instr, fspx: bool) -> Result<Option<Lowered>, IrError> {
                 lo.olds.extend(&regs);
                 lo.dsts.extend(regs);
             }
+            // A console FSPX buffer descriptor holds the 64-bit address in its first two
+            // words (the raw buffer loads read no further); the remaining words can name
+            // SGPRs above the PC's last.
+            Slot::SBase(_) if fspx => {
+                seen_src = true;
+                lo.srcs.push(src_dwords(op, 2, i)?);
+            }
             // A console FSPX program's wide scalar loads may write SGPRs above the PC's last
             // (its allocation reaches 112); the register file is addressed directly there.
             Slot::SData(_) if fspx => {

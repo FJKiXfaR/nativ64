@@ -1260,6 +1260,23 @@ fn packed_half_ops() {
 }
 
 #[test]
+fn dot4_products() {
+    // a bytes 1, -2, 3, -4; b bytes 2, 3, -1, 1; accumulator 0x10
+    let a = 0xfc03_fe01;
+    let b = 0x01ff_0302;
+    let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
+    let run = |c: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b), (V2, c)])) };
+    // 1*2 + -2*3 + 3*-1 + -4*1 = -11, + 0x10 = 5
+    check(&["v_dot4_i32_i8 v3, v0, v1, v2"], &[(run(0x10), one(5))]);
+    // the same with the two 16-bit halves of the second source exchanged:
+    // 1*-1 + -2*1 + 3*2 + -4*3 = -9, + 0x10 = 7
+    check(
+        &["v_dot4_i32_i8 v3, v0, v1, v2 op_sel:[0,1,0] op_sel_hi:[1,0,1]"],
+        &[(run(0x10), one(7))],
+    );
+}
+
+#[test]
 fn scalar_half_ops() {
     let two = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
     let three = |a: u32, b: u32, c: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b), (V2, c)])) };

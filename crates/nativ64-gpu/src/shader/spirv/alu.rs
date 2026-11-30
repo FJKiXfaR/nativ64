@@ -1090,6 +1090,58 @@ impl<K: Backend> X<'_, K> {
         Ok(Res::v(self.b.pack_half(r)))
     }
 
+    /// `v_dot4_i32_i8` / `v_dot4_u32_u8` and their `c` forms: the sum of the four byte
+    /// products (plus the destination for the `c` form). `op_sel`/`op_sel_hi` either select
+    /// every source's low half (0, 0) or exchange the two 16-bit halves of the second source
+    /// (2, 5), the only pair the console compiler emits.
+    /// `v_dot4_i32_i8` / `v_dot4_u32_u8` and their `c` forms: the sum of the four byte
+    /// products (plus the destination for the `c` form). The modifier fields choose the source
+    /// halves; the console compiler emits the plain form (op_sel 0, op_sel_hi 0 or 7 - the
+    /// third bit names the whole accumulator and does not apply) and one form that exchanges
+    /// the two 16-bit halves of the second source (op_sel 2, op_sel_hi 5).
+    fn dot4(&mut self, name: &str, accumulate: bool) -> R<Res<K>> {
+        let signed = name.contains("_i32");
+        let swap = match (self.mods.opsel, self.mods.opsel_hi) {
+            (0, 0) | (0, 7) => false,
+            (2, 5) => true,
+            _ => return Err(self.un()),
+        };
+        if self.mods.clamp || self.mods.neg != 0 || self.mods.abs != 0 {
+            return Err(self.un());
+        }
+        let a = self.v(0)?;
+        let mut b = self.v(1)?;
+        if swap {
+            let lo = self.shr_k(b, 16);
+            let hi = self.shl_k(b, 16);
+            b = self.ib(IBin::Or, hi, lo);
+        }
+        let mut acc = if accumulate {
+            self.old_dst()?
+        } else {
+            self.v(2)?
+        };
+        for k in 0..4 {
+            let a = self.ibk(IBin::Shr, a, 8 * k);
+            let a = self.ibk(IBin::And, a, 0xff);
+            let b = self.ibk(IBin::Shr, b, 8 * k);
+            let b = self.ibk(IBin::And, b, 0xff);
+            let (a, b) = if signed {
+                // sign-extend each byte through an arithmetic shift pair
+                let se = |t: &mut Self, v: K::V| {
+                    let v = t.shl_k(v, 24);
+                    t.ibk(IBin::Sar, v, 24)
+                };
+                (se(self, a), se(self, b))
+            } else {
+                (a, b)
+            };
+            let p = self.ib(IBin::Mul, a, b);
+            acc = self.ib(IBin::Add, acc, p);
+        }
+        Ok(Res::v(acc))
+    }
+
     /// `v_pk_fmac_f16`: per half, `d = a * b + old(d)` (the destination register is the
     /// accumulator), each half computed as f32 and rounded back to f16.
     fn packed_fmac_f16(&mut self) -> R<Res<K>> {
@@ -2740,6 +2792,8 @@ impl<K: Backend> X<'_, K> {
                 self.packed_f16(name)
             }
             "v_pk_fmac_f16" => self.packed_fmac_f16(),
+            "v_dot4_i32_i8" | "v_dot4_u32_u8" => self.dot4(name, false),
+            "v_dot4c_i32_i8" | "v_dot4c_u32_u8" => self.dot4(name, true),
             "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" | "v_fma_f16" => {
                 self.scalar_f16(name)
             }
