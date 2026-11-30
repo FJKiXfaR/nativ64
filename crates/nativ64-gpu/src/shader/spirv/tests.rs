@@ -3944,8 +3944,9 @@ pub(crate) mod stage {
         assert_eq!(entry_model(&w), 0);
         // table_base[8] once for the descriptor, view_table once per buffer load
         assert_eq!(aligned_loads(&w, 8), 3);
-        // the root block: user_data[32], table_base[32], view_table, table_reach[32]
-        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 6));
+        // the root block: user_data[32], table_base[32], view_table, table_reach[32],
+        // code_base[5], the window table and its count
+        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 8));
     }
 
     #[test]
@@ -3990,7 +3991,7 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn addresses_read_from_memory_are_flagged() {
+    fn addresses_read_from_memory_are_translated() {
         // a root descriptor's address is user data: translated by the backend
         let user = vs_lines(&["s_load_dwordx4 s[0:3], s[8:9], 0x0"]);
         let t = translate_full(&vs_with(&user, |_| {}), None);
@@ -4004,12 +4005,20 @@ pub(crate) mod stage {
             "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen",
         ]);
         assert!(!translate_full(&vs_with(&built, |_| {}), None).memory_addresses);
-        // a pointer stored in a buffer reaches the GPU as it was stored
+        // a pointer read from memory is a title virtual address: the translator translates it
+        // through the root block's window table instead of refusing the stage (the backend
+        // fills the table with the imports' device addresses)
         let chased = vs_lines(&[
             "s_load_dwordx2 s[4:5], s[8:9], 0x0",
             "s_load_dwordx4 s[12:15], s[4:5], 0x0",
         ]);
-        assert!(translate_full(&vs_with(&chased, |_| {}), None).memory_addresses);
+        let t = translate_full(&vs_with(&chased, |_| {}), None);
+        assert!(!t.memory_addresses);
+        // the binary search reads the window table (root block member 5) and its count (6)
+        assert!(
+            insts(&t.words).iter().any(|(op, o)| *op == 65),
+            "no access chain for the window table"
+        );
     }
 
     #[test]
@@ -5309,6 +5318,50 @@ pub(crate) mod stage {
         assert_eq!(out[2], 0x8001, "the value stored for the narrow loads");
         assert_eq!(out[3], 0xffff_8001, "the sign-extended short");
         assert_eq!(out[4], 0x8001, "the zero-extended short");
+    }
+
+    /// A program whose addresses are read from memory: `v[4:5]`/`v[6:7]` hold title virtual
+    /// addresses (0x1000, 0x1004 — the window table maps them onto the output buffer), `v[8:9]`
+    /// a range no window covers (0x9000, a miss).
+    fn cs_dynamic_addresses() -> ParsedShader {
+        let lines = [
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v2, 0x2a",
+            "global_store_dword v0, v2, s[0:1]",
+            "v_mov_b32 v4, 0x1000",
+            "v_mov_b32 v5, 0",
+            "global_load_dword v3, v[4:5], off",
+            "v_mov_b32 v6, 0x1004",
+            "v_mov_b32 v7, 0",
+            "global_store_dword v[6:7], v3, off",
+            "v_mov_b32 v8, 0x9000",
+            "v_mov_b32 v9, 0",
+            "global_load_dword v9, v[8:9], off",
+            "v_mov_b32 v10, 0x10",
+            "global_store_dword v10, v9, s[0:1]",
+        ];
+        cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1]))
+    }
+
+    #[test]
+    fn dynamic_addresses_translate_through_the_window_table() {
+        let t = translate_full(&cs_dynamic_addresses(), None);
+        assert!(!t.memory_addresses);
+    }
+
+    #[test]
+    fn dynamic_addresses_run_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_dynamic_addresses(), None);
+        // 0x1000..0x2000 is the output buffer: the loads and stores translate; 0x9000 is a
+        // miss and reads 0
+        let (out, _) = g
+            .run_stage_windows(&t.words, [1, 1, 1], &[], &[], &[], 5, &[(0x1000, 0x2000)])
+            .unwrap();
+        assert_eq!(out[0], 0x2a, "the plain store");
+        assert_eq!(out[1], 0x2a, "the translated load read the plain store");
+        assert_eq!(out[4], 0, "an address outside every window reads 0");
     }
 
     /// The console's "program's own address" (`s_getpc`): the code buffer's device address plus

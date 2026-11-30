@@ -10,6 +10,8 @@
 //!                              past them was never written: the shader reads it as no view)
 //! u64 code_base[5]    at 520   per stage slot (vs, ps, cs, mesh, task): the device address of
 //!                              the stage's code buffer (the console's `s_getpc` value)
+//! u64 windows         at 560   the device address of the window table
+//! u32 window_count    at 568   how many `{start, end, device}` records of it are in use
 //! ```
 //!
 //! A row of the layout (`first dword` = SGPR n, `user sgprs` = count, `slot` = root parameter)
@@ -36,8 +38,14 @@ const CODE_BASE: usize = TABLE_REACH + 4 * USER_DWORDS;
 /// Stage slots of `code_base`: vertex, pixel, compute, mesh, amplification (the translator's
 /// `translate_io` slot numbers).
 pub const CODE_SLOTS: usize = 5;
+/// The device address of the window table: a sorted array of `{u64 start, u64 end, u64
+/// device}` records that maps a title virtual address a shader loaded from memory to the
+/// device address of the import holding it (see `GpuMemory::windows`).
+const WINDOWS: usize = CODE_BASE + 8 * CODE_SLOTS;
+/// How many records of the window table are in use.
+const WINDOW_COUNT: usize = WINDOWS + 8;
 /// Size of the block.
-pub const BLOCK: usize = CODE_BASE + 8 * CODE_SLOTS;
+pub const BLOCK: usize = WINDOW_COUNT + 8;
 /// Distance between two blocks in the arena (the push constant is any address; this keeps
 /// each block on its own cache lines).
 pub const STRIDE: usize = 640;
@@ -145,12 +153,15 @@ pub fn fill(
     args: &RootArgs,
     view_table: u64,
     code: &[u64; CODE_SLOTS],
+    windows: (u64, u32),
     translate: &mut dyn FnMut(u64) -> Option<(u64, u64)>,
 ) -> Result<[u8; BLOCK], FillError> {
     let mut b = [0u8; BLOCK];
     for (k, &a) in code.iter().enumerate() {
         b[CODE_BASE + 8 * k..CODE_BASE + 8 * k + 8].copy_from_slice(&a.to_le_bytes());
     }
+    b[WINDOWS..WINDOWS + 8].copy_from_slice(&windows.0.to_le_bytes());
+    b[WINDOW_COUNT..WINDOW_COUNT + 4].copy_from_slice(&windows.1.to_le_bytes());
     // what each user dword was given: (root type, slot)
     let mut owner = [None; USER_DWORDS];
     let user = |b: &mut [u8; BLOCK], n: usize, v: u32| {
@@ -305,7 +316,7 @@ mod tests {
         let mut tr = |a: u64| Some((a + 0x100, 0x40));
         let mut code = [0u64; CODE_SLOTS];
         code[2] = 0x1234_5678_9abc;
-        let b = fill(&rows, &args, 0xabc0, &code, &mut tr).unwrap();
+        let b = fill(&rows, &args, 0xabc0, &code, (0xdead_0000, 7), &mut tr).unwrap();
         assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x1000 + 0x100, 1));
         assert_eq!(
             [10, 11, 12].map(|k| u32_at(&b, 4 * k)),
@@ -317,10 +328,13 @@ mod tests {
         assert_eq!(u64_at(&b, 384), 0xabc0);
         assert_eq!(u32_at(&b, 392 + 4 * 14), 0x40);
         assert_eq!(u32_at(&b, 392 + 4 * 8), 0, "a root descriptor has no reach");
-        assert_eq!(BLOCK, 560);
+        assert_eq!(BLOCK, 576);
         // the code addresses follow the table reach
         assert_eq!(u64_at(&b, 520), 0);
         assert_eq!(u64_at(&b, 520 + 8 * 2), 0x1234_5678_9abc);
+        // the window table and its count follow the code addresses
+        assert_eq!(u64_at(&b, 560), 0xdead_0000);
+        assert_eq!(u32_at(&b, 568), 7);
         const { assert!(STRIDE >= BLOCK && STRIDE.is_multiple_of(64)) };
         // a new root signature forgets the arguments
         args.apply(&Command::RootSignature {
@@ -328,11 +342,12 @@ mod tests {
             signature: 1,
         });
         // (the descriptor and the constants read as 0, but a table that is not set fails)
-        let Err(FillError::Memory(e)) = fill(&rows, &args, 0, &[0; CODE_SLOTS], &mut tr) else {
+        let Err(FillError::Memory(e)) = fill(&rows, &args, 0, &[0; CODE_SLOTS], (0, 0), &mut tr)
+        else {
             panic!()
         };
         assert!(e.contains("not set"), "{e}");
-        let b = fill(&rows[..2], &args, 0, &[0; CODE_SLOTS], &mut tr).unwrap();
+        let b = fill(&rows[..2], &args, 0, &[0; CODE_SLOTS], (0, 0), &mut tr).unwrap();
         assert_eq!(u32_at(&b, 4 * 8), 0);
     }
 
@@ -350,6 +365,7 @@ mod tests {
             &args,
             0,
             &[0; CODE_SLOTS],
+            (0, 0),
             &mut |_| None,
         ) else {
             panic!()
@@ -360,6 +376,7 @@ mod tests {
             &args,
             0,
             &[0; CODE_SLOTS],
+            (0, 0),
             &mut |_| None,
         ) else {
             panic!()
@@ -367,9 +384,9 @@ mod tests {
         assert!(e.contains("past the root block"), "{e}");
         // two meanings for one user SGPR
         let both = [row(1, 0, 2, 8, 0), row(0, 0, 4, 8, 1)];
-        let Err(FillError::Layout(e)) =
-            fill(&both, &args, 0, &[0; CODE_SLOTS], &mut |a| Some((a, 1)))
-        else {
+        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &[0; CODE_SLOTS], (0, 0), &mut |a| {
+            Some((a, 1))
+        }) else {
             panic!()
         };
         assert!(e.contains("user SGPR 8"), "{e}");

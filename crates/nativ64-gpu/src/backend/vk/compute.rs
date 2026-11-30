@@ -108,11 +108,13 @@ impl VkBackend<'_> {
             return Err(Skip::State("no view table".into()));
         };
         let mem = &mut self.draw.mem;
+        let windows = mem.windows();
         let block = rootblock::fill(
             &built.rows,
             &self.draw.list.croot,
             view_table,
             &built.code,
+            windows,
             &mut |a| {
                 let m = mem.translate(a, 1)?;
                 Some((m.address, mem.reach(a)))

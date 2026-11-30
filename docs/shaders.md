@@ -825,7 +825,21 @@ u64 param_base[N]   per root slot: table → address of its first descriptor in 
                     root descriptor → its address; heaps (types 5, 6) → heap start
 u64 view_table      address of the view table (Resources)
 u32 table_reach[32] per table user SGPR: the bytes imported from its address on
+u64 code_base[5]    per stage slot: the device address of the stage's code buffer
+u64 windows         address of the window table (below)
+u32 window_count    how many window records are in use
 ```
+
+**Dynamic addresses.** A shader may read an address from memory (a buffer base built from a
+CBV, an indirect pointer) and dereference it; those addresses are title virtual addresses,
+which the backend has imported as device addresses only for what descriptors name. The root
+block's *window table* maps them: one `{u64 start, u64 end, u64 device}` record per import,
+sorted by start, unused slots `start = u64::MAX`; the translator searches it with a branchless
+13-step binary search (8192 slots) and turns a hit into `device + (va - start)`. A miss reads 0
+(guarded load) and drops stores, so a wrong pointer cannot fault the GPU. The backend refills
+the table when the import set changed (a 192 KiB host-mapped buffer, zero-copy imported), and
+the root block names it per draw. Imports are page aligned, so a VA's low offset bits survive
+the translation (a `global_load_ubyte`'s dword extraction stays right).
 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
 required by our backend). A user SGPR read is `user_data[i]`.
@@ -1193,10 +1207,19 @@ it says otherwise.
    `io::translate_stage` returns `Translated { words, samplers }` (`translate_pair` two of
    them): `samplers[k]` is the static sampler at set 1, binding k.
    * Root block: `RootBlock { u32 user_data[32]; u64 table_base[32]; u64 view_table;
-     u32 table_reach[32] }`, offsets 0, 128, 384, 392, read in the entry block (the pointer dominates every later use).
+     u32 table_reach[32]; u64 code_base[5]; u64 windows; u32 window_count }`, offsets 0, 128,
+     384, 392, 520, 560, 568, read in the entry block (the pointer dominates every later use).
      `StageIo::tables()` lists the user SGPRs the layout marks as tables or heaps (root types
      3, 5, 6, `first dword`); the layout's `used` rows are **not** cross-checked against the
      loads yet (a row's descriptor size and kind are not compared with what the code does).
+   * Dynamic addresses (`analyze`): an SMEM raw load, a `s_buffer_load*` or a built V# whose
+     base words do not trace to user data, and a `global_*`/`flat_*` whose absolute vector
+     address does, are not refused: the instruction is marked dynamic and its address is
+     translated through the window table at run time (`translate_va`: the branchless search
+     above, 0 on a miss). The buffer size/stride/format dwords may be computed from memory
+     without any translation. Tests: a compute program on a device stores a dword, loads a
+     pointer-shaped address mapped onto the output buffer, reads it back and stores through a
+     second one, and checks an unmapped address reads 0.
    * Tracing (`analyze`, before emission): a `Loaded` descriptor is the result of an
      `s_load_dword*` whose base low dword is a table SGPR plus anything (arg, `s_mov`,
      `s_add_u32` of that and any value, phis that agree) and whose high dword folds to 0
@@ -1435,6 +1458,7 @@ it says otherwise.
      a raw SMEM load or a Built V# has a base that does not trace to user data; the backend
      skips such pipelines with a log.
    * **Root block per draw**: `{u32 user_data[32]; u64 table_base[32]; u64 view_table;
+     u32 table_reach[32]; u64 code_base[5]; u64 windows; u32 window_count;
      u32 table_reach[32]}` (520 bytes, 640 apart, chunk 9a) written into a per-submit host-visible arena (256-byte aligned
      records), its device address in an 8-byte push constant (VS | FS). Filled from the
      list's current root signature and arguments (`RootSignature`, `RootTable`,

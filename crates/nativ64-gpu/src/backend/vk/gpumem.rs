@@ -139,6 +139,31 @@ struct Import<'g> {
     used: u64,
 }
 
+/// The window table a draw's root block names: `{u64 start, u64 end, u64 device}` records
+/// sorted by start, mapping a title virtual address to the device address of the import that
+/// holds it. A shader that reads a pointer out of memory (a buffer base, an indirect address)
+/// binary-searches it: a hit is that import's device address, a miss reads as 0 / drops the
+/// store.
+const WINDOW_CAP: usize = 8192;
+const WINDOW_RECORD: usize = 24;
+
+struct WindowsTable<'g> {
+    /// The zero-copy import of `self.ptr`: it names the device address the shaders read.
+    buffer: HostBuffer<'g>,
+    ptr: *mut u8,
+    /// Records written by the last fill (the rest are the never-matching sentinel).
+    used: usize,
+    /// The import generation the table was filled at.
+    generation: u64,
+}
+
+impl Drop for WindowsTable<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` is the aligned allocation `import_host` was given, freed once.
+        unsafe { libc::free(self.ptr.cast()) }
+    }
+}
+
 /// Imports unused for this many submissions are dropped: the driver pins (and populates) the
 /// pages of an import, so an import nobody reads any more only holds host memory.
 const IDLE_SUBMISSIONS: u64 = 300;
@@ -197,6 +222,11 @@ pub struct GpuMemory<'g> {
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
+    /// The window table of the shaders' dynamically loaded addresses, filled on demand.
+    windows: Option<WindowsTable<'g>>,
+    /// Bumped whenever the import set changes: a window table filled at an older generation
+    /// is refilled before its next reader.
+    generation: u64,
     /// Imports dropped since the last `NATIV64_IMPORT_LOG` line, by reason: a recorded
     /// change, replaced by a bigger/adjacent import, idle, or past the cap.
     drop_changed: u64,
@@ -216,6 +246,8 @@ impl<'g> GpuMemory<'g> {
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
+            windows: None,
+            generation: 0,
             drop_changed: 0,
             drop_replaced: 0,
             drop_idle: 0,
@@ -284,7 +316,11 @@ impl<'g> GpuMemory<'g> {
                 }
             }
         }
-        self.imports.len() != before
+        let changed = self.imports.len() != before;
+        if changed {
+            self.generation += 1;
+        }
+        changed
     }
 
     /// How many ranges are imported.
@@ -432,6 +468,102 @@ impl<'g> GpuMemory<'g> {
             !hit
         });
         self.drop_changed += changed_dropped;
+        if changed_dropped > 0 {
+            self.generation += 1;
+        }
+    }
+
+    /// The window table `(device address, records used)` the root block names: every import
+    /// as `{start, end, device}`, sorted by start, refilled when the import set changed. The
+    /// shaders binary-search it to translate an address they read from memory.
+    pub fn windows(&mut self) -> (u64, u32) {
+        if let Some(t) = &self.windows {
+            if t.generation == self.generation {
+                return (t.buffer.address, t.used as u32);
+            }
+        }
+        if self.windows.is_none() {
+            let Some(t) = Self::new_windows(self.gpu) else {
+                return (0, 0);
+            };
+            self.windows = Some(t);
+        }
+        // the sentinel: a record that can never match (start = u64::MAX, end = 0)
+        let mut table = self.windows.take().expect("created above");
+        let (ptr, was) = (table.ptr, table.used);
+        let mut used = 0usize;
+        for (&start, i) in &self.imports {
+            if used == WINDOW_CAP {
+                log_once(format!(
+                    "GPU memory: {} imports, the window table holds {WINDOW_CAP}",
+                    self.imports.len()
+                ));
+                break;
+            }
+            let at = ptr as usize + used * WINDOW_RECORD;
+            // SAFETY: `used < WINDOW_CAP` and the allocation is `WINDOW_CAP * WINDOW_RECORD`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(start.to_le_bytes().as_ptr(), at as *mut u8, 8);
+                std::ptr::copy_nonoverlapping(
+                    (i.end as u64).to_le_bytes().as_ptr(),
+                    (at + 8) as *mut u8,
+                    8,
+                );
+                std::ptr::copy_nonoverlapping(
+                    i.buffer.address.to_le_bytes().as_ptr(),
+                    (at + 16) as *mut u8,
+                    8,
+                );
+            }
+            used += 1;
+        }
+        // the slots past `used` never match: clear the ones a longer earlier table wrote
+        if used < was {
+            for k in used..was {
+                let at = ptr as usize + k * WINDOW_RECORD;
+                // SAFETY: as above (k < WINDOW_CAP).
+                unsafe {
+                    std::ptr::write_bytes(at as *mut u8, 0, 8);
+                    std::ptr::write_bytes((at + 8) as *mut u8, 0, 8);
+                    std::ptr::write_bytes((at + 16) as *mut u8, 0, 8);
+                }
+            }
+        }
+        table.used = used;
+        table.generation = self.generation;
+        let address = table.buffer.address;
+        self.windows = Some(table);
+        (address, used as u32)
+    }
+
+    /// The zero-copy host memory of the window table, imported (page aligned) for the first
+    /// fill.
+    fn new_windows(gpu: &'g Gpu) -> Option<WindowsTable<'g>> {
+        let align = gpu.import_alignment().max(8);
+        let len = WINDOW_CAP * WINDOW_RECORD;
+        let len = (len + align - 1) & !(align - 1);
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        // SAFETY: a page-aligned allocation of `len` bytes.
+        let rc = unsafe { libc::posix_memalign(&mut ptr.cast(), align, len) };
+        if rc != 0 || ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` names `len` writable bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        match gpu.import_host(ptr, len) {
+            Ok(buffer) => Some(WindowsTable {
+                buffer,
+                ptr,
+                used: 0,
+                generation: u64::MAX,
+            }),
+            Err(e) => {
+                log_once(format!("GPU memory: the window table ({e:?})"));
+                // SAFETY: the allocation made above, freed once.
+                unsafe { libc::free(ptr.cast()) };
+                None
+            }
+        }
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
@@ -620,6 +752,7 @@ impl<'g> GpuMemory<'g> {
                 used: self.epoch,
             },
         );
+        self.generation += 1;
         Some(())
     }
 

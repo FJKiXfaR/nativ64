@@ -334,7 +334,26 @@ impl Gpu {
         out_words: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let (out, back, _) =
-            self.run_stage_impl(words, groups, user, tables, images, out_words, None)?;
+            self.run_stage_impl(words, groups, user, tables, images, out_words, None, &[])?;
+        Ok((out, back))
+    }
+
+    /// `run_stage` with a window table: each `(start, end)` title range is mapped to the output
+    /// buffer's device address, so a program that translates an address it read from memory
+    /// finds it. A translated address outside every range reads 0 / drops its store.
+    pub fn run_stage_windows(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        user: &[(usize, u32)],
+        tables: &[(usize, Vec<u32>)],
+        images: &[StageImage],
+        out_words: usize,
+        windows: &[(u64, u64)],
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        let (out, back, _) = self.run_stage_impl(
+            words, groups, user, tables, images, out_words, None, windows,
+        )?;
         Ok((out, back))
     }
 
@@ -354,8 +373,16 @@ impl Gpu {
         out_words: usize,
         code: &[u8],
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>, u64), String> {
-        let (out, back, at) =
-            self.run_stage_impl(words, groups, user, tables, images, out_words, Some(code))?;
+        let (out, back, at) = self.run_stage_impl(
+            words,
+            groups,
+            user,
+            tables,
+            images,
+            out_words,
+            Some(code),
+            &[],
+        )?;
         Ok((out, back, at.expect("the code address")))
     }
 
@@ -369,6 +396,7 @@ impl Gpu {
         images: &[StageImage],
         out_words: usize,
         code: Option<&[u8]>,
+        windows: &[(u64, u64)],
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>, Option<u64>), String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
@@ -424,6 +452,37 @@ impl Gpu {
                 code_keep = Some((cbuf, _cmem));
             }
             let _ = &code_keep;
+            // windows[560] and window_count[568]: a sorted {start, end, device} table, the
+            // 8192 slots the translator's branchless binary search walks
+            const WINDOW_CAP: usize = 8192;
+            let mut window_keep = None;
+            if windows.is_empty() {
+                put64(560, 0);
+                put32(568, 0);
+            } else {
+                let size = (WINDOW_CAP * 24) as u64;
+                let (wbuf, _wmem, wp) = self.host_buffer(
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                )?;
+                let waddr = d.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(wbuf),
+                );
+                for k in 0..WINDOW_CAP {
+                    let at = wp.add(24 * k);
+                    let start = windows.get(k).map_or(u64::MAX, |w| w.0);
+                    let end = windows.get(k).map_or(0, |w| w.1);
+                    let device = if k < windows.len() { out_addr } else { 0 };
+                    std::ptr::copy_nonoverlapping(start.to_le_bytes().as_ptr(), at, 8);
+                    std::ptr::copy_nonoverlapping(end.to_le_bytes().as_ptr(), at.add(8), 8);
+                    std::ptr::copy_nonoverlapping(device.to_le_bytes().as_ptr(), at.add(16), 8);
+                }
+                put64(560, waddr);
+                put32(568, windows.len() as u32);
+                window_keep = Some((wbuf, _wmem));
+            }
+            let _ = &window_keep;
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
                 .map_err(e)?;

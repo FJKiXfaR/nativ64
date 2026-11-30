@@ -55,8 +55,11 @@ pub(in crate::shader::spirv) struct Analysis {
     /// every row of the table names the same one.
     table_of_load: HashMap<Val, u16>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
-    /// address the program read from memory or computed from it, which the backend cannot
-    /// translate (`Translated::memory_addresses`).
+    /// address the program read from memory or computed from it. Those instructions translate
+    /// their address through the root block's window table at run time (`translate_va`), so the
+    /// stage is not refused; the set names the `(block, instruction)` pairs.
+    dynamic: HashSet<(usize, usize)>,
+    /// Kept at false: every address form is translated now (`Translated::memory_addresses`).
     memory_addresses: bool,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
     /// carries no used-resource rows, an image load through a descriptor without an origin
@@ -131,18 +134,19 @@ fn flat_parts(i: &Inst) -> (Option<(usize, usize)>, Option<usize>, Option<usize>
 /// user-derived./// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
-fn reads_memory_addresses(
+/// The instructions whose address is not user data: it was read from memory (a buffer base, a
+/// pointer chase) and must be translated through the root block's window table at run time.
+fn dynamic_addresses(
     f: &Func,
     loaded: &HashSet<Val>,
     table_loads: &HashMap<(usize, usize), u16>,
-) -> bool {
+) -> HashSet<(usize, usize)> {
     let is_loaded = |s: &Src| matches!(s, Src::Val(v) if loaded.contains(v));
+    let mut dynamic = HashSet::new();
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
             let name = i.instr.name();
             if matches!(i.instr.enc, Enc::Flat) {
-                // a global/flat access: the address must be user data (a root descriptor's
-                // device address); one read out of memory is not translated
                 let (addr, _, saddr) = flat_parts(i);
                 let mut words: Vec<Src> = Vec::new();
                 if let Some((at, n)) = addr {
@@ -157,7 +161,8 @@ fn reads_memory_addresses(
                 }
                 // a global access's base is the translated root descriptor; the vector address
                 // is an offset into it (a value read from memory is fine there). Without a
-                // base the vector address *is* the address, so it must be user data.
+                // base the vector address *is* the address: it must be user data, else it is
+                // translated through the window table.
                 let base_only: Vec<Src> = match saddr {
                     Some(at) => i.srcs.get(at).map(|w| w.to_vec()).unwrap_or_default(),
                     None => words.clone(),
@@ -166,7 +171,7 @@ fn reads_memory_addresses(
                     || base_only.iter().any(is_loaded)
                     || !base_only.iter().all(|s| user_derived(f, *s, 0))
                 {
-                    return true;
+                    dynamic.insert((b, k));
                 }
                 continue;
             }
@@ -186,14 +191,18 @@ fn reads_memory_addresses(
             };
             let Some(w) = words else { continue };
             if w.first().is_some_and(is_loaded) {
+                // a loaded descriptor: a view-table index, not an address
                 continue;
             }
-            if !w.iter().all(|s| user_derived(f, *s, 0)) {
-                return true;
+            // only the buffer's base words (0, 1) are an address; the size, stride and format
+            // may be computed from memory without any translation
+            let base = &w[..w.len().min(2)];
+            if !base.iter().all(|s| user_derived(f, *s, 0)) {
+                dynamic.insert((b, k));
             }
         }
     }
-    false
+    dynamic
 }
 
 fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
@@ -356,6 +365,7 @@ pub(in crate::shader::spirv) fn analyze(
         table_loads: HashMap::new(),
         origin: HashMap::new(),
         loaded: HashSet::new(),
+        dynamic: HashSet::new(),
         numeric: HashSet::new(),
         numeric_loads: HashSet::new(),
         table_of_load: HashMap::new(),
@@ -406,7 +416,8 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
-        a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
+        a.dynamic = dynamic_addresses(f, &a.loaded, &a.table_loads);
+        a.memory_addresses = false;
         return Ok(a);
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
@@ -592,7 +603,8 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
-    a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
+    a.dynamic = dynamic_addresses(f, &a.loaded, &a.table_loads);
+    a.memory_addresses = false;
     Ok(a)
 }
 
@@ -629,6 +641,12 @@ pub(in crate::shader::spirv) struct Res {
     /// The entry materialized a `Src::CodeLo/CodeHi`: it reads its own code through the code
     /// buffer's device address in the root block.
     code: bool,
+    /// The root block's window table `(device address, records)`, loaded on first use: maps a
+    /// title virtual address to the device address of the import holding it.
+    windows: Option<(u32, u32)>,
+    /// The instruction being translated has an address the program read from memory: its
+    /// address is translated through the window table (`translate_va`).
+    dyn_inst: bool,
 }
 
 impl Res {
@@ -668,6 +686,8 @@ impl Res {
             tmp: None,
             tmp_hi: None,
             code: false,
+            windows: None,
+            dyn_inst: false,
         }
     }
 }
@@ -677,6 +697,9 @@ struct Buf {
     base: u32,
     size: u32,
     stride: u32,
+    /// Whether the base is in a translated window: `translate_va`'s validity, an access
+    /// outside every imported window reads 0 / is dropped.
+    valid: Option<u32>,
 }
 
 /// `(set, binding)` of the bindless arrays (`docs/shaders.md`, Resources).
@@ -742,6 +765,91 @@ impl<'a> Tr<'a> {
         let a = self.g.op(Op::AccessChain, p, &[root, member, slot]);
         // MemoryAccess Aligned, 8
         Ok(self.g.op(Op::Load, t64, &[a, 2, 8]))
+    }
+
+    /// A `u64` member of the root block (one of the small scalars after the arrays).
+    fn root_member64(&mut self, member: u32) -> u32 {
+        let root = self.root();
+        let t64 = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
+        let m = self.g.k(member);
+        let a = self.g.op(Op::AccessChain, p, &[root, m]);
+        self.g.op(Op::Load, t64, &[a, 2, 8])
+    }
+
+    /// The device address of the window table (root block member 5).
+    fn windows_addr(&mut self) -> u32 {
+        self.root_member64(5)
+    }
+
+    /// How many window records are in use (root block member 6).
+    fn window_count(&mut self) -> u32 {
+        let root = self.root();
+        let tu = self.g.t_u32();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let six = self.g.k(6);
+        let a = self.g.op(Op::AccessChain, p, &[root, six]);
+        self.g.op(Op::Load, tu, &[a, 2, 4])
+    }
+
+    /// A `u64` at a device address.
+    fn bda_u64(&mut self, addr: u32) -> u32 {
+        let t64 = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
+        // MemoryAccess Aligned, 8
+        self.g.op(Op::Load, t64, &[ptr, 2, 8])
+    }
+
+    /// `(device address, valid)` of a title virtual address: a branchless binary search of the
+    /// root block's window table (`{start, end, device}` records sorted by start; unused slots
+    /// have `start = u64::MAX`). A miss reads as device address 0 and `valid` false, so the
+    /// caller's guarded load reads 0 / its store is dropped.
+    fn translate_va(&mut self, va: u32) -> (u32, u32) {
+        let (t64, tu, tb) = (self.t64(), self.g.t_u32(), self.g.t_bool());
+        let win = self.windows_addr();
+        let stride = self.k64(24);
+        // `lo | (1 << b) <= va` for the last record that starts at or before `va`
+        let mut lo = self.g.k(0);
+        for b in (0..13).rev() {
+            let bit = self.g.k(1u32 << b);
+            let mid = self.g.op(Op::BitwiseOr, tu, &[lo, bit]);
+            let mid64 = self.g.op(Op::UConvert, t64, &[mid]);
+            let off = self.g.op(Op::IMul, t64, &[mid64, stride]);
+            let at = self.add64(win, off);
+            let start = self.bda_u64(at);
+            let le = self.g.op(Op::ULessThanEqual, tb, &[start, va]);
+            lo = self.g.op(Op::Select, tu, &[le, mid, lo]);
+        }
+        let lo64 = self.g.op(Op::UConvert, t64, &[lo]);
+        let off = self.g.op(Op::IMul, t64, &[lo64, stride]);
+        let at = self.add64(win, off);
+        let start = self.bda_u64(at);
+        let eight = self.k64(8);
+        let at8 = self.add64(at, eight);
+        let end = self.bda_u64(at8);
+        let sixteen = self.k64(16);
+        let at16 = self.add64(at, sixteen);
+        let device = self.bda_u64(at16);
+        let ge = self.g.op(Op::UGreaterThanEqual, tb, &[va, start]);
+        let lt = self.g.op(Op::ULessThan, tb, &[va, end]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[ge, lt]);
+        let delta = self.g.op(Op::ISub, t64, &[va, start]);
+        let dev = self.add64(device, delta);
+        let zero = self.k64(0);
+        let dev = self.g.op(Op::Select, t64, &[valid, dev, zero]);
+        (dev, valid)
+    }
+
+    /// `a && b` where either may be absent (always true).
+    fn combine(&mut self, a: Option<u32>, b: Option<u32>) -> Option<u32> {
+        match (a, b) {
+            (None, x) | (x, None) => x,
+            (Some(a), Some(b)) => {
+                let tb = self.g.t_bool();
+                Some(self.g.op(Op::LogicalAnd, tb, &[a, b]))
+            }
+        }
     }
 
     /// A `u32` at a device address.
@@ -881,7 +989,12 @@ impl<'a> Tr<'a> {
         let is_buf = self.g.op(Op::IEqual, tb, &[kind, one]);
         let none = self.k64(0);
         let size = self.g.op(Op::Select, t64, &[is_buf, size, none]);
-        Buf { base, size, stride }
+        Buf {
+            base,
+            size,
+            stride,
+            valid: None,
+        }
     }
 
     /// Words 1 to 3 of the image descriptor of the texture registry index `index` names, from
@@ -961,7 +1074,12 @@ impl<'a> Tr<'a> {
         let bytes = self.g.op(Op::Select, t64, &[raw, n64, scaled]);
         let max = self.k64(u64::MAX);
         let size = self.g.op(Op::Select, t64, &[unbounded, max, bytes]);
-        Buf { base, size, stride }
+        Buf {
+            base,
+            size,
+            stride,
+            valid: None,
+        }
     }
 
     /// The buffer a descriptor operand names: loaded from a table, or built by the code.
@@ -976,7 +1094,15 @@ impl<'a> Tr<'a> {
             return bad("a buffer resource of fewer than four dwords");
         }
         let w = [0, 1, 2, 3].map(|k| self.bits_of(vals[k]));
-        Ok(self.built_buf(w))
+        let mut buf = self.built_buf(w);
+        if self.res().dyn_inst {
+            // the base is a title virtual address read from memory: translate it through the
+            // window table (a miss reads 0 / drops the access)
+            let (dev, valid) = self.translate_va(buf.base);
+            buf.base = dev;
+            buf.valid = Some(valid);
+        }
+        Ok(buf)
     }
 
     /// The element decoding (`typed_code`) of the buffer a descriptor operand names: the view
@@ -1085,6 +1211,7 @@ impl<'a> Tr<'a> {
         let size64 = self.zext(size);
         let end = self.add64(from, size64);
         let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+        let inside = self.and(inside, buf.valid);
         let ok = self.g.op(Op::LogicalAnd, tb, &[present, inside]);
         let ok = self.and(ok, active);
         // the aligned dword that holds the component
@@ -1147,7 +1274,8 @@ impl<'a> Tr<'a> {
     fn in_range(&mut self, buf: &Buf, off: u32, k: u64) -> u32 {
         let tb = self.g.t_bool();
         let end = self.add_k64(off, 4 * k + 4);
-        self.g.op(Op::ULessThanEqual, tb, &[end, buf.size])
+        let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+        self.and(inside, buf.valid)
     }
 
     /// The SMEM address operands: the immediate plus the optional SGPR offset, as a `u64`.
@@ -1173,6 +1301,9 @@ impl<'a> Tr<'a> {
         b: usize,
         k: usize,
     ) -> R<Option<Vec<Opd<Gen>>>> {
+        // an instruction whose address the program read from memory translates it through the
+        // root block's window table (see `analyze`)
+        self.res().dyn_inst = self.res().analysis.dynamic.contains(&(b, k));
         match c.inst.instr.enc {
             Enc::Smem => self.smem(c, b, k),
             Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
@@ -1272,7 +1403,8 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
-        // a raw load from an address the program has: a root descriptor or computed
+        // a raw load from an address the program has: a root descriptor or computed (an
+        // address read from memory goes through the window table)
         let (lo, hi) = (self.bits_of(c.srcs[0][0]), self.bits_of(c.srcs[0][1]));
         let (lo, hi) = (self.zext(lo), self.zext(hi));
         let t64 = self.t64();
@@ -1280,9 +1412,21 @@ impl<'a> Tr<'a> {
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
         let base = self.add64(base, off);
+        let valid = if self.res().dyn_inst {
+            let (dev, ok) = self.translate_va(base);
+            Some((dev, ok))
+        } else {
+            None
+        };
+        let base = valid.map_or(base, |(dev, _)| dev);
+        let ok = valid.map(|(_, ok)| ok);
         for j in 0..n {
             let a = self.add_k64(base, 4 * j as u64);
-            out.push(Opd::V(self.bda_u32(a)));
+            let v = match ok {
+                Some(ok) => self.guarded_load(a, ok)?,
+                None => self.bda_u32(a),
+            };
+            out.push(Opd::V(v));
         }
         Ok(Some(out))
     }
@@ -1369,13 +1513,24 @@ impl<'a> Tr<'a> {
             let pair = self.pair64(lo, hi);
             at = self.add64(at, pair);
         }
+        // an address the program read from memory is a title virtual address: translate it
+        // through the window table, and guard the access with whether it is mapped
+        let mut valid: Option<u32> = None;
+        if self.res().dyn_inst {
+            let (dev, ok) = self.translate_va(at);
+            at = dev;
+            valid = Some(ok);
+        }
         let mut out = Vec::new();
         if let Some((bytes, signed)) = narrow {
             // load the dword holding the bytes (the access is naturally aligned to its size)
             let mask = self.k64(!3u64);
             let aligned = self.g.op(BitwiseAnd, t64, &[at, mask]);
-            let d = match c.active {
-                Some(act) => self.guarded_load(aligned, act)?,
+            // the import is page aligned, so the low bits of the title address are the low
+            // bits of its device address: the dword holding the bytes is `at & !3`
+            let ok = self.combine(valid, c.active);
+            let d = match ok {
+                Some(ok) => self.guarded_load(aligned, ok)?,
                 None => self.bda_u32(aligned),
             };
             let three = self.k64(3);
@@ -1399,10 +1554,11 @@ impl<'a> Tr<'a> {
             if c.inst.dsts.len() != n {
                 return bad("a global load whose results do not match its width");
             }
+            let ok = self.combine(valid, c.active);
             for j in 0..n {
                 let a = self.add_k64(at, 4 * j as u64);
-                let v = match c.active {
-                    Some(act) => self.guarded_load(a, act)?,
+                let v = match ok {
+                    Some(ok) => self.guarded_load(a, ok)?,
                     None => self.bda_u32(a),
                 };
                 out.push(self.lane_result(c, j, v));
@@ -1414,11 +1570,12 @@ impl<'a> Tr<'a> {
             if c.srcs[data].len() < n {
                 return bad("a global store with too few data dwords");
             }
+            let ok = self.combine(valid, c.active);
             for j in 0..n {
                 let v = self.bits_of(c.srcs[data][j]);
                 let a = self.add_k64(at, 4 * j as u64);
-                match c.active {
-                    Some(act) => self.guarded(Some(act), |t| {
+                match ok {
+                    Some(ok) => self.guarded(Some(ok), |t| {
                         t.bda_store_u32(a, v);
                         Ok(())
                     })?,
