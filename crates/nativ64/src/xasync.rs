@@ -242,11 +242,19 @@ pub struct ProviderData {
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {
-    provider: Provider,
+    /// The provider, until the call is cleaned up (`None` afterwards: the block's status and
+    /// result size stay readable until the result is taken or the block is reused).
+    provider: Mutex<Option<Provider>>,
     context: usize,
     identity: usize,
     done: Mutex<bool>,
     finished: Condvar,
+    /// The call's status and required result size. Kept here, not in the title's block: the
+    /// title's own inlined async helpers keep state in the block's internal words (one run
+    /// crashed jumping to a value that had been overwritten there), so the block's system area
+    /// is left alone.
+    status: AtomicUsize,
+    size: AtomicUsize,
 }
 
 impl Call {
@@ -257,13 +265,16 @@ impl Call {
         size: usize,
         buffer: *mut c_void,
     ) -> HRESULT {
+        let Some(provider) = *lock(&self.provider) else {
+            return S_OK;
+        };
         let data = ProviderData {
             block,
             buffer_size: size,
             buffer,
             context: self.context as *mut c_void,
         };
-        (self.provider)(op, &data)
+        provider(op, &data)
     }
 }
 
@@ -274,17 +285,10 @@ fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).as_ref()?.get(&(block as usize)).cloned()
 }
 
-/// The block's status and result-size words.
-fn words(block: *mut AsyncBlock) -> (&'static AtomicUsize, &'static AtomicUsize) {
-    // SAFETY: the title's block outlives the call; its system area is ours.
-    unsafe {
-        let internal = std::ptr::addr_of_mut!((*block).internal).cast::<AtomicUsize>();
-        (&*internal.add(1), &*internal.add(2))
-    }
-}
-
 fn status(block: *mut AsyncBlock) -> HRESULT {
-    let hr = words(block).0.load(Ordering::Acquire) as u32 as i32;
+    let hr = call(block)
+        .map(|c| c.status.load(Ordering::Acquire) as u32 as i32)
+        .unwrap_or(E_PENDING);
     // `NATIV64_ASYNC_LOG=1`: what the title waits on (a block polled with a status), and
     // whether it has completed (hr >= 0). Capped so one hot loop does not bury the rest.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -297,13 +301,13 @@ fn status(block: *mut AsyncBlock) -> HRESULT {
     hr
 }
 
-/// Ends the call on `block`: removed, its provider cleans up.
+/// Ends the call on `block`: its provider cleans up, and the entry stays (with no provider) so
+/// the status and result size remain readable until the result is taken or the block is reused.
 fn release(block: *mut AsyncBlock) {
-    let removed = lock(&CALLS)
-        .as_mut()
-        .and_then(|c| c.remove(&(block as usize)));
-    if let Some(call) = removed {
-        call.provide(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    let Some(call) = call(block) else { return };
+    let provider = lock(&call.provider).take();
+    if provider.is_some() {
+        let _ = call.provide(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
 }
 
@@ -327,15 +331,14 @@ pub extern "win64" fn XAsyncBegin(
         }
         release(block);
     }
-    let (status, size) = words(block);
-    status.store(E_PENDING as u32 as usize, Ordering::Release);
-    size.store(0, Ordering::Release);
     let call = Arc::new(Call {
-        provider,
+        provider: Mutex::new(Some(provider)),
         context: context as usize,
         identity: identity as usize,
         done: Mutex::new(false),
         finished: Condvar::new(),
+        status: AtomicUsize::new(E_PENDING as u32 as usize),
+        size: AtomicUsize::new(0),
     });
     lock(&CALLS)
         .get_or_insert_with(HashMap::new)
@@ -402,16 +405,21 @@ pub extern "win64" fn XAsyncComplete(
     // Read before publishing: once the status is set, the title may free the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
-    let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
     }
-    size.store(required_size, Ordering::Release);
-    status.store(result as u32 as usize, Ordering::Release);
+    call.size.store(required_size, Ordering::Release);
+    call.status.store(result as u32 as usize, Ordering::Release);
     call.finished.notify_all();
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
-        if queue(handle).submit(COMPLETION, 0, task) != S_OK {
+        // `NATIV64_ASYNC_INLINE=1` runs the completion routine on this thread instead of the
+        // queue's port: a hook for the start-up race where the title's GDK code runs a
+        // completion before its own state is ready.
+        static INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let inline =
+            *INLINE.get_or_init(|| std::env::var("NATIV64_ASYNC_INLINE").is_ok_and(|v| v != "0"));
+        if inline || queue(handle).submit(COMPLETION, 0, task) != S_OK {
             task.run(true);
         }
     }
@@ -437,7 +445,11 @@ pub extern "win64" fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usiz
     let hr = status(block);
     if hr >= 0 {
         // SAFETY: checked non-null.
-        unsafe { out.write(words(block).1.load(Ordering::Acquire)) };
+        let size = call(block)
+            .map(|c| c.size.load(Ordering::Acquire))
+            .unwrap_or(0);
+        // SAFETY: checked non-null.
+        unsafe { out.write(size) };
     }
     hr
 }
@@ -463,8 +475,11 @@ pub extern "win64" fn XAsyncGetResult(
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let hr = status(block);
-    let size = words(block).1.load(Ordering::Acquire);
+    let Some(call) = call(block) else {
+        return E_ILLEGAL_METHOD_CALL;
+    };
+    let hr = call.status.load(Ordering::Acquire) as u32 as i32;
+    let size = call.size.load(Ordering::Acquire);
     if hr < 0 || size == 0 {
         if hr >= 0 && !used.is_null() {
             // SAFETY: checked non-null.
@@ -472,9 +487,6 @@ pub extern "win64" fn XAsyncGetResult(
         }
         return hr;
     }
-    let Some(call) = call(block) else {
-        return E_ILLEGAL_METHOD_CALL;
-    };
     if call.identity != identity as usize {
         return E_INVALIDARG;
     }
@@ -487,6 +499,10 @@ pub extern "win64" fn XAsyncGetResult(
         unsafe { used.write(size) };
     }
     release(block);
+    // The result is taken: the block is free until its next begin.
+    if let Some(calls) = lock(&CALLS).as_mut() {
+        calls.remove(&(block as usize));
+    }
     hr
 }
 
@@ -828,6 +844,18 @@ extern "win64" fn m_submit(
     context: *mut c_void,
     callback: Option<Callback>,
 ) -> HRESULT {
+    // A callback that is not code (some slot layouts pass the context and callback in the
+    // other order) would jump anywhere when the port runs it: refuse it instead.
+    let code = callback.map(|f| f as usize).unwrap_or(0);
+    if code == 0 || !executable(code) {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        WARNED.get_or_init(|| {
+            eprintln!(
+                "nativ64: XTaskQueueSubmitCallback with a callback that is not executable ({code:#x}, context {context:p}): refused"
+            )
+        });
+        return E_INVALIDARG;
+    }
     XTaskQueueSubmitDelayedCallback(q, port, 0, context, callback)
 }
 extern "win64" fn m_submit_delayed(
