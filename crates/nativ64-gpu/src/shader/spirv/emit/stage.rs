@@ -150,6 +150,14 @@ impl<'a> Tr<'a> {
             .is_some_and(|s| matches!(s.io, StageIo::Compute(_)))
     }
 
+    /// Whether this is a console FSPX program's translation (its buffer loads use a 64-bit
+    /// address in their first two descriptor words; the upper words are not written).
+    pub(super) fn is_fspx(&self) -> bool {
+        self.stage
+            .as_ref()
+            .is_some_and(|s| matches!(&s.io, StageIo::Compute(c) if c.from_fspx))
+    }
+
     pub(super) fn t_i32(&mut self) -> u32 {
         self.g.m.global(Op::TypeInt, None, &[32, 1])
     }

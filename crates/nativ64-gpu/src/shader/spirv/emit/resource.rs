@@ -1447,7 +1447,7 @@ impl<'a> Tr<'a> {
         let tu = self.g.t_u32();
         let off = self.smem_offset(c);
         let mut out = Vec::new();
-        if buffer {
+        if buffer && !self.is_fspx() {
             let buf = self.buffer_of(&c.inst.srcs[0], &c.srcs[0])?;
             for j in 0..n {
                 let valid = self.in_range(&buf, off, j as u64);

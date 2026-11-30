@@ -215,6 +215,9 @@ impl Func {
 #[derive(Clone, Debug, Default)]
 pub struct EntryRegs {
     pub sgprs: Vec<Range<u16>>,
+    /// The program is a console FSPX one: its wide scalar loads may write the SGPRs above the
+    /// PC's last one (the console allocates 112 of them here).
+    pub fspx: bool,
     pub vgprs: Vec<Range<u16>>,
     /// A vertex program's attribute VGPRs. When the program opens with the call to the fetch
     /// routine (`s_swappc_b64 s[4:5], s[4:5]`) the call becomes an instruction that defines
@@ -333,6 +336,7 @@ impl EntryRegs {
                     .with_uniform_vgprs(5..6);
             }
         }
+        r.fspx = rec.from_fspx;
         r
     }
 
@@ -661,7 +665,7 @@ fn reads_scc(i: &Instr) -> bool {
 
 /// Reads and writes of `i`, or `None` when it vanishes.
 #[allow(unreachable_patterns)] // the decoder grows encodings; they must stay a typed error
-fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
+fn lower(i: &Instr, fspx: bool) -> Result<Option<Lowered>, IrError> {
     if vanishes(i) {
         return Ok(None);
     }
@@ -745,6 +749,21 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
                 let regs = dst_dwords(op, w, i)?;
                 lo.olds.extend(&regs);
                 lo.dsts.extend(regs);
+            }
+            // A console FSPX program's wide scalar loads may write SGPRs above the PC's last
+            // (its allocation reaches 112); the register file is addressed directly there.
+            Slot::SData(_) if fspx => {
+                let Operand::Reg { code, .. } = op else {
+                    return Err(bad(i.at, IrErrorKind::BadOperand("scalar data operand")));
+                };
+                let code = *code;
+                let regs: Vec<Reg> = (0..w).map(|k| Reg::S(code + u16::from(k))).collect();
+                if name.contains("store") {
+                    seen_src = true;
+                    lo.srcs.push(regs.into_iter().map(Rd::Reg).collect());
+                } else {
+                    lo.dsts.extend(regs);
+                }
             }
             Slot::SData(_) => {
                 if name.contains("atomic") {
@@ -1415,6 +1434,7 @@ fn resolve_jumps(
     entry: usize,
     wave32: bool,
     resolved: &mut BTreeMap<usize, Resolved>,
+    fspx: bool,
 ) {
     let mut ins: HashMap<usize, Known> = HashMap::new();
     ins.insert(entry, Known::new());
@@ -1469,7 +1489,7 @@ fn resolve_jumps(
                 }
             }
         } else {
-            match lower(&i) {
+            match lower(&i, fspx) {
                 Ok(Some(l)) => {
                     apply_known(&i, &l, &mut st, code);
                     succs.push(next);
@@ -1553,7 +1573,7 @@ pub fn build(code: &[u8], entry: usize, wave32: bool, regs: &EntryRegs) -> Resul
     if regs.fetch.is_some() && opens_with_fetch_call(code, entry, wave32) {
         resolved.insert(entry, Resolved::Call);
     }
-    resolve_jumps(code, entry, wave32, &mut resolved);
+    resolve_jumps(code, entry, wave32, &mut resolved, regs.fspx);
     for _ in 0..MAX_JUMPS {
         let prog = gfx10::follow_with(code, entry, wave32, &resolved)?;
         for &at in &prog.indirect {
@@ -1617,6 +1637,7 @@ fn split_blocks(
     resolved: &BTreeMap<usize, Resolved>,
     regs: &EntryRegs,
 ) -> Result<Vec<RawBlock>, IrError> {
+    let fspx = regs.fspx;
     let ids: HashMap<usize, BlockId> = prog
         .leaders
         .iter()
@@ -1708,7 +1729,7 @@ fn split_blocks(
         if fetch_call {
             b.insts.push((i.clone(), fetch_lowered(i, regs)));
         } else if !(i.is_endpgm() || i.is_branch() || i.is_cbranch() || jump_through_register) {
-            if let Some(l) = lower(i)? {
+            if let Some(l) = lower(i, fspx)? {
                 b.insts.push((i.clone(), l));
             }
         }
