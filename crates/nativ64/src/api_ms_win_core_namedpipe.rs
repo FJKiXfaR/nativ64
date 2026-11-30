@@ -119,6 +119,8 @@ mod tests {
 
     #[test]
     fn a_pipe_that_does_not_exist_is_not_found() {
+        // the write directory depends on XDG_DATA_HOME, which a parallel test sets once
+        let _env = crate::paths::env_test_lock();
         unsafe {
             set_last_error(0);
             assert_eq!(

@@ -1263,6 +1263,7 @@ mod tests {
         ROOT.get_or_init(|| {
             let r = std::env::temp_dir().join(format!("nativ64-wr-{}", std::process::id()));
             std::fs::create_dir_all(&r).unwrap();
+            let _env = crate::paths::env_test_lock();
             std::env::set_var("XDG_DATA_HOME", &r);
             r
         })

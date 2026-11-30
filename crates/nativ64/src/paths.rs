@@ -58,6 +58,15 @@ pub fn package_root() -> PathBuf {
 }
 
 /// `$XDG_DATA_HOME/nativ64/<exe stem>` (default `~/.local/share`), where the title may write.
+/// Serializes a test that changes an environment variable the write directory reads
+/// (`XDG_DATA_HOME`) with a test that computes a write path across two calls: an env change
+/// between them would point the second call at another directory.
+#[cfg(test)]
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn write_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
