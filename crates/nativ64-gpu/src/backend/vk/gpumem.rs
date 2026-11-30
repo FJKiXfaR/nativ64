@@ -144,18 +144,38 @@ const PROTECTED_SUBMISSIONS: u64 = 1;
 /// Most bytes kept imported across submissions beyond the protected imports (see
 /// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
-/// set of the view records made every submission drop dozens of windows and rewrite thousands
-/// of view records to import them again (tens of ms per frame). `NATIV64_IMPORT_CAP_MB`
-/// overrides it for measurement.
-const IMPORT_CAP: usize = 2048 << 20;
+/// set made every submission drop windows and rewrite thousands of view records to import them
+/// again: a loading scene here had 36,000 imports and 16 s per frame with an 8 GiB cap, and
+/// 9 imports and 30 ms per frame with 24 GiB. The default is therefore a share of what the host
+/// can spare (see [`cap_default`]); `NATIV64_IMPORT_CAP_MB` overrides it, as before.
+const IMPORT_CAP_MIN: usize = 1 << 30;
+const IMPORT_CAP_MAX: usize = 32 << 30;
+
+/// The cap `NATIV64_IMPORT_CAP_MB` names, else half of the host's available memory clamped to
+/// [`IMPORT_CAP_MIN`]..=[`IMPORT_CAP_MAX`]. `available` is `/proc/meminfo`'s `MemAvailable`,
+/// when it could be read.
+fn cap_from(env: Option<&str>, available: Option<u64>) -> usize {
+    if let Some(mb) = env.and_then(|v| v.parse::<usize>().ok()) {
+        return mb << 20;
+    }
+    available
+        .map(|a| (a / 2).clamp(IMPORT_CAP_MIN as u64, IMPORT_CAP_MAX as u64) as usize)
+        .unwrap_or(IMPORT_CAP_MIN)
+}
+
+/// The host's available memory (`/proc/meminfo` `MemAvailable`).
+fn mem_available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb << 10)
+}
 
 fn import_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("NATIV64_IMPORT_CAP_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(IMPORT_CAP, |mb| mb << 20)
+        let env = std::env::var("NATIV64_IMPORT_CAP_MB").ok();
+        cap_from(env.as_deref(), mem_available())
     })
 }
 
@@ -513,6 +533,25 @@ mod tests {
     const RW: u32 = 0x04;
     const COMMIT: u32 = table::MEM_COMMIT;
     const RESERVE: u32 = table::MEM_RESERVE;
+
+    #[test]
+    fn the_import_cap_is_an_env_override_or_a_share_of_the_hosts_memory() {
+        let gib = 1u64 << 30;
+        // an explicit setting wins (and is not clamped: it is the measurement handle)
+        assert_eq!(cap_from(Some("24576"), Some(61 * gib)), 24576 << 20);
+        assert_eq!(cap_from(Some("256"), Some(61 * gib)), 256 << 20);
+        assert_eq!(
+            cap_from(Some("nonsense"), Some(61 * gib)),
+            (61 * gib / 2) as usize
+        );
+        // else half of what the host can spare, within the bounds
+        assert_eq!(cap_from(None, Some(61 * gib)), (61 * gib / 2) as usize);
+        assert_eq!(cap_from(None, Some(8 * gib)), 4 * gib as usize);
+        assert_eq!(cap_from(None, Some(gib)), gib as usize);
+        assert_eq!(cap_from(None, None), 1 << 30);
+        // the host answers
+        assert!(mem_available().is_some_and(|a| a > 0));
+    }
 
     #[test]
     fn imports_on_demand_reuses_and_forgets_changed_ranges() {

@@ -94,7 +94,11 @@ APIs only (libc as its only dependency).
   the console). `MEM_DECOMMIT`/`MEM_RELEASE` are `mmap(PROT_NONE)`/`munmap`. The CRT heap and the
   default `XMemAlloc` are glibc: thresholds are fixed (`xmem::return_big_blocks_to_the_host`) so
   blocks of 1 MiB or more are `munmap`ped by `free`. The GPU keeps host-pointer imports
-  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB, counting only imports not used in the last two submissions: a lower cap churned dozens of imports and view records per frame) and
+  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past the import
+  cap — by default half of the host's `MemAvailable`, clamped to 1..=32 GiB, counting only
+  imports not used in the last two submissions; a lower cap churned dozens of imports and view
+  records per frame, and a loading scene here went from 36,000 imports and 16 s per frame at
+  8 GiB to 9 imports and 30 ms per frame at 24 GiB) and
   placed images (dropped when memory under them changes). The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
@@ -499,7 +503,8 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
 - `NATIV64_VA_LOG=1` (or a path) appends every host import and host buffer with its GPU address and
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
-- `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048).
+- `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default: half of
+  `MemAvailable`, clamped to 1..=32 GiB).
 - Offline prewarm (a run pays translations and driver compiles once, not every start):
   - `NATIV64_DUMP_PIPELINES=<dir>` writes each pipeline description (`N64PIPE1`: the stages'
     bytecode, fixed state, root signature model and varied target formats) the first time it is
