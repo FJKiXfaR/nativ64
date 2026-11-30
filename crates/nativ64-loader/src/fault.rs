@@ -305,7 +305,10 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
                 if v == rip as usize {
                     continue;
                 }
-                chain.push_str(&format!(" image+{:#x}", v - base));
+                let who = nativ64::process::registered_module_at(base)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("{base:#x}"));
+                chain.push_str(&format!(" {who}+{:#x}", v - base));
                 n += 1;
             }
         }
