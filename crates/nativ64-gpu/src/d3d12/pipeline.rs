@@ -345,8 +345,36 @@ fn make(data: PipelineData, iid: *const Guid, out: *mut *mut c_void) -> HRESULT 
     // SAFETY: `out` is NULL or was just written by `hand_out`.
     if let Some(obj) = unsafe { out.as_ref() }.filter(|o| !o.is_null()) {
         crate::shader::bind_pipeline_object(*obj as usize, id);
+        if std::env::var_os("NATIV64_PIPELINE_DEBUG").is_some() {
+            eprintln!(
+                "nativ64-pipeline: object {:#x} serial {} path {}",
+                *obj as usize,
+                id,
+                path_name()
+            );
+        }
     }
     hr
+}
+
+/// Which creation path made the pipeline being handed out (`NATIV64_PIPELINE_DEBUG`).
+static PATH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn set_path(n: u8) {
+    PATH.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn path_name() -> &'static str {
+    match PATH.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => "graphics",
+        2 => "compute",
+        3 => "compute_x",
+        4 => "stream",
+        5 => "derived",
+        6 => "deserialize",
+        7 => "serialize_roundtrip",
+        _ => "?",
+    }
 }
 
 fn data(
@@ -434,6 +462,7 @@ pub unsafe extern "win64" fn create_graphics(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    set_path(1);
     if desc.is_null() {
         return fail(out);
     }
@@ -472,6 +501,7 @@ pub unsafe extern "win64" fn create_compute(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    set_path(2);
     if desc.is_null() {
         return fail(out);
     }
@@ -496,6 +526,7 @@ pub unsafe extern "win64" fn create_compute_x(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    set_path(3);
     create_compute(this, desc, iid, out)
 }
 
@@ -515,6 +546,7 @@ pub unsafe extern "win64" fn deserialize_x(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    set_path(6);
     if desc.is_null() {
         return fail(out);
     }
@@ -550,6 +582,33 @@ pub unsafe extern "win64" fn deserialize_x(
         iid,
         out,
     )
+}
+
+/// The console's `DeserializeGraphicsPipelineStateX` (device slot 57): the blob is the console
+/// driver's serialized graphics state. It is not decoded yet, so the object is refused and the
+/// title builds the pipeline from its description (which this tree does implement); a bogus
+/// pipeline here made every draw of the title's UI bind a compute pipeline and get skipped.
+///
+/// # Safety
+/// `desc` is NULL or readable; `out` is NULL or writable.
+pub unsafe extern "win64" fn deserialize_graphics(
+    _this: *mut c_void,
+    desc: *const u8,
+    _iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    WARNED.get_or_init(|| {
+        let head = if desc.is_null() {
+            String::from("null")
+        } else {
+            // SAFETY: the caller passes a readable serialized state; print a bounded prefix.
+            let raw = unsafe { std::slice::from_raw_parts(desc, 0x60) };
+            raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        eprintln!("nativ64: DeserializeGraphicsPipelineStateX refused, blob head {head}");
+    });
+    fail(out)
 }
 
 /// Most bytes accepted from one console-description pair (the largest FSPX kind is a few KiB).
@@ -653,6 +712,7 @@ pub unsafe extern "win64" fn create_stream(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    set_path(4);
     let Some(&[size, ptr]) = desc.as_ref() else {
         return fail(out);
     };
@@ -751,6 +811,7 @@ pub unsafe extern "win64" fn create_derived(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    set_path(5);
     if base.is_null() || records.is_null() || count == 0 || count > 4 {
         return fail(out);
     }
@@ -894,6 +955,22 @@ mod tests {
             assert_eq!(XObject::<PipelineData>::release(derived), 0);
             assert_eq!(XObject::<PipelineData>::release(base), 0);
         }
+    }
+
+    #[test]
+    fn deserialize_graphics_is_refused_with_a_null_out() {
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: NULL arguments are refused; `out` is writable.
+        let hr = unsafe {
+            deserialize_graphics(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut out,
+            )
+        };
+        assert_ne!(hr, 0);
+        assert!(out.is_null());
     }
 
     #[test]

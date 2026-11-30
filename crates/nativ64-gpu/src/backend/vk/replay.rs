@@ -567,6 +567,7 @@ impl<'g> VkBackend<'g> {
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
+                let skips_before = self.stats.draw_skips.total();
                 for c in list {
                     self.stats.commands += 1;
                     if self.inspecting() {
@@ -596,6 +597,14 @@ impl<'g> VkBackend<'g> {
                     }
                 }
                 self.end_rendering(d, cb);
+                if std::env::var_os("NATIV64_LIST_DUMP").is_some()
+                    && self.stats.draw_skips.total() > skips_before
+                {
+                    eprintln!("nativ64-list: a list of {} commands:", list.len());
+                    for c in list.iter().take(40) {
+                        eprintln!("  {c:?}");
+                    }
+                }
             }
         });
         if let Err(e) = r {

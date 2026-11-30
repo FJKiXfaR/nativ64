@@ -139,7 +139,10 @@ static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
     .with(52, crate::d3d12::pipeline::set_debug_flags_x as *const ())
     .with(56, crate::d3d12::pipeline::serialize_x as *const ())
     .with(66, crate::d3d12::pipeline::serialize_x as *const ())
-    .with(57, crate::d3d12::pipeline::deserialize_x as *const ())
+    .with(
+        57,
+        crate::d3d12::pipeline::deserialize_graphics as *const (),
+    )
     .with(67, crate::d3d12::pipeline::deserialize_x as *const ())
     .with(
         17,
