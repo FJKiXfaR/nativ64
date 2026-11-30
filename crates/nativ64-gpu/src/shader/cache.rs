@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::container::ProgramKind;
 use super::io::{self, Link, StageError};
 use super::resource::{SamplerDesc, Translated};
+use super::spirv::Host;
 use super::ParsedShader;
 
 const MAGIC: &[u8; 8] = b"N64SHDR1";
@@ -67,7 +68,7 @@ fn eat(h: &mut u64, bytes: &[u8]) {
 }
 
 /// The cache key of one translation: a 64-bit FNV-1a over every input the translator sees.
-fn key(parts: &[&[u8]], kind: ProgramKind, targets: &[u32], subgroup: u32) -> u64 {
+fn key(parts: &[&[u8]], kind: ProgramKind, targets: &[u32], subgroup: u32, host: Host) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     eat(&mut h, &FORMAT.to_le_bytes());
     eat(&mut h, &TRANSLATOR_REVISION.to_le_bytes());
@@ -83,6 +84,7 @@ fn key(parts: &[&[u8]], kind: ProgramKind, targets: &[u32], subgroup: u32) -> u6
         ProgramKind::Other(v) => 0x8000 | (v & 0x7fff),
     };
     eat(&mut h, &kind_id.to_le_bytes());
+    eat(&mut h, &[u8::from(host.image_int64)]);
     for part in parts {
         eat(&mut h, &(part.len() as u64).to_le_bytes());
         eat(&mut h, part);
@@ -235,12 +237,13 @@ pub fn translate_stage(
     targets: &[u32],
     link: Option<&Link>,
     subgroup: u32,
+    host: Host,
 ) -> Result<Translated, StageError> {
     let Some(dir) = dir() else {
-        return io::translate_stage(p, targets, link, subgroup);
+        return io::translate_stage_on(p, targets, link, subgroup, host);
     };
     let linked = [u8::from(link.is_some())];
-    let h = key(&[bytes, &linked], p.kind, targets, subgroup);
+    let h = key(&[bytes, &linked], p.kind, targets, subgroup, host);
     let path = dir.join(format!("{h:016x}.bin"));
     let t = std::time::Instant::now();
     if let Some(mut entries) = load(&path, 1) {
@@ -253,7 +256,7 @@ pub fn translate_stage(
         }
         return Ok(entries.remove(0));
     }
-    let translated = io::translate_stage(p, targets, link, subgroup)?;
+    let translated = io::translate_stage_on(p, targets, link, subgroup, host)?;
     store(&path, &[&translated]);
     MISSES.fetch_add(1, Ordering::Relaxed);
     if log_lookups() {
@@ -273,15 +276,17 @@ pub fn translate_pair(
     ps: &ParsedShader,
     targets: &[u32],
     subgroup: u32,
+    host: Host,
 ) -> Result<(Translated, Translated), StageError> {
     let Some(dir) = dir() else {
-        return io::translate_pair(vs, ps, targets, subgroup);
+        return io::translate_pair_on(vs, ps, targets, subgroup, host);
     };
     let h = key(
         &[vs_bytes, ps_bytes, &[1]],
         ProgramKind::Vertex,
         targets,
         subgroup,
+        host,
     );
     let path = dir.join(format!("{h:016x}.bin"));
     if let Some(mut entries) = load(&path, 2) {
@@ -290,7 +295,7 @@ pub fn translate_pair(
         let first = entries.pop().expect("two entries were read");
         return Ok((first, second));
     }
-    let (a, b) = io::translate_pair(vs, ps, targets, subgroup)?;
+    let (a, b) = io::translate_pair_on(vs, ps, targets, subgroup, host)?;
     store(&path, &[&a, &b]);
     MISSES.fetch_add(1, Ordering::Relaxed);
     Ok((a, b))
@@ -381,24 +386,24 @@ mod tests {
     #[test]
     fn keys_separate_the_inputs() {
         assert_ne!(
-            key(&[b"aa"], ProgramKind::Vertex, &[], 32),
-            key(&[b"ab"], ProgramKind::Vertex, &[], 32)
+            key(&[b"aa"], ProgramKind::Vertex, &[], 32, Host::default()),
+            key(&[b"ab"], ProgramKind::Vertex, &[], 32, Host::default())
         );
         assert_ne!(
-            key(&[b"aa"], ProgramKind::Vertex, &[], 32),
-            key(&[b"aa"], ProgramKind::Pixel, &[], 32)
+            key(&[b"aa"], ProgramKind::Vertex, &[], 32, Host::default()),
+            key(&[b"aa"], ProgramKind::Pixel, &[], 32, Host::default())
         );
         assert_ne!(
-            key(&[b"aa"], ProgramKind::Vertex, &[1], 32),
-            key(&[b"aa"], ProgramKind::Vertex, &[], 32)
+            key(&[b"aa"], ProgramKind::Vertex, &[1], 32, Host::default()),
+            key(&[b"aa"], ProgramKind::Vertex, &[], 32, Host::default())
         );
         assert_ne!(
-            key(&[b"aa"], ProgramKind::Vertex, &[], 32),
-            key(&[b"aa"], ProgramKind::Vertex, &[], 64)
+            key(&[b"aa"], ProgramKind::Vertex, &[], 32, Host::default()),
+            key(&[b"aa"], ProgramKind::Vertex, &[], 64, Host::default())
         );
         assert_eq!(
-            key(&[b"aa"], ProgramKind::Vertex, &[1, 2], 32),
-            key(&[b"aa"], ProgramKind::Vertex, &[1, 2], 32)
+            key(&[b"aa"], ProgramKind::Vertex, &[1, 2], 32, Host::default()),
+            key(&[b"aa"], ProgramKind::Vertex, &[1, 2], 32, Host::default())
         );
     }
 }

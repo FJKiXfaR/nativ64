@@ -14,9 +14,36 @@ use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
 use ash::{
     ext::conservative_rasterization, ext::external_memory_host, ext::memory_budget,
-    ext::mesh_shader, ext::shader_image_atomic_int64, khr, vk, Device, Entry, Instance,
+    ext::mesh_shader, khr, vk, Device, Entry, Instance,
 };
 use std::sync::Mutex;
+
+/// Whether `VK_EXT_shader_image_atomic_int64` is offered with `shaderImageInt64Atomics` and
+/// `R64_UINT` takes storage and atomics (the 64-bit image atomics of D3D12 run on
+/// `R32G32_UINT` resources, seen through `R64_UINT` views).
+fn image_int64(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    if !have
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME))
+    {
+        return false;
+    }
+    let mut f = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+    // SAFETY: a query on a physical device of this instance.
+    let fmt = unsafe {
+        instance.get_physical_device_features2(phys, &mut f2);
+        instance.get_physical_device_format_properties(phys, vk::Format::R64_UINT)
+    };
+    f.shader_image_int64_atomics != 0
+        && fmt.optimal_tiling_features.contains(
+            vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC,
+        )
+}
 
 pub struct Gpu {
     pub(super) device: Device,
@@ -78,6 +105,9 @@ pub(super) struct Caps {
     /// `VK_EXT_conservative_rasterization` is enabled: D3D12's conservative rasterization
     /// becomes overestimation.
     pub conservative: bool,
+    /// `VK_EXT_shader_image_atomic_int64` is enabled and `R64_UINT` is an atomic storage
+    /// image: 64-bit image atomics go through binding 3 of the bindless set.
+    pub image_int64: bool,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -87,8 +117,6 @@ struct Features {
     f11: vk::PhysicalDeviceVulkan11Features<'static>,
     f12: vk::PhysicalDeviceVulkan12Features<'static>,
     f13: vk::PhysicalDeviceVulkan13Features<'static>,
-    /// `VK_EXT_shader_image_atomic_int64` (its own pNext struct, not part of Vulkan 1.2).
-    img64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
     /// `VK_KHR_shader_atomic_int64`.
     buf64: vk::PhysicalDeviceShaderAtomicInt64Features<'static>,
 }
@@ -100,7 +128,6 @@ impl Features {
             .push_next(&mut f.f11)
             .push_next(&mut f.f12)
             .push_next(&mut f.f13)
-            .push_next(&mut f.img64)
             .push_next(&mut f.buf64);
         // SAFETY: query on a physical device of this instance.
         unsafe { instance.get_physical_device_features2(phys, &mut f2) };
@@ -208,6 +235,13 @@ fn type_rank(t: vk::PhysicalDeviceType) -> u32 {
 }
 
 impl Gpu {
+    /// What this device offers the shader translator.
+    pub fn host(&self) -> crate::shader::spirv::Host {
+        crate::shader::spirv::Host {
+            image_int64: self.caps.image_int64,
+        }
+    }
+
     /// Open the best device, honouring the `NATIV64_GPU` environment variable.
     pub fn open() -> Result<Gpu> {
         Gpu::open_with(std::env::var("NATIV64_GPU").ok().as_deref())
@@ -254,6 +288,7 @@ impl Gpu {
                         .min(limits.max_fragment_input_components / 4)
                         .min(32),
                     conservative: false,
+                    image_int64: false,
                 };
                 // SAFETY: a valid device of this instance.
                 let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -264,6 +299,7 @@ impl Gpu {
                 caps.conservative = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
+                caps.image_int64 = image_int64(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
                 let (pipeline_cache, cache_note) = load_pipeline_cache(&device);
                 log_once(format!("pipeline cache: {cache_note}"));
@@ -417,17 +453,8 @@ impl Gpu {
         if swapchain {
             exts.push(khr::swapchain::NAME.as_ptr());
         }
-        // 64-bit atomics: the title's shaders take them on R64ui images (and, later, 64-bit
-        // buffer atomics); both extensions are optional, the shaders that use them only build
-        // on a device that has them.
-        let img64 = have
-            .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(shader_image_atomic_int64::NAME));
-        if img64 {
-            exts.push(shader_image_atomic_int64::NAME.as_ptr());
-        }
-        let mut img64_features = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
-            .shader_image_int64_atomics(have_f.img64.shader_image_int64_atomics != 0);
+        // 64-bit *buffer* atomics (`_x2` forms): VK_KHR_shader_atomic_int64, enabled when the
+        // extension is offered (the image atomics are upstream's `int64`/`ia64` below).
         let buf64 = have
             .iter()
             .any(|e| e.extension_name_as_c_str() == Ok(khr::shader_atomic_int64::NAME));
@@ -462,6 +489,12 @@ impl Gpu {
             .shader_maximal_reconvergence(true);
         let (fault_exts, device_fault) = super::fault::extensions(&have);
         exts.extend(fault_exts.iter().map(|n| n.as_ptr()));
+        let int64 = image_int64(instance, phys, &have);
+        if int64 {
+            exts.push(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME.as_ptr());
+        }
+        let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+            .shader_image_int64_atomics(true);
         let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
@@ -479,8 +512,8 @@ impl Gpu {
         if device_fault {
             info = info.push_next(&mut df);
         }
-        if img64 {
-            info = info.push_next(&mut img64_features);
+        if int64 {
+            info = info.push_next(&mut ia64);
         }
         if buf64 {
             info = info.push_next(&mut buf64_features);

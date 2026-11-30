@@ -710,6 +710,7 @@ fn build(
                 &[],
                 None,
                 gpu.subgroups.size,
+                gpu.host(),
             )
             .map_err(|e| format!("amplification translation: {e}"))?;
             Some((shader, translated))
@@ -735,13 +736,21 @@ fn build(
                 ps,
                 &g.target_formats,
                 gpu.subgroups.size,
+                gpu.host(),
             )
             .map_err(|e| e.to_string())?;
             (a, Some(b))
         }
         None => (
-            crate::shader::cache::translate_stage(vs_bytes, &vs, &[], None, gpu.subgroups.size)
-                .map_err(|e| e.to_string())?,
+            crate::shader::cache::translate_stage(
+                vs_bytes,
+                &vs,
+                &[],
+                None,
+                gpu.subgroups.size,
+                gpu.host(),
+            )
+            .map_err(|e| e.to_string())?,
             None,
         ),
     };
@@ -1144,9 +1153,15 @@ fn build_compute(
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t =
-                crate::shader::cache::translate_stage(bytes, &cs, &[], None, gpu.subgroups.size)
-                    .map_err(|e| e.to_string())?;
+            let t = crate::shader::cache::translate_stage(
+                bytes,
+                &cs,
+                &[],
+                None,
+                gpu.subgroups.size,
+                gpu.host(),
+            )
+            .map_err(|e| e.to_string())?;
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
             }

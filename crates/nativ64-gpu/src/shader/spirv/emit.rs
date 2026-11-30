@@ -601,6 +601,8 @@ struct Tr<'a> {
     /// The condition of each block ending in a branch, computed at the end of its code.
     conds: HashMap<usize, u32>,
     frames: Vec<Frame>,
+    /// What the host offers.
+    host: Host,
     /// The stage entry (`translate_io`); `None` for the probe.
     stage: Option<stage::Stage<'a>>,
     /// The `If` arms being emitted whose branch is a per-lane test (a barrier must not be in
@@ -631,6 +633,21 @@ struct Tr<'a> {
     code_reads: u32,
 }
 
+/// What the host running the module offers, as far as the translator must know: a capability it
+/// lacks makes the instructions that need it refused by name, not emitted. The default is a
+/// host with everything, for the tools that only translate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Host {
+    /// `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`): 64-bit image atomics.
+    pub image_int64: bool,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self { image_int64: true }
+    }
+}
+
 /// Most program-address values (`s_getpc` escapes) one stage may materialize.
 const MAX_CODE_READS: u32 = 1024;
 
@@ -648,7 +665,7 @@ pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Pro
 }
 
 fn probe(f: &Func, s: &Structured, lanes: Option<u32>) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, 0)?;
+    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, Host::default(), 0)?;
     Ok(Probe {
         words,
         inputs,
@@ -662,9 +679,10 @@ pub fn translate_io(
     f: &Func,
     s: &Structured,
     io: &StageIo,
+    host: Host,
     code_slot: u32,
 ) -> Result<Translated, SpirvError> {
-    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, code_slot)?;
+    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, host, code_slot)?;
     Ok(Translated {
         words,
         samplers,
@@ -688,6 +706,7 @@ fn build<'a>(
     s: &'a Structured,
     io: Option<&'a StageIo>,
     lanes: Option<u32>,
+    host: Host,
     code_slot: u32,
 ) -> Result<Built, SpirvError> {
     let mut g = Gen::new();
@@ -783,6 +802,7 @@ fn build<'a>(
         out_buf,
         conds: HashMap::new(),
         frames: Vec::new(),
+        host,
         stage,
         lane_ifs: 0,
         slots,
