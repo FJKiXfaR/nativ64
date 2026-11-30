@@ -407,12 +407,6 @@ bf00064c	v_sub_nc_u32 v3, 63, v0
 8002107e	v_mov_b32 v8, 0
 8002127e	v_mov_b32 v9, 0
 8002147e	v_mov_b32 v10, 0
-810381be	s_mov_b32 s1, 1
-0104047e	v_readfirstlane_b32 s2, s1
-0102007e	v_mov_b32 v0, s1
-0202007e	v_mov_b32 v0, s2
-0f0800f800000000	exp mrt0, v0, v0, v0, v0 done
-080380f102046000	image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
 080061d700060102	[w64] v_writelane_b32 v8, s0, 3
 080061d701500102	[w64] v_writelane_b32 v8, s1, 40
 020060d708510102	[w64] v_readlane_b32 s2, v8, 40
@@ -444,3 +438,159 @@ bf00064c	v_sub_nc_u32 v3, 63, v0
 09031402	[w64] v_cndmask_b32 v10, v9, v1, vcc
 0204febe	[w64] s_mov_b64 exec, s[2:3]
 060060d7090b0102	[w64] v_readlane_b32 s6, v9, 5
+5580d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,1,1,1)
+b180d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,0,3,2)
+4480d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,0,1,0,1)
+1b80d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,3,2,1,0)
+a080d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,0,0,2,2)
+c003d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM,"11110")
+0002d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM,"10000")
+fa02027e00b100ff	v_mov_b32_dpp v1, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+fa04020600aa00ff	v_add_f32_dpp v1, v0, v2 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf
+e902027e00c154de	v_mov_b32_dpp v1, v0 dpp8:[1,0,3,2,5,4,7,6]
+fa02027e00b1005f	v_mov_b32_dpp v1, v0 quad_perm:[1,0,3,2] row_mask:0x5 bank_mask:0xf
+fa02027e000101ff	v_mov_b32_dpp v1, v0 row_shl:1 row_mask:0xf bank_mask:0xf
+1f08d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM,"pppip")
+3c00d4d800000001	ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM,"ppp01")
+fa040206001b00ff	v_add_f32_dpp v1, v0, v2 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xf
+8300827d	v_cmp_lt_u32_e32 vcc_lo, 3, v0
+080061d76a0a0102	v_writelane_b32 v8, vcc_lo, 5
+8003eabe	s_mov_b32 vcc_lo, 0
+030060d7080b0102	v_readlane_b32 s3, v8, 5
+010001d580020d00	v_cndmask_b32_e64 v1, 0, 1, s3
+7e037e87	s_and_b32 exec_lo, exec_lo, s3
+6a0f84be	s_bcnt1_i32_b32 s4, vcc_lo
+6a1385be	s_ff1_i32_b32 s5, vcc_lo
+060060d7020b0002	v_readlane_b32 s6, v2, s5
+030065d76a000102	v_mbcnt_lo_u32_b32 v3, vcc_lo, 0
+8300827d	[w64] v_cmp_lt_u32_e32 vcc, 3, v0
+6a1084be	[w64] s_bcnt1_i32_b64 s4, vcc
+030065d76a000102	[w64] v_mbcnt_lo_u32_b32 v3, vcc_lo, 0
+030066d76b060202	[w64] v_mbcnt_hi_u32_b32 v3, vcc_hi, v3
+6a1485be	[w64] s_ff1_i32_b64 s5, vcc
+060060d7020b0002	[w64] v_readlane_b32 s6, v2, s5
+0602087e	v_mov_b32_e32 v4, s6
+0581068f	s_lshl_b32 s6, s5, 1
+6a8006bf	s_cmp_eq_u32 vcc_lo, 0
+6a8007bf	s_cmp_lg_u32 vcc_lo, 0
+6a7e06bf	s_cmp_eq_u32 vcc_lo, exec_lo
+81800785	s_cselect_b32 s7, 1, 0
+c13d84be	s_or_saveexec_b32 s4, -1
+010001d580001200	v_cndmask_b32_e64 v1, 0, v0, s4
+fa02047e011109ff	v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1
+0105024a	v_add_nc_u32_e32 v1, v1, v2
+fa02047e011209ff	v_mov_b32_dpp v2, v1 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1
+fa02047e011409ff	v_mov_b32_dpp v2, v1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1
+fa02047e011809ff	v_mov_b32_dpp v2, v1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1
+020078d701830503	v_permlanex16_b32 v2, v1, -1, -1
+ff03febe0000ffff	s_mov_b32 exec_lo, 0xffff0000
+c103febe	s_mov_b32 exec_lo, -1
+060060d7013f0102	v_readlane_b32 s6, v1, 31
+0403febe	s_mov_b32 exec_lo, s4
+0103067e	v_mov_b32_e32 v3, v1
+020069d501050202	v_mul_lo_u32 v2, v1, v2
+080061d7000a0102	v_writelane_b32 v8, s0, 5
+060060d7080b0102	v_readlane_b32 s6, v8, 5
+050065d7c1000102	v_mbcnt_lo_u32_b32 v5, -1, 0
+b180d4d800000002	ds_swizzle_b32 v2, v0 offset:swizzle(QUAD_PERM,1,0,3,2)
+a080d4d800000003	ds_swizzle_b32 v3, v0 offset:swizzle(QUAD_PERM,0,0,2,2)
+fa00024a001b00ff	v_add_nc_u32_dpp v1, v0, v0 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xf
+060060d7000b0002	v_readlane_b32 s6, v0, s5
+8b00827d	v_cmp_lt_u32_e32 vcc_lo, 11, v0
+81800685	s_cselect_b32 s6, 1, 0
+7e8007bf	s_cmp_lg_u32 exec_lo, 0
+0002027e	v_mov_b32_e32 v1, s0
+01050228	v_max_u32_e32 v1, v1, v2
+03ff839318000400	s_bfe_u32 s3, s3, 0x40018
+03ff849300000700	s_bfe_u32 s4, s3, 0x70000
+000065d7c1000102	v_mbcnt_lo_u32_b32 v0, -1, 0
+000066d7c1000202	v_mbcnt_hi_u32_b32 v0, -1, v0
+000046d7030c0104	v_lshl_add_u32 v0, s3, 6, v0
+0505047e	v_readfirstlane_b32 s2, v5
+090208f4200000fa	s_load_dwordx4 s[8:11], s[18:19], 0x20
+840120f4000000fa	s_buffer_load_dword s6, s[8:11], null
+0602067e	v_mov_b32 v3, s6
+0202047e	v_mov_b32 v2, s2
+ff03fcbe03100000	s_mov_b32 m0, 0x1003
+8000a47d	[w64] v_cmpx_eq_u32 0, v0
+010088bf	s_cbranch_execz 1
+020088bf	s_cbranch_execz 2
+090090bf	s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+010090bf	s_sendmsg sendmsg(MSG_INTERRUPT)
+c104febe	s_mov_b64 exec, -1
+ff02087e00042000	v_mov_b32 v4, 0x200400
+410900f804000000	exp prim, v4, off, off, off done
+cf0800f801010101	exp pos0, v1, v1, v1, v1 done
+d10000f801000000	exp pos1, v1, off, off, off
+070200f803020100	exp param0, v3, v2, v1, off
+1f0200f801010101	exp param1, v1, v1, v1, v1
+0f0800f801010101	exp mrt0, v1, v1, v1, v1 done
+04000cf4000000fa	s_load_dwordx8 s[0:7], s[8:9], 0x0
+019e0a90	s_lshr_b32 s10, s1, 30
+02820b8f	s_lshl_b32 s11, s2, 2
+03ff8c930c000400	s_bfe_u32 s12, s3, 0x4000c
+0c020c7e	v_mov_b32 v6, s12
+cf0800f804050604	exp pos0, v4, v5, v6, v4 done
+04ff0587ff000000	s_and_b32 s5, s4, 0xff
+80038abe	s_mov_b32 s10, 0
+80038bbe	s_mov_b32 s11, 0
+80038cbe	s_mov_b32 s12, 0
+ff02047e00ff0080	v_mov_b32 v2, 0x8000ff00
+000170e000020380	buffer_store_dword v2, off, s[12:15], 0 offset:256
+0001c3e900040380	tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UNORM] offset:256
+000078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0
+0001c1e800080380	tbuffer_load_format_xy v[8:9], off, s[12:15], 0 format:[BUF_FMT_16_16_SNORM] offset:256
+100074e000080380	buffer_store_dwordx2 v[8:9], off, s[12:15], 0 offset:16
+ff038fbeac8f0300	s_mov_b32 s15, 0x38fac
+00010ce0000a0380	buffer_load_format_xyzw v[10:13], off, s[12:15], 0 offset:256
+200078e0000a0380	buffer_store_dwordx4 v[10:13], off, s[12:15], 0 offset:32
+002000e000040180	buffer_load_format_x v4, v0, s[4:7], 0 idxen
+000160e900040380	tbuffer_load_format_x v4, off, s[12:15], 0 format:[BUF_FMT_10_10_10_2_UNORM] offset:256
+040108f4000000fa	s_load_dwordx4 s[4:7], s[8:9], 0x0
+cf0800f804040404	exp pos0, v4, v4, v4, v4 done
+000193e900040380	tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_2_10_10_10_UNORM] offset:256
+000070e000000280	buffer_store_dword v0, off, s[8:11], 0
+300078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:48
+0502067e	[w64] v_mov_b32 v3, s5
+8300827d	[w64] v_cmp_lt_u32 vcc, 3, v0
+7e048abe	[w64] s_mov_b64 s[10:11], exec
+0a04febe	[w64] s_mov_b64 exec, s[10:11]
+00050a7e	v_readfirstlane_b32 s5, v0
+030042d700000202	v_interp_p1ll_f16 v3, v0, attr0.x
+03005ad700020e04	v_interp_p2_f16 v3, v1, attr0.x, v3
+03405ad700020e04	v_interp_p2_f16 v3, v1, attr0.x, v3 op_sel:[0,0,0,1]
+0f0800f803030303	exp mrt0, v3, v3, v3, v3 done
+7f038abe	[w64] s_mov_b32 s10, exec_hi
+7e038bbe	[w64] s_mov_b32 s11, exec_lo
+0a03febe	[w64] s_mov_b32 exec_lo, s10
+7f038bbe	[w64] s_mov_b32 s11, exec_hi
+7e0afebe	[w64] s_wqm_b64 exec, exec
+ff038fbeac8f0301	s_mov_b32 s15, 0x1038fac
+050a0280	s_add_u32 s2, s5, s10
+081f00f000080680	image_load v[8:9], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm d16
+081700f000080680	image_load v[8:9], v[0:1], s[24:31] dmask:0x7 dim:SQ_RSRC_IMG_2D unorm d16
+08021cf102046000	image_gather4_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D
+28011cf101046000	image_gather4_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+18081cf101046000	image_gather4_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x8 dim:SQ_RSRC_IMG_CUBE
+080f88f002046000	image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+280f88f001046000	image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+000f88f002046000	image_sample_d v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+8002007e	v_mov_b32 v0, 0
+08850a8f	s_lshl_b32 s10, s8, 5
+080a0280	s_add_u32 s2, s8, s10
+a80b8ebe	s_brev_b32 s14, 40
+a80c8ebe	s_brev_b64 s[14:15], 40
+0801bcf001046000	image_sample_c_lz v4, v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801bcf001046040	image_sample_c_lz v4, v[1:2], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16
+0801bcf001046080	image_sample_c_lz v4, v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D d16
+0803bcf001046000	image_sample_c_lz v[4:5], v[1:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+080f9cf002046040	image_sample_lz v[4:7], v2, s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16
+180f9cf002046040	image_sample_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE a16
+080f9cf002046080	image_sample_lz v[4:5], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D d16
+08079cf0020460c0	image_sample_lz v[4:5], v2, s[0:7], s[12:15] dmask:0x7 dim:SQ_RSRC_IMG_2D a16 d16
+280f90f002046040	image_sample_l v[4:7], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16
+080f88f002046040	image_sample_d v[4:7], v[2:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16
+080f81f002046000	image_sample v[4:8], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+1801bcf001046000	image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+2801bcf001046000	image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+1001bcf001046000	image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D

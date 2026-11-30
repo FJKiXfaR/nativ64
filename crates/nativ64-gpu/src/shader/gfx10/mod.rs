@@ -15,7 +15,7 @@ pub mod ops;
 #[rustfmt::skip]
 mod table;
 #[rustfmt::skip]
-pub(crate) mod table_ext;
+mod table_ext;
 
 use std::fmt;
 
@@ -23,6 +23,7 @@ pub use decode::{decode, decode_wave};
 pub use disasm::{disasm, disasm_instr};
 pub use flow::{follow, follow_with, Program, Resolved};
 pub use ops::{OpInfo, Slot};
+pub use table_ext::UFMT;
 
 /// Byte offset where a program's instructions start: every program of the corpus begins with a
 /// 24-byte marker (six dwords that are not instructions; the code proper starts with

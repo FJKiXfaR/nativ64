@@ -18,6 +18,9 @@ host (`kernel32`, `ntdll`, the C runtime, threads, files, sockets...). nativ64 r
 those APIs natively on Linux, as a standalone library that any of these projects can
 load through a thin adapter.
 
+> **On Windows?** See [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows), which
+> recompiles titles for Windows. nativ64 targets Linux only.
+
 The library is not tied to one game: the functions it implements are the same for every
 title. Priorities come from the import map, which reads a game's import tables and shows
 what is done and what is left. The first title measured is a large open-world game; more
@@ -119,8 +122,9 @@ Host functions still to write for the first title (221 of 697):
 - To run a title: a GPU and driver with **Vulkan 1.3**, `VK_EXT_external_memory_host` and
   the features the backend checks at start (`shaderInt64`, `depthClamp`, `independentBlend`,
   buffer device address, timeline semaphores, descriptor indexing with non-uniform
-  indexing, dynamic rendering, synchronization2, demote to helper invocation...). The exact
-  list is in `crates/nativ64-gpu/src/backend/vk/device.rs`; a device that lacks one is
+  indexing, dynamic rendering, synchronization2, demote to helper invocation, subgroup
+  operations in compute and fragment shaders...). The exact list is in
+  `crates/nativ64-gpu/src/backend/vk/` (`device.rs` and `subgroup.rs`); a device that lacks one is
   refused with the name of the first missing feature. A Wayland compositor gives a real
   window; without one, rendering is headless.
 - The tests need no game and no GPU: CI runs them on Mesa's CPU driver (lavapipe).

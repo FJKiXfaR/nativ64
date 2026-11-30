@@ -94,7 +94,7 @@ APIs only (libc as its only dependency).
   the console). `MEM_DECOMMIT`/`MEM_RELEASE` are `mmap(PROT_NONE)`/`munmap`. The CRT heap and the
   default `XMemAlloc` are glibc: thresholds are fixed (`xmem::return_big_blocks_to_the_host`) so
   blocks of 1 MiB or more are `munmap`ped by `free`. The GPU keeps host-pointer imports
-  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB: a lower cap churned dozens of imports and view records per frame) and
+  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB, counting only imports not used in the last two submissions: a lower cap churned dozens of imports and view records per frame) and
   placed images (dropped when memory under them changes). The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
@@ -103,11 +103,17 @@ APIs only (libc as its only dependency).
   (`take_released`). Each `execute` drains the queue first: the image and its cached views go,
   the registry entries that named it are classified again (a hole, or a texture when a new
   resource sits at the same address; `TexState::by_res` gives the indices) and their descriptors
-  are written again. When `vkAllocateMemory` fails for an image, host-owned images (not GPU
-  written) not used by the current submission are destroyed, least recently used first (placed
-  images included), until it succeeds; they are made and uploaded again at next use. The sync
-  visits every registered texture in each submission, so a working set above device memory
-  evicts in a cycle. The root block arena is kept across submissions, made in `DrawState::begin`
+  are written again.
+- Image memory budget (`Gpu::image_budget`): 3 GiB, or `NATIV64_VRAM_BUDGET=<MiB>`, never more
+  than 80% of the device-local heap (`device_budget`). Only the textures a draw's or
+  dispatch's root tables reach are wanted: they get an image, and when there is no room,
+  host-owned images (not GPU written) used neither by the current submission nor earlier in
+  the current frame (or not for 256 submissions, when nothing is presented) are destroyed,
+  least recently used first (placed images included); they are made and uploaded again at next
+  use. A texture that still finds no room reads zero; an image the GPU writes may pass the
+  budget up to `device_budget`. What only a shader that indexes the whole heap could read is
+  made once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round; it
+  evicts nothing and is the first to go. The root block arena is kept across submissions, made in `DrawState::begin`
   before any image, and doubled (or sized to the need if larger) when a submission has more draws.
   `ReplayStats` counts images and placed images alive with their bytes, released and evictions,
   printed every 600 frames and with `NATIV64_PROFILE`.
@@ -231,6 +237,62 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   about 23k lines (decoder 3.6k, IR + structuring 3.3k, resources 3.6k, DXIL emitter 19k): it
   is the long part, with its own spec before any code.
 
+### Texture and view formats
+
+`backend/vk/format.rs` maps DXGI resource and view formats; `texture/format.rs` describes
+storage sizes and planes, not colour conversion. Packed DXGI fields start at the least
+significant bit, whereas Vulkan packed names start at the most significant bit:
+
+| DXGI | Vulkan | Storage |
+| --- | --- | --- |
+| 85 B5G6R5_UNORM | R5G6B5_UNORM_PACK16 | 2 bytes |
+| 86 B5G5R5A1_UNORM | A1R5G5B5_UNORM_PACK16 | 2 bytes |
+| 115 B4G4R4A4_UNORM | A4R4G4B4_UNORM_PACK16 | 2 bytes |
+| 88/92 B8G8R8X8_UNORM/TYPELESS | B8G8R8A8_UNORM, implicit alpha one | 4 bytes |
+| 93 B8G8R8X8_UNORM_SRGB | B8G8R8A8_SRGB, implicit alpha one | 4 bytes |
+
+A4R4G4B4 is an optional core Vulkan 1.3 format; image creation can fail when the
+device lacks support. There is no expanded RGBA fallback for unsupported packed formats. X8 alpha
+references become one **before** the requested component mapping, including alpha broadcast
+to RGB. No additional console R8G8B8X8-like format number is established here.
+
+Signed-normalized DXGI views (13/31/37/51/58/63) retain SNORM instead of falling back
+to the resource interpretation. An unsupported sampled view format is refused.
+An sRGB sampled view applies Vulkan's RGB decoding once; alpha stays UNORM. The resource
+and view may have different encodings through `MUTABLE_FORMAT`. Presentation uses the
+**resource image's** format, not its last sampled/target view. Its blit pairs UNORM with
+UNORM or sRGB with sRGB in `SRGB_NONLINEAR` surface colour space, preserving encoded pixel
+values (apart from filtering/quantisation). A mismatched-only surface is refused; changing
+the source encoding rebuilds the swapchain. This does not establish console scanout gamma,
+HDR, colour LUTs or the interpretation of still-undecoded PresentX plane parameters.
+
+`shader/resource.rs` handles unified GFX10 **buffer** formats, where numeric type is part
+of FORMAT, rather than an independent NUM_FORMAT field. UNORM, SNORM, UINT, SINT and FLOAT
+loads select unified FORMAT or legacy DFMT/NFMT using RESOURCE_LEVEL (word 3 bit 24),
+then convert before V# DST_SEL selects channels or constants (integer one for UINT/SINT,
+float one otherwise). Registered buffer SRVs carry their component mapping in the view
+record too. Scaled and other unsupported packed buffer formats remain unsupported.
+Raw T# descriptors are not decoded by this backend: registered texture SRVs supply the
+DXGI format and component mapping. GFX10 image format 130 denotes RGBA8 sRGB, but there is
+no raw T# path here to apply it. Integer texture sampling also needs integer SPIR-V image
+types; the current sampled image arrays are float. These are known coverage gaps, not
+proven causes of the reported colours, and no guessed decoder or numeric conversion is added.
+
+Fact checks (read-only; no reference implementation copied): XCL `gpu/desc.rs:77-78,
+123-147,151-163` establishes unified image codes, packed order, sRGB and DST_SEL;
+X2W `startup_stubs/buffer_format_word3.h:1-4,40-59` establishes buffer selectors
+and `tools/startup/gfx2hlsl.py:173-178` the constant types and RESOURCE_LEVEL selection;
+VIctory `victory-gpu/src/resource.rs:125-128` and the NVIDIA mirror's same file `142-145`
+agree on ordinary packed/X8 sizes. Console 118-120 layouts differ between reference
+summaries and XCL's flag-dependent plane handling (`hle/xg.rs:165-203`); keep the current
+layout pending independent evidence. Sizes for other console-only formats remain unknown.
+The [DXGI format specification](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format),
+[X-channel interpretation](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/interpretation-of-x-channel),
+[Vulkan packed formats](https://docs.vulkan.org/spec/latest/chapters/formats.html) and
+[Vulkan blit conversions](https://docs.vulkan.org/spec/latest/chapters/copies.html#copies-blits)
+supply the API bit-order and transfer-function rules. Unit tests cover known packed pixels,
+X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swizzles.
+
 ### Deviations decided during G1
 
 - **View descriptors are ours, not RDNA2.** A CBV/SRV/UAV/sampler written through the device
@@ -291,6 +353,42 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   read zero). A pool page that is not physical memory fails (logged once with the address).
 - Done at once (null backend: nothing in flight). In G3, after the queue's earlier work.
 
+### Residency of guest memory (target design)
+
+Measured on a heavy scene (frame ~7800): one frame took 24 s with the GPU 1 % busy; 14.7 s of
+its 15.5 s record time were ~38 900 host-pointer imports (~0.38 ms each), 5.3 s of begin were
+the view-record rewrites each dropped import causes, 3.2 s of sync were image LRU churn
+(4 800 evictions, 318 MB re-uploaded). Three causes, one pattern: an LRU whose working set is
+larger than its cap evicts in a cycle.
+
+Model: every piece of guest memory the GPU reads has at most one device copy, kept while
+recently used, dropped least recently used first under a budget, never while the submission in
+progress uses it. "Used" comes from the GPU for bindless reads, from the command stream for
+bounded ones. Steps, each measured on a title run before the next:
+
+1. **Imports protected by frame (built).** `GpuMemory::retire` never drops an import used in
+   the last two submissions (`PROTECTED_SUBMISSIONS`) and the cap counts only the others, so a
+   working set above the cap no longer re-imports and invalidates view records every frame.
+   Target: < 100 imports per frame in a steady scene. Pinned memory can now exceed
+   `NATIV64_IMPORT_CAP_MB` by the working set (watch the RSS). Not done yet: imports as aligned
+   windows keyed by window index, so a run that grows imports one new window.
+2. **Surfaces and the LRU.** One surface per (address, shape) with a view per format, in a slab
+   replacing `images` and `placed`; eviction by per-frame buckets down to a low-water mark
+   (`high * 7/8`), counting every device byte of ours; never a surface of the submission in
+   progress; GPU-written surfaces never freed.
+3. **Dirty pages.** One `PAGEMAP_SCAN` per submission over resident host-owned surfaces, an
+   interval index from written page runs to surfaces, per-subresource dirty bits; hashing only
+   for ranges the kernel refuses to watch.
+4. **Feedback.** Each bindless `textures[i]`/`images[i]` access stores 1 to byte `i` of a
+   host-visible feedback buffer; after the fence the bytes set stamp their surfaces. Unbounded
+   table ranges stop marking every index as wanted (199 k today). Costs one frame of pop-in.
+5. **Budget refresh and mip fallback.** Budget read each frame from `VK_EXT_memory_budget`;
+   a set that does not fit drops top mips, largest first.
+
+Success at ~7800 (1080p, RTX 2070): VRAM <= 4 GiB, RAM (RSS + pins) <= 10 GB, no eviction of
+a surface used in the last 2 frames, < 50 evictions and < 32 MB re-uploaded per frame, < 100
+imports per frame, frame < 33 ms.
+
 ### Reclaiming view registry indices
 
 Measured during loading: ~57k new registry entries a second (constant and placed buffer views
@@ -338,6 +436,37 @@ finds which indices some slot still holds.
 - **Stats** (`NATIV64_VIEW_STATS=1`): one line per sweep with live, free, quarantined, freed,
   roots read (bytes, outside slots) and the time of steps 2 and 3.
 
+### Mesh replay
+
+`backend/vk/mesh.rs`, `pipeline.rs` and `draw.rs` replay `DispatchMesh(x, y, z)` and
+zero-flags `DispatchMeshX(x, 0, 0, 0)` with `vkCmdDrawMeshTasksEXT` (the X form uses
+`x, 1, 1`). Graphics roots, texture residency, static samplers, target format variants,
+dynamic rendering, viewport and scissor follow the ordinary draw path. Mesh pipelines omit
+vertex input, input assembly and the associated dynamic states. The optional extension and
+`meshShader`/`taskShader` features are queried before enablement; absent mesh support refuses
+mesh pipelines while ordinary graphics remains usable. Workgroup counts (each dimension and
+the total), local size, output vertex/primitive counts and LDS are checked against device
+limits. The linked output reservation includes allocation granularity, split half transports
+and conservatively reserves eight components when clip distances are declared; excessive
+output components or memory refuse the pipeline. Subgroup capabilities are checked for the mesh/task stages too.
+
+The translator already emits linked mesh/pixel modules and depth-only mesh modules. It has
+no amplification record or task entry point yet: those PSOs fail with an amplification
+translation reason. Task stage plumbing does not make those programs executable. X flags,
+indirect argument addresses and payload addresses are explicitly refused until their
+semantics are covered; `ExecuteIndirect` remains outside this replay path.
+
+`ReplayStats` keeps `mesh_dispatches`, `mesh_replayed` and `mesh_skips` (pipeline, memory,
+target, state). `NATIV64_PROFILE` prints interval counts and mesh recording time; the memory
+report also prints cumulative counts. Synthetic backend tests check translated mesh rendering,
+the direct X form, graphics roots, scissor, cached pipelines, depth without a PS and named
+refusals. Mesh rendering tests print a skip when the device has no mesh support.
+
+Console facts were read in VIctory `crates/victory-gpu/src/list.rs` (`dispatch_mesh_x`)
+and `draw.rs` (`dispatch_mesh`, graphics roots), without copying code. The Vulkan contract is
+[EXT mesh shader](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
+and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawMeshTasksEXT.html).
+
 ### Validation
 
 - Unit tests per object (slots, refcounts, recorded commands) with the null backend; Vulkan
@@ -364,6 +493,10 @@ finds which indices some slot still holds.
   (a draw the replay skipped prints `not drawn`). The copies stay in host buffers until the
   frame's submission ends (at most 96 and 2 GiB), then are written and freed. Combine with
   `NATIV64_DUMP_FROM` to reach the frame sooner.
+- `NATIV64_VK_FAULT=1` (NVIDIA: `VK_NV_device_diagnostic_checkpoints`, `VK_EXT_device_fault`)
+  sets a checkpoint before each draw and dispatch, noted with the frame, the pipeline and the
+  root block; when a fence wait fails (a GPU fault, NVIDIA Xid 13) it prints the checkpoints the
+  queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.

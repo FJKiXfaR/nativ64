@@ -111,6 +111,7 @@ impl VkBackend<'_> {
         let n = match c {
             Command::Draw { vertices, .. } => *vertices,
             Command::DrawIndexed { indices, .. } => *indices,
+            Command::DispatchMesh { x, .. } | Command::DispatchMeshX { x, .. } => *x,
             _ => 0,
         };
         if let Some(t) = target {
@@ -127,7 +128,10 @@ impl VkBackend<'_> {
         }
         let fresh = self.dd.fresh.take();
         let (pipe, count, res) = match c {
-            Command::Draw { .. } | Command::DrawIndexed { .. } => {
+            Command::Draw { .. }
+            | Command::DrawIndexed { .. }
+            | Command::DispatchMesh { .. }
+            | Command::DispatchMeshX { .. } => {
                 let Some(f) = fresh else {
                     eprintln!("inspect: draw {} not drawn (skipped)", self.dd.count);
                     self.dd.count += 1;
@@ -285,32 +289,20 @@ impl VkBackend<'_> {
         dir().is_some() && super::present::dump_wanted(self.frames)
     }
 
-    /// `NATIV64_DRAW_ONLY=<a>-<b>`: in the frames that are dumped (`NATIV64_DUMP_FRAMES` or
-    /// `NATIV64_DUMP_TARGETS`), only the draws numbered `a..=b` in the frame (counted from 0,
-    /// replayed ones) are recorded, to see what each part of a frame writes. True when this
-    /// draw is left out.
+    /// `NATIV64_DRAW_ONLY=<a>-<b>` (with `NATIV64_DUMP_TARGETS`): in the frames being described,
+    /// only the draws numbered `a..=b` in the frame (counted from 0, replayed ones) are
+    /// recorded, to see what each part of a frame writes. True when this draw is left out.
     pub(super) fn skipped_by_filter(&self) -> bool {
         static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
         static COUNT: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
         let Some((a, b)) = *RANGE.get_or_init(|| {
             let v = std::env::var("NATIV64_DRAW_ONLY").ok()?;
             let (a, b) = v.split_once('-')?;
-            let range = (a.parse().ok()?, b.parse().ok()?);
-            if std::env::var_os("NATIV64_DUMP_FRAMES").is_none_or(|d| d.is_empty())
-                && dir().is_none()
-            {
-                super::log_once(
-                    "NATIV64_DRAW_ONLY has no effect without NATIV64_DUMP_FRAMES or \
-                     NATIV64_DUMP_TARGETS: nothing would be rendered to look at"
-                        .into(),
-                );
-                return None;
-            }
-            Some(range)
+            Some((a.parse().ok()?, b.parse().ok()?))
         }) else {
             return false;
         };
-        if !super::present::dump_wanted(self.frames + 1) {
+        if !self.inspecting() {
             return false;
         }
         let mut c = COUNT.lock().unwrap_or_else(|e| e.into_inner());
@@ -320,84 +312,6 @@ impl VkBackend<'_> {
         let n = c.1;
         c.1 += 1;
         !(a..=b).contains(&n)
-    }
-
-    /// `NATIV64_DRAW_ONLY_PIPELINE=<serial[,serial...]>`: in the frames that are dumped, only the
-    /// draws of those pipelines are recorded. Unlike the draw-index filter this names the
-    /// pipeline directly, so a batch can be isolated without counting draws. True when this
-    /// draw is left out.
-    pub(super) fn skipped_by_serial(&self, serial: usize) -> bool {
-        static SERIALS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
-        let Some(serials) = SERIALS.get_or_init(|| {
-            let v = std::env::var("NATIV64_DRAW_ONLY_PIPELINE").ok()?;
-            let mut out = Vec::new();
-            for part in v.split(',') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                out.push(part.parse().ok()?);
-            }
-            Some(out)
-        }) else {
-            return false;
-        };
-        if !super::present::dump_wanted(self.frames + 1) {
-            return false;
-        }
-        !serials.contains(&serial)
-    }
-
-    /// `NATIV64_DRAW_ONLY_PS=<hex hash>`: in the frames that are dumped, only the draws whose
-    /// pixel shader is that hash are recorded (which text a pixel shader draws, without knowing
-    /// the run's pipeline serial). True when this draw is left out.
-    pub(super) fn skipped_by_ps(&self, pd: &crate::d3d12::pipeline::PipelineData) -> bool {
-        static HASH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let Some(hash) = *HASH.get_or_init(|| {
-            let v = std::env::var("NATIV64_DRAW_ONLY_PS").ok()?;
-            u64::from_str_radix(v.trim(), 16).ok()
-        }) else {
-            return false;
-        };
-        if !super::present::dump_wanted(self.frames + 1) {
-            return false;
-        }
-        let ps = pd
-            .stages
-            .iter()
-            .find(|s| s.name == "pixel")
-            .map(|s| crate::shader::fnv1a64(&s.bytes));
-        ps != Some(hash)
-    }
-
-    /// `NATIV64_DRAW_SKIP_PS=<hex hash>[,<hex>]`: in the frames that are dumped, leave out the
-    /// draws whose pixel shader is one of those hashes (which layer covers what). True when this
-    /// draw is left out.
-    pub(super) fn skipped_by_skip_ps(&self, pd: &crate::d3d12::pipeline::PipelineData) -> bool {
-        static HASHES: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
-        let Some(hashes) = HASHES.get_or_init(|| {
-            let v = std::env::var("NATIV64_DRAW_SKIP_PS").ok()?;
-            let mut out = Vec::new();
-            for part in v.split(',') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                out.push(u64::from_str_radix(part, 16).ok()?);
-            }
-            Some(out)
-        }) else {
-            return false;
-        };
-        if !super::present::dump_wanted(self.frames + 1) {
-            return false;
-        }
-        let ps = pd
-            .stages
-            .iter()
-            .find(|s| s.name == "pixel")
-            .map(|s| crate::shader::fnv1a64(&s.bytes));
-        ps.is_some_and(|h| hashes.contains(&h))
     }
 
     /// One `inspect:` line per command of the frame, cut at 300 characters.
@@ -525,20 +439,7 @@ impl VkBackend<'_> {
             .filter_map(|(&r, i)| i.as_ref().map(|_| r))
             .collect();
         ids.sort_unstable();
-        // `NATIV64_INSPECT_BIG=1`: only the full-size targets (the work target, the presented
-        // one, the A8 mask) - the whole-image dump is far too slow to reach a UI screen.
-        let only_big =
-            std::env::var("NATIV64_INSPECT_BIG").is_ok_and(|v| !v.is_empty() && v != "0");
         for res in ids {
-            if only_big
-                && self
-                    .images
-                    .get(&res)
-                    .and_then(Option::as_ref)
-                    .is_none_or(|t| t.desc.width < 1920)
-            {
-                continue;
-            }
             let Some(rb) = self.read_back(res) else {
                 continue;
             };

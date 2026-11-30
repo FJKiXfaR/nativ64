@@ -1,8 +1,8 @@
 //! Replay of the title's recorded command streams (G3): render targets and textures as
 //! device-local images made on first use, clears, copies and barriers executed, draws replayed
 //! when they can be (`draw.rs`, chunk 10a), compute dispatches likewise (`compute.rs`, chunk
-//! 10c), mesh dispatches and indirect draws counted and skipped. Images are always in `GENERAL`
-//! layout, so a title barrier is one conservative global memory barrier, never a layout change.
+//! 10c), mesh dispatches likewise (`draw.rs`); indirect draws counted and skipped.
+//! Images are always in `GENERAL` layout, so a title barrier is one conservative global memory barrier, never a layout change.
 //!
 //! Buffers are the title's own memory, so buffer copies are plain CPU copies at record time,
 //! in order with the staging of uploads (an upload reads its source bytes while recording).
@@ -14,53 +14,44 @@
 
 use super::draw::ClearValue;
 use super::format::{self, FormatInfo};
+use super::imgheap::{ImageHeap, ImageMem};
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
 use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
-use crate::d3d12::resource::{info_of, info_of_checked, ResourceDesc};
+use crate::d3d12::resource::{info_of, ResourceDesc};
 use crate::texture::Layout;
 use ash::{vk, Device};
 use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
-
-/// How many bytes of the pages over `at..at + len` are not resident (`mincore`); 0 when the
-/// kernel cannot tell. A title's anonymous pages read the shared zero page until they are
-/// written, so a run that grew after its import has pages the driver never pinned.
-#[cfg(test)]
-pub(super) fn absent_bytes(at: usize, len: usize) -> u64 {
-    const PAGE: usize = 4096;
-    if len == 0 {
-        return 0;
-    }
-    let start = at & !(PAGE - 1);
-    let span = (at + len).next_multiple_of(PAGE) - start;
-    let mut v = vec![0u8; span / PAGE];
-    // SAFETY: `v` holds one byte per page of the page-aligned range.
-    if unsafe { libc::mincore(start as *mut libc::c_void, span, v.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    v.iter().filter(|&&b| b & 1 == 0).count() as u64 * PAGE as u64
-}
 
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
 fn committed(at: usize, size: usize) -> bool {
     size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size)
 }
 
-/// How many committed ranges the replay remembers before it drops them.
-const COMMITTED_CACHE_MAX: usize = 1 << 16;
-
 /// `D3D12_RESOURCE_DIMENSION_BUFFER` and `..._TEXTURE2D`.
 const BUFFER: u32 = 1;
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
+/// The most evicted addresses `VkBackend::evicted_at` remembers.
+const EVICTED_CAP: usize = 1 << 16;
+/// `TitleImage::frame` of an image no draw used.
+pub(super) const NEVER: u64 = u64::MAX;
+/// The resource flags of what the GPU writes: render target, depth stencil, unordered access.
+pub(super) const GPU_WRITABLE: u32 = 0x7;
+
+/// The part of the image budget the textures only a whole-heap shader could read may fill: the
+/// rest stays free for what the draws' tables name next.
+pub(super) fn extra_budget(budget: u64) -> u64 {
+    budget - budget / 8
+}
 
 /// A device-local image standing for one title resource.
 pub(super) struct TitleImage {
     pub(super) image: vk::Image,
-    pub(super) memory: vk::DeviceMemory,
+    pub(super) memory: ImageMem,
     pub(super) desc: ResourceDesc,
     pub(super) info: FormatInfo,
     /// The title memory the resource covers (its GPU address).
@@ -77,6 +68,9 @@ pub(super) struct TitleImage {
     pub(super) seen: u64,
     /// The submission that last used the image (eviction spares the current one's).
     pub(super) touched: u64,
+    /// The presented frame count when a draw last used the image (eviction spares the current
+    /// frame's); `NEVER` for one only a whole-heap shader could read.
+    pub(super) frame: u64,
     /// Bytes of device memory (`vkGetImageMemoryRequirements`).
     pub(super) size: u64,
     /// What the write watch told this image's pages last.
@@ -86,6 +80,8 @@ pub(super) struct TitleImage {
     pub(super) views: HashMap<super::textures::TexKey, vk::ImageView>,
     /// The image has `STORAGE` usage (unordered access, chunk 10c).
     pub(super) storage: bool,
+    /// An image at the same address was evicted before this one was made (upload counters).
+    pub(super) reborn: bool,
 }
 
 /// The copyable part of a `TitleImage`, used while recording.
@@ -103,19 +99,6 @@ pub(super) struct Img {
 }
 
 /// Mip levels of a texture description (0 means the whole chain).
-/// The Vulkan sample count of `n` (1 for anything unsupported).
-pub(super) fn sample_count_flags(n: u32) -> vk::SampleCountFlags {
-    match n {
-        2 => vk::SampleCountFlags::TYPE_2,
-        4 => vk::SampleCountFlags::TYPE_4,
-        8 => vk::SampleCountFlags::TYPE_8,
-        16 => vk::SampleCountFlags::TYPE_16,
-        32 => vk::SampleCountFlags::TYPE_32,
-        64 => vk::SampleCountFlags::TYPE_64,
-        _ => vk::SampleCountFlags::TYPE_1,
-    }
-}
-
 pub(super) fn mip_count(desc: &ResourceDesc) -> u32 {
     match u32::from(desc.mip_levels) {
         0 => {
@@ -194,6 +177,31 @@ fn host_memory_note() -> String {
     )
 }
 
+/// Bytes of title memory that were not resident when a texture hash or a GPU import first
+/// read them (`absent_bytes`): over the title's shared pool, pages our reads or the import's
+/// pinning brought in (an anonymous page read is the zero page and costs nothing).
+pub(super) static ABSENT_HASHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(super) static ABSENT_IMPORTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many bytes of the pages over `at..at + len` are not resident (`mincore`); 0 when the
+/// kernel cannot tell.
+pub(super) fn absent_bytes(at: usize, len: usize) -> u64 {
+    const PAGE: usize = 4096;
+    if len == 0 {
+        return 0;
+    }
+    let start = at & !(PAGE - 1);
+    let span = (at + len).next_multiple_of(PAGE) - start;
+    let mut v = vec![0u8; span / PAGE];
+    // SAFETY: `v` holds one byte per page of the page-aligned range.
+    if unsafe { libc::mincore(start as *mut libc::c_void, span, v.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    v.iter().filter(|&&b| b & 1 == 0).count() as u64 * PAGE as u64
+}
+
 /// Frees staging buffers whose submission has completed (or failed before using them).
 fn free_staging(gpu: &Gpu, staging: Vec<Staging>) {
     for s in staging {
@@ -222,9 +230,11 @@ pub struct ReplayStats {
     /// Compute dispatches recorded into Vulkan (the rest are in `dispatch_skips`, or mesh).
     pub dispatched: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
+    /// Mesh commands seen (also included in `dispatches`), replayed and skipped.
+    pub mesh_dispatches: u64,
+    pub mesh_replayed: u64,
+    pub mesh_skips: super::draw::DrawSkips,
     pub skipped: u64,
-    /// `Write{32,64}BitValueBottomOfPipeX` writes applied to title memory, and waits observed.
-    pub gpu_writes: u64,
     /// Bytes of host texture memory hashed, and textures uploaded because the hash changed.
     pub hashed: u64,
     /// Textures not hashed because the write watch saw none of their pages written.
@@ -257,34 +267,40 @@ pub struct VkBackend<'g> {
     /// Images of placed views (memory with a description, no resource), by address and
     /// description words.
     pub(super) placed: HashMap<super::textures::PlacedKey, Option<TitleImage>>,
+    /// The device memory of `images` and `placed`.
+    heap: ImageHeap,
     pub(super) tex: TexState,
     pub(super) draw: super::draw::DrawState<'g>,
     pub stats: ReplayStats,
     logged: HashSet<Discriminant<Command>>,
-    /// `(address, size)` ranges already known to be committed title memory. The check takes the
-    /// host memory table's global lock, which the title's allocator threads also contend for; a
-    /// fence address repeats every frame, so its answer is worth keeping. The set is dropped
-    /// whenever the memory table reported a change.
-    committed_ok: HashSet<(usize, usize)>,
     pub(super) swapchains: HashMap<usize, Option<super::Swapchain<'g>>>,
     pub(super) dump: Option<std::path::PathBuf>,
     pub(super) frames: u64,
-    /// Set when a submission failed with a lost device: the device does not come back, so
-    /// replaying is pointless (and every later Vulkan call would fail the same way).
-    pub(crate) device_lost: bool,
-    /// The `GpuMemory` import generation the import table was last filled from.
-    imports_gen: u64,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
-    /// A dispatch in this submission was skipped: an indirect argument buffer may hold what it
-    /// should have written, so indirect execution is not replayed from it.
-    pub(super) dispatch_skipped: bool,
-    /// A mesh dispatch in this submission was skipped: the title's GPU-driven buffers hold what
-    /// it should have written, so with `NATIV64_MESH_QUARANTINE` the draws that would read them
-    /// are left out too (a GPU fault from garbage pointers is worse than a missing frame).
-    pub(super) mesh_skipped: bool,
+    /// The addresses of evicted images not made again since (upload counters): at most one
+    /// per address a texture was made at.
+    pub(super) evicted_at: HashSet<u64>,
+    /// When the last `NATIV64_MEM_REPORT` line was printed.
+    mem_report: Option<std::time::Instant>,
+    /// Device bytes of the images alive (`images` and `placed`), kept up to date.
+    pub(super) image_live: u64,
+    /// The most `image_live` may reach, read at the start of each execute
+    /// (`Gpu::image_budget`).
+    alloc_budget: u64,
+    /// The most `image_live` may reach for an image the GPU writes, when nothing is left to
+    /// evict under `alloc_budget` (`Gpu::device_budget`).
+    hard_budget: u64,
+    /// While the textures only a whole-heap shader could read are made: they take the room
+    /// under `extra_budget` and evict nothing.
+    pub(super) extra: bool,
+    /// An image found no room in this round of extras.
+    pub(super) extra_full: bool,
+    /// The submission in which an image found no room (nothing left to evict): no other image
+    /// is made in it, so that a wanted set larger than the budget costs one failure, not one
+    /// eviction scan per image.
+    pub(super) full_at: Option<u64>,
     /// Tests: the most device memory the images may hold (a failing allocation beyond it).
-
     #[cfg(test)]
     pub(super) budget: Option<u64>,
     /// In tests: the bytes of images kept alive after a sync, in place of the device's.
@@ -408,71 +424,7 @@ pub(super) fn stage_bytes(g: &Gpu, data: &[u8], staging: &mut Vec<Staging>) -> R
     }
 }
 
-/// The title's hang watchdog progress counter (`sub_1422159F0` writes `QueryPerformanceCounter`
-/// values to this VA; `sub_142215A60` fails the title after ~30 s without a change). A
-/// synchronous replay that runs for a long time here is slow, not hung, so while one runs a
-/// helper thread keeps the counter moving; `NATIV64_WATCHDOG_POKE=1` turns that on (off by
-/// default: with the watchdog thread patched out it is not needed).
-const WATCHDOG_COUNTER_VA: usize = 0x1471_B6338;
-
-static POKE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static POKE_STARTED: std::sync::Once = std::sync::Once::new();
-
-/// A `QueryPerformanceCounter`-like value (our implementation reports monotonic nanoseconds).
-fn qpc_now() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is ours and CLOCK_MONOTONIC is valid.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-}
-
-/// A once-per-process thread that writes the progress counter while a replay runs. It is not
-/// joined (one sleeping thread for the process); `WatchdogPoke` only flips the flag, so an
-/// execute never waits for it.
-struct WatchdogPoke;
-
-impl WatchdogPoke {
-    fn start() -> Self {
-        if std::env::var("NATIV64_WATCHDOG_POKE").map_or(true, |v| v == "0") {
-            return WatchdogPoke;
-        }
-        let Some(address) = nativ64::process::image_base_of(WATCHDOG_COUNTER_VA)
-            .map(|base| base + WATCHDOG_COUNTER_VA - 0x1_4000_0000)
-        else {
-            return WatchdogPoke;
-        };
-        POKE_STARTED.call_once(move || {
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                if !POKE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
-                }
-                // SAFETY: the counter is the title image's own .data (mapped and writable); an
-                // 8-byte aligned store is atomic for the title's readers.
-                unsafe { (address as *mut u64).write_volatile(qpc_now()) };
-            });
-        });
-        POKE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-        WatchdogPoke
-    }
-}
-
-impl Drop for WatchdogPoke {
-    fn drop(&mut self) {
-        POKE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 impl<'g> VkBackend<'g> {
-    /// Builds every pipeline the dump directory holds into this device's pipeline cache: the
-    /// offline half of the warm-up (`nativ64-precompile`). No draw runs.
-    pub fn precompile(&mut self, dir: &std::path::Path) -> std::result::Result<usize, String> {
-        super::pdump::build_all(self.gpu, &mut self.draw, dir)
-    }
-
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,
@@ -482,17 +434,21 @@ impl<'g> VkBackend<'g> {
             draw: super::draw::DrawState::new(gpu),
             stats: ReplayStats::default(),
             logged: HashSet::new(),
-            committed_ok: HashSet::new(),
             swapchains: HashMap::new(),
             dump: None,
             frames: 0,
-            device_lost: false,
-            imports_gen: 0,
             dd: Default::default(),
-            dispatch_skipped: false,
-            mesh_skipped: false,
+            evicted_at: HashSet::new(),
+            mem_report: None,
+            image_live: 0,
+            alloc_budget: u64::MAX,
+            hard_budget: u64::MAX,
+            extra: false,
+            extra_full: false,
+            full_at: None,
             #[cfg(test)]
             budget: None,
+            heap: ImageHeap::default(),
             #[cfg(test)]
             trim_budget: None,
         }
@@ -500,68 +456,14 @@ impl<'g> VkBackend<'g> {
 
     /// Replay `lists` in order and wait for the GPU to be idle.
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
-        self.mesh_skipped = false;
-        // `NATIV64_SUBMIT_SPLIT=<commands>`: submit in batches of lists up to that size, each
-        // waited for, so one huge submission cannot monopolise the GPU and a device loss lands
-        // on a small batch instead of a frame. The batches are walked here, not by recursing:
-        // a frame's lists include hundreds of empty ones and a recursion per list overflows the
-        // stack (the frames of this title are 20,000 lists).
-        let split = submit_split();
-        if split > 0 {
-            // batches of lists, and a list longer than the batch is cut into command slices:
-            // state does not carry between lists, but the order inside one does, so only lists
-            // are merged, never cut across their boundaries
-            for list in lists {
-                if list.is_empty() {
-                    self.replay_one(std::slice::from_ref(list));
-                    continue;
-                }
-                for chunk in list.chunks(split) {
-                    let one = vec![chunk.to_vec()];
-                    self.replay_one(&one);
-                }
-            }
-            return;
-        }
-        self.replay_one(lists);
-    }
-
-    /// One submission's worth of lists: the replay itself (the split above hands it batches).
-    fn replay_one(&mut self, lists: &[Vec<Command>]) {
-        // `NATIV64_DUMP_LISTS=<dir>`: every submission's commands to a file, so the one a device
-        // loss names (the last written before the fault) can be read in full
-        if let Some(dir) = std::env::var_os("NATIV64_DUMP_LISTS") {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = std::path::PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let mut out = String::new();
-            for (k, list) in lists.iter().enumerate() {
-                out.push_str(&format!("list {k}: {} commands\n", list.len()));
-                for c in list {
-                    out.push_str(&format!("{c:?}\n"));
-                }
-            }
-            let _ = std::fs::write(dir.join(format!("submit-{n:07}.txt")), out);
-        }
-        self.dispatch_skipped = false;
-        if !self.device_lost {
-            // a pipeline cache write is due when new pipelines were made (the runner may exit
-            // through `_exit`, which skips `Drop`)
-            self.gpu.maybe_save_pipeline_cache();
-        }
-        if self.device_lost {
-            log_once("not replaying: the Vulkan device was lost (the title keeps running)".into());
-            return;
-        }
-        // A long synchronous replay must not look like a hang to the title's watchdog.
-        let _poke = WatchdogPoke::start();
         let gpu = self.gpu;
         let t0 = std::time::Instant::now();
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
+        let t = super::profile::exec_timer(super::profile::Exec::ReapNs);
         self.reap();
+        drop(t);
         // draws and dispatches: each needs a root block, and the resources they read
         let draws = lists
             .iter()
@@ -569,23 +471,32 @@ impl<'g> VkBackend<'g> {
             .filter(|c| {
                 matches!(
                     c,
-                    Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. }
+                    Command::Draw { .. }
+                        | Command::DrawIndexed { .. }
+                        | Command::Dispatch { .. }
+                        | Command::DispatchMesh { .. }
+                        | Command::DispatchMeshX { .. }
                 )
             })
             .count();
-        if self.draw.begin(draws) {
-            self.committed_ok.clear();
-        }
+        let t = super::profile::exec_timer(super::profile::Exec::BeginNs);
+        self.draw.begin(draws);
+        drop(t);
+        let t = super::profile::exec_timer(super::profile::Exec::PlacedNs);
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
-        // A submission that takes seconds is what starves the title's frame loop (its watchdog
-        // fails after ~30 s without progress): name it with its sizes.
-        let started = std::time::Instant::now();
-        let lists_seen = lists.len();
-        let commands_seen: u64 = lists.iter().map(|l| l.len() as u64).sum();
-        let (drawn0, dispatched0) = (self.stats.drawn, self.stats.dispatched);
-        let hashed0 = self.stats.hashed;
+        drop(t);
         self.tex.submission += 1;
+        #[cfg(test)]
+        {
+            self.alloc_budget = self.budget.unwrap_or(u64::MAX);
+            self.hard_budget = self.alloc_budget;
+        }
+        #[cfg(not(test))]
+        {
+            self.alloc_budget = gpu.image_budget();
+            self.hard_budget = gpu.device_budget();
+        }
         super::profile::count(super::profile::Count::Submissions, 1);
         let ts = super::profile::start();
         let t_sync = std::time::Instant::now();
@@ -593,7 +504,11 @@ impl<'g> VkBackend<'g> {
         let step = super::profile::step(super::profile::Step::Sync);
         if draws > 0 {
             // what the draws can read gets an image; the rest stays out of device memory
-            self.tex.wanted = super::residency::scan(lists, &mut self.tex.reads);
+            let prep = super::profile::exec_timer(super::profile::Exec::PrepNs);
+            let scan = super::residency::scan(lists, &mut self.tex.reads);
+            self.tex.wanted = scan.wanted;
+            self.tex.whole = scan.whole;
+            drop(prep);
             // The textures are synced in passes of at most `UPLOAD_CAP` staged bytes, each
             // submitted and waited for, so that the staging of a scene change's textures
             // does not pile up (pinned host memory) before the draws.
@@ -623,204 +538,59 @@ impl<'g> VkBackend<'g> {
         let _step = super::profile::step(super::profile::Step::Record);
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
-        // the replay's commands, in batches when NATIV64_SUBMIT_SPLIT says so (each batch is
-        // recorded and waited for; the textures were synced once above)
-        let split = submit_split();
-        let mut chunks: Vec<(usize, usize)> = Vec::new();
-        {
-            let mut start = 0;
-            let mut acc = 0usize;
-            for (i, l) in lists.iter().enumerate() {
-                acc += l.len();
-                if (split > 0 && acc >= split) || i + 1 == lists.len() {
-                    chunks.push((start, i + 1));
-                    start = i + 1;
-                    acc = 0;
-                }
-            }
-        }
-        let mut results = Vec::new();
-        for (a, b) in chunks {
-            let chunk = &lists[a..b];
-            let r = gpu.submit_once(|d, cb| {
-                let replay_started = super::profile::start();
-                for list in chunk {
-                    self.stats.lists += 1;
-                    self.draw.reset_list();
-                    for c in list {
-                        self.stats.commands += 1;
-                        if self.inspecting() {
-                            self.inspect_command(c);
-                        }
-                        // A command that takes milliseconds names a replay hot spot (the frame
-                        // budget of a fast frame here is a few tens of them).
-                        let command_started = std::time::Instant::now();
-                        let tc = super::profile::start();
-                        self.record(d, cb, c, &mut staging);
-                        super::profile::stop(super::profile::Phase::Cmds, tc);
-                        self.snap_after(d, cb, c);
-                        if matches!(c, Command::Dispatch { .. }) {
-                            super::profile::stop(super::profile::Phase::Disp, tc);
-                        }
-                        let took = command_started.elapsed();
-                        if took.as_millis() >= 2 {
-                            let mut what = format!("{c:?}");
-                            what.truncate(120);
-                            eprintln!("nativ64-gpu: recording {what} took {} ms", took.as_millis());
-                        }
-                        if matches!(
-                            c,
-                            Command::ClearRenderTarget { .. }
-                                | Command::ClearDepthStencil { .. }
-                                | Command::CopyTextureRegion { .. }
-                                | Command::CopyResource { .. }
-                        ) {
-                            global_barrier(d, cb);
-                        }
+        let r = gpu.submit_once(|d, cb| {
+            for list in lists {
+                self.stats.lists += 1;
+                self.draw.reset_list();
+                for c in list {
+                    self.stats.commands += 1;
+                    if self.inspecting() {
+                        self.inspect_command(c);
                     }
-                    self.end_rendering(d, cb);
-                }
-                super::profile::stop(super::profile::Phase::Replay, replay_started);
-                super::pipeline::log_submission_serials();
-                // The flat/global addresses the recorded shaders translate go through the import
-                // table: fill it after recording, before the submit runs the commands.
-                if let Some(Some(bl)) = self.draw.bindless.as_mut() {
-                    bl.clear_clamp_log();
-                }
-                let generation = self.draw.mem.import_generation();
-                if generation != self.imports_gen {
-                    self.imports_gen = generation;
-                    let ranges = self.draw.mem.import_ranges();
-                    if let Some(Some(bl)) = self.draw.bindless.as_mut() {
-                        bl.update_imports(&ranges);
+                    let tc = super::profile::start();
+                    self.record(d, cb, c, &mut staging);
+                    super::profile::stop(super::profile::Phase::Cmds, tc);
+                    self.snap_after(d, cb, c);
+                    if matches!(c, Command::Dispatch { .. }) {
+                        super::profile::stop(super::profile::Phase::Disp, tc);
+                    }
+                    if matches!(
+                        c,
+                        Command::DispatchMesh { .. } | Command::DispatchMeshX { .. }
+                    ) {
+                        super::profile::stop(super::profile::Phase::Mesh, tc);
+                    }
+                    if matches!(
+                        c,
+                        Command::ClearRenderTarget { .. }
+                            | Command::ClearDepthStencil { .. }
+                            | Command::CopyTextureRegion { .. }
+                            | Command::CopyResource { .. }
+                    ) {
+                        global_barrier(d, cb);
                     }
                 }
-            });
-            if let Err(e) = &r {
-                if format!("{e}").contains("device has been lost") {
-                    results.push(r);
-                    break;
-                }
-                log_once(format!("replay batch failed: {e}"));
+                self.end_rendering(d, cb);
             }
-            free_staging(gpu, std::mem::take(&mut staging));
-        }
-        let r = match results.pop() {
-            Some(r) => r,
-            None => Ok(()),
-        };
-        // `NATIV64_LOOP_CLAMP`: did a shader stop a loop this submission?
-        if let Some(Some(bl)) = self.draw.bindless.as_ref() {
-            let n = bl.clamp_count();
-            if n > 0 {
-                eprintln!(
-                    "nativ64-gpu: the loop clamp stopped {n} loop(s) in the last submission{}",
-                    if std::env::var_os("NATIV64_LOG_SUBMIT").is_some() {
-                        " (serials above)"
-                    } else {
-                        " (set NATIV64_LOG_SUBMIT for the serials)"
-                    }
-                );
-            }
-        }
+        });
         if let Err(e) = r {
-            let lost = format!("{e}").contains("device has been lost");
-            log_once(format!(
-                "replay submission failed: {e} ({lists_seen} lists, {commands_seen} commands, \
-                 {} draws, {} dispatches)",
-                self.stats.drawn - drawn0,
-                self.stats.dispatched - dispatched0
-            ));
-            if lost {
-                self.device_lost = true;
-                let named = gpu.log_device_fault();
-                let drawn = super::draw::last_drawn();
-                // no pipeline is skipped here: the loss may be non-deterministic, and the last
-                // drawn pipelines are usually innocent (skipping the mesh empties the world).
-                // The recovery in `backend::with` names a draw only when the loss repeats.
-                // a development run should not leave a black window behind: snapshot what was
-                // being replayed and stop, so the script that started the run sees a failure
-                let ranges = self.draw.mem.import_ranges();
-                write_fault_snapshot(lists, &named, &drawn, self.frames, &format!("{e}"), &ranges);
-                if exit_on_device_lost() {
-                    eprintln!(
-                        "nativ64-gpu: exiting (NATIV64_EXIT_ON_DEVICE_LOST=0 keeps the process)"
-                    );
-                    std::process::exit(9);
-                }
-                if !drawn.is_empty() {
-                    let list = drawn
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    eprintln!(
-                        "nativ64-gpu: the last {} recorded draws' pipelines: {list} \
-                         (NATIV64_SKIP_PIPELINE=... isolates one)",
-                        drawn.len()
-                    );
-                }
-                let ranges = self.draw.mem.import_ranges();
-                for pair in named.chunks(2) {
-                    let (addr, precision) = (pair[0], pair.get(1).copied().unwrap_or(0));
-                    let mut hit = false;
-                    for &(start, end, dev) in &ranges {
-                        // the fault address is a device address: find the import whose device
-                        // range holds it (the title range maps to it)
-                        let span = end - start;
-                        if addr >= dev && addr < dev + span {
-                            hit = true;
-                            log_once(format!(
-                                "device fault address {addr:#x} is in the import of title {start:#x}..{end:#x} at device {dev:#x} (+{:#x}, precision {precision:#x})",
-                                addr - dev
-                            ));
-                        } else if addr + precision >= dev && addr < dev + span && precision != 0 {
-                            hit = true;
-                            log_once(format!(
-                                "device fault address {addr:#x} (precision {precision:#x}) touches the import of title {start:#x}..{end:#x} at device {dev:#x}"
-                            ));
-                        }
-                    }
-                    if !hit {
-                        log_once(format!(
-                            "device fault address {addr:#x} (precision {precision:#x}) is outside all {} imported ranges",
-                            ranges.len()
-                        ));
-                    }
-                }
-            }
+            log_once(format!("replay submission failed: {e}"));
         }
         self.finish_draw_dump();
         self.draw.end();
         free_staging(gpu, staging);
-        let elapsed = started.elapsed();
-        if elapsed.as_secs_f64() > 2.0 {
-            eprintln!(
-                "nativ64-gpu: a replay of {lists_seen} lists ({commands_seen} commands, {} draws, \
-                 {} dispatches, {} MB hashed) took {:.1} s ({:.1} s texture sync, {:.1} s lists)",
-                self.stats.drawn - drawn0,
-                self.stats.dispatched - dispatched0,
-                (self.stats.hashed - hashed0) >> 20,
-                elapsed.as_secs_f64(),
-                sync.as_secs_f64(),
-                (elapsed - sync).as_secs_f64()
-            );
-        }
         self.tex.ring.end_submission(gpu);
         self.refresh_stats();
+        self.mem_report();
         super::profile::stop(super::profile::Phase::Record, tr);
         let total = t0.elapsed();
+        let record = t_record.elapsed();
+        let took = super::profile::exec_take();
+        super::profile::frame_execute(&took, total, sync, record);
         if total >= super::profile::SLOW_EXECUTE {
             eprintln!(
                 "nativ64-gpu: {}",
-                super::profile::slow_line(
-                    total,
-                    sync,
-                    passes,
-                    t_record.elapsed(),
-                    draws,
-                    super::profile::exec_take()
-                )
+                super::profile::slow_line(total, sync, passes, record, draws, took)
             );
         }
     }
@@ -841,9 +611,10 @@ impl<'g> VkBackend<'g> {
         // SAFETY: `res` was recorded by a list method from a live resource of ours.
         let (desc, address) = unsafe { info_of(res as *mut _) }?;
         let submission = self.tex.submission;
+        let frames = self.frames;
         if let Some(Some(t)) = self.images.get_mut(&res) {
             if t.desc == desc {
-                t.touched = submission;
+                (t.touched, t.frame) = (submission, frames);
                 return Some(t.img());
             }
         }
@@ -879,7 +650,13 @@ impl<'g> VkBackend<'g> {
         desc: ResourceDesc,
         address: u64,
     ) -> Option<TitleImage> {
-        if !matches!(desc.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) {
+        let _t = super::profile::exec_timer(super::profile::Exec::ImageNs);
+        super::profile::exec_add(super::profile::Exec::Images, 1);
+        if desc.dimension == TEXTURE1D {
+            log_once("no image for a 1D texture".into());
+            return None;
+        }
+        if desc.dimension != TEXTURE2D && desc.dimension != TEXTURE3D {
             log_once(format!(
                 "no image for resource dimension {}",
                 desc.dimension
@@ -894,22 +671,9 @@ impl<'g> VkBackend<'g> {
             log_once("no image in a BC format: the device lacks textureCompressionBC".into());
             return None;
         }
-        // A multisampled image is a render target (or depth target) only: it is never sampled
-        // (Vulkan cannot sample it with an ordinary sampler) and its host memory is not
-        // uploaded; the title resolves it into a single-sample image (`ResolveSubresource`).
-        let msaa = desc.sample_count > 1;
-        let attachment =
-            desc.flags & (format::FLAG_DEPTH_STENCIL | format::FLAG_RENDER_TARGET) != 0;
-        if msaa && !attachment {
+        if desc.sample_count > 1 {
             log_once(format!(
-                "no image for a {}-sample texture that is neither a render nor a depth target",
-                desc.sample_count
-            ));
-            return None;
-        }
-        if msaa && sample_count_flags(desc.sample_count) == vk::SampleCountFlags::TYPE_1 {
-            log_once(format!(
-                "no Vulkan sample count for {} samples",
+                "no image for a multisampled texture ({} samples)",
                 desc.sample_count
             ));
             return None;
@@ -917,20 +681,12 @@ impl<'g> VkBackend<'g> {
         let (Ok(w), h) = (u32::try_from(desc.width), desc.height) else {
             return None;
         };
-        // A 1D texture is a width: Vulkan wants height 1 and a TYPE_1D image.
-        let one_d = desc.dimension == TEXTURE1D;
-        let h = if one_d { 1 } else { h };
         if w == 0 || h == 0 {
             return None;
         }
-        let mut usage = if msaa {
-            // The source of a resolve.
-            vk::ImageUsageFlags::TRANSFER_SRC
-        } else {
-            vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::SAMPLED
-        };
+        let mut usage = vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED;
         if desc.flags & format::FLAG_DEPTH_STENCIL != 0 {
             usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
         } else if desc.flags & format::FLAG_RENDER_TARGET != 0 {
@@ -951,25 +707,59 @@ impl<'g> VkBackend<'g> {
                 flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
             }
         }
+        let volume = desc.dimension == TEXTURE3D;
+        let image_type = if volume {
+            vk::ImageType::TYPE_3D
+        } else {
+            vk::ImageType::TYPE_2D
+        };
+        // The device may not offer every usage the title asks for with this format: a usage
+        // that Vulkan would reject is dropped (storage) or the image is skipped (attachments,
+        // which the draws need).
+        let usable = |usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags| {
+            // SAFETY: a query on a physical device of this instance.
+            unsafe {
+                self.gpu
+                    .instance
+                    .get_physical_device_image_format_properties(
+                        self.gpu.phys,
+                        info.format,
+                        image_type,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        flags,
+                    )
+            }
+            .is_ok()
+        };
         if storage {
-            usage |= vk::ImageUsageFlags::STORAGE;
+            if usable(usage | vk::ImageUsageFlags::STORAGE, flags) {
+                usage |= vk::ImageUsageFlags::STORAGE;
+            } else {
+                log_once(format!(
+                    "{:?} images cannot be storage images on this device",
+                    info.format
+                ));
+                storage = false;
+                flags &= !vk::ImageCreateFlags::EXTENDED_USAGE;
+            }
+        }
+        if !usable(usage, flags) {
+            log_once(format!(
+                "no image in {:?} with usage {usage:?} on this device",
+                info.format
+            ));
+            return None;
         }
         let n = u32::from(desc.depth_or_array_size).max(1);
-        let volume = desc.dimension == TEXTURE3D;
         // views may reinterpret the format (typeless, sRGB); 2D arrays of 6 layers or a
         // multiple may be cubes
-        if !volume && !one_d && n % 6 == 0 && u64::from(h) == desc.width {
+        if !volume && n % 6 == 0 && u64::from(h) == desc.width {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
-            .image_type(if volume {
-                vk::ImageType::TYPE_3D
-            } else if one_d {
-                vk::ImageType::TYPE_1D
-            } else {
-                vk::ImageType::TYPE_2D
-            })
+            .image_type(image_type)
             .format(info.format)
             .extent(vk::Extent3D {
                 width: w,
@@ -978,7 +768,7 @@ impl<'g> VkBackend<'g> {
             })
             .mip_levels(mip_count(&desc))
             .array_layers(if volume { 1 } else { n })
-            .samples(sample_count_flags(desc.sample_count))
+            .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
@@ -992,26 +782,60 @@ impl<'g> VkBackend<'g> {
                 }
             };
             let req = d.get_image_memory_requirements(image);
-            let mut mem = self.allocate_image_memory(d, &req);
-            if mem.is_none() {
+            let full = self.full_at == Some(self.tex.submission);
+            let written = desc.flags & GPU_WRITABLE != 0;
+            if full && !written {
+                d.destroy_image(image, None);
+                return None;
+            }
+            // tests set the budget between two submissions, without an execute
+            #[cfg(test)]
+            if let Some(b) = self.budget {
+                (self.alloc_budget, self.hard_budget) = (b, b);
+            }
+            #[cfg(test)]
+            if self.budget.is_none() {
+                (self.alloc_budget, self.hard_budget) = (u64::MAX, u64::MAX);
+            }
+            let limit = if self.extra {
+                extra_budget(self.alloc_budget)
+            } else {
+                self.alloc_budget
+            };
+            let mut mem = self.allocate_image_memory(d, &req, limit);
+            if mem.is_none() && !self.extra && !full {
+                let _t = super::profile::exec_timer(super::profile::Exec::EvictNs);
                 // out of device memory: host-owned images not used by this submission are
                 // freed (they upload again when next made), oldest first
                 for victim in self.eviction_order() {
                     self.evict(victim);
-                    mem = self.allocate_image_memory(d, &req);
+                    mem = self.allocate_image_memory(d, &req, limit);
                     if mem.is_some() {
                         break;
                     }
                 }
             }
+            // a draw or dispatch cannot do without what it writes: over the budget of the
+            // textures, while the device has room
+            if mem.is_none() && !self.extra && written && self.hard_budget > limit {
+                mem = self.allocate_image_memory(d, &req, self.hard_budget);
+            }
             let Some(memory) = mem else {
+                if self.extra {
+                    self.extra_full = true;
+                    d.destroy_image(image, None);
+                    return None;
+                }
                 log_once(format!("no memory for an image of {desc:?}"));
+                self.full_at = Some(self.tex.submission);
                 d.destroy_image(image, None);
                 return None;
             };
-            if d.bind_image_memory(image, memory, 0).is_err() {
-                d.free_memory(memory, None);
+            if d.bind_image_memory(image, memory.memory, memory.offset)
+                .is_err()
+            {
                 d.destroy_image(image, None);
+                self.heap.free(d, memory);
                 return None;
             }
             let b = [vk::ImageMemoryBarrier::default()
@@ -1037,17 +861,14 @@ impl<'g> VkBackend<'g> {
                 &[],
                 &b,
             );
-            let layout = if msaa {
-                None
-            } else {
-                match Layout::new(&desc) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        log_once(format!("no host layout for {desc:?}: {e}"));
-                        None
-                    }
+            let layout = match Layout::new(&desc) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    log_once(format!("no host layout for {desc:?}: {e}"));
+                    None
                 }
             };
+            self.image_live += req.size;
             Some(TitleImage {
                 image,
                 memory,
@@ -1055,38 +876,32 @@ impl<'g> VkBackend<'g> {
                 info,
                 address,
                 layout,
-                gpu_owned: msaa,
+                gpu_owned: false,
                 uploaded: None,
                 uploads: 0,
                 seen: 0,
-                touched: self.tex.submission,
+                touched: if self.extra { 0 } else { self.tex.submission },
+                frame: if self.extra { NEVER } else { self.frames },
                 size: req.size,
                 watched: Default::default(),
                 views: HashMap::new(),
                 storage,
+                reborn: self.evicted_at.remove(&address),
             })
         }
     }
 
-    /// Device-local memory for an image, None when the device has none (or, in tests, when the
-    /// budget is spent).
+    /// Device-local memory for an image, None when the device has none or the images would
+    /// pass `budget` bytes.
     fn allocate_image_memory(
-        &self,
+        &mut self,
         d: &Device,
         req: &vk::MemoryRequirements,
-    ) -> Option<vk::DeviceMemory> {
-        #[cfg(test)]
-        if let Some(budget) = self.budget {
-            let live: u64 = self
-                .images
-                .values()
-                .chain(self.placed.values())
-                .flatten()
-                .map(|t| t.size)
-                .sum();
-            if live + req.size > budget {
-                return None;
-            }
+        budget: u64,
+    ) -> Option<ImageMem> {
+        let _t = super::profile::exec_timer(super::profile::Exec::AllocNs);
+        if self.image_live.saturating_add(req.size) > budget {
+            return None;
         }
         let Some(ty) = self
             .gpu
@@ -1098,16 +913,7 @@ impl<'g> VkBackend<'g> {
             ));
             return None;
         };
-        // SAFETY: a plain allocation; the caller binds or frees it.
-        let r = unsafe {
-            d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ty),
-                None,
-            )
-        };
-        match r {
+        match self.heap.alloc(d, ty, req) {
             Ok(m) => Some(m),
             Err(e) => {
                 log_once(format!(
@@ -1137,17 +943,81 @@ impl<'g> VkBackend<'g> {
         self.stats.placed_bytes = bytes;
     }
 
+    /// Remembers that an image at `address` was evicted (upload counters); the set is
+    /// emptied past `EVICTED_CAP` addresses so that it stays bounded.
+    pub(super) fn note_evicted(&mut self, address: u64) {
+        if self.evicted_at.len() >= EVICTED_CAP {
+            self.evicted_at.clear();
+        }
+        self.evicted_at.insert(address);
+    }
+
+    /// `NATIV64_MEM_REPORT=<seconds>`: the memory line at most once in that period, from
+    /// `execute` (scene loads present nothing for minutes).
+    fn mem_report(&mut self) {
+        static PERIOD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let Some(period) = *PERIOD.get_or_init(|| {
+            std::env::var("NATIV64_MEM_REPORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&s| s > 0)
+        }) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .mem_report
+            .is_some_and(|t| now.duration_since(t).as_secs() < period)
+        {
+            return;
+        }
+        self.mem_report = Some(now);
+        let line = self.memory_line();
+        eprintln!("{line}");
+    }
+
     /// A line of memory counters (every 600 frames, and with `NATIV64_PROFILE`).
     pub(super) fn memory_line(&mut self) -> String {
         self.refresh_stats();
         let host = host_memory_note();
+        let (blocks, block_bytes) = self.heap.held();
+        let ours = format!(
+            "heap blocks {blocks} ({} MiB), staging {} MiB, imports {} ({} MiB, retired {}), \
+             view registry {} (~{} MiB), tex entries {}, bound {}+{}, evicted addresses {}, \
+             pipelines {}, image views {}",
+            block_bytes >> 20,
+            self.tex.ring.cap() >> 20,
+            self.draw.mem.imports(),
+            self.draw.mem.imported_bytes() >> 20,
+            self.draw.mem.retired(),
+            crate::d3d12::descriptor::view_capacity(),
+            (crate::d3d12::descriptor::view_capacity()
+                * (size_of::<Option<crate::d3d12::descriptor::View>>() + 12))
+                >> 20,
+            self.tex.entries_len(),
+            self.tex.bound_len().0,
+            self.tex.bound_len().1,
+            self.evicted_at.len(),
+            self.draw.pipelines.len(),
+            self.draw.image_view_count(),
+        );
+        let absent = format!(
+            "absent before hash {} MiB, before import {} MiB, pool holes not read {} MiB, \
+             hashed {} MiB, hole skips {}, watch skips {}",
+            ABSENT_HASHED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            ABSENT_IMPORTED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            crate::xmem::HOLES_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            self.stats.hashed >> 20,
+            self.stats.hole_skips,
+            self.stats.watch_skips
+        );
         let keys = self.tex.placed_keys();
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();
         let s = &self.stats;
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
-             released {}, evictions {}, wanted {}, placed keys {} over {} addresses, \
-             hashed {} MiB, hole skips {}, watch skips {}; {host}",
+             released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
+             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); {ours}; {absent}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -1159,20 +1029,25 @@ impl<'g> VkBackend<'g> {
             self.tex.wanted.len(),
             keys.len(),
             addresses,
-            s.hashed >> 20,
-            s.hole_skips,
-            s.watch_skips
+            s.mesh_dispatches,
+            s.mesh_replayed,
+            s.mesh_skips.total(),
+            s.mesh_skips.pipeline,
+            s.mesh_skips.memory,
+            s.mesh_skips.target,
+            s.mesh_skips.state,
         )
     }
 
     /// # Safety
     /// The GPU no longer uses the image.
-    pub(super) unsafe fn destroy(&self, t: TitleImage) {
+    pub(super) unsafe fn destroy(&mut self, t: TitleImage) {
         for v in t.views.values() {
             self.gpu.device.destroy_image_view(*v, None);
         }
         self.gpu.device.destroy_image(t.image, None);
-        self.gpu.device.free_memory(t.memory, None);
+        self.image_live = self.image_live.saturating_sub(t.size);
+        self.heap.free(&self.gpu.device, t.memory);
     }
 
     /// Log (once per kind of command) that a command is not replayed, and count it.
@@ -1189,199 +1064,6 @@ impl<'g> VkBackend<'g> {
         stage_bytes(self.gpu, data, staging)
     }
 
-    /// `ExecuteIndirect`: the arguments a command signature lays out in a buffer, replayed as the
-    /// draws and dispatches they describe. Only signatures made of one draw or dispatch argument
-    /// are handled; the argument buffer is read from title memory (the GPU wrote it in an earlier
-    /// submission, and the host sees the same memory).
-    #[allow(clippy::too_many_arguments)]
-    /// One mesh pipeline's draw: `groups` task workgroups. Counts a title wrote from a skipped
-    /// dispatch can be garbage, and a draw of billions of groups faults the device; anything
-    /// past the compute dispatch limit is dropped and named once.
-    fn mesh_dispatch(&mut self, d: &Device, cb: vk::CommandBuffer, groups: [u32; 3], what: &str) {
-        const MAX_GROUPS: u32 = 65535;
-        if groups.iter().any(|&g| g > MAX_GROUPS) {
-            self.mesh_skipped = true;
-            log_once(format!(
-                "{what} with group counts {groups:?} is not replayed"
-            ));
-            return;
-        }
-        log_once(format!("{what} of {groups:?} replayed"));
-        self.mesh_dispatch_command(d, cb, groups);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn execute_indirect(
-        &mut self,
-        d: &Device,
-        cb: vk::CommandBuffer,
-        signature: usize,
-        max: u32,
-        arguments: usize,
-        offset: u64,
-        count: usize,
-        count_offset: u64,
-    ) -> bool {
-        // SAFETY: the pointer was recorded from a live object of ours.
-        let Some(sig) = (unsafe { crate::d3d12::signature::signature_data(signature) }) else {
-            return false;
-        };
-        if self.dispatch_skipped {
-            log_once(
-                "indirect execution not replayed: a dispatch it depends on was skipped".into(),
-            );
-            return false;
-        }
-        let stride = sig.stride;
-        let Some(desc) = sig.arguments.first() else {
-            return false;
-        };
-        // the first word of the argument description is its type (0 draw, 1 draw indexed, 2
-        // dispatch); a signature that also sets state has a layout this replay does not split
-        if sig.arguments.len() != 1 || desc[0] > 2 || stride == 0 {
-            log_once(format!(
-                "indirect execution with signature {:?} is not replayed",
-                sig.arguments
-            ));
-            return false;
-        }
-        // the argument buffer's guest memory
-        // SAFETY: the pointer was recorded from a live resource of ours.
-        let Some((rd, address)) = info_of_checked(arguments as *mut _) else {
-            return false;
-        };
-        if offset + u64::from(stride) > rd.width {
-            return false;
-        }
-        let mut count = if count == 0 {
-            max
-        } else {
-            // SAFETY: the count buffer was recorded from a live resource of ours.
-            let Some((cd, caddr)) = info_of_checked(count as *mut _) else {
-                return false;
-            };
-            if count_offset + 4 > cd.width {
-                return false;
-            }
-            match crate::hostmem::peek(caddr + count_offset, 4) {
-                Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                None => return false,
-            }
-        };
-        count = count.min(max);
-        if count == 0 {
-            return true;
-        }
-        let len = count as usize * stride as usize;
-        let Some(bytes) = crate::hostmem::peek(address + offset, len) else {
-            return false;
-        };
-        let mut replayed = 0;
-        for i in 0..count as usize {
-            let at = i * stride as usize;
-            let words: Vec<u32> = bytes[at..at + stride as usize]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| u32::from_le_bytes(*w))
-                .collect();
-            match desc[0] {
-                0 => {
-                    // D3D12_DRAW_ARGUMENTS: vertices, instances, first vertex, first instance
-                    if words.len() < 4 || words[0] == 0 || words[1] == 0 {
-                        continue;
-                    }
-                    // an argument the GPU wrote from a skipped dispatch can be garbage; a draw
-                    // it cannot have meant is better skipped than left to fault the device
-                    if words[0] > 1 << 24 || words[1] > 1 << 16 || words[2] > 1 << 28 {
-                        log_once(format!(
-                            "indirect draw argument {:?} is not replayed",
-                            words
-                        ));
-                        continue;
-                    }
-                    let c = Command::Draw {
-                        vertices: words[0],
-                        instances: words[1],
-                        first_vertex: words[2],
-                        first_instance: words[3],
-                    };
-                    self.draw_command(d, cb, &c);
-                    replayed += 1;
-                }
-                1 => {
-                    // D3D12_DRAW_INDEXED_ARGUMENTS
-                    if words.len() < 5 || words[0] == 0 || words[1] == 0 {
-                        continue;
-                    }
-                    if words[0] > 1 << 27 || words[1] > 1 << 16 || words[2] > 1 << 28 {
-                        log_once(format!(
-                            "indirect indexed argument {:?} is not replayed",
-                            words
-                        ));
-                        continue;
-                    }
-                    let c = Command::DrawIndexed {
-                        indices: words[0],
-                        instances: words[1],
-                        first_index: words[2],
-                        base_vertex: words[3] as i32,
-                        first_instance: words[4],
-                    };
-                    self.draw_command(d, cb, &c);
-                    replayed += 1;
-                }
-                _ => {
-                    // D3D12_DISPATCH_ARGUMENTS
-                    if words.len() < 3 || words.iter().take(3).any(|&w| w == 0) {
-                        continue;
-                    }
-                    if words.iter().take(3).any(|&w| w > 65535) {
-                        log_once(format!(
-                            "indirect dispatch argument {:?} is not replayed",
-                            words
-                        ));
-                        continue;
-                    }
-                    let c = Command::Dispatch {
-                        x: words[0],
-                        y: words[1],
-                        z: words[2],
-                        flags: 0,
-                    };
-                    self.dispatch_command(d, cb, &c);
-                    replayed += 1;
-                }
-            }
-        }
-        if replayed > 0 {
-            log_once(format!(
-                "indirect execution replayed ({replayed} arguments)"
-            ));
-        }
-        replayed > 0
-    }
-
-    /// `committed`, with a cache: the host memory table is one global mutex that the title's
-    /// allocator threads hold during their `map`/`mprotect` calls, so asking it for the same
-    /// fence address every frame is a large share of a frame's replay time.
-    fn committed(&mut self, at: usize, size: usize) -> bool {
-        if size == 0 {
-            return true;
-        }
-        if self.committed_ok.contains(&(at, size)) {
-            return true;
-        }
-        if !committed(at, size) {
-            return false;
-        }
-        if self.committed_ok.len() >= COMMITTED_CACHE_MAX {
-            self.committed_ok.clear();
-        }
-        self.committed_ok.insert((at, size));
-        true
-    }
-
     fn record(
         &mut self,
         d: &Device,
@@ -1390,19 +1072,13 @@ impl<'g> VkBackend<'g> {
         staging: &mut Vec<Staging>,
     ) {
         use Command as C;
-        // `NATIV64_SKIP_DRAWS` / `NATIV64_SKIP_DISPATCHES`: a GPU hang is first placed in the
-        // draws or the dispatches
-        if env_on("NATIV64_SKIP_DRAWS") && matches!(c, C::Draw { .. } | C::DrawIndexed { .. }) {
-            return self.skip(c, "NATIV64_SKIP_DRAWS");
-        }
-        if env_on("NATIV64_SKIP_DISPATCHES") && matches!(c, C::Dispatch { .. }) {
-            return self.skip(c, "NATIV64_SKIP_DISPATCHES");
-        }
         self.draw.track(c);
         // Rendering stays open over draws and state changes; anything else ends it.
         if !matches!(
             c,
             C::Draw { .. }
+                | C::DispatchMesh { .. }
+                | C::DispatchMeshX { .. }
                 | C::DrawIndexed { .. }
                 | C::SetPipeline { .. }
                 | C::ClearState { .. }
@@ -1434,67 +1110,14 @@ impl<'g> VkBackend<'g> {
                 self.stats.dispatches += 1;
                 self.dispatch_command(d, cb, c);
             }
-            C::DispatchMesh { x, y, z } => {
+            C::DispatchMesh { .. } | C::DispatchMeshX { .. } => {
                 self.stats.dispatches += 1;
-                if std::env::var_os("NATIV64_SKIP_MESH").is_some() {
-                    // a bisect switch: count the mesh draws without replaying them
-                    self.mesh_skipped = true;
-                    return self.skip(c, "NATIV64_SKIP_MESH");
-                }
-                self.mesh_dispatch(d, cb, [*x, *y, *z], "DispatchMesh");
+                self.stats.mesh_dispatches += 1;
+                self.mesh_command(d, cb, c);
             }
-            C::DispatchMeshX {
-                x,
-                indirect,
-                flags,
-                payload,
-            } => {
-                self.stats.dispatches += 1;
-                if std::env::var_os("NATIV64_SKIP_MESH").is_some() {
-                    self.mesh_skipped = true;
-                    return self.skip(c, "NATIV64_SKIP_MESH");
-                }
-                // the indirect form names an arguments buffer holding (x, y, z); without one the
-                // x operand stands for it
-                let mut groups = [*x, 1, 1];
-                if *indirect != 0 {
-                    match crate::hostmem::peek(*indirect, 12) {
-                        Some(b) => {
-                            groups = [
-                                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-                                u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-                            ]
-                        }
-                        None => log_once(format!(
-                            "a mesh dispatch's arguments at {:#x} are not in host memory (flags {flags:#x}, payload {payload:#x})",
-                            *indirect
-                        )),
-                    }
-                }
-                self.mesh_dispatch(d, cb, groups, "DispatchMeshX");
-            }
-            C::ExecuteIndirect {
-                signature,
-                max,
-                arguments,
-                offset,
-                count,
-                count_offset,
-            } => {
+            C::ExecuteIndirect { .. } => {
                 self.stats.draws += 1;
-                if !self.execute_indirect(
-                    d,
-                    cb,
-                    *signature,
-                    *max,
-                    *arguments,
-                    *offset,
-                    *count,
-                    *count_offset,
-                ) {
-                    self.stats.draw_skips.state += 1;
-                }
+                self.stats.draw_skips.state += 1;
             }
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {
@@ -1670,7 +1293,7 @@ impl<'g> VkBackend<'g> {
                 ) else {
                     return self.skip(c, "an address out of range");
                 };
-                if !self.committed(d, n) || !self.committed(s, n) {
+                if !committed(d, n) || !committed(s, n) {
                     return self.skip(c, "memory that is not committed");
                 }
                 // SAFETY: both ranges lie in committed title memory (checked above).
@@ -1687,7 +1310,7 @@ impl<'g> VkBackend<'g> {
                     return self.skip(c, "an address out of range");
                 };
                 let w = usize::from(*width).clamp(1, 16);
-                if !self.committed(a, n) {
+                if !committed(a, n) {
                     return self.skip(c, "memory that is not committed");
                 }
                 // SAFETY: the range lies in committed title memory (checked above).
@@ -1698,137 +1321,14 @@ impl<'g> VkBackend<'g> {
                 }
                 self.stats.copies += 1;
             }
-            C::ResolveSubresource {
-                dst,
-                dst_sub,
-                src,
-                src_sub,
-                ..
-            } => self.resolve_subresource(d, cb, *dst, *dst_sub, *src, *src_sub),
-            C::WriteBottom {
-                address,
-                value,
-                wide,
-                ..
-            } => {
-                let t0 = std::time::Instant::now();
-                let (Ok(a), size) = (usize::try_from(*address), if *wide { 8 } else { 4 }) else {
-                    return self.skip(c, "an address out of range");
-                };
-                let t1 = std::time::Instant::now();
-                if !self.committed(a, size) {
-                    return self.skip(c, "a write to memory that is not committed");
-                }
-                let t2 = std::time::Instant::now();
-                if t2.duration_since(t0).as_millis() >= 2 {
-                    eprintln!(
-                        "nativ64-gpu: writebottom setup {} ms (committed {} ms) at {:#x}",
-                        t2.duration_since(t0).as_millis(),
-                        t2.duration_since(t1).as_millis(),
-                        a
-                    );
-                }
-                // Written at record time: the title's other threads poll these fence values
-                // while this replay runs (a frame can take a second during a load, and a wait
-                // loop with a short timeout would time out if the value only appeared after the
-                // whole submission). Our list order still orders the consumers' work.
-                // SAFETY: the range is committed title memory (checked above).
-                unsafe {
-                    if *wide {
-                        (a as *mut u64).write_unaligned(*value);
-                    } else {
-                        (a as *mut u32).write_unaligned(*value as u32);
-                    }
-                }
-                self.stats.gpu_writes += 1;
-                super::profile::count(super::profile::Count::GpuWrites, 1);
-            }
-            // A GPU wait is already satisfied: the queue is submitted and waited for in order,
-            // so the value a producer queue wrote is in memory before this list replays.
-            C::WaitValue { .. } => {}
-            C::ClearUav { .. }
+            C::ResolveSubresource { .. }
+            | C::WriteBottom { .. }
+            | C::WaitValue { .. }
+            | C::ClearUav { .. }
             | C::BeginQuery { .. }
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),
         }
-    }
-
-    /// `ResolveSubresource`: a multisampled colour target into its single-sample twin (the
-    /// subresource index picks a mip and array layer). Depth resolve has no Vulkan copy command
-    /// (resolves are colour only), so a depth resolve is counted and skipped by name.
-    fn resolve_subresource(
-        &mut self,
-        d: &Device,
-        cb: vk::CommandBuffer,
-        dst: usize,
-        dst_sub: u32,
-        src: usize,
-        src_sub: u32,
-    ) {
-        // SAFETY: `dst` and `src` were recorded by a list method from live resources of ours.
-        let (a, b) = unsafe { (info_of(dst as *mut _), info_of(src as *mut _)) };
-        let (Some((dst_desc, _)), Some((src_desc, _))) = (a, b) else {
-            return;
-        };
-        if dst_desc.sample_count > 1 || src_desc.sample_count <= 1 {
-            // D3D12 resolves a multisampled source into a single-sample destination; anything
-            // else is not a resolve this backend records.
-            log_once(format!(
-                "resolve from {} samples into {} samples is not replayed",
-                src_desc.sample_count, dst_desc.sample_count
-            ));
-            return;
-        }
-        let (Some(src_img), Some(dst_img)) = (self.image(d, cb, src), self.image(d, cb, dst))
-        else {
-            return;
-        };
-        let yes = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-        if dst_img.info.aspect.intersects(yes) || src_img.info.aspect.intersects(yes) {
-            log_once(
-                "a depth/stencil resolve is not replayed (Vulkan resolves colour only)".into(),
-            );
-            return;
-        }
-        // The subresource index is `mip + layer * mip_levels`.
-        let region = |desc: &ResourceDesc, sub: u32| {
-            let mips = mip_count(desc).max(1);
-            (sub % mips, sub / mips)
-        };
-        let (dm, dl) = region(&dst_desc, dst_sub);
-        let (sm, sl) = region(&src_desc, src_sub);
-        let resolve = vk::ImageResolve::default()
-            .src_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: sm,
-                base_array_layer: sl,
-                layer_count: 1,
-            })
-            .dst_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: dm,
-                base_array_layer: dl,
-                layer_count: 1,
-            })
-            .extent(vk::Extent3D {
-                width: mip_size(src_desc.width as u32, sm),
-                height: mip_size(src_desc.height, sm),
-                depth: 1,
-            });
-        // SAFETY: both images are in GENERAL and alive; the queue is recording this submission.
-        unsafe {
-            d.cmd_resolve_image(
-                cb,
-                src_img.image,
-                vk::ImageLayout::GENERAL,
-                dst_img.image,
-                vk::ImageLayout::GENERAL,
-                &[resolve],
-            )
-        };
-        self.own(src);
-        self.own(dst);
-        self.stats.copies += 1;
     }
 
     fn copy_resource(
@@ -2087,51 +1587,26 @@ impl<'g> VkBackend<'g> {
     /// Mip 0, layer 0 of the colour image made for `resource`, read back to the CPU. None when
     /// the resource has no colour image yet.
     pub fn read_back(&mut self, resource: usize) -> Option<Readback> {
-        let Some(t) = self.images.get(&resource).and_then(|t| t.as_ref()) else {
-            log_once(format!(
-                "read_back: resource {resource:#x} has no image ({} images)",
-                self.images.len()
-            ));
-            return None;
-        };
+        let t = self.images.get(&resource)?.as_ref()?;
         if t.info.aspect != vk::ImageAspectFlags::COLOR {
-            log_once(format!(
-                "read_back: resource {resource:#x} has aspect {:?}",
-                t.info.aspect
-            ));
             return None;
         }
         let g = self.gpu;
         let (w, h, bytes) = (t.desc.width as u32, t.desc.height, t.info.bytes);
         let size = u64::from(w) * u64::from(h) * u64::from(bytes);
-        if w == 0 || h == 0 || bytes == 0 || size > (1 << 31) {
-            log_once(format!(
-                "read_back: resource {resource:#x} is {w}x{h} x {bytes} bytes ({size} total)"
-            ));
-            return None;
-        }
         let image = t.image;
         let d = &g.device;
         // SAFETY: the buffer and its memory are destroyed before returning; the copy has
         // completed when `submit_once` returns.
         unsafe {
-            let fail = |what: &str| {
-                log_once(format!(
-                    "read_back: resource {resource:#x} ({w}x{h}, {size} bytes): {what} failed"
-                ));
-            };
-            let buffer = match d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
-                None,
-            ) {
-                Ok(b) => b,
-                Err(e) => {
-                    fail(&format!("create_buffer ({e})"));
-                    return None;
-                }
-            };
+            let buffer = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(size)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                    None,
+                )
+                .ok()?;
             let req = d.get_buffer_memory_requirements(buffer);
             let flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -2145,19 +1620,11 @@ impl<'g> VkBackend<'g> {
                 .ok()
             });
             let Some(memory) = memory else {
-                fail("a host-visible allocation");
                 d.destroy_buffer(buffer, None);
                 return None;
             };
             let mut out = None;
-            let bound = match d.bind_buffer_memory(buffer, memory, 0) {
-                Ok(()) => true,
-                Err(e) => {
-                    fail(&format!("bind_buffer_memory ({e})"));
-                    false
-                }
-            };
-            if bound {
+            if d.bind_buffer_memory(buffer, memory, 0).is_ok() {
                 let region = [vk::BufferImageCopy {
                     image_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -2175,22 +1642,17 @@ impl<'g> VkBackend<'g> {
                 let done = g.submit_once(|d, cb| {
                     d.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buffer, &region)
                 });
-                if let Err(e) = done {
-                    fail(&format!("the copy submit ({e})"));
-                } else {
-                    match d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
-                        Ok(p) => {
-                            let mut v = vec![0u8; size as usize];
-                            std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), v.len());
-                            d.unmap_memory(memory);
-                            out = Some(Readback {
-                                width: w,
-                                height: h,
-                                format: t.info.format,
-                                bytes: v,
-                            });
-                        }
-                        Err(e) => fail(&format!("map_memory ({e})")),
+                if done.is_ok() {
+                    if let Ok(p) = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
+                        let mut v = vec![0u8; size as usize];
+                        std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), v.len());
+                        d.unmap_memory(memory);
+                        out = Some(Readback {
+                            width: w,
+                            height: h,
+                            format: t.info.format,
+                            bytes: v,
+                        });
                     }
                 }
             }
@@ -2217,150 +1679,11 @@ impl Drop for VkBackend<'_> {
                     self.destroy(t);
                 }
             }
+            self.heap.destroy(&self.gpu.device);
             self.tex.ring.destroy(self.gpu);
             self.tex.destroy(&self.gpu.device);
         }
     }
-}
-
-/// Whether an environment switch (read once) is on.
-fn env_on(name: &str) -> bool {
-    static ON: std::sync::OnceLock<std::sync::Mutex<Vec<(&'static str, bool)>>> =
-        std::sync::OnceLock::new();
-    let list = ON.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    let mut list = list.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((_, on)) = list.iter().find(|(n, _)| *n == name) {
-        return *on;
-    }
-    let on = std::env::var_os(name).is_some();
-    // the names every call passes are literals: keeping one copy is enough
-    let name: &'static str = unsafe { std::mem::transmute::<&str, &'static str>(name) };
-    list.push((name, on));
-    on
-}
-
-/// `NATIV64_SUBMIT_SPLIT`: the command count a submission batch may reach (0: one submission).
-fn submit_split() -> usize {
-    static SPLIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SPLIT.get_or_init(|| {
-        std::env::var("NATIV64_SUBMIT_SPLIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    })
-}
-
-/// Whether a lost device ends the process (default: yes; `NATIV64_EXIT_ON_DEVICE_LOST=0` keeps
-/// it running with a black window, which only a player wants).
-fn exit_on_device_lost() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // the device loss is recovered by rebuilding the device and backend; a run that wants the
-    // old behaviour (exit 9 so a script sees the failure) asks for it
-    *ON.get_or_init(|| {
-        std::env::var("NATIV64_EXIT_ON_DEVICE_LOST").is_ok_and(|v| v == "1" || v == "yes")
-    })
-}
-
-/// What was being replayed when the device was lost: the fault's addresses, the last draws'
-/// pipelines, and a summary of the submission's commands, written to
-/// `NATIV64_FAULT_SNAPSHOT` (default `/tmp/nativ64-fault.txt`).
-fn write_fault_snapshot(
-    lists: &[Vec<Command>],
-    fault: &[u64],
-    drawn: &[usize],
-    frame: u64,
-    error: &str,
-    ranges: &[(u64, u64, u64)],
-) {
-    use std::collections::BTreeMap;
-    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut last = Vec::new();
-    for list in lists {
-        for c in list {
-            let kind = match c {
-                Command::Draw { .. } => "Draw",
-                Command::DrawIndexed { .. } => "DrawIndexed",
-                Command::Dispatch { .. } => "Dispatch",
-                Command::ExecuteIndirect { .. } => "ExecuteIndirect",
-                Command::DispatchMesh { .. } => "DispatchMesh",
-                Command::CopyBufferRegion { .. } => "CopyBufferRegion",
-                Command::ClearRenderTarget { .. } => "ClearRenderTarget",
-                Command::SetPipeline { .. } => "SetPipeline",
-                _ => "Other",
-            };
-            *counts.entry(kind).or_default() += 1;
-            if last.len() == 64 {
-                last.remove(0);
-            }
-            let mut line = format!("{c:?}");
-            line.truncate(160);
-            last.push(line);
-        }
-    }
-    let path = std::env::var("NATIV64_FAULT_SNAPSHOT")
-        .unwrap_or_else(|_| "/tmp/nativ64-fault.txt".to_string());
-    let mut out = String::new();
-    out.push_str(&format!("nativ64 device lost at frame {frame}: {error}\n"));
-    out.push_str(&format!(
-        "fault addresses: {}\n",
-        fault
-            .iter()
-            .map(|a| format!("{a:#x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    ));
-    out.push_str(&format!(
-        "last draws' pipelines: {}\n",
-        drawn
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    ));
-    // where each fault address lands: an import (a device address) or nothing (a title
-    // address that was never imported, or one that was freed) - the whole picture in one file
-    out.push_str(&format!("imports: {} ranges\n", ranges.len()));
-    for pair in fault.chunks(2) {
-        let (addr, precision) = (pair[0], pair.get(1).copied().unwrap_or(0));
-        let mut where_ =
-            "outside all imported ranges (a title address, or a freed import)".to_string();
-        for &(start, end, dev) in ranges {
-            let span = end.saturating_sub(start);
-            if addr >= dev && addr < dev.saturating_add(span) {
-                where_ = format!(
-                    "in the import of title {start:#x}..{end:#x} at device {dev:#x} (+{:#x})",
-                    addr - dev
-                );
-                break;
-            }
-        }
-        out.push_str(&format!(
-            "fault {addr:#x} (precision {precision:#x}): {where_}\n"
-        ));
-    }
-    out.push_str(&format!(
-        "lists {} commands {}\n",
-        lists.len(),
-        lists.iter().map(|l| l.len()).sum::<usize>()
-    ));
-    out.push_str("commands by kind:\n");
-    for (kind, n) in counts {
-        out.push_str(&format!("  {kind} {n}\n"));
-    }
-    out.push_str("last commands:\n");
-    for line in last {
-        out.push_str(&format!("  {line}\n"));
-    }
-    let written = std::fs::write(&path, out).is_ok();
-    eprintln!(
-        "nativ64-gpu: device loss snapshot {} ({})",
-        if written {
-            "written to"
-        } else {
-            "could not be written to"
-        },
-        path
-    );
 }
 
 #[cfg(test)]
@@ -2487,43 +1810,31 @@ pub(super) mod tests {
         assert!(r.bytes.chunks(4).all(|p| p == [0, 255, 0, 255]));
     }
 
-    /// A multisampled target has an image (no host upload) and a resolve into its
-    /// single-sample twin is recorded as a copy, not skipped.
     #[test]
-    fn a_multisampled_target_resolves_into_its_twin() {
-        let Some(g) = gpu_or_skip() else { return };
-        let mut b = VkBackend::new(&g);
-        let desc = |samples| ResourceDesc {
-            dimension: TEXTURE2D,
-            alignment: 0,
-            width: 64,
-            height: 64,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format: 28,
-            sample_count: samples,
-            sample_quality: 0,
-            layout: 0,
-            flags: 1,
+    fn absent_bytes_counts_the_pages_never_touched() {
+        let len = 16 * 4096;
+        // SAFETY: a fresh private anonymous mapping, unmapped below.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
         };
-        let msaa = resource_at(0x9000, desc(4));
-        let single = resource_at(0xa000, desc(1));
-        b.execute(&[vec![Command::ResolveSubresource {
-            dst: single,
-            dst_sub: 0,
-            src: msaa,
-            src_sub: 0,
-            format: 28,
-        }]]);
-        let src = b
-            .images
-            .get(&msaa)
-            .and_then(|t| t.as_ref())
-            .expect("msaa image");
-        assert_eq!(src.desc.sample_count, 4);
-        assert!(src.gpu_owned, "a multisampled target is never uploaded");
-        assert!(b.images.get(&single).is_some_and(|t| t.is_some()));
-        assert_eq!(b.stats.copies, 1, "the resolve counts as a copy");
+        assert_ne!(p, libc::MAP_FAILED);
+        let at = p as usize;
+        assert_eq!(absent_bytes(at, len), len as u64);
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::write_bytes((at + 4096) as *mut u8, 1, 2 * 4096) };
+        assert_eq!(absent_bytes(at, len), (len - 2 * 4096) as u64);
+        // an unaligned range counts the pages it touches
+        assert_eq!(absent_bytes(at + 4096 + 100, 4096), 0);
+        assert_eq!(absent_bytes(at + 100, 10), 4096);
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(p, len) };
     }
 
     #[test]
@@ -2569,52 +1880,6 @@ pub(super) mod tests {
         assert_eq!(&page[0x100..0x108], &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(&page[0x200..0x20a], &[9, 8, 7, 6, 9, 8, 7, 6, 9, 8]);
         assert_eq!(b.stats.copies, 2);
-        assert_eq!(b.stats.skipped, 1);
-    }
-
-    /// A bottom-of-pipe write lands in the title's memory and the wait on it is satisfied.
-    #[test]
-    fn bottom_of_pipe_writes_and_waits() {
-        use nativ64::api_ms_win_core_memory as table;
-        let Some(g) = gpu_or_skip() else { return };
-        let mut b = VkBackend::new(&g);
-        let a = table::alloc(
-            0,
-            0x1000,
-            table::MEM_RESERVE | table::MEM_COMMIT,
-            0x04,
-            None,
-        )
-        .unwrap();
-        // SAFETY: the page was just committed read-write.
-        let page = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, 0x1000) };
-        b.execute(&[vec![
-            Command::WriteBottom {
-                address: a as u64,
-                value: 0x1234_5678,
-                wide: false,
-                flush: 0,
-                flags: 0,
-            },
-            Command::WaitValue {
-                address: a as u64,
-                comparison: 7,
-                reference: 0x1234_5678,
-                mask: u64::MAX,
-                wide: false,
-            },
-        ]]);
-        assert_eq!(&page[..4], &0x1234_5678u32.to_le_bytes());
-        assert_eq!(b.stats.gpu_writes, 1, "the write is applied");
-        assert_eq!(b.stats.skipped, 0, "the wait is satisfied, not skipped");
-        // A write to memory that is not committed is skipped by name, not a crash.
-        b.execute(&[vec![Command::WriteBottom {
-            address: 0x3000,
-            value: 1,
-            wide: false,
-            flush: 0,
-            flags: 0,
-        }]]);
         assert_eq!(b.stats.skipped, 1);
     }
 

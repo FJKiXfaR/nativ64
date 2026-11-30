@@ -7,38 +7,22 @@
 //! draw parameters, formatless storage image reads and writes (compute, chunk 10c)
 //! and the descriptor indexing the bindless set needs (update after bind,
 //! partially bound, runtime arrays, non-uniform indexing of sampled and storage images); the
-//! refusal names the first missing feature (chunk 10).
+//! refusal names the first missing feature (chunk 10). What the shaders need of subgroups
+//! (chunk 7c) is listed in `subgroup`.
 
+use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
-use ash::{ext::external_memory_host, ext::memory_budget, khr, vk, Device, Entry, Instance};
+use ash::{
+    ext::external_memory_host, ext::memory_budget, ext::mesh_shader, khr, vk, Device, Entry,
+    Instance,
+};
 use std::sync::Mutex;
-
-/// `vkGetDeviceFaultInfoEXT` (VK_EXT_device_fault): the fault a lost device reports.
-pub(super) type DeviceFaultFn = unsafe extern "system" fn(
-    vk::Device,
-    *mut vk::DeviceFaultCountsEXT<'_>,
-    *mut vk::DeviceFaultInfoEXT<'_>,
-) -> vk::Result;
-
-/// `vkCmdDrawMeshTasksEXT`: the mesh stage's draw (VK_EXT_mesh_shader).
-pub type MeshDrawFn = unsafe extern "system" fn(vk::CommandBuffer, u32, u32, u32);
-
-/// What `pick_and_create` found: the device and everything opened with it.
-type Picked = (
-    Device,
-    u32,
-    vk::PhysicalDevice,
-    String,
-    bool,
-    Option<DeviceFaultFn>,
-    Option<MeshDrawFn>,
-);
 
 pub struct Gpu {
     pub(super) device: Device,
-    /// `vkCmdDrawMeshTasksEXT` when the device has mesh shaders.
-    pub(super) mesh_draw: Option<MeshDrawFn>,
     pub(super) ext_host: external_memory_host::Device,
+    /// Enabled EXT entry points and the limits used before pipeline creation and dispatch.
+    pub(super) mesh: Option<(mesh_shader::Device, super::mesh::Support)>,
     pub(super) queue: Mutex<vk::Queue>,
     pub(super) queue_family: u32,
     pub(super) mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -53,16 +37,12 @@ pub struct Gpu {
     pub(super) instance: Instance,
     /// Sampler and texture features optional in Vulkan (chunk 10b).
     pub(super) caps: Caps,
+    /// The subgroup properties, which translated modules are fitted to (chunk 7c).
+    pub(super) subgroups: Subgroups,
     /// `VK_EXT_memory_budget` is enabled on the device.
     memory_budget: bool,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
     submit: Mutex<Option<SubmitState>>,
-    /// `vkGetDeviceFaultInfoEXT` when the device has `VK_EXT_device_fault`.
-    device_fault: Option<DeviceFaultFn>,
-    /// The driver's pipeline cache (loaded from disk, saved as pipelines are made).
-    pub(super) pipeline_cache: vk::PipelineCache,
-    /// When the cache was last written out.
-    cache_saved: Mutex<Option<std::time::Instant>>,
 }
 
 struct SubmitState {
@@ -82,11 +62,10 @@ pub(super) struct Caps {
     pub bc: bool,
     /// `geometryShader`: the rectangle lists need it (chunk 10b).
     pub geometry: bool,
-    /// `VK_EXT_mesh_shader`: the console's mesh shaders could run as mesh shaders here.
-    pub mesh_shader: bool,
-    /// `VK_KHR_ray_query` with `VK_KHR_acceleration_structure`: the console's BVH tracing
-    /// could become ray queries.
-    pub ray_query: bool,
+    /// `shaderFloat16` and `shaderRoundingModeRTEFloat16`: explicit RTE conversion.
+    pub float16: bool,
+    /// Shared vec4 varying locations, capped at the translator's portable ceiling.
+    pub varying_locations: u32,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -181,6 +160,9 @@ fn check(instance: &Instance, phys: vk::PhysicalDevice) -> std::result::Result<u
         if let Some(name) = Features::query(instance, phys).missing() {
             return Err(format!("feature {name} missing"));
         }
+        if let Some(what) = Subgroups::query(instance, phys).missing() {
+            return Err(format!("{what} missing"));
+        }
         instance
             .get_physical_device_queue_family_properties(phys)
             .iter()
@@ -208,106 +190,6 @@ fn type_rank(t: vk::PhysicalDeviceType) -> u32 {
 }
 
 impl Gpu {
-    /// Write the pipeline cache out when new pipelines were made (at most once a minute; the
-    /// runner can exit through `_exit`, which skips `Drop`).
-    pub fn maybe_save_pipeline_cache(&self) {
-        if self.pipeline_cache == vk::PipelineCache::null() {
-            return;
-        }
-        use std::sync::atomic::Ordering::Relaxed;
-        let made = PIPELINES_MADE.load(Relaxed);
-        if made == PIPELINES_SAVED.load(Relaxed) {
-            return;
-        }
-        let mut last = self.cache_saved.lock().unwrap();
-        if let Some(t) = *last {
-            if t.elapsed() < std::time::Duration::from_secs(60) {
-                return;
-            }
-        }
-        let bytes = unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) };
-        let Ok(bytes) = bytes else {
-            return;
-        };
-        let path = pipeline_cache_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&path, &bytes).is_ok() {
-            PIPELINES_SAVED.store(made, Relaxed);
-            *last = Some(std::time::Instant::now());
-            log_once(format!(
-                "pipeline cache: {} pipelines, {} KiB written",
-                made,
-                bytes.len() / 1024
-            ));
-        }
-    }
-
-    /// The fault a lost device reports (`VK_EXT_device_fault`), logged; the addresses it names
-    /// are returned so the caller can say which of the imported ranges they fall in.
-    pub fn log_device_fault(&self) -> Vec<u64> {
-        let mut named = Vec::new();
-        let Some(f) = self.device_fault else {
-            return named;
-        };
-        let mut counts = vk::DeviceFaultCountsEXT::default();
-        // SAFETY: the device exists; a lost device answers this query.
-        let r = unsafe { f(self.device.handle(), &mut counts, std::ptr::null_mut()) };
-        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
-            log_once(format!("vkGetDeviceFaultInfoEXT: {r:?}"));
-            return named;
-        }
-        let naddr = counts.address_info_count as usize;
-        let nvendor = counts.vendor_info_count as usize;
-        let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); naddr];
-        let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); nvendor];
-        // the ash builders take a slice of one: build the struct by hand
-        let mut info = vk::DeviceFaultInfoEXT {
-            s_type: vk::StructureType::DEVICE_FAULT_INFO_EXT,
-            p_next: std::ptr::null_mut(),
-            description: [0; vk::MAX_DESCRIPTION_SIZE],
-            p_address_infos: addrs.as_mut_ptr(),
-            p_vendor_infos: vendors.as_mut_ptr(),
-            p_vendor_binary_data: std::ptr::null_mut(),
-            _marker: std::marker::PhantomData,
-        };
-        // SAFETY: the arrays outlive the call.
-        let r = unsafe { f(self.device.handle(), &mut counts, &mut info) };
-        if r != vk::Result::SUCCESS {
-            log_once(format!("vkGetDeviceFaultInfoEXT (filled): {r:?}"));
-            return named;
-        }
-        log_once(format!(
-            "device fault: {}",
-            info.description_as_c_str()
-                .map(|c| c.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        ));
-        let _ = &named;
-        for a in &addrs {
-            log_once(format!(
-                "device fault: address {:#x} (precision {:#x}, type {:?})",
-                a.reported_address, a.address_precision, a.address_type
-            ));
-            named.push(a.reported_address);
-            named.push(a.address_precision);
-        }
-        // the vendor (NVIDIA) side of the fault: its code and data often name the failing
-        // shader stage or engine
-        for v in &vendors {
-            log_once(format!(
-                "device fault vendor info: {} (code {:#x}, data {:#x})",
-                v.description_as_c_str()
-                    .map(|c| c.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                v.vendor_fault_code,
-                v.vendor_fault_data
-            ));
-        }
-        named
-    }
-
     /// Open the best device, honouring the `NATIV64_GPU` environment variable.
     pub fn open() -> Result<Gpu> {
         Gpu::open_with(std::env::var("NATIV64_GPU").ok().as_deref())
@@ -319,17 +201,21 @@ impl Gpu {
         let entry = entry()?;
         let (instance, wsi_instance) = instance::create(&entry)?;
         match Self::pick_and_create(&instance, over) {
-            Ok((device, queue_family, phys, name, wsi_device, device_fault, mesh_draw)) => {
+            Ok((device, queue_family, phys, name, wsi_device)) => {
                 // SAFETY: valid handles of this instance.
-                let (mem_props, import_align, ext_host, queue) = unsafe {
+                let (mem_props, import_align, ext_host, queue, float16_rte) = unsafe {
                     let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+                    let mut fp = vk::PhysicalDeviceFloatControlsProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default()
+                        .push_next(&mut hp)
+                        .push_next(&mut fp);
                     instance.get_physical_device_properties2(phys, &mut p2);
                     (
                         instance.get_physical_device_memory_properties(phys),
                         hp.min_imported_host_pointer_alignment as usize,
                         external_memory_host::Device::new(&instance, &device),
                         device.get_device_queue(queue_family, 0),
+                        fp.shader_rounding_mode_rte_float16 != 0,
                     )
                 };
                 // SAFETY: valid handles of this instance.
@@ -339,46 +225,29 @@ impl Gpu {
                         instance.get_physical_device_properties(phys).limits,
                     )
                 };
-                let exts = unsafe { instance.enumerate_device_extension_properties(phys) }
-                    .unwrap_or_default();
-                let has = |name: &std::ffi::CStr| {
-                    exts.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
-                };
                 let caps = Caps {
                     max_anisotropy: (have.core.sampler_anisotropy != 0)
                         .then_some(limits.max_sampler_anisotropy),
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
                     bc: have.core.texture_compression_bc != 0,
                     geometry: have.core.geometry_shader != 0,
-                    mesh_shader: has(vk::EXT_MESH_SHADER_NAME),
-                    ray_query: has(vk::KHR_RAY_QUERY_NAME)
-                        && has(vk::KHR_ACCELERATION_STRUCTURE_NAME),
+                    float16: have.f12.shader_float16 != 0 && float16_rte,
+                    varying_locations: (limits.max_vertex_output_components / 4)
+                        .min(limits.max_fragment_input_components / 4)
+                        .min(32),
                 };
-                log_once(format!(
-                    "device: mesh shaders {}, ray query {}, geometry {}",
-                    onoff(caps.mesh_shader),
-                    onoff(caps.ray_query),
-                    onoff(caps.geometry)
-                ));
                 // SAFETY: a valid device of this instance.
                 let memory_budget = unsafe { instance.enumerate_device_extension_properties(phys) }
                     .unwrap_or_default()
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
-                log_once(format!(
-                    "device fault reporting: {}",
-                    if device_fault.is_some() { "on" } else { "off" }
-                ));
-                // the driver's pipeline cache, kept between runs: a title that compiles a few
-                // thousand pipelines pays for it once
-                let (pipeline_cache, cache_note) = load_pipeline_cache(&device);
-                log_once(format!("pipeline cache: {cache_note}"));
+                let subgroups = Subgroups::query(&instance, phys);
+                let mesh = super::mesh::Support::query(&instance, phys)
+                    .map(|support| (mesh_shader::Device::new(&instance, &device), support));
                 Ok(Gpu {
-                    mesh_draw,
-                    pipeline_cache,
-                    cache_saved: Mutex::new(None),
+                    mesh,
                     caps,
-                    device_fault,
+                    subgroups,
                     memory_budget,
                     device,
                     ext_host,
@@ -403,7 +272,10 @@ impl Gpu {
         }
     }
 
-    fn pick_and_create(instance: &Instance, over: Option<&str>) -> Result<Picked> {
+    fn pick_and_create(
+        instance: &Instance,
+        over: Option<&str>,
+    ) -> Result<(Device, u32, vk::PhysicalDevice, String, bool)> {
         // SAFETY: plain enumeration.
         let devs = vk_try("vkEnumeratePhysicalDevices", unsafe {
             instance.enumerate_physical_devices()
@@ -437,8 +309,8 @@ impl Gpu {
         for (_, d, name, _) in cands {
             match check(instance, d) {
                 Ok(family) => {
-                    let (device, wsi, fault, mesh_draw) = Self::create_device(instance, d, family)?;
-                    return Ok((device, family, d, name, wsi, fault, mesh_draw));
+                    let (device, wsi) = Self::create_device(instance, d, family)?;
+                    return Ok((device, family, d, name, wsi));
                 }
                 Err(why) => {
                     log_once(format!("skipping {name}: {why}"));
@@ -458,7 +330,7 @@ impl Gpu {
         instance: &Instance,
         phys: vk::PhysicalDevice,
         family: u32,
-    ) -> Result<(Device, bool, Option<DeviceFaultFn>, Option<MeshDrawFn>)> {
+    ) -> Result<(Device, bool)> {
         let prio = [1.0f32];
         let qi = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -480,8 +352,12 @@ impl Gpu {
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
             .geometry_shader(have_f.core.geometry_shader != 0);
+        let core = core.vertex_pipeline_stores_and_atomics(
+            have_f.core.vertex_pipeline_stores_and_atomics != 0,
+        );
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(have_f.f12.shader_float16 != 0)
             .buffer_device_address(true)
             .timeline_semaphore(true)
             .descriptor_indexing(true)
@@ -504,6 +380,13 @@ impl Gpu {
             .iter()
             .any(|e| e.extension_name_as_c_str() == Ok(khr::swapchain::NAME));
         let mut exts: Vec<*const std::ffi::c_char> = vec![external_memory_host::NAME.as_ptr()];
+        let mesh = super::mesh::Support::query(instance, phys);
+        let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+            .mesh_shader(mesh.is_some())
+            .task_shader(mesh.is_some_and(|m| m.task));
+        if mesh.is_some() {
+            exts.push(mesh_shader::NAME.as_ptr());
+        }
         if swapchain {
             exts.push(khr::swapchain::NAME.as_ptr());
         }
@@ -519,42 +402,15 @@ impl Gpu {
         {
             exts.push(memory_budget::NAME.as_ptr());
         }
-        // float min/max atomics on buffers (VK_EXT_shader_atomic_float2)
-        let atomic_float2 = have
-            .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(vk::EXT_SHADER_ATOMIC_FLOAT2_NAME));
-        if atomic_float2 {
-            exts.push(vk::EXT_SHADER_ATOMIC_FLOAT2_NAME.as_ptr());
+        let reconverge = Subgroups::query(instance, phys).max_reconvergence;
+        if reconverge {
+            exts.push(khr::shader_maximal_reconvergence::NAME.as_ptr());
         }
-        let mut atomic_float_features = vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT::default()
-            .shader_buffer_float32_atomic_min_max(true);
-        // the console's mesh shaders run as Vulkan mesh shaders (VK_EXT_mesh_shader)
-        let mesh_shader = have
-            .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(vk::EXT_MESH_SHADER_NAME));
-        if mesh_shader {
-            exts.push(vk::EXT_MESH_SHADER_NAME.as_ptr());
-        }
-        let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
-            .mesh_shader(true)
-            .multiview_mesh_shader(false);
-        // a lost device then says what faulted (VK_EXT_device_fault)
-        let faults = have
-            .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(vk::EXT_DEVICE_FAULT_NAME));
-        if faults {
-            exts.push(vk::EXT_DEVICE_FAULT_NAME.as_ptr());
-        }
-        let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
-        // the console's barycentric VGPRs, when a pixel program reads them outside v_interp
-        let barycentric = have
-            .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME));
-        if barycentric {
-            exts.push(vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME.as_ptr());
-        }
-        let mut bary_features = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
-            .fragment_shader_barycentric(true);
+        let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
+            .shader_maximal_reconvergence(true);
+        let (fault_exts, device_fault) = super::fault::extensions(&have);
+        exts.extend(fault_exts.iter().map(|n| n.as_ptr()));
+        let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
             .enabled_extension_names(&exts)
@@ -562,49 +418,40 @@ impl Gpu {
             .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
-        if faults {
-            info = info.push_next(&mut fault_features);
+        if reconverge {
+            info = info.push_next(&mut mr);
         }
-        if atomic_float2 {
-            info = info.push_next(&mut atomic_float_features);
-        }
-        if mesh_shader {
+        if mesh.is_some() {
             info = info.push_next(&mut mesh_features);
         }
-        if barycentric {
-            info = info.push_next(&mut bary_features);
+        if device_fault {
+            info = info.push_next(&mut df);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {
             instance.create_device(phys, &info, None)
         })?;
-        let mesh_draw: Option<MeshDrawFn> = if mesh_shader {
-            // SAFETY: the device is live and the extension enabled; the function's signature
-            // is the extension's (a command buffer and three group counts).
-            let loader = ash::ext::mesh_shader::Device::new(instance, &device);
-            Some(loader.fp().cmd_draw_mesh_tasks_ext)
-        } else {
-            None
-        };
-        let fault_fn = if faults {
-            // SAFETY: the device exists; the name is the extension's one function.
-            // the command name, not the extension name
-            let f = unsafe {
-                instance.get_device_proc_addr(device.handle(), c"vkGetDeviceFaultInfoEXT".as_ptr())
-            };
-            // SAFETY: the extension's function has this signature.
-            f.map(|f| unsafe {
-                std::mem::transmute::<unsafe extern "system" fn(), DeviceFaultFn>(f)
-            })
-        } else {
-            None
-        };
-        Ok((device, swapchain, fault_fn, mesh_draw))
+        if !fault_exts.is_empty() {
+            super::fault::install(instance, &device, family, device_fault);
+        }
+        Ok((device, swapchain))
     }
 
     /// Name of the chosen physical device.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Every update covers the whole shared push range, including enabled mesh/task stages.
+    pub(super) fn push_stages(&self) -> vk::ShaderStageFlags {
+        let mut stages = super::bindless::PUSH_STAGES;
+        if let Some((_, support)) = &self.mesh {
+            stages |= vk::ShaderStageFlags::MESH_EXT;
+            if support.task {
+                stages |= vk::ShaderStageFlags::TASK_EXT;
+            }
+        }
+        stages
     }
 
     /// `minImportedHostPointerAlignment`: required alignment of imported pointers and lengths.
@@ -691,10 +538,19 @@ impl Gpu {
         s.as_ref().map(|s| (s.pool, s.cb, s.fence))
     }
 
-    /// How many bytes of images the device should keep alive: 80% of the device-local heap
-    /// budget `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
-    /// device-local heap.
+    /// How many bytes of images the textures may fill: `IMAGE_BUDGET`, or what
+    /// `NATIV64_VRAM_BUDGET=<MiB>` says, never more than `device_budget`.
     pub(super) fn image_budget(&self) -> u64 {
+        static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked =
+            *ASKED.get_or_init(|| budget_of(std::env::var("NATIV64_VRAM_BUDGET").ok().as_deref()));
+        asked.unwrap_or(IMAGE_BUDGET).min(self.device_budget())
+    }
+
+    /// How many bytes of images the device can hold: 80% of the device-local heap budget
+    /// `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
+    /// device-local heap.
+    pub(super) fn device_budget(&self) -> u64 {
         let p = &self.mem_props;
         let heaps = &p.memory_heaps[..p.memory_heap_count as usize];
         let local = |h: &vk::MemoryHeap| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
@@ -744,14 +600,21 @@ impl Gpu {
     }
 }
 
+/// The image budget when the environment sets none: with the pipelines, buffers and
+/// swapchain beside it, a 1080p run is meant to stay under 4 GiB of device memory.
+const IMAGE_BUDGET: u64 = 3 << 30;
+
+/// The budget a `NATIV64_VRAM_BUDGET` value (MiB) asks for; None when empty or not a number.
+fn budget_of(value: Option<&str>) -> Option<u64> {
+    let mib: u64 = value?.trim().parse().ok()?;
+    (mib > 0).then(|| mib.saturating_mul(1 << 20))
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: objects borrowing the Gpu are gone (lifetimes); device before instance.
         unsafe {
             let _ = self.device.device_wait_idle();
-            save_pipeline_cache(&self.device, self.pipeline_cache);
-            self.device
-                .destroy_pipeline_cache(self.pipeline_cache, None);
             if let Some(st) = self.submit.get_mut().unwrap().take() {
                 self.device.destroy_fence(st.fence, None);
                 self.device.destroy_command_pool(st.pool, None);
@@ -763,94 +626,17 @@ impl Drop for Gpu {
     }
 }
 
-/// How many pipelines have been made this run.
-pub(super) static PIPELINES_MADE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-/// The value of `PIPELINES_MADE` the cache on disk already holds.
-static PIPELINES_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// `on` / `off` for a capability line.
-fn onoff(v: bool) -> &'static str {
-    if v {
-        "on"
-    } else {
-        "off"
-    }
-}
-
-/// Where the pipeline cache lives (`NATIV64_PIPELINE_CACHE`, or
-/// `$XDG_CACHE_HOME/nativ64/pipelines.bin`).
-fn pipeline_cache_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("NATIV64_PIPELINE_CACHE") {
-        return p.into();
-    }
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-    base.join("nativ64").join("pipelines.bin")
-}
-
-/// The driver's pipeline cache, seeded with the bytes of an earlier run when there are any.
-fn load_pipeline_cache(device: &Device) -> (vk::PipelineCache, String) {
-    let path = pipeline_cache_path();
-    let data = std::fs::read(&path);
-    let (bytes, note) = match &data {
-        Ok(d) if !d.is_empty() => (
-            Some(&d[..]),
-            format!("{} bytes from {}", d.len(), path.display()),
-        ),
-        _ => (None, format!("empty ({})", path.display())),
-    };
-    let info = vk::PipelineCacheCreateInfo::default().initial_data(bytes.unwrap_or(&[]));
-    // SAFETY: the device exists; the initial data is a cache blob the driver validated itself
-    // (an invalid one is rejected and the cache starts empty).
-    let cache = match unsafe { device.create_pipeline_cache(&info, None) } {
-        Ok(c) => c,
-        Err(e) => {
-            log_once(format!("pipeline cache: cannot create ({e:?})"));
-            vk::PipelineCache::null()
-        }
-    };
-    (cache, note)
-}
-
-/// Write the pipeline cache out (a later run reuses the compiled pipelines).
-fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
-    if cache == vk::PipelineCache::null() {
-        return;
-    }
-    // SAFETY: the device exists and is idle.
-    let data = unsafe { device.get_pipeline_cache_data(cache) };
-    let Ok(bytes) = data else {
-        log_once(format!("pipeline cache: cannot read ({:?})", data.err()));
-        return;
-    };
-    let path = pipeline_cache_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    match std::fs::write(&path, &bytes) {
-        Ok(()) => log_once(format!(
-            "pipeline cache: saved {} bytes to {}",
-            bytes.len(),
-            path.display()
-        )),
-        Err(e) => log_once(format!("pipeline cache: cannot save ({e})")),
-    }
-}
-
 /// Held while an instance and its device are created or destroyed. The Vulkan loader loads
 /// and unloads the drivers and implicit layers there, and doing so on two threads at once
 /// (parallel tests opening and dropping `Gpu`s) made one call a null entry point.
-fn loader_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn loader_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The process's libvulkan.so.1, loaded once and never unloaded: a `Gpu` dropped on one
 /// thread no longer unloads the loader under another thread that is opening one.
-fn entry() -> Result<Entry> {
+pub(crate) fn entry() -> Result<Entry> {
     static ENTRY: std::sync::OnceLock<std::result::Result<Entry, String>> =
         std::sync::OnceLock::new();
     // SAFETY: loads libvulkan.so.1; the static keeps it loaded for the whole process.
@@ -885,12 +671,23 @@ pub(super) unsafe fn wait_fence(
             r => break r,
         }
     };
+    if let Err(e) = r {
+        super::fault::report(e);
+    }
     super::profile::exec_since(super::profile::Exec::WaitNs, t0);
     r
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_budget_variable_is_a_count_of_mib() {
+        assert_eq!(super::budget_of(Some("2048")), Some(2 << 30));
+        for v in [None, Some(""), Some("0"), Some("2g")] {
+            assert_eq!(super::budget_of(v), None);
+        }
+    }
+
     use super::super::tests::gpu_or_skip;
     use super::*;
 

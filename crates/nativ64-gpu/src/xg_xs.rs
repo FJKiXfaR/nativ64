@@ -15,6 +15,7 @@ use crate::d3d12::resource::ResourceDesc;
 use crate::texture::layout::{MetaKind, PlaneKind};
 use crate::texture::{detile, format_info, suggest_mode, tile, Addresser, Layout, TileError};
 use crate::xobj::{add_ref, release, Iface, SlotTable, XObject, HRESULT, S_OK};
+use nativ64::api_ms_win_core_memory::pin_copy;
 use nativ64::com::{E_FAIL, E_NOTIMPL};
 
 /// `0x100 | mode` in a description's layout field: an explicit swizzle mode.
@@ -444,30 +445,34 @@ unsafe extern "win64" fn copy_into(
     let Some(len) = linear_len(l, plane, subresource, row_pitch, slice_pitch) else {
         return E_INVALIDARG;
     };
-    // The title may free either range from another thread: copy instead of slicing them.
-    let Some(linear) = crate::hostmem::peek(linear as u64, len) else {
+    // A copy from memory the title freed or never committed would fault in the host.
+    let Some(_linear) = pin_copy(linear as usize, len, false) else {
+        refused(
+            "CopyIntoSubresource",
+            "linear",
+            linear as usize,
+            len,
+            l,
+            plane,
+            subresource,
+        );
         return E_INVALIDARG;
     };
-    let tiled_addr = tiled as u64;
-    let Some(mut tiled) = crate::hostmem::peek(tiled_addr, l.size as usize) else {
-        return E_INVALIDARG;
-    };
+    // Held against a concurrent free when the whole resource is there; a partly committed one
+    // is written as before (only the subresource's pages are touched).
+    let _tiled = pin_copy(tiled as usize, l.size as usize, true);
+    let tiled = std::slice::from_raw_parts_mut(tiled, l.size as usize);
+    let linear = std::slice::from_raw_parts(linear, len);
     match tile(
         l,
         plane as usize,
         subresource,
         0,
-        &mut tiled,
-        &linear,
+        tiled,
+        linear,
         (row_pitch as usize, slice_pitch as usize),
     ) {
-        Ok(()) => {
-            if crate::hostmem::poke(tiled_addr, &tiled) {
-                S_OK
-            } else {
-                E_INVALIDARG
-            }
-        }
+        Ok(()) => S_OK,
         Err(e) => tile_hresult(e),
     }
 }
@@ -491,43 +496,66 @@ unsafe extern "win64" fn copy_from(
     let Some(len) = linear_len(l, plane, subresource, row_pitch, slice_pitch) else {
         return E_INVALIDARG;
     };
-    if nativ64::api_ms_win_core_memory::has_uncommitted_page(tiled as usize, l.size as usize) {
-        // Reading it would fault in the host: refuse, like a failed copy.
-        eprintln!(
-            "nativ64-gpu: CopyFromSubresource: tiled memory {:#x} (+{:#x}) has uncommitted pages \
-             (plane {plane}, subresource {subresource}, {}x{}x{}, {} mips, mode {:?})",
-            tiled as usize, l.size, l.width, l.height, l.depth_or_array, l.mip_levels, l.mode
+    // Both ranges are checked, and held until the copy is over: a title thread decommitting
+    // or freeing them meanwhile waits. Reading or writing them otherwise would fault in the
+    // host, so the copy is refused, like a failed one.
+    let size = l.size as usize;
+    let Some(_tiled) = pin_copy(tiled as usize, size, false) else {
+        refused(
+            "CopyFromSubresource",
+            "tiled",
+            tiled as usize,
+            size,
+            l,
+            plane,
+            subresource,
         );
         return E_INVALIDARG;
-    }
-    // The title may free either range from another thread: copy instead of slicing them.
-    let Some(tiled) = crate::hostmem::peek(tiled as u64, l.size as usize) else {
+    };
+    let Some(_linear) = pin_copy(linear as usize, len, true) else {
+        refused(
+            "CopyFromSubresource",
+            "linear",
+            linear as usize,
+            len,
+            l,
+            plane,
+            subresource,
+        );
         return E_INVALIDARG;
     };
-    let linear_addr = linear as u64;
-    let mut linear = vec![0u8; len];
+    let tiled = std::slice::from_raw_parts(tiled, l.size as usize);
+    let linear = std::slice::from_raw_parts_mut(linear, len);
     match detile(
         l,
         plane as usize,
         subresource,
         0,
-        &tiled,
-        &mut linear,
+        tiled,
+        linear,
         (row_pitch as usize, slice_pitch as usize),
     ) {
-        Ok(()) => {
-            if crate::hostmem::poke(linear_addr, &linear) {
-                S_OK
-            } else {
-                E_INVALIDARG
-            }
-        }
+        Ok(()) => S_OK,
         Err(e) => tile_hresult(e),
     }
 }
 
-/// The largest linear copy a subresource can ask for (1 GiB; 4K 128-bit textures are 64 MiB).
-const MAX_SUBRESOURCE_BYTES: usize = 1 << 30;
+/// The stderr line of a copy refused because `at..at + len` is not accessible.
+fn refused(
+    call: &str,
+    side: &str,
+    at: usize,
+    len: usize,
+    l: &Layout,
+    plane: u32,
+    subresource: u32,
+) {
+    eprintln!(
+        "nativ64-gpu: {call}: {side} memory {at:#x} (+{len:#x}) is not accessible \
+         (plane {plane}, subresource {subresource}, {}x{}x{}, {} mips, mode {:?})",
+        l.width, l.height, l.depth_or_array, l.mip_levels, l.mode
+    );
+}
 
 /// How many bytes of the title's linear memory a copy of the subresource touches.
 fn linear_len(l: &Layout, plane: u32, subresource: u32, row: u32, slice: u32) -> Option<usize> {
@@ -542,26 +570,8 @@ fn linear_len(l: &Layout, plane: u32, subresource: u32, row: u32, slice: u32) ->
     } else {
         1
     };
-    // the pitches come from the title: a pitch narrower than a row, or a size that does not fit
-    // the resource, is a malformed copy (a garbage pitch once asked for a 103 GiB allocation)
-    let row_bytes = mip.width as usize * p.element_bytes as usize;
-    let row = row as usize;
-    if row < row_bytes {
-        return None;
-    }
-    let slice_bytes = row.checked_mul(mip.height as usize)?;
-    let slice = slice as usize;
-    if slice != 0 && slice < slice_bytes {
-        return None;
-    }
-    let slice = if slice == 0 { slice_bytes } else { slice };
-    let len = (depth as usize)
-        .checked_sub(1)?
-        .checked_mul(slice)?
-        .checked_add((mip.height as usize).checked_sub(1)?.checked_mul(row)?)?
-        .checked_add(row_bytes)?;
-    // a subresource larger than this is not a copy the title means
-    (len <= MAX_SUBRESOURCE_BYTES).then_some(len)
+    let bytes = mip.width as usize * p.element_bytes as usize;
+    Some((depth as usize - 1) * slice as usize + (mip.height as usize - 1) * row as usize + bytes)
 }
 
 /// `GetResourceTiling(*tiles, *packed, *shape, *count, first, *out)`: D3D12's call for the
@@ -701,6 +711,45 @@ mod tests {
         let mut d = desc(100, 50, 1, 4, 28, 0, 0);
         d.layout = suggested(&d);
         make(&d);
+    }
+
+    #[test]
+    fn copies_refuse_memory_that_is_not_accessible() {
+        use nativ64::api_ms_win_core_memory::{alloc, free, release};
+        const RESERVE: u32 = 0x2000;
+        const COMMIT: u32 = 0x1000;
+        const DECOMMIT: u32 = 0x4000;
+        const READ_ONLY: u32 = 0x02;
+        const READ_WRITE: u32 = 0x04;
+        type Copy = unsafe extern "win64" fn(This, *mut u8, u32, u32, *mut u8, u32, u32) -> HRESULT;
+        let c = make(&desc(64, 64, 1, 1, 28, 0x105, 0));
+        let new = || alloc(0, 0x20000, RESERVE | COMMIT, READ_WRITE, None).unwrap();
+        let (tiled, linear) = (new(), new());
+        unsafe {
+            let into: Copy = method(c, slot::COPY_INTO);
+            let from: Copy = method(c, slot::COPY_FROM);
+            // CopyFrom takes (linear, .., tiled); CopyInto (tiled, .., linear)
+            let from = |l: usize, t: usize| from(c, l as *mut u8, 0, 0, t as *mut u8, 256, 0);
+            let into = |t: usize, l: usize| into(c, t as *mut u8, 0, 0, l as *mut u8, 256, 0);
+            assert_eq!(from(linear, tiled), S_OK);
+            assert_eq!(into(tiled, linear), S_OK);
+            // destination read-only, partly decommitted, released
+            alloc(linear + 0x1000, 0x1000, COMMIT, READ_ONLY, None).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            assert_eq!(into(tiled, linear), S_OK);
+            free(linear + 0x1000, 0x1000, DECOMMIT).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            assert_eq!(into(tiled, linear), E_INVALIDARG);
+            release(linear).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            // source decommitted, then released
+            let linear = new();
+            free(tiled + 0x1000, 0x1000, DECOMMIT).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            release(tiled).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            release(linear).unwrap();
+        }
     }
 
     #[test]
@@ -1031,61 +1080,5 @@ mod tests {
                 E_FAIL
             );
         }
-    }
-
-    /// A pitch the title made up must not turn into a giant allocation.
-    #[test]
-    fn a_garbage_linear_pitch_is_refused() {
-        let layout = Layout {
-            mode: crate::texture::SwizzleMode::LINEAR,
-            dimension: 3,
-            width: 64,
-            height: 64,
-            depth_or_array: 1,
-            mip_levels: 1,
-            samples: 1,
-            thick: false,
-            planes: vec![crate::texture::layout::Plane {
-                kind: crate::texture::layout::PlaneKind::Main,
-                offset: 0,
-                size: 16 * 1024,
-                element_bytes: 4,
-                block: [64, 1, 1],
-                slice_size: 16 * 1024,
-                slices: 1,
-                mips: vec![crate::texture::layout::Mip {
-                    width: 64,
-                    height: 64,
-                    depth: 1,
-                    pitch: 64,
-                    rows: 64,
-                    offset: 0,
-                    tail: None,
-                }],
-            }],
-            metadata: Vec::new(),
-            size: 16 * 1024,
-            alignment: 4096,
-        };
-        // 64 x 64 pixels of 4 bytes: 256-byte rows, 16 KiB slices
-        assert_eq!(
-            super::linear_len(&layout, 0, 0, 256, 16 * 1024),
-            Some(16 * 1024)
-        );
-        assert_eq!(
-            super::linear_len(&layout, 0, 0, 128, 16 * 1024),
-            None,
-            "row below one row"
-        );
-        assert_eq!(
-            super::linear_len(&layout, 0, 0, 256, 128),
-            None,
-            "slice below one row"
-        );
-        assert_eq!(
-            super::linear_len(&layout, 0, 0, u32::MAX, 16 * 1024),
-            None,
-            "a row pitch that makes the copy huge"
-        );
     }
 }

@@ -8,14 +8,13 @@
 //! when no compute pipeline is bound, the pipeline did not build (the translator refuses
 //! most compute programs until chunk 10c part 1 covers them; the reason is its error), an
 //! address of the root block is not GPU memory, or the state is otherwise unusable (no
-//! bindless set or arena room, a group count above 65535). Mesh dispatches and indirect
-//! executions are not replayed (they stay counted in `ReplayStats::dispatches`).
+//! bindless set or arena room, a group count above 65535). Mesh dispatches use the
+//! graphics replay path; indirect executions are not replayed.
 //!
 //! Unordered access views (`View::Unordered` of a texture) reach the shader through binding 1
 //! of the bindless set, written by `textures.rs` at the view's registry index; buffers written
 //! by a CS need nothing here: title memory is imported host memory.
 
-use super::bindless::PUSH_STAGES;
 use super::draw::{pipeline_data, Skip};
 use super::log_once;
 use super::pipeline::Outcome;
@@ -56,10 +55,7 @@ impl VkBackend<'_> {
             return;
         };
         match self.try_dispatch(d, cb, [*x, *y, *z]) {
-            Ok(()) => {
-                self.stats.dispatched += 1;
-                super::profile::count(super::profile::Count::Dispatched, 1);
-            }
+            Ok(()) => self.stats.dispatched += 1,
             Err(s) => {
                 let (n, why) = match s {
                     Skip::Pipeline(w) => (&mut self.stats.dispatch_skips.pipeline, w),
@@ -67,7 +63,6 @@ impl VkBackend<'_> {
                     Skip::Target(w) | Skip::State(w) => (&mut self.stats.dispatch_skips.state, w),
                 };
                 *n += 1;
-                self.dispatch_skipped = true;
                 log_once(format!("dispatch skipped: {why}"));
             }
         }
@@ -79,7 +74,6 @@ impl VkBackend<'_> {
         cb: vk::CommandBuffer,
         groups: [u32; 3],
     ) -> Result<(), Skip> {
-        let started = std::time::Instant::now();
         let ptr = self.draw.list.pipeline;
         if ptr == 0 {
             return Err(Skip::Pipeline("no pipeline bound".into()));
@@ -105,46 +99,23 @@ impl VkBackend<'_> {
             Outcome::Built(b) => b.clone(),
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
         };
-        log_once(format!(
-            "compute pipeline {} ({:?}) dispatched",
-            pd.serial,
-            [groups]
-        ));
-        let pipe_ms = started.elapsed().as_millis();
-        if pipe_ms >= 1 {
-            eprintln!(
-                "nativ64-gpu: compute pipeline {} took {pipe_ms} ms",
-                pd.serial
-            );
-        }
         if groups.iter().any(|&g| g > MAX_GROUPS) {
             return Err(Skip::State(format!(
                 "group counts {groups:?} above {MAX_GROUPS}"
             )));
         }
-        let vt_started = std::time::Instant::now();
         let Some(view_table) = self.draw.view_table() else {
             return Err(Skip::State("no view table".into()));
         };
-        let vt_ms = vt_started.elapsed().as_millis();
-        if vt_ms >= 1 {
-            eprintln!("nativ64-gpu: the view table of a dispatch took {vt_ms} ms");
-        }
         let mem = &mut self.draw.mem;
-        let block = rootblock::fill(
-            &built.rows,
-            &self.draw.list.croot,
-            view_table,
-            &mut crate::backend::vk::draw::RootMem(mem),
-        )
+        let block = rootblock::fill(&built.rows, &self.draw.list.croot, view_table, &mut |a| {
+            let m = mem.translate(a, 1)?;
+            Some((m.address, mem.reach(a)))
+        })
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),
             rootblock::FillError::Layout(w) => Skip::State(w),
         })?;
-        let rb_ms = vt_started.elapsed().as_millis();
-        if rb_ms >= 1 {
-            eprintln!("nativ64-gpu: the root block of a dispatch took {rb_ms} ms");
-        }
         let Some((arena, at)) = self.draw.arena_slot() else {
             return Err(Skip::State("no room for the root block".into()));
         };
@@ -153,7 +124,6 @@ impl VkBackend<'_> {
         if groups.contains(&0) {
             return Ok(());
         }
-        let cmd_started = std::time::Instant::now();
         let bind = vk::PipelineBindPoint::COMPUTE;
         let layout = built.layouts.layout;
         // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); every
@@ -168,20 +138,22 @@ impl VkBackend<'_> {
             d.cmd_push_constants(
                 cb,
                 layout,
-                PUSH_STAGES & vk::ShaderStageFlags::COMPUTE,
+                self.gpu.push_stages(),
                 0,
                 &root_address.to_le_bytes(),
             );
+            super::fault::mark(cb, || {
+                format!(
+                    "frame {} dispatch {groups:?} pipeline {} root {:?} block {}",
+                    self.frames,
+                    self.describe_bound_pipeline(),
+                    self.draw.list.croot,
+                    super::fault::block_note(&block)
+                )
+            });
             d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
         }
         global_barrier(d, cb);
-        let total = started.elapsed().as_millis();
-        if total >= 2 {
-            eprintln!(
-                "nativ64-gpu: dispatch recorded in {total} ms (pipeline {pipe_ms} ms, view table {vt_ms} ms, root {rb_ms} ms, commands {} ms)",
-                cmd_started.elapsed().as_millis()
-            );
-        }
         Ok(())
     }
 }

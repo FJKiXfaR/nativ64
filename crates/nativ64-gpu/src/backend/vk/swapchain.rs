@@ -31,43 +31,48 @@ pub struct Swapchain<'g> {
     /// The size the window wants (used when the surface does not dictate one).
     want: (u32, u32),
     stale: bool,
+    source_srgb: bool,
 }
 
-/// Prefer UNORM (what a title's clear values mean), then sRGB; 8 bits per channel only.
-fn pick_format(offered: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
-    const ORDER: [vk::Format; 4] = [
-        vk::Format::B8G8R8A8_UNORM,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::Format::B8G8R8A8_SRGB,
-        vk::Format::R8G8B8A8_SRGB,
-    ];
-    ORDER
-        .iter()
-        .find_map(|f| offered.iter().find(|o| o.format == *f).copied())
+/// Keep the blit's transfer functions balanced: UNORM to UNORM, sRGB to sRGB.
+/// The display receives the title's encoded values in the sRGB nonlinear colour space.
+/// The opposite encoding is only a fallback of `pick_format_or_opposite`, which warns.
+fn pick_format(
+    offered: &[vk::SurfaceFormatKHR],
+    source_srgb: bool,
+) -> Option<vk::SurfaceFormatKHR> {
+    let order = if source_srgb {
+        [vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB]
+    } else {
+        [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM]
+    };
+    order.iter().find_map(|f| {
+        offered
+            .iter()
+            .find(|o| o.format == *f && o.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .copied()
+    })
+}
+
+/// `pick_format`, else the opposite encoding when the surface offers nothing else of 8 bits
+/// (the brightness is then off, which is better than no picture at all; logged once).
+fn pick_format_or_opposite(
+    offered: &[vk::SurfaceFormatKHR],
+    source_srgb: bool,
+) -> Option<vk::SurfaceFormatKHR> {
+    pick_format(offered, source_srgb).or_else(|| {
+        let f = pick_format(offered, !source_srgb)?;
+        super::log_once(format!(
+            "the surface offers no {} 8-bit format: presenting through {:?}, brightness will differ",
+            if source_srgb { "sRGB" } else { "UNORM" },
+            f.format
+        ));
+        Some(f)
+    })
 }
 
 /// The extent to use: the surface's own when it has one, else the requested size clamped to
 /// what the surface allows.
-/// The present mode `NATIV64_PRESENT_MODE` asks for (`fifo`, `mailbox`, `immediate`), when the
-/// surface supports it; a presentation that can block on a hidden window is a bisection axis, so
-/// `immediate`/`mailbox` never throttle. FIFO is the default (and the fallback when the switch
-/// names an unsupported mode).
-fn pick_present_mode(supported: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    static WANT: std::sync::OnceLock<Option<vk::PresentModeKHR>> = std::sync::OnceLock::new();
-    let want = *WANT.get_or_init(|| {
-        let text = std::env::var("NATIV64_PRESENT_MODE").ok()?;
-        Some(match text.trim().to_ascii_lowercase().as_str() {
-            "mailbox" => vk::PresentModeKHR::MAILBOX,
-            "immediate" => vk::PresentModeKHR::IMMEDIATE,
-            _ => vk::PresentModeKHR::FIFO,
-        })
-    });
-    match want {
-        Some(mode) if supported.contains(&mode) => mode,
-        _ => vk::PresentModeKHR::FIFO,
-    }
-}
-
 fn pick_extent(caps: &vk::SurfaceCapabilitiesKHR, want: (u32, u32)) -> vk::Extent2D {
     if caps.current_extent.width != u32::MAX {
         return caps.current_extent;
@@ -87,6 +92,15 @@ impl Gpu {
     /// the compositor leaves the choice to us. Fails when the instance or device lacks the
     /// window-system extensions or the queue cannot present to this surface.
     pub fn create_swapchain(&self, surface: RawSurface, size: (u32, u32)) -> Result<Swapchain<'_>> {
+        self.create_swapchain_for_format(surface, size, vk::Format::R8G8B8A8_UNORM)
+    }
+
+    pub(super) fn create_swapchain_for_format(
+        &self,
+        surface: RawSurface,
+        size: (u32, u32),
+        source: vk::Format,
+    ) -> Result<Swapchain<'_>> {
         let RawSurface::Wayland { display, surface } = surface;
         if !self.wsi_instance || !self.wsi_device {
             return Err(VkError::NoDevice(
@@ -117,6 +131,7 @@ impl Gpu {
             cur: 0,
             want: size,
             stale: true,
+            source_srgb: super::format::is_srgb(source),
         };
         // From here `Drop` cleans up whatever exists.
         // SAFETY: valid handles.
@@ -206,8 +221,11 @@ impl Swapchain<'_> {
                 self.surf_fn
                     .get_physical_device_surface_formats(g.phys, self.surface),
             )?;
-            let format = pick_format(&formats).ok_or_else(|| {
-                VkError::NoDevice("the surface offers no 8-bit RGBA/BGRA format".into())
+            let format = pick_format_or_opposite(&formats, self.source_srgb).ok_or_else(|| {
+                VkError::NoDevice(
+                    "the surface offers no 8-bit RGBA/BGRA format with matching transfer function"
+                        .into(),
+                )
             })?;
             let mut count = caps.min_image_count + 1;
             if caps.max_image_count != 0 {
@@ -224,12 +242,6 @@ impl Swapchain<'_> {
                     1 << caps.supported_composite_alpha.as_raw().trailing_zeros(),
                 )
             };
-            let supported = vk_try(
-                "vkGetPhysicalDeviceSurfacePresentModesKHR",
-                self.surf_fn
-                    .get_physical_device_surface_present_modes(g.phys, self.surface),
-            )?;
-            let present_mode = pick_present_mode(&supported);
             let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
             if !caps.supported_usage_flags.contains(usage) {
                 return Err(VkError::NoDevice(
@@ -248,7 +260,7 @@ impl Swapchain<'_> {
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(alpha)
-                .present_mode(present_mode)
+                .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true)
                 .old_swapchain(old);
             let _ = g.device.device_wait_idle();
@@ -281,6 +293,15 @@ impl Swapchain<'_> {
         }
         self.stale = false;
         Ok(true)
+    }
+
+    /// Rebuild when the presented resource changes its transfer function.
+    pub(super) fn set_source_format(&mut self, source: vk::Format) {
+        let srgb = super::format::is_srgb(source);
+        if self.source_srgb != srgb {
+            self.source_srgb = srgb;
+            self.stale = true;
+        }
     }
 
     /// Tell the swapchain the window's client size (used when the surface leaves it to us).
@@ -338,10 +359,13 @@ impl Swapchain<'_> {
         // SAFETY: handles belong to this swapchain/device; the queue is used under its mutex;
         // the frame's fence guards reuse of its command buffer and acquire semaphore.
         unsafe {
+            let t = std::time::Instant::now();
             vk_try(
                 "vkWaitForFences",
                 super::device::wait_fence(d, self.frames[fi].fence, "a frame"),
             )?;
+            super::profile::present_step(super::profile::PresentStep::Fence, t);
+            let t = std::time::Instant::now();
             let mut tries = 0;
             let index = loop {
                 if self.stale && !self.rebuild()? {
@@ -367,6 +391,7 @@ impl Swapchain<'_> {
                     Err(e) => return Err(VkError::Vk("vkAcquireNextImageKHR", e)),
                 }
             };
+            super::profile::present_step(super::profile::PresentStep::Acquire, t);
             let image = self.images[index as usize];
             let f = &self.frames[fi];
             vk_try("vkResetFences", d.reset_fences(&[f.fence]))?;
@@ -444,7 +469,10 @@ impl Swapchain<'_> {
                 .wait_semaphores(&signals)
                 .swapchains(&chains)
                 .image_indices(&indices);
-            match self.sc_fn.queue_present(*q, &present) {
+            let t = std::time::Instant::now();
+            let r = self.sc_fn.queue_present(*q, &present);
+            super::profile::present_step(super::profile::PresentStep::Queue, t);
+            match r {
                 Ok(suboptimal) => self.stale |= suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
                 Err(e) => return Err(VkError::Vk("vkQueuePresentKHR", e)),
@@ -483,17 +511,6 @@ impl Drop for Swapchain<'_> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_present_mode_falls_back_to_fifo() {
-        // whatever the surface supports and whatever the switch names, an unsupported mode falls
-        // back to FIFO; an empty list can only be FIFO
-        assert_eq!(super::pick_present_mode(&[]), ash::vk::PresentModeKHR::FIFO);
-        assert_eq!(
-            super::pick_present_mode(&[ash::vk::PresentModeKHR::FIFO]),
-            ash::vk::PresentModeKHR::FIFO
-        );
-    }
-
     use super::*;
 
     fn fmt(f: vk::Format) -> vk::SurfaceFormatKHR {
@@ -511,14 +528,32 @@ mod tests {
             fmt(vk::Format::R16G16B16A16_SFLOAT),
         ];
         assert_eq!(
-            pick_format(&offered).unwrap().format,
+            pick_format(&offered, false).unwrap().format,
             vk::Format::R8G8B8A8_UNORM
         );
         assert_eq!(
-            pick_format(&offered[..1]).unwrap().format,
+            pick_format(&offered[..1], true).unwrap().format,
             vk::Format::R8G8B8A8_SRGB
         );
-        assert!(pick_format(&offered[2..]).is_none());
+        assert!(pick_format(&offered[2..], false).is_none());
+        assert!(pick_format(&offered[..1], false).is_none());
+        assert!(pick_format(&offered[1..2], true).is_none());
+        assert_eq!(
+            pick_format_or_opposite(&offered[..1], false)
+                .unwrap()
+                .format,
+            vk::Format::R8G8B8A8_SRGB
+        );
+        assert_eq!(
+            pick_format_or_opposite(&offered[1..2], true)
+                .unwrap()
+                .format,
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert!(pick_format_or_opposite(&offered[2..], true).is_none());
+        let mut wrong_space = fmt(vk::Format::B8G8R8A8_UNORM);
+        wrong_space.color_space = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
+        assert!(pick_format(&[wrong_space], false).is_none());
     }
 
     #[test]

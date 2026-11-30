@@ -996,7 +996,9 @@ fn dispatcher(f: &Frame, target_ip: usize, context: *mut u8) -> DispatcherContex
 /// execution; false when nobody took the exception (a handler that takes it by unwinding never
 /// returns).
 unsafe fn search(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
-    log_exception(rec, ctx);
+    if crate::log::on(crate::log::SEH) {
+        log_exception(rec, ctx);
+    }
     ACTIVE.with(|a| a.borrow_mut().push(ctx as usize));
     let r = search_frames(rec, ctx);
     ACTIVE.with(|a| {
@@ -1005,26 +1007,15 @@ unsafe fn search(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
     r
 }
 
-/// `NATIV64_SEH_LOG=1`: print each exception as it starts being dispatched - its code, the
-/// instruction that raised it and the record's two information words - so a run shows why a
-/// title's own crash handler ran, and where.
+/// `NATIV64_LOG=seh`: one line per exception as its dispatch starts: its code, where it was
+/// raised, the faulting instruction and the record's two information words. Software
+/// exceptions show too, which `NATIV64_TRACE_FAULTS` does not see.
 fn log_exception(rec: *const ExceptionRecord, ctx: *const u8) {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED
-        .get_or_init(|| std::env::var("NATIV64_SEH_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
-    {
-        return;
-    }
+    use crate::log::At;
     // SAFETY: the dispatcher only passes records it built.
     let Some(r) = (unsafe { rec.as_ref() }) else {
         return;
     };
-    fn at(a: usize) -> String {
-        match crate::process::image_base_of(a) {
-            Some(b) => format!("image+{:#x}", a - b),
-            None => format!("{a:#x}"),
-        }
-    }
     let rip = if ctx.is_null() {
         0
     } else {
@@ -1034,8 +1025,8 @@ fn log_exception(rec: *const ExceptionRecord, ctx: *const u8) {
     eprintln!(
         "nativ64: exception {:#x} at {} rip {} info {:#x} {:#x}",
         r.code,
-        at(r.address),
-        at(rip),
+        At(r.address),
+        At(rip),
         r.info[0],
         r.info[1]
     );
@@ -1799,8 +1790,9 @@ mod tests {
         unsafe {
             assert_eq!(RtlLookupFunctionEntry(m.0 + 0x2005, &mut 0, 0), 0);
         }
-        // the fake image must not outlive the mapping (the ranges are process-global)
-        crate::process::unregister_image_range(m.0);
+        // The image range stays registered: keep its pages mapped so that no later mapping
+        // (another test's `Mem`) lands inside what looks like an image.
+        std::mem::forget(m);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use super::pipeline::{dynamic_topology, is_strip, Outcome, Pipelines};
 use super::replay::{global_barrier, mip_size, view_range, Img, VkBackend};
 use super::rootblock::{self, RootArgs};
 use super::sampler::SamplerCache;
-use super::{log_once, Gpu};
+use super::{log_once, log_once_pattern, Gpu};
 use crate::d3d12::command::{Command, IndexView, Rect, VertexView};
 use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
 use crate::d3d12::info::get_descriptor_increment_size;
@@ -35,19 +35,6 @@ use crate::xobj::{Iface, XObject};
 use ash::{vk, Device};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-
-/// The root block's view of the import table: title address in, device address out, with the
-/// device range the built descriptors are checked against.
-pub(crate) struct RootMem<'a, 'g>(pub(crate) &'a mut super::gpumem::GpuMemory<'g>);
-
-impl super::rootblock::Mem for RootMem<'_, '_> {
-    fn translate(&mut self, a: u64) -> Option<u64> {
-        self.0.translate(a, 1).map(|m| m.address)
-    }
-    fn device_range(&mut self) -> (u64, u64) {
-        self.0.device_range()
-    }
-}
 
 /// Why a draw was not recorded.
 pub(super) enum Skip {
@@ -222,16 +209,19 @@ impl<'g> DrawState<'g> {
         }
     }
 
-    /// Before a submission: drops the imports of memory that changed (and the view records
-    /// that held their addresses) and makes room in the arena for `draws` draws. The arena is
+    /// Before a submission: drops the imports of memory that changed or that nothing used for
+    /// a while (and the view records that held their addresses; an import a record still points
+    /// into is in use) and makes room in the arena for `draws` draws. The arena is
     /// kept from one submission to the next and grows by doubling when a submission needs more;
     /// it is made here, before the submission's images take the memory.
-    /// Returns whether the memory table reported a change (imports and cached addresses are
-    /// stale then).
-    pub(super) fn begin(&mut self, draws: usize) -> bool {
+    pub(super) fn begin(&mut self, draws: usize) {
         let t = super::profile::start();
-        let changed = self.mem.sync();
-        if changed {
+        let views = &self.views;
+        let synced = self.mem.sync_keeping(|idle| match views {
+            Some(v) => v.points_into(idle),
+            None => vec![false; idle.len()],
+        });
+        if synced {
             if let Some(v) = &mut self.views {
                 super::profile::count(
                     super::profile::Count::Dropped,
@@ -253,7 +243,6 @@ impl<'g> DrawState<'g> {
             self.arena = None;
             self.make_arena(size);
         }
-        changed
     }
 
     fn make_arena(&mut self, size: usize) {
@@ -264,6 +253,10 @@ impl<'g> DrawState<'g> {
     }
 
     /// The arena's size in bytes (0 when there is none).
+    pub(super) fn image_view_count(&self) -> usize {
+        self.image_views.len()
+    }
+
     pub(super) fn arena_bytes(&self) -> usize {
         self.arena.as_ref().map_or(0, |(b, _)| b.size)
     }
@@ -374,187 +367,6 @@ impl Drop for DrawState<'_> {
             unsafe { self.gpu.device.destroy_image_view(v, None) };
         }
     }
-}
-
-/// `NATIV64_MESH_QUARANTINE=1`: a submission whose mesh dispatch was skipped leaves its draws
-/// out too - they read the buffers that dispatch should have written, and a draw over garbage
-/// pointers is a lost device.
-fn mesh_quarantine_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("NATIV64_MESH_QUARANTINE").is_ok_and(|v| v != "0" && !v.is_empty())
-    })
-}
-
-/// `NATIV64_SKIP_FINGERPRINT=<hash[,hash...]>`: the description hash `draw::fingerprint` prints
-/// for a run (`NATIV64_LOG_PIPELINES`), stable across runs where serials move.
-/// `NATIV64_SKIP_STAGE=<stage[,stage...]>` (mesh, pixel, vertex, compute): the companion that
-/// skips every pipeline with that stage, for a hang bisection where serials differ between runs.
-/// `NATIV64_SKIP_PIPELINE=<serial[,serial...]>`: leave out the draws of those pipelines in
-/// every frame (a GPU fault from one draw is first placed by its pipeline).
-/// `$XDG_CACHE_HOME/nativ64/bad-pipelines.txt`: pipelines whose creation failed or whose draws
-/// lost the device, by a fingerprint of the description (a serial is unique only within a run,
-/// so it cannot be kept across runs). They are skipped while the fault behind them is not
-/// understood, so every run gets past the point that stopped the last one.
-fn bad_pipelines_path() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-    base.join("nativ64").join("bad-pipelines.txt")
-}
-
-/// The fingerprints of the pipelines that are skipped: those an earlier run wrote down, and
-/// those a failure in this run named.
-fn bad_pipelines() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
-    static BAD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-        std::sync::OnceLock::new();
-    BAD.get_or_init(|| {
-        let mut set = std::collections::HashSet::new();
-        if let Ok(text) = std::fs::read_to_string(bad_pipelines_path()) {
-            for line in text.lines() {
-                if let Ok(n) = line.trim().parse::<u64>() {
-                    set.insert(n);
-                }
-            }
-        }
-        if !set.is_empty() {
-            log_once(format!(
-                "skipping {} pipeline(s) that failed in an earlier run ({})",
-                set.len(),
-                bad_pipelines_path().display()
-            ));
-        }
-        std::sync::Mutex::new(set)
-    })
-}
-
-/// A pipeline's serial and the fingerprint of its description, so a device-loss report that
-/// names serials can name fingerprints.
-fn serial_fingerprints() -> &'static std::sync::Mutex<std::collections::HashMap<usize, u64>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
-        std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Registers `serial`'s fingerprint (called when a pipeline is created).
-pub(super) fn note_serial(serial: usize, fingerprint: u64) {
-    serial_fingerprints()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(serial, fingerprint);
-}
-
-/// The fingerprint of a pipeline's description: every stage's name and bytecode, the rectangle
-/// flag and the varied target formats.
-pub(super) fn fingerprint(
-    pd: &crate::d3d12::pipeline::PipelineData,
-    rect: bool,
-    formats: &[u32],
-) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut eat = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    for st in &pd.stages {
-        eat(st.name.as_bytes());
-        eat(&st.bytes);
-    }
-    if let Some(g) = &pd.graphics {
-        eat(&g.raw);
-        for f in &g.target_formats {
-            eat(&f.to_le_bytes());
-        }
-    }
-    eat(&pd.serial.to_le_bytes());
-    eat(&[u8::from(rect)]);
-    for f in formats {
-        eat(&f.to_le_bytes());
-    }
-    h
-}
-
-/// Whether `fingerprint` is in the skip list.
-pub(super) fn bad_pipeline(fingerprint: u64) -> bool {
-    bad_pipelines()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&fingerprint)
-}
-
-/// Records that a pipeline failed (its creation, or its draws lost the device): it is skipped
-/// from now on and in later runs.
-pub(crate) fn note_bad_pipeline(fingerprint: u64) {
-    let mut set = bad_pipelines().lock().unwrap_or_else(|e| e.into_inner());
-    if !set.insert(fingerprint) {
-        return;
-    }
-    log_once(format!(
-        "pipeline {fingerprint:016x} failed: it is skipped from now on (recorded in {})",
-        bad_pipelines_path().display()
-    ));
-    let path = bad_pipelines_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let mut text: Vec<String> = set.iter().map(|s| format!("{s:016x}")).collect();
-    text.sort();
-    let _ = std::fs::write(&path, text.join("\n") + "\n");
-}
-
-/// Records the failures of the pipelines with these serials (a device-loss report names serials).
-pub(crate) fn note_bad_serials(serials: &[usize]) {
-    let map = serial_fingerprints()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let known: Vec<u64> = serials.iter().filter_map(|s| map.get(s).copied()).collect();
-    drop(map);
-    for fp in known {
-        note_bad_pipeline(fp);
-    }
-}
-
-fn skipped_by_pipeline(serial: usize) -> bool {
-    static SERIALS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
-    let Some(serials) = SERIALS.get_or_init(|| {
-        let v = std::env::var("NATIV64_SKIP_PIPELINE").ok()?;
-        let mut out = Vec::new();
-        for part in v.split(',') {
-            let part = part.trim();
-            if !part.is_empty() {
-                out.push(part.parse().ok()?);
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }) else {
-        return false;
-    };
-    serials.contains(&serial)
-}
-
-/// The pipeline serials of the last few recorded draws (for a device loss's report).
-static LAST_DRAWN: std::sync::Mutex<std::collections::VecDeque<usize>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-
-fn note_drawn(serial: usize) {
-    let mut last = LAST_DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-    if last.len() == 24 {
-        last.pop_front();
-    }
-    last.push_back(serial);
-}
-
-/// The pipeline serials of the last recorded draws, newest last.
-pub(crate) fn last_drawn() -> Vec<usize> {
-    LAST_DRAWN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .copied()
-        .collect()
 }
 
 /// The pipeline object at `ptr`, if it is one.
@@ -751,301 +563,9 @@ impl<'g> VkBackend<'g> {
     }
 
     /// Records a `Draw` or `DrawIndexed`.
-    /// `NATIV64_DRAW_ROWS=<pipeline serial>`: once per dumped frame, describe the descriptor
-    /// table rows of that pipeline's draw and the view registry entry each one names - which
-    /// is how a slot nothing fills is told apart from a missing texture.
-    fn log_rows_once(
-        &mut self,
-        pd: &crate::d3d12::pipeline::PipelineData,
-        built: &super::pipeline::Built,
-        c: &Command,
-    ) {
-        use std::sync::Mutex;
-        static LAST: Mutex<u64> = Mutex::new(u64::MAX);
-        static LAST_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-        // `NATIV64_DRAW_ROWS_PS=<hex hash>`: every draw whose pixel shader is that hash, per
-        // draw (up to two a frame), with the draw itself - a pipeline's rows alone cannot say
-        // which table the draw bound.
-        if let Ok(want_ps) = std::env::var("NATIV64_DRAW_ROWS_PS") {
-            let Ok(hash) = u64::from_str_radix(want_ps.trim(), 16) else {
-                return;
-            };
-            let ps = pd
-                .stages
-                .iter()
-                .find(|s| s.name == "pixel")
-                .map(|s| crate::shader::fnv1a64(&s.bytes));
-            if ps != Some(hash) {
-                return;
-            }
-            static PS_FRAME: Mutex<(u64, u32)> = Mutex::new((u64::MAX, 0));
-            let frame = self.frames + 1;
-            {
-                let mut f = PS_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-                if f.0 != frame {
-                    *f = (frame, 0);
-                }
-                if f.1 >= 2 {
-                    return;
-                }
-                f.1 += 1;
-            }
-            super::log_once(format!("draw {c:?}"));
-            self.log_rows(pd, built);
-            return;
-        }
-        let Ok(want) = std::env::var("NATIV64_DRAW_ROWS") else {
-            return;
-        };
-        // "*": every pipeline, once each (to list what a frame draws and what it reads).
-        let all = want.trim() == "*";
-        let serial = match want.parse::<u64>() {
-            Ok(serial) => serial,
-            Err(_) if all => 0,
-            Err(_) => return,
-        };
-        if !all && pd.serial != serial {
-            return;
-        }
-        let frame = self.frames + 1;
-        {
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if all {
-                // one line set per pipeline, for the first 32 pipelines seen
-                let mut seen = LAST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if *last == u64::MAX {
-                    *last = 0;
-                }
-                if seen.len() < 200 && !seen.contains(&pd.serial) {
-                    seen.push(pd.serial);
-                } else {
-                    return;
-                }
-            } else if *last == frame {
-                return;
-            } else {
-                *last = frame;
-            }
-        }
-        self.log_rows(pd, built);
-    }
-
-    /// Prints the descriptor rows of one draw with the registry entry each names.
-    fn log_rows(
-        &mut self,
-        pd: &crate::d3d12::pipeline::PipelineData,
-        built: &super::pipeline::Built,
-    ) {
-        let heap = self.draw.list.root.resource_heap();
-        let ps = pd
-            .stages
-            .iter()
-            .find(|s| s.name == "pixel")
-            .map(|s| crate::shader::fnv1a64(&s.bytes));
-        for row in &built.rows {
-            if !matches!(row.root_type, 3 | 5) {
-                continue;
-            }
-            let addr = if row.root_type == 5 {
-                heap
-            } else {
-                self.draw.list.root.table(row.root_slot as u32)
-            };
-            // The descriptor the shader loads is one 32-byte slot at table offset (dwords).
-            let slot = addr.saturating_add(u64::from(row.table_offset) * 4);
-            // SAFETY: a slot of the title's descriptor heap, read the way the residency scan
-            // reads bound table slots: the tag says whether the view registry filled it.
-            let viewed = unsafe { crate::d3d12::descriptor::registry_index_at(slot) };
-            let what = match viewed {
-                Some(index) => {
-                    let entry = self.tex.describe_entry(index as usize);
-                    let bound = if self.tex.bound_is_view(index as usize) {
-                        "bound"
-                    } else {
-                        "NOT bound (hole)"
-                    };
-                    if entry == "hole" {
-                        // the registered view behind the hole: its kind names the problem
-                        match crate::d3d12::descriptor::view_at(index as usize) {
-                            Some(v) => format!("index {index} hole, view {v:?}"),
-                            None => format!("index {index} hole, no view"),
-                        }
-                    } else {
-                        format!("index {index} {bound}; {entry}")
-                    }
-                }
-                None => {
-                    // the title's own descriptor: its raw words say what it is
-                    // SAFETY: a slot of the title's descriptor heap (see above).
-                    let words: [u32; 8] = unsafe { *(slot as *const [u32; 8]) };
-                    format!("an unwritten slot {words:08x?}")
-                }
-            };
-            super::log_once(format!(
-                "draw rows: pipeline {} ps {:016x} row root_type {} slot {} user sgpr {}..{} table_offset {} addr {addr:#x} heap {heap:#x} slot {slot:#x} is {what}",
-                pd.serial,
-                ps.unwrap_or(0),
-                row.root_type,
-                row.root_slot,
-                row.first_user_dword,
-                row.first_user_dword as u32 + row.user_sgprs.max(1),
-                row.table_offset,
-                slot = slot,
-            ));
-        }
-    }
-
-    /// `NATIV64_DRAW_VERTEX_PS=<hex hash>`: for the draws of that pixel shader, print the
-    /// vertex buffers (slot, address, size, stride, first bytes) and the first indices - a draw
-    /// that produces nothing is usually one whose vertex data is not what the title wrote.
-    fn log_vertex(
-        &mut self,
-        pd: &crate::d3d12::pipeline::PipelineData,
-        rows: &[crate::shader::native::RootLayout],
-        vbufs: &[(
-            u32,
-            super::gpumem::Mapped,
-            crate::d3d12::command::VertexView,
-        )],
-        c: &Command,
-    ) {
-        let Ok(want) = std::env::var("NATIV64_DRAW_VERTEX_PS") else {
-            return;
-        };
-        let hashes: Vec<u64> = want
-            .split(',')
-            .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
-            .collect();
-        let ps = pd
-            .stages
-            .iter()
-            .find(|s| s.name == "pixel")
-            .map(|s| crate::shader::fnv1a64(&s.bytes));
-        if !ps.is_some_and(|h| hashes.contains(&h)) {
-            return;
-        }
-        let draw = format!("{c:?}");
-        // The input layout the pipeline was made for, next to the buffers it reads with it.
-        if let Some(g) = &pd.graphics {
-            for e in &g.input_layout {
-                super::log_once(format!(
-                    "draw input: {draw} {} index {} format {} slot {} offset {} class {} \
-                     step {}",
-                    e.name, e.index, e.format, e.slot, e.offset, e.class, e.step_rate
-                ));
-            }
-        }
-        for (slot, _, v) in vbufs {
-            // SAFETY: the buffer translated above, so its pages are committed and readable.
-            let n = v.size.min(128) as usize;
-            let raw = unsafe { std::slice::from_raw_parts(v.address as *const u8, n) };
-            super::log_once(format!(
-                "draw vertex: {draw} slot {slot} at {:#x} size {} stride {} first bytes {}",
-                v.address,
-                v.size,
-                v.stride,
-                raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            ));
-        }
-        // The constant buffers behind the draw's rows (a vertex shader that reads a wrong
-        // transform puts every vertex off screen).
-        let mut seen = Vec::new();
-        for row in rows {
-            // Only a bound view descriptor table names readable title memory (a heap row's
-            // "table" is 0, and reading near address 0 faults).
-            if row.root_type != 3 {
-                continue;
-            }
-            let addr = self.draw.list.root.table(row.root_slot as u32);
-            if addr == 0 {
-                continue;
-            }
-            let slot = addr.saturating_add(u64::from(row.table_offset) * 4);
-            // SAFETY: a slot of the title's descriptor heap (see the residency scan).
-            let Some(index) = (unsafe { crate::d3d12::descriptor::registry_index_at(slot) }) else {
-                continue;
-            };
-            if seen.contains(&index) {
-                continue;
-            }
-            seen.push(index);
-            if let Some(crate::d3d12::descriptor::View::Constant(a, size)) =
-                crate::d3d12::descriptor::view_at(index as usize)
-            {
-                let n = usize::try_from(size).unwrap_or(0).min(256);
-                // SAFETY: a constant buffer the title made readable.
-                let raw = unsafe { std::slice::from_raw_parts(a as *const u8, n) };
-                super::log_once(format!(
-                    "draw cbv: {draw} index {index} at {a:#x} size {size} first {}",
-                    raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                ));
-            }
-        }
-        if let Some(iv) = self.draw.list.index {
-            // D3D12 index format 57 is R16_UINT, anything else is R32_UINT.
-            let sixteen = iv.format == 57;
-            let el = if sixteen { 2 } else { 4 };
-            let n = (usize::try_from(iv.size).unwrap_or(0).min(32)).max(el);
-            // SAFETY: as above.
-            let raw = unsafe { std::slice::from_raw_parts(iv.address as *const u8, n) };
-            let idx: Vec<u32> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .take(8)
-                .map(|b| u32::from_le_bytes(*b))
-                .collect();
-            super::log_once(format!(
-                "draw index: {draw} at {:#x} size {} format {} first {idx:08x?}",
-                iv.address, iv.size, iv.format
-            ));
-        }
-    }
-
-    /// `DispatchMesh` / `DispatchMeshX`: a mesh pipeline's draw of `groups` task workgroups.
-    pub(super) fn mesh_dispatch_command(
-        &mut self,
-        d: &Device,
-        cb: vk::CommandBuffer,
-        groups: [u32; 3],
-    ) {
-        let c = Command::Draw {
-            vertices: 0,
-            instances: 1,
-            first_vertex: 0,
-            first_instance: 0,
-        };
-        // one line per mesh pipeline, so a fault can name the draws that were recorded
-        let ptr = self.draw.list.pipeline;
-        if let Some(pd) = (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
-            log_once(format!(
-                "mesh draw: pipeline {} groups {groups:?}",
-                pd.serial
-            ));
-        }
-        match self.try_draw(d, cb, &c, &[], Some(groups)) {
-            Ok(()) => {
-                self.stats.drawn += 1;
-                super::profile::count(super::profile::Count::Drawn, 1);
-            }
-            Err(s) => {
-                let (n, why) = match s {
-                    Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
-                    Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
-                    Skip::Target(w) | Skip::State(w) => (&mut self.stats.draw_skips.target, w),
-                };
-                *n += 1;
-                log_once(format!("mesh dispatch skipped: {why}"));
-            }
-        }
-    }
-
     pub(super) fn draw_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
-        match self.try_draw(d, cb, c, &[], None) {
-            Ok(()) => {
-                self.stats.drawn += 1;
-                super::profile::count(super::profile::Count::Drawn, 1);
-            }
+        match self.try_draw(d, cb, c, &[]) {
+            Ok(()) => self.stats.drawn += 1,
             Err(s) => {
                 let (n, why) = match s {
                     Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
@@ -1054,7 +574,7 @@ impl<'g> VkBackend<'g> {
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
                 };
                 *n += 1;
-                log_once(format!("draw skipped: {why}"));
+                log_once_pattern(format!("draw skipped: {why}"));
                 if crate::backend::trace::enabled() {
                     // Under NATIV64_TRACE_DRAWS: each (pipeline, reason) once, with the
                     // pipeline's serial and its stages' shader hashes.
@@ -1067,8 +587,33 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// Mesh dispatches share the graphics roots, attachments and dynamic rendering path.
+    pub(super) fn mesh_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
+        use super::profile::{count, Count};
+        count(Count::MeshSeen, 1);
+        match self.try_draw(d, cb, c, &[]) {
+            Ok(()) => {
+                self.stats.mesh_replayed += 1;
+                count(Count::MeshReplayed, 1);
+            }
+            Err(s) => {
+                let (n, why, counter) = match s {
+                    Skip::Pipeline(w) => {
+                        (&mut self.stats.mesh_skips.pipeline, w, Count::MeshPipeline)
+                    }
+                    Skip::Memory(w) => (&mut self.stats.mesh_skips.memory, w, Count::MeshMemory),
+                    Skip::Target(w) => (&mut self.stats.mesh_skips.target, w, Count::MeshTarget),
+                    Skip::State(w) => (&mut self.stats.mesh_skips.state, w, Count::MeshState),
+                };
+                *n += 1;
+                count(counter, 1);
+                log_once_pattern(format!("mesh dispatch skipped: {why}"));
+            }
+        }
+    }
+
     /// The bound pipeline's serial and stage hashes, for the skip trace.
-    fn describe_bound_pipeline(&self) -> String {
+    pub(super) fn describe_bound_pipeline(&self) -> String {
         let ptr = self.draw.list.pipeline;
         // SAFETY: the pointer was recorded from a live pipeline object of ours (or is 0).
         match (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
@@ -1093,38 +638,61 @@ impl<'g> VkBackend<'g> {
         cb: vk::CommandBuffer,
         c: &Command,
         over: &[u32],
-        mesh: Option<[u32; 3]>,
     ) -> Result<(), Skip> {
+        let mesh = matches!(
+            c,
+            Command::DispatchMesh { .. } | Command::DispatchMeshX { .. }
+        );
+        let groups = if mesh {
+            Some(super::mesh::groups(c)?)
+        } else {
+            None
+        };
         let ptr = self.draw.list.pipeline;
         if ptr == 0 {
-            return skip(Skip::Pipeline("no pipeline bound".into()));
+            return skip(Skip::State("no pipeline bound".into()));
         }
         // SAFETY: the pointer was recorded from a live pipeline object of ours.
         let Some(pd) = (unsafe { pipeline_data(ptr) }) else {
-            return skip(Skip::Pipeline("the bound object is not a pipeline".into()));
+            return skip(Skip::State("the bound object is not a pipeline".into()));
         };
+        if pd.graphics.is_none() || pd.stages.iter().any(|s| s.name == "mesh") != mesh {
+            return skip(Skip::State(
+                "the bound pipeline does not match the draw kind".into(),
+            ));
+        }
         if self.draw.bindless().is_none() {
             return skip(Skip::State("no bindless descriptor set".into()));
         }
         let draw = &mut self.draw;
-        let rects = draw.list.topology == RECTANGLES;
+        let rects = !mesh && draw.list.topology == RECTANGLES;
         let Some(Some(bl)) = draw.bindless.as_mut() else {
             return skip(Skip::State("no bindless descriptor set".into()));
         };
         let set = bl.set;
-        let pipe_started = std::time::Instant::now();
         let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, rects, over) {
             Outcome::Built(b) => b.clone(),
             Outcome::Failed(w) => return skip(Skip::Pipeline(w.clone())),
         };
-        if pipe_started.elapsed().as_millis() >= 1 {
-            eprintln!(
-                "nativ64-gpu: pipeline {} for a draw took {} ms",
-                pd.serial,
-                pipe_started.elapsed().as_millis()
-            );
-        }
         let layout = built.layouts.layout;
+        if built.mesh != mesh {
+            return skip(Skip::Pipeline(
+                "the built pipeline does not match the draw kind".into(),
+            ));
+        }
+        if let Some(groups) = groups {
+            let support = &self
+                .gpu
+                .mesh
+                .as_ref()
+                .ok_or_else(|| {
+                    Skip::Pipeline("VK_EXT_mesh_shader meshShader is unavailable".into())
+                })?
+                .1;
+            support
+                .check_groups(groups, built.task)
+                .map_err(Skip::State)?;
+        }
 
         // Targets: the images of the bound views, in the formats the pipeline was made for.
         // Making an image records a barrier, which cannot happen inside a rendering instance.
@@ -1161,7 +729,6 @@ impl<'g> VkBackend<'g> {
         {
             self.end_rendering(d, cb);
         }
-        let images_started = std::time::Instant::now();
         let mut color_views = Vec::new();
         let mut extent = None;
         for (&(i, _), v) in colors.iter().zip(&resources) {
@@ -1169,13 +736,6 @@ impl<'g> VkBackend<'g> {
                 return skip(Skip::Target("a render target has no image".into()));
             };
             self.own(v.resource);
-            let samples = self.image_desc(v.resource).map_or(1, |d| d.sample_count);
-            if samples != built.samples {
-                return skip(Skip::Target(format!(
-                    "render target {i} is {samples}-sampled, the pipeline was made for {} samples",
-                    built.samples
-                )));
-            }
             if img.info.format != built.color[i].1 {
                 let twin = super::pipeline::srgb_twin(built.color[i].0).filter(|&t| {
                     format::lookup(t, FLAG_RENDER_TARGET).map(|f| f.format) == Some(img.info.format)
@@ -1184,7 +744,7 @@ impl<'g> VkBackend<'g> {
                     let mut v = over.to_vec();
                     v.resize(built.color.len(), 0);
                     v[i] = t;
-                    return self.try_draw(d, cb, c, &v, mesh);
+                    return self.try_draw(d, cb, c, &v);
                 }
                 return skip(Skip::Target(format!(
                     "render target {i} is {:?}, the pipeline was made for {:?}",
@@ -1205,13 +765,6 @@ impl<'g> VkBackend<'g> {
                 return skip(Skip::Target("the depth target has no image".into()));
             };
             self.own(v.resource);
-            let samples = self.image_desc(v.resource).map_or(1, |d| d.sample_count);
-            if samples != built.samples {
-                return skip(Skip::Target(format!(
-                    "the depth target is {samples}-sampled, the pipeline was made for {} samples",
-                    built.samples
-                )));
-            }
             if img.info.format != info.format {
                 return skip(Skip::Target("the depth target's format differs".into()));
             }
@@ -1226,12 +779,6 @@ impl<'g> VkBackend<'g> {
         let Some(extent) = extent else {
             return skip(Skip::Target("no target".into()));
         };
-        if images_started.elapsed().as_millis() >= 1 {
-            eprintln!(
-                "nativ64-gpu: the images of a draw took {} ms",
-                images_started.elapsed().as_millis()
-            );
-        }
 
         // Memory: the root block, the vertex and index buffers.
         let Some(view_table) = self.draw.view_table() else {
@@ -1239,18 +786,14 @@ impl<'g> VkBackend<'g> {
         };
         let mem = &mut self.draw.mem;
         let list = &self.draw.list;
-        let root_started = std::time::Instant::now();
-        let block = rootblock::fill(&built.rows, &list.root, view_table, &mut RootMem(mem))
-            .map_err(|e| match e {
-                rootblock::FillError::Memory(w) => Skip::Memory(w),
-                rootblock::FillError::Layout(w) => Skip::State(w),
-            })?;
-        if root_started.elapsed().as_millis() >= 1 {
-            eprintln!(
-                "nativ64-gpu: the root block of a draw took {} ms",
-                root_started.elapsed().as_millis()
-            );
-        }
+        let block = rootblock::fill(&built.rows, &list.root, view_table, &mut |a| {
+            let m = mem.translate(a, 1)?;
+            Some((m.address, mem.reach(a)))
+        })
+        .map_err(|e| match e {
+            rootblock::FillError::Memory(w) => Skip::Memory(w),
+            rootblock::FillError::Layout(w) => Skip::State(w),
+        })?;
         let mut vbufs = Vec::new();
         for &slot in &built.vertex_slots {
             let Some(v) = list.vertex.get(&slot) else {
@@ -1280,40 +823,43 @@ impl<'g> VkBackend<'g> {
             }
             _ => None,
         };
-        if built.topology_type >= CONSOLE_TOPOLOGY || list.topology >= CONSOLE_TOPOLOGY {
+        if !mesh && (built.topology_type >= CONSOLE_TOPOLOGY || list.topology >= CONSOLE_TOPOLOGY) {
             log_once(format!(
                 "pipeline {}: topology type {}, list topology {}",
                 pd.serial, built.topology_type, list.topology
             ));
         }
-        let quads = list.topology == QUADS;
-        let topo = match dynamic_topology(list.topology) {
-            Some(t) if class_of(t) == class_of(built.topology) => t,
-            None if (quads || rects) && class_of(built.topology) == 2 => {
-                vk::PrimitiveTopology::TRIANGLE_LIST
-            }
-            None if (CONSOLE_TOPOLOGY..=CONSOLE_TOPOLOGY + 3).contains(&list.topology) => {
-                let name = match list.topology {
-                    17 => "rectangle list",
-                    18 => "line loop",
-                    _ => "quad strip",
-                };
-                return skip(Skip::State(format!(
-                    "the {name} topology ({}) is not replayed",
-                    list.topology
-                )));
-            }
-            _ => {
-                return skip(Skip::State(format!(
-                    "topology {} for this pipeline",
-                    list.topology
-                )))
+        let quads = !mesh && list.topology == QUADS;
+        let topo = if mesh {
+            built.topology
+        } else {
+            match dynamic_topology(list.topology) {
+                Some(t) if class_of(t) == class_of(built.topology) => t,
+                None if (quads || rects) && class_of(built.topology) == 2 => {
+                    vk::PrimitiveTopology::TRIANGLE_LIST
+                }
+                None if (CONSOLE_TOPOLOGY..=CONSOLE_TOPOLOGY + 3).contains(&list.topology) => {
+                    let name = match list.topology {
+                        17 => "rectangle list",
+                        18 => "line loop",
+                        _ => "quad strip",
+                    };
+                    return skip(Skip::State(format!(
+                        "the {name} topology ({}) is not replayed",
+                        list.topology
+                    )));
+                }
+                _ => {
+                    return skip(Skip::State(format!(
+                        "topology {} for this pipeline",
+                        list.topology
+                    )))
+                }
             }
         };
         let (stencil_ref, blend, viewport, scissor) =
             (list.stencil_ref, list.blend, list.viewport, list.scissor);
         let vbufs: Vec<_> = vbufs.into_iter().map(|(s, m, v)| (s, m, *v)).collect();
-        self.log_vertex(pd, &built.rows, &vbufs, c);
         // Quads draw as triangle lists through an index buffer: (buffer, indices).
         let quad_index = if quads {
             match (c, index) {
@@ -1386,18 +932,10 @@ impl<'g> VkBackend<'g> {
         if self.inspecting() {
             self.inspect_draw(c, pd, &resources, extent, rects);
         }
-        self.log_rows_once(pd, &built, c);
         self.note_draw(c, pd.serial, resources.first().map(|t| t.resource));
-        if (mesh_quarantine_on() && self.mesh_skipped)
-            || self.skipped_by_filter()
-            || self.skipped_by_serial(pd.serial as usize)
-            || self.skipped_by_ps(pd)
-            || self.skipped_by_skip_ps(pd)
-            || skipped_by_pipeline(pd.serial as usize)
-        {
+        if self.skipped_by_filter() {
             return Ok(());
         }
-        note_drawn(pd.serial as usize);
 
         // Rendering.
         let want = Open {
@@ -1484,7 +1022,6 @@ impl<'g> VkBackend<'g> {
                 },
             },
         );
-        let commands_started = std::time::Instant::now();
         // SAFETY: `cb` is recording inside a rendering instance; every handle is live until
         // the submission completes (imports are only dropped between submissions).
         unsafe {
@@ -1494,18 +1031,21 @@ impl<'g> VkBackend<'g> {
                 .flatten()
                 .collect();
             d.cmd_bind_descriptor_sets(cb, gfx, layout, 0, &sets, &[]);
-            let push_stages = if mesh.is_some() {
-                vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT
-            } else {
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
-            };
-            d.cmd_push_constants(cb, layout, push_stages, 0, &root_address.to_le_bytes());
+            d.cmd_push_constants(
+                cb,
+                layout,
+                self.gpu.push_stages(),
+                0,
+                &root_address.to_le_bytes(),
+            );
             d.cmd_set_viewport(cb, 0, &[vp]);
             d.cmd_set_scissor(cb, 0, &[sc]);
             d.cmd_set_blend_constants(cb, &blend.unwrap_or([1.0; 4]));
             d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, stencil_ref);
-            d.cmd_set_primitive_topology(cb, topo);
-            d.cmd_set_primitive_restart_enable(cb, built.strip_cut && is_strip(topo));
+            if !mesh {
+                d.cmd_set_primitive_topology(cb, topo);
+                d.cmd_set_primitive_restart_enable(cb, built.strip_cut && is_strip(topo));
+            }
             for (slot, m, v) in &vbufs {
                 d.cmd_bind_vertex_buffers2(
                     cb,
@@ -1516,18 +1056,30 @@ impl<'g> VkBackend<'g> {
                     Some(&[u64::from(v.stride)]),
                 );
             }
-            if let Some(groups) = mesh {
-                // the mesh stage's draw: one task workgroup per requested group
-                let Some(f) = self.gpu.mesh_draw else {
-                    log_once("a mesh dispatch on a device without vkCmdDrawMeshTasksEXT".into());
-                    return Ok(());
-                };
-                // SAFETY: the mesh pipeline is bound and the command buffer is recording; the
-                // group counts come from the command.
-                f(cb, groups[0], groups[1], groups[2]);
-                return Ok(());
-            }
+            super::fault::mark(cb, || {
+                let vb: Vec<String> = vbufs
+                    .iter()
+                    .map(|(slot, m, v)| format!("{slot}:{:#x}+{:#x}", m.address, v.size))
+                    .collect();
+                format!(
+                    "frame {} draw {c:?} pipeline {} root {:?} block {} vbufs [{}]",
+                    self.frames,
+                    self.describe_bound_pipeline(),
+                    self.draw.list.root,
+                    super::fault::block_note(&block),
+                    vb.join(" ")
+                )
+            });
             match (c, index) {
+                (_, _) if groups.is_some() => {
+                    let g = groups.expect("mesh groups checked above");
+                    self.gpu
+                        .mesh
+                        .as_ref()
+                        .expect("mesh support checked above")
+                        .0
+                        .cmd_draw_mesh_tasks(cb, g[0], g[1], g[2]);
+                }
                 (c, _) if quad_index.is_some() => {
                     let (buffer, count) = quad_index.expect("checked");
                     d.cmd_bind_index_buffer(cb, buffer, 0, vk::IndexType::UINT32);
@@ -1590,12 +1142,6 @@ impl<'g> VkBackend<'g> {
                 }
                 _ => unreachable!("draw_command is called for draws"),
             }
-        }
-        if commands_started.elapsed().as_millis() >= 1 {
-            eprintln!(
-                "nativ64-gpu: the commands of a draw took {} ms",
-                commands_started.elapsed().as_millis()
-            );
         }
         Ok(())
     }
@@ -1915,7 +1461,7 @@ pub(super) mod tests {
         };
         let not_memory = vec![0u8; 64];
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
-        // no pipeline at all
+        // no pipeline at all (a state skip)
         list.push(draw(3));
         // a pipeline that reads a texture through a descriptor table nobody set
         list.extend(state(images, handle));
@@ -1947,7 +1493,7 @@ pub(super) mod tests {
                 s.draw_skips.target,
                 s.draw_skips.state
             ),
-            (1, 2, 1, 1)
+            (0, 2, 1, 2)
         );
         let r = b.read_back(target).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == BLUE), "nothing was drawn");

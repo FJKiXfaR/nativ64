@@ -111,6 +111,7 @@ const _: () = assert!(std::mem::offset_of!(PipelineData, packet) == 8);
 impl PipelineData {
     /// A description decoded from a `NATIV64_DUMP_PIPELINES` file (`backend/vk/pdump.rs`): what
     /// the offline precompile builds, so the title's first use of the pipeline is a cache hit.
+    #[allow(dead_code)] // the offline precompile tool (nativ64-precompile) uses it once ported
     pub(crate) fn for_precompile(
         serial: u64,
         root: Option<RootSignature>,

@@ -13,7 +13,8 @@
 //! Commits are not recorded as changes: a run that grew after its import (more pages committed
 //! next to it) is imported again, bigger, when a translate runs past the old import; the old
 //! import is kept (`retired`) until the next `sync`, since commands already recorded in the
-//! submission in progress name its buffer.
+//! submission in progress name its buffer; that `sync` reports its range as dropped, so the
+//! view records pointing into it are written again.
 //!
 //! shortcuts: a run is imported in windows of `WINDOW` (an access longer than the window gets
 //! its own import, so a driver limit on the allocation size surfaces as an import error,
@@ -135,21 +136,18 @@ struct Import<'g> {
 /// Imports unused for this many submissions are dropped: the driver pins (and populates) the
 /// pages of an import, so an import nobody reads any more only holds host memory.
 const IDLE_SUBMISSIONS: u64 = 300;
-/// Imports freed by the title stay alive this many submissions, so a stale descriptor read
-/// through them returns stale data instead of faulting the device. A recorded command is
-/// replayed at the *next present*, later than the console's GPU would have run it, so the
-/// grace period has to cover a loading burst (the vertex fetch kept faulting at 32).
-const GRAVEYARD_SUBMISSIONS: u64 = 96;
-/// Most bytes the graveyard may hold before the oldest entries go. The machine has 61 GB (48 GB
-/// allowed for the title) and the imports pin host pages the title already owns, so this is
-/// generous on purpose.
-const GRAVEYARD_CAP: usize = 24 << 30;
-/// Most bytes kept imported across submissions: past it, the least recently used imports go.
+/// An import used in the submission that just finished or the one before it is never dropped
+/// for the cap, and does not count toward it: the next submission translates it again, and
+/// dropping it made every frame import (and rewrite the view records of) what the last one
+/// had imported.
+const PROTECTED_SUBMISSIONS: u64 = 1;
+/// Most bytes kept imported across submissions beyond the protected imports (see
+/// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
 /// set of the view records made every submission drop dozens of windows and rewrite thousands
 /// of view records to import them again (tens of ms per frame). `NATIV64_IMPORT_CAP_MB`
 /// overrides it for measurement.
-const IMPORT_CAP: usize = 8192 << 20;
+const IMPORT_CAP: usize = 2048 << 20;
 
 fn import_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -164,45 +162,17 @@ fn import_cap() -> usize {
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
-    /// Imports replaced by a bigger one during the submission in progress.
-    retired: Vec<Import<'g>>,
-    /// Imports dropped because the title freed their pages, kept alive for a grace period (the
-    /// device address stays valid, so a stale descriptor reads stale data instead of faulting),
-    /// by the submission they were freed at.
-    graveyard: Vec<(u64, Import<'g>)>,
+    /// Imports replaced by a bigger one during the submission in progress, by start.
+    retired: Vec<(usize, Import<'g>)>,
     /// Submissions that synced.
     epoch: u64,
     /// The ranges the last `sync` saw changed (the placed images over them go too).
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
-    /// How many imports have been made (changes when the import table must be refilled).
-    imports_made: u64,
 }
 
 impl<'g> GpuMemory<'g> {
-    /// The device address range the imports cover: a buffer that the code builds (a
-    /// descriptor word read from memory) whose base falls outside it holds a title address
-    /// that was never imported, and a read through it would fault the device.
-    pub fn device_range(&self) -> (u64, u64) {
-        let mut lo = u64::MAX;
-        let mut hi = 0u64;
-        for i in self
-            .imports
-            .values()
-            .chain(self.retired.iter())
-            .chain(self.graveyard.iter().map(|(_, i)| i))
-        {
-            lo = lo.min(i.buffer.address);
-            hi = hi.max(i.buffer.address + i.buffer.len as u64);
-        }
-        if lo > hi {
-            (0, 0)
-        } else {
-            (lo, hi)
-        }
-    }
-
     pub fn new(gpu: &'g Gpu) -> Self {
         table::watch_gpu_changes();
         crate::xmem::return_big_blocks_to_the_host();
@@ -210,11 +180,9 @@ impl<'g> GpuMemory<'g> {
             gpu,
             imports: BTreeMap::new(),
             retired: Vec::new(),
-            graveyard: Vec::new(),
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
-            imports_made: 0,
         }
     }
 
@@ -230,13 +198,13 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// Bytes imported.
-    #[cfg(test)]
     pub fn imported_bytes(&self) -> usize {
         self.imports.values().map(|i| i.buffer.len).sum()
     }
 
-    /// Drops the imports not used for `IDLE_SUBMISSIONS`, then the least recently used while
-    /// more than `IMPORT_CAP` bytes are imported. True when any went.
+    /// Drops the imports not used for `idle` submissions, then the least recently used while
+    /// more than `cap` bytes are imported, not counting (and never dropping) the imports used in
+    /// the last `PROTECTED_SUBMISSIONS + 1` submissions. True when any went.
     fn retire(&mut self, idle: u64, cap: usize) -> bool {
         let epoch = self.epoch;
         let before = self.imports.len();
@@ -248,10 +216,20 @@ impl<'g> GpuMemory<'g> {
             }
             keep
         });
-        let mut bytes: usize = self.imports.values().map(|i| i.buffer.len).sum();
+        let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS;
+        let mut bytes: usize = self
+            .imports
+            .values()
+            .filter(|i| !protected(i))
+            .map(|i| i.buffer.len)
+            .sum();
         if bytes > cap {
-            let mut by_age: Vec<(u64, usize)> =
-                self.imports.iter().map(|(&s, i)| (i.used, s)).collect();
+            let mut by_age: Vec<(u64, usize)> = self
+                .imports
+                .iter()
+                .filter(|(_, i)| !protected(i))
+                .map(|(&s, i)| (i.used, s))
+                .collect();
             by_age.sort_unstable();
             for (_, s) in by_age {
                 if bytes <= cap {
@@ -267,69 +245,80 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// How many ranges are imported.
-    #[cfg(test)]
     pub fn imports(&self) -> usize {
         self.imports.len()
     }
 
     /// How many replaced imports are waiting for the submission to finish.
-    #[cfg(test)]
     pub fn retired(&self) -> usize {
         self.retired.len()
     }
 
     /// Drops the imports overlapping a range the memory table or a heap recorded as changed.
     /// Called with the GPU idle. True when anything changed (device addresses may differ now).
+    #[cfg(test)]
     pub fn sync(&mut self) -> bool {
-        self.retired.clear();
+        self.sync_keeping(|_| Vec::new())
+    }
+
+    /// `sync`, where `held` gets the `(start, end)` ranges of the imports about to go for being
+    /// idle (in address order) and answers, one flag each, whether a record still holds an
+    /// address in them: those are used (shaders read them through the view table every
+    /// submission without a translate), so they stay.
+    pub fn sync_keeping(&mut self, held: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) -> bool {
+        // a replaced import goes now: what was translated into it (view records) has another
+        // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
+        let replaced = std::mem::take(&mut self.retired);
+        self.dropped
+            .extend(replaced.iter().map(|(s, i)| (*s, i.end)));
+        drop(replaced);
+        let replaced = !self.dropped.is_empty();
         self.epoch += 1;
         self.changed = table::take_gpu_changes();
-        let mut any = !self.changed.is_empty();
-        if any {
+        let changed = !self.changed.is_empty();
+        let mut any = changed || replaced;
+        if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
             self.changed = changes;
         }
+        self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
-        self.sweep_graveyard();
         any
+    }
+
+    /// Marks used the imports idle for more than `idle` submissions that `held` says a record
+    /// still points into.
+    fn keep_held(&mut self, idle: u64, held: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) {
+        let epoch = self.epoch;
+        let idle: Vec<(usize, usize)> = self
+            .imports
+            .iter()
+            .filter(|(_, i)| epoch - i.used > idle)
+            .map(|(&s, i)| (s, i.end))
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        for ((s, _), keep) in idle.iter().zip(held(&idle)) {
+            if let Some(i) = self.imports.get_mut(s).filter(|_| keep) {
+                i.used = epoch;
+            }
+        }
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
         let dropped = &mut self.dropped;
-        let graveyard = &mut self.graveyard;
-        let epoch = self.epoch;
-        let mut keep = std::collections::BTreeMap::new();
-        for (start, i) in std::mem::take(&mut self.imports) {
+        self.imports.retain(|&start, i| {
             let hit = changes
                 .iter()
                 .any(|&(a, n)| a < i.end && start < a.saturating_add(n));
             if hit {
                 dropped.push((start, i.end));
-                graveyard.push((epoch, i));
-            } else {
-                keep.insert(start, i);
             }
-        }
-        self.imports = keep;
-    }
-
-    /// Frees the graveyard's imports once they are older than the grace period or the graveyard
-    /// is past its byte cap.
-    fn sweep_graveyard(&mut self) {
-        let epoch = self.epoch;
-        let mut bytes: usize = self.graveyard.iter().map(|(_, i)| i.buffer.len).sum();
-        let mut keep = Vec::new();
-        for (freed_at, i) in std::mem::take(&mut self.graveyard) {
-            if epoch - freed_at >= GRAVEYARD_SUBMISSIONS || bytes > GRAVEYARD_CAP {
-                bytes = bytes.saturating_sub(i.buffer.len);
-                // `i` is dropped: its device buffer is freed
-            } else {
-                keep.push((freed_at, i));
-            }
-        }
-        self.graveyard = keep;
+            !hit
+        });
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
@@ -343,6 +332,18 @@ impl<'g> GpuMemory<'g> {
         let need = self.plan(at, end)?;
         self.import(need.start, need.end)?;
         self.hit(at, end)
+    }
+
+    /// The bytes imported from title address `va` on, in the import holding it (0 if none):
+    /// how far a shader may read from its device address.
+    pub fn reach(&self, va: u64) -> u64 {
+        let Ok(at) = usize::try_from(va) else {
+            return 0;
+        };
+        match self.imports.range(..=at).next_back() {
+            Some((_, i)) if at < i.end => (i.end - at) as u64,
+            _ => 0,
+        }
     }
 
     /// Imports, ahead of the `translate` calls that will follow, what the accesses `(va, len)`
@@ -432,6 +433,10 @@ impl<'g> GpuMemory<'g> {
         let ti = profile::start();
         let t0 = std::time::Instant::now();
         let step = profile::step(profile::Step::Import);
+        super::replay::ABSENT_IMPORTED.fetch_add(
+            super::replay::absent_bytes(start, end - start),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let imported = self.gpu.import_host(start as *mut u8, end - start);
         drop(step);
         profile::stop(profile::Phase::Import, ti);
@@ -454,15 +459,9 @@ impl<'g> GpuMemory<'g> {
             ));
             return None;
         }
-        if crate::log_import_addresses() {
-            log_once(format!(
-                "import: title {start:#x}..{end:#x} -> device {:#x}",
-                buffer.address
-            ));
-        }
         for s in old {
             if let Some(i) = self.imports.remove(&s) {
-                self.retired.push(i);
+                self.retired.push((s, i));
             }
         }
         self.imports.insert(
@@ -478,64 +477,13 @@ impl<'g> GpuMemory<'g> {
 
     /// The host range around `at` an import may cover: the committed run of the memory table,
     /// else the memory of a descriptor heap.
-    /// The committed run around `at`, grown over neighbouring runs that are contiguous in the
-    /// title's address space: a buffer can span more than one allocation, and its pages are then
-    /// still one virtual range (the pool pages behind them need not be physically contiguous).
     fn run_around(&self, at: usize) -> Option<(usize, usize)> {
-        let (mut start, mut end) = match table::committed_run(at) {
-            Some(run) => run,
-            None => {
-                return crate::d3d12::descriptor::heap_ranges()
-                    .into_iter()
-                    .find(|&(a, n)| a <= at && at < a + n)
-                    .map(|(a, n)| (a, a + n));
-            }
-        };
-        while let Some((s, e)) = table::committed_run(end) {
-            if s != end {
-                break;
-            }
-            end = e;
-        }
-        while start > 0 {
-            let Some((s, e)) = table::committed_run(start - 1) else {
-                break;
-            };
-            if e != start {
-                break;
-            }
-            start = s;
-        }
-        Some((start, end))
-    }
-
-    /// The title ranges imported so far, as `(start, end, device address)`, in start order:
-    /// what a flat/global address needs to be translated by the shader.
-    pub fn import_ranges(&self) -> Vec<(u64, u64, u64)> {
-        let mut v: Vec<(u64, u64, u64)> = self
-            .imports
-            .iter()
-            .map(|(&start, i)| (start as u64, i.end as u64, i.buffer.address))
-            .collect();
-        // the imports a free retired are still mapped, and their device buffers still exist:
-        // a fault there is not a fault on a freed import, so the snapshot has to tell them apart
-        for i in self
-            .retired
-            .iter()
-            .chain(self.graveyard.iter().map(|(_, i)| i))
-        {
-            v.push((
-                (i.end - i.buffer.len) as u64,
-                i.end as u64,
-                i.buffer.address,
-            ));
-        }
-        v
-    }
-
-    /// A counter that changes whenever an import is made.
-    pub fn import_generation(&self) -> u64 {
-        self.imports_made
+        table::committed_run(at).or_else(|| {
+            crate::d3d12::descriptor::heap_ranges()
+                .into_iter()
+                .find(|&(a, n)| a <= at && at < a + n)
+                .map(|(a, n)| (a, a + n))
+        })
     }
 
     fn mapped(start: usize, i: &Import<'_>, at: usize) -> Mapped {
@@ -612,9 +560,16 @@ mod tests {
         let again = m.translate(a as u64 + 0x100, 16).unwrap();
         assert_eq!(again.buffer, grown.buffer);
         assert_eq!(grown.address - again.address, 0x50000 - 0x100);
-        // the next submission lets the old import go
-        m.sync();
+        // the next submission lets the old import go, reported as dropped: a view record
+        // translated into it names freed memory until it is written again
+        assert!(m.sync(), "a replaced import is a change");
         assert_eq!(m.retired(), 0);
+        let old = (a + 0x100, a + 0x110);
+        assert!(
+            m.dropped().iter().any(|&(s, e)| s <= old.0 && old.1 <= e),
+            "{:x?}",
+            m.dropped()
+        );
         table::release(a).unwrap();
         m.sync();
     }
@@ -652,7 +607,14 @@ mod tests {
             m.translate((a + w * WINDOW + 8) as u64, 4).unwrap();
         }
         assert_eq!(m.imports(), 4);
-        // over the cap: the least recently used (first translated) go first
+        // over the cap: the least recently used (first translated) go first, once they are
+        // older than the protected submissions
+        m.sync();
+        assert!(
+            !m.retire(u64::MAX, 2 * WINDOW),
+            "used last submission: protected"
+        );
+        assert_eq!(m.imports(), 4);
         m.sync();
         assert!(m.retire(u64::MAX, 2 * WINDOW));
         assert_eq!(m.imports(), 2);
@@ -666,6 +628,66 @@ mod tests {
             m.translate(busy, 4).unwrap();
         }
         assert_eq!(m.imports(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn an_import_used_in_the_frame_survives_the_cap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let at = |w: usize| (a + w * WINDOW + 8) as u64;
+        let first: Vec<_> = (0..4).map(|w| m.translate(at(w), 4).unwrap()).collect();
+        // a cap of one window, a working set of four: every submission uses all of them
+        for _ in 0..5 {
+            m.sync();
+            assert!(!m.retire(IDLE_SUBMISSIONS, WINDOW));
+            assert!(m.dropped().is_empty(), "{:x?}", m.dropped());
+            for (w, f) in first.iter().enumerate() {
+                assert_eq!(m.translate(at(w), 4).unwrap(), *f);
+            }
+            assert_eq!(m.imports(), 4);
+        }
+        // the working set shrinks to one window: the others go once older than the protection
+        for _ in 0..3 {
+            m.sync();
+            m.retire(IDLE_SUBMISSIONS, 0);
+            m.translate(at(0), 4).unwrap();
+        }
+        assert_eq!(m.imports(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn an_idle_import_a_record_points_into_stays() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 2 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 2 * WINDOW);
+        let held = (a + 8) as u64;
+        let first = m.translate(held, 4).unwrap();
+        m.translate((a + WINDOW + 8) as u64, 4).unwrap();
+        assert_eq!(m.imports(), 2);
+        // neither is translated again; a record holds the first one's address
+        let mut asked = Vec::new();
+        for _ in 0..=IDLE_SUBMISSIONS + 1 {
+            m.sync_keeping(|idle| {
+                asked.extend_from_slice(idle);
+                idle.iter().map(|&(s, e)| s <= a + 8 && a + 8 < e).collect()
+            });
+        }
+        assert_eq!(m.imports(), 1, "the import nobody points into went");
+        assert_eq!(asked.len(), 2, "each idle import was asked about once");
+        assert_eq!(
+            m.translate(held, 4).unwrap(),
+            first,
+            "the held one was kept"
+        );
         table::release(a).unwrap();
         m.sync();
     }

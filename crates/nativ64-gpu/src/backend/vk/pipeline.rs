@@ -6,7 +6,7 @@
 //!
 //! A pipeline is built at the first draw that uses it and cached by its serial with its outcome:
 //! `Built`, or `Failed(reason)` logged once, after which its draws are skipped. A pipeline is
-//! refused (with the reason) when it has a stage other than VS and PS, reads
+//! refused (with the reason) when it has an unsupported stage, reads
 //! an address the backend cannot translate, uses a logic op, dual-source blending, conservative
 //! rasterization, multisampling, a patch or adjacency topology, an instance step rate above 1,
 //! or a format with no Vulkan mapping. A rectangle list (list topology 17) uses a second variant
@@ -21,6 +21,12 @@
 //! A compute pipeline (chunk 10c) is its one CS translated by `io::translate_stage` (pipeline
 //! layout as the graphics ones: set 0, the static samplers' set 1, the root block address as
 //! push constant); a translator refusal is its `Failed` reason.
+//!
+//! Mesh pipelines use the same linked translation and fixed state with MESH_EXT and optional
+//! TASK_EXT stages, without vertex input, input assembly or their dynamic states. Mesh support
+//! is optional on the device; missing features, translator coverage and excessive declared
+//! workgroup/output sizes are pipeline refusals. The current translator has no amplification
+//! I/O, so an amplification blob is refused before driver pipeline creation.
 //!
 //! shortcuts: the depth bias clamp and the depth bounds test are ignored; one viewport and one
 //! scissor; `FrontCounterClockwise` false is `CLOCKWISE` **[unverified]** (the viewport is
@@ -44,6 +50,8 @@ use std::collections::HashMap;
 #[derive(Clone)]
 pub struct Built {
     pub pipeline: vk::Pipeline,
+    pub mesh: bool,
+    pub task: bool,
     /// The pipeline layout and the set of static samplers to bind at set 1, if any.
     pub layouts: Layouts,
     /// The layout rows of both stages, to fill the root block.
@@ -60,8 +68,6 @@ pub struct Built {
     pub topology_type: u32,
     /// The list topology of the pipeline's class (dynamic topologies must stay in it).
     pub topology: vk::PrimitiveTopology,
-    /// Samples per pixel the pipeline was made for (1, or 2/4/8/16 for MSAA targets).
-    pub samples: u32,
 }
 
 pub enum Outcome {
@@ -71,134 +77,17 @@ pub enum Outcome {
 
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
-    /// By serial and whether the pipeline is the rectangle-list variant (it has a geometry stage).
-    map: HashMap<(u64, bool, Vec<u32>), Outcome>,
-}
-
-/// The pipeline serials made since the last submission (`NATIV64_LOG_SUBMIT`: a hung
-/// submission is identified by them).
-static SUBMISSION_SERIALS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-
-/// Records a pipeline serial for the submission being recorded and, when the switch is on,
-/// prints the list at `submission_start`.
-pub(super) fn note_submission_serial(serial: u32) {
-    if std::env::var_os("NATIV64_LOG_SUBMIT").is_none() {
-        return;
-    }
-    SUBMISSION_SERIALS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(serial);
-}
-
-/// Prints (and clears) the serials of the submission just recorded.
-pub(super) fn log_submission_serials() {
-    if std::env::var_os("NATIV64_LOG_SUBMIT").is_none() {
-        return;
-    }
-    let mut s = SUBMISSION_SERIALS.lock().unwrap_or_else(|p| p.into_inner());
-    if !s.is_empty() {
-        s.sort_unstable();
-        s.dedup();
-        eprintln!(
-            "nativ64-gpu: submitting pipeline serials {}",
-            s.iter()
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        s.clear();
-    }
-}
-
-/// Whether `NATIV64_SKIP_PIPELINE` names this serial (`a,b,c`): a GPU hang is bisected by
-/// leaving pipelines out.
-fn skip_serial(serial: u32) -> bool {
-    static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    SKIP.get_or_init(|| {
-        std::env::var("NATIV64_SKIP_PIPELINE")
-            .ok()
-            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
-            .unwrap_or_default()
-    })
-    .contains(&serial)
-}
-
-/// Whether `NATIV64_SKIP_STAGE` names one of this pipeline's stages (`mesh,pixel`): the companion
-/// of `NATIV64_SKIP_PIPELINE` for the case where serials move between runs (a stage kind does
-/// not), used to bisect a GPU hang to a whole stage.
-fn skip_stage(pd: &PipelineData) -> Option<&'static str> {
-    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let wanted = SKIP.get_or_init(|| {
-        std::env::var("NATIV64_SKIP_STAGE")
-            .ok()
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    if wanted.is_empty() {
-        return None;
-    }
-    pd.stages
-        .iter()
-        .find(|st| wanted.iter().any(|w| w == st.name))
-        .map(|st| st.name)
-}
-
-/// Whether `NATIV64_SKIP_SHADER` names one of this pipeline's shader blobs (`<hash,...>`, the
-/// 64-bit FNV-1a of the blob, as `nativ64-shader` prints it): the strongest bisection key, since
-/// a serial moves between runs but a shader's bytes do not.
-fn skip_shader(pd: &PipelineData) -> Option<&'static str> {
-    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    let wanted = SKIP.get_or_init(|| {
-        std::env::var("NATIV64_SKIP_SHADER")
-            .ok()
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    if wanted.is_empty() {
-        return None;
-    }
-    pd.stages
-        .iter()
-        .find(|st| wanted.contains(&crate::shader::fnv1a64(&st.bytes)))
-        .map(|st| st.name)
-}
-
-/// Whether `NATIV64_SKIP_FINGERPRINT` names this pipeline's fingerprint (`<hex,...>`): the
-/// description hash `draw::fingerprint` computes, which does not move between runs, unlike a
-/// serial.
-fn skip_fingerprint(fingerprint: u64) -> bool {
-    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    SKIP.get_or_init(|| {
-        std::env::var("NATIV64_SKIP_FINGERPRINT")
-            .ok()
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-    .contains(&fingerprint)
-}
-
-/// Whether `NATIV64_LOG_FINGERPRINTS` asks every created pipeline to be named with its stable
-/// description hash (the key of `NATIV64_SKIP_FINGERPRINT`).
-fn log_fingerprints() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_LOG_FINGERPRINTS").is_some())
+    /// By serial, whether the pipeline is the rectangle-list variant (it has a geometry stage),
+    /// the replaced target formats and the subgroup size the stages are translated for.
+    map: HashMap<(u64, bool, Vec<u32>, u32), Outcome>,
 }
 
 impl<'g> Pipelines<'g> {
+    /// Pipelines built or refused so far.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
             gpu,
@@ -220,77 +109,33 @@ impl<'g> Pipelines<'g> {
         formats: &[u32],
     ) -> &Outcome {
         let gpu = self.gpu;
-        note_submission_serial(pd.serial as u32);
-        let key = (pd.serial, rect, formats.to_vec());
-        if skip_serial(pd.serial as u32) {
-            let why = format!("skipped (NATIV64_SKIP_PIPELINE names {})", pd.serial);
-            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
-            return self.map.entry(key).or_insert(Outcome::Failed(why));
-        }
-        if let Some(stage) = skip_stage(pd) {
-            let why = format!("skipped (NATIV64_SKIP_STAGE names {stage})");
-            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
-            return self.map.entry(key).or_insert(Outcome::Failed(why));
-        }
-        if let Some(stage) = skip_shader(pd) {
-            let why = format!("skipped (NATIV64_SKIP_SHADER names a {stage} blob)");
-            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
-            return self.map.entry(key).or_insert(Outcome::Failed(why));
-        }
-        let fingerprint = super::draw::fingerprint(pd, rect, formats);
-        if log_fingerprints() {
-            let stages: Vec<&str> = pd.stages.iter().map(|s| s.name).collect();
-            eprintln!(
-                "nativ64-gpu: pipeline {} fingerprint {fingerprint:016x} stages {}",
-                pd.serial,
-                stages.join("+")
-            );
-        }
-        if skip_fingerprint(fingerprint) {
-            let why = format!("skipped (NATIV64_SKIP_FINGERPRINT names {fingerprint:016x})");
-            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
-            return self.map.entry(key).or_insert(Outcome::Failed(why));
-        }
-        super::draw::note_serial(pd.serial as usize, fingerprint);
-        if super::draw::bad_pipeline(fingerprint) {
-            let why = "skipped (an earlier creation or its draws lost the device)".to_string();
-            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
-            return self.map.entry(key).or_insert(Outcome::Failed(why));
-        }
+        let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
         self.map.entry(key).or_insert_with(|| {
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = std::time::Instant::now();
-            if let Some(dir) = crate::dump_pipelines_dir() {
-                super::pdump::dump(&dir, pd, rect, formats);
-            }
+            trace::begin(pd, rect, formats);
             let built = build(gpu, bindless, samplers, pd, rect, formats);
+            trace::end(pd, t0.elapsed());
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
-            let outcome = match built {
+            match built {
                 Ok(b) => Outcome::Built(b),
                 Err(why) => {
                     let kind = if rect { " as a rectangle list" } else { "" };
+                    let tag = if pd.stages.iter().any(|s| s.name == "amplification") {
+                        " [amplification+mesh]"
+                    } else if pd.stages.iter().any(|s| s.name == "mesh") {
+                        " [mesh]"
+                    } else {
+                        ""
+                    };
                     log_once(format!(
-                        "pipeline {} is not replayed{kind}: {why}",
+                        "pipeline {}{tag} is not replayed{kind}: {why}",
                         pd.serial
                     ));
-                    // remembered across a rebuilt backend and later runs: the same translation
-                    // fails the same way, and retrying it costs a compile each time
-                    super::draw::note_bad_pipeline(fingerprint);
                     Outcome::Failed(why)
                 }
-            };
-            let elapsed = t0.elapsed();
-            if elapsed.as_secs_f64() > 0.5 {
-                let bytes: usize = pd.stages.iter().map(|s| s.bytes.len()).sum();
-                eprintln!(
-                    "nativ64-gpu: building pipeline {} ({bytes} shader bytes, rect {rect}) took {:.2} s ({})",
-                    pd.serial,
-                    elapsed.as_secs_f64(),
-                    if matches!(outcome, Outcome::Built(_)) { "built" } else { "failed" }
-                );
             }
-            outcome
         })
     }
 
@@ -311,6 +156,70 @@ impl Drop for Pipelines<'_> {
                 // SAFETY: built by us; the queue is idle when the backend drops.
                 unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
             }
+        }
+    }
+}
+
+/// What a pipeline creation is doing, for one that never returns: `NATIV64_PIPELINE_TRACE=<dir>`
+/// keeps `<dir>/pending.txt` naming the pipeline being built (serial, stage blob hashes as
+/// `NATIV64_DUMP_SHADERS` names them, phase) and writes each module handed to the driver as
+/// `<dir>/<serial>-<stage>.spv`. A creation over a second is logged whatever the switch.
+mod trace {
+    use super::PipelineData;
+    use crate::shader::fnv1a64;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn dir() -> Option<PathBuf> {
+        std::env::var_os("NATIV64_PIPELINE_TRACE").map(PathBuf::from)
+    }
+
+    fn note(line: &str, append: bool) {
+        let Some(dir) = dir() else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("pending.txt");
+        let _ = if append {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .and_then(|mut f| f.write_all(line.as_bytes()))
+        } else {
+            std::fs::write(&file, line)
+        };
+    }
+
+    pub fn begin(pd: &PipelineData, rect: bool, formats: &[u32]) {
+        if dir().is_none() {
+            return;
+        }
+        let mut line = format!("pipeline {} rect {rect} formats {formats:?}", pd.serial);
+        for s in &pd.stages {
+            let _ = write!(line, " {} {:016x}", s.name, fnv1a64(&s.bytes));
+        }
+        line.push_str("\nphase translate\n");
+        note(&line, false);
+    }
+
+    /// Writes the modules about to be handed to the driver.
+    pub fn driver(pd: &PipelineData, modules: &[(&str, &[u32])]) {
+        let Some(dir) = dir() else { return };
+        for (what, words) in modules {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("{}-{what}.spv", pd.serial)), bytes);
+        }
+        note("phase driver\n", true);
+    }
+
+    pub fn end(pd: &PipelineData, took: Duration) {
+        note(&format!("phase done in {} ms\n", took.as_millis()), true);
+        if took >= Duration::from_secs(1) {
+            eprintln!(
+                "nativ64-gpu: slow pipeline {}: {} ms",
+                pd.serial,
+                took.as_millis()
+            );
         }
     }
 }
@@ -338,7 +247,7 @@ pub struct HeapReads {
 /// (the pipeline is not replayed).
 pub fn heap_reads(pd: &PipelineData) -> HeapReads {
     let mut out = HeapReads::default();
-    for name in ["vertex", "pixel", "compute"] {
+    for name in ["vertex", "pixel", "compute", "mesh", "amplification"] {
         let Some(r) = stage(pd, name)
             .and_then(|b| parse_stage(b, name).ok())
             .and_then(|s| s.record().cloned())
@@ -404,6 +313,23 @@ fn a8_blend(b: &Blend) -> Blend {
     a.op = b.op_alpha;
     a.write_mask = (b.write_mask >> 3) & 1;
     a
+}
+
+/// The blend state of an X8 target (B8G8R8X8, DXGI 88 and 93 stand on a format with an alpha
+/// channel that the title never sees): destination alpha is the constant one the title reads
+/// back, so its factors become ONE / ZERO.
+fn x8_blend(b: &Blend) -> Blend {
+    let one = |f: u32| match f {
+        7 => 2,
+        8 => 1,
+        f => f,
+    };
+    let mut x = *b;
+    x.src = one(b.src);
+    x.dst = one(b.dst);
+    x.src_alpha = one(b.src_alpha);
+    x.dst_alpha = one(b.dst_alpha);
+    x
 }
 
 fn attachment(b: &Blend) -> Result<vk::PipelineColorBlendAttachmentState, String> {
@@ -483,18 +409,16 @@ fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
 }
 
 /// `NATIV64_SHADER_VALIDATE`: runs the module through `spirv-val` and logs a failure.
-/// `NATIV64_SHADER_VALIDATE=1`: runs `spirv-val` on the module; a rejection **fails** the
-/// pipeline (the driver may crash on a module the validator rejects, so it must not see one).
-fn validate(words: &[u32], what: &str) -> Result<(), String> {
+fn validate(words: &[u32], what: &str) {
     if std::env::var_os("NATIV64_SHADER_VALIDATE").is_none() {
-        return Ok(());
+        return;
     }
     let dir = std::env::temp_dir().join(format!("nativ64-spv-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join(format!("{what}-{:08x}.spv", words.len()));
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     if std::fs::write(&file, bytes).is_err() {
-        return Ok(());
+        return;
     }
     match std::process::Command::new("spirv-val")
         .arg("--target-env")
@@ -502,25 +426,18 @@ fn validate(words: &[u32], what: &str) -> Result<(), String> {
         .arg(&file)
         .output()
     {
-        Ok(o) if !o.status.success() => {
-            let why = String::from_utf8_lossy(&o.stderr)
+        Ok(o) if !o.status.success() => log_once(format!(
+            "spirv-val rejects the {what} module {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&o.stderr)
                 .lines()
                 .next()
                 .unwrap_or("")
-                .to_string();
-            log_once(format!(
-                "spirv-val rejects the {what} module {}: {why}",
-                file.display()
-            ));
-            Err(format!("invalid SPIR-V ({what}): {why}"))
-        }
-        Ok(_) => Ok(()),
-        Err(e) => {
-            log_once(format!(
-                "NATIV64_SHADER_VALIDATE: cannot run spirv-val: {e}"
-            ));
-            Ok(())
-        }
+        )),
+        Ok(_) => {}
+        Err(e) => log_once(format!(
+            "NATIV64_SHADER_VALIDATE: cannot run spirv-val: {e}"
+        )),
     }
 }
 
@@ -640,76 +557,126 @@ fn build(
         varied = v;
         &varied
     };
+    let mesh = stage(pd, "mesh").is_some();
+    let producer = if mesh { "mesh" } else { "vertex" };
+    let support = if mesh {
+        Some(
+            &gpu.mesh
+                .as_ref()
+                .ok_or("VK_EXT_mesh_shader meshShader is unavailable")?
+                .1,
+        )
+    } else {
+        None
+    };
+    if mesh && rect {
+        return Err("a mesh pipeline cannot use rectangle expansion".into());
+    }
     if let Some(s) = pd
         .stages
         .iter()
-        .find(|s| !matches!(s.name, "vertex" | "pixel" | "mesh"))
+        .find(|s| s.name != producer && s.name != "pixel" && !(mesh && s.name == "amplification"))
     {
         return Err(format!("a {} stage (chunk 10c)", s.name));
     }
-    // a mesh pipeline: one mesh stage and a pixel stage, no vertex input
-    let mesh_bytes = stage(pd, "mesh");
-    if mesh_bytes.is_some() {
-        log_once(format!(
-            "mesh pipeline {} built (stages {:?})",
-            pd.serial,
-            pd.stages.iter().map(|s| s.name).collect::<Vec<_>>()
-        ));
-    }
+    let vs_bytes = stage(pd, producer).ok_or("no vertex or mesh stage")?;
     let fixed = fixed_state(g)?;
     check_fixed(&fixed, g)?;
-    let first_name = if mesh_bytes.is_some() {
-        "mesh"
-    } else {
-        "vertex"
+    let vs = parse_stage(vs_bytes, producer)?;
+    let vio = io::stage_io(&vs, &[], None).ok_or("the producer stage has no I/O")?;
+    match (&vio, support) {
+        (StageIo::Mesh(m), Some(s)) => s.check_io(m)?,
+        (StageIo::Vertex(_), None) => (),
+        _ => return Err("the producer blob does not match its pipeline stage".into()),
+    }
+    let mut task = match stage(pd, "amplification") {
+        Some(bytes) => {
+            if !support.is_some_and(|s| s.task) {
+                return Err("VK_EXT_mesh_shader taskShader is unavailable".into());
+            }
+            let shader = parse_stage(bytes, "amplification")?;
+            if shader.kind != crate::shader::container::ProgramKind::Amplification {
+                return Err(
+                    "the amplification blob does not contain an amplification stage".into(),
+                );
+            }
+            // The current translator has no amplification record/I/O. Keep its refusal
+            // explicit; never substitute a compute shader for a TaskEXT entry point.
+            let translated = io::translate_stage(&shader, &[], None, gpu.subgroups.size)
+                .map_err(|e| format!("amplification translation: {e}"))?;
+            Some((shader, translated))
+        }
+        None => None,
     };
-    let vs = parse_stage(
-        mesh_bytes
-            .or_else(|| stage(pd, "vertex"))
-            .ok_or("no vertex stage")?,
-        first_name,
-    )?;
     let ps = stage(pd, "pixel")
         .map(|b| parse_stage(b, "pixel"))
         .transpose()?;
     if rect && !gpu.caps.geometry {
         return Err("a rectangle list needs geometryShader, which this device lacks".into());
     }
-    let (tv, tp) = if mesh_bytes.is_some() {
-        if !gpu.caps.mesh_shader {
-            return Err("a mesh pipeline on a device without VK_EXT_mesh_shader".into());
+    let (mut tv, mut tp) = match &ps {
+        Some(ps) => {
+            io::link(&vs, ps)
+                .check_locations(support.map_or(gpu.caps.varying_locations, |s| {
+                    s.varying_locations.min(gpu.caps.varying_locations)
+                }))
+                .map_err(|e| e.to_string())?;
+            let (a, b) = io::translate_pair(&vs, ps, &g.target_formats, gpu.subgroups.size)
+                .map_err(|e| e.to_string())?;
+            (a, Some(b))
         }
-        let tm = io::translate_stage(&vs, &g.target_formats, None).map_err(|e| e.to_string())?;
-        let tp = ps
-            .as_ref()
-            .map(|p| io::translate_stage(p, &g.target_formats, None).map_err(|e| e.to_string()))
-            .transpose()?;
-        (tm, tp)
-    } else {
-        match &ps {
-            Some(ps) => {
-                let (a, b) =
-                    io::translate_pair(&vs, ps, &g.target_formats).map_err(|e| e.to_string())?;
-                (a, Some(b))
-            }
-            None => (
-                io::translate_stage(&vs, &[], None).map_err(|e| e.to_string())?,
-                None,
-            ),
-        }
+        None => (
+            io::translate_stage(&vs, &[], None, gpu.subgroups.size).map_err(|e| e.to_string())?,
+            None,
+        ),
     };
-    for t in std::iter::once(&tv).chain(tp.iter()) {
-        if t.memory_addresses {
-            // the address was loaded from memory, so the host cannot translate it; the import
-            // range guard clamps the reads through it to zero instead of faulting the GPU
-            log_once("a stage reads memory through an address it loaded: reads are bounded".into());
+    if let Some(s) = support {
+        let link = ps.as_ref().map(|p| io::link(&vs, p));
+        let Some(StageIo::Mesh(m)) = io::stage_io(&vs, &g.target_formats, link.as_ref()) else {
+            return Err("the linked mesh stage has no mesh I/O".into());
+        };
+        s.check_outputs(&m)?;
+    }
+    for t in std::iter::once(&tv)
+        .chain(tp.iter())
+        .chain(task.iter().map(|(_, t)| t))
+    {
+        // OpCapability instructions begin the module and each occupies two words.
+        let float16 = t.words[5..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take_while(|i| i[0] == (2 << 16) | spirv::Op::Capability as u32)
+            .any(|i| i[1] == spirv::Capability::Float16 as u32);
+        if float16 && !gpu.caps.float16 {
+            return Err("fp16 interpolation needs shaderFloat16 and shaderRoundingModeRTEFloat16, which this device lacks".into());
         }
+        if t.memory_addresses {
+            return Err("a stage that reads memory through an address it loaded".into());
+        }
+    }
+    gpu.subgroups.adapt(
+        &mut tv.words,
+        if mesh {
+            vk::ShaderStageFlags::MESH_EXT
+        } else {
+            vk::ShaderStageFlags::VERTEX
+        },
+    )?;
+    if let Some((_, t)) = &mut task {
+        gpu.subgroups
+            .adapt(&mut t.words, vk::ShaderStageFlags::TASK_EXT)?;
+        if !t.samplers.is_empty() && t.samplers != tv.samplers {
+            return Err("amplification static samplers need a shared stage layout".into());
+        }
+    }
+    if let Some(t) = &mut tp {
+        gpu.subgroups
+            .adapt(&mut t.words, vk::ShaderStageFlags::FRAGMENT)?;
     }
     // the pair's static samplers: both stages carry the whole list
     let layouts = bindless.layouts(&tv.samplers, samplers)?;
-    let vio = io::stage_io(&vs, &[], None).ok_or("the first stage has no I/O")?;
-    let input = if mesh_bytes.is_some() {
-        // a mesh pipeline takes no vertex buffers: the mesh stage fetches what it needs
+    let input = if mesh {
         Input {
             bindings: Vec::new(),
             attributes: Vec::new(),
@@ -734,7 +701,7 @@ fn build(
     }
     let gs = if rect {
         let iface = io::rect_interface(&vs, ps.as_ref(), &g.target_formats)
-            .ok_or("the vertex stage has no I/O")?;
+            .ok_or("unsupported rectangle-list interface (half-precision inputs need typed geometry outputs)")?;
         Some(rectangle_gs(&iface))
     } else {
         None
@@ -744,15 +711,18 @@ fn build(
             let b = &fixed.targets[if fixed.independent_blend { i } else { 0 }];
             if g.target_formats.get(i).is_some_and(|&f| io::a8_target(f)) {
                 attachment(&a8_blend(b))
+            } else if g
+                .target_formats
+                .get(i)
+                .is_some_and(|&f| matches!(f, 88 | 92 | 93))
+            {
+                attachment(&x8_blend(b))
             } else {
                 attachment(b)
             }
         })
         .collect::<Result<_, _>>()?;
     let mut rows = vs.record().map(|r| r.layout.clone()).unwrap_or_default();
-    if mesh_bytes.is_some() {
-        // the mesh stage's pipeline layout rows come first (they name the user SGPRs 8..)
-    }
     for r in ps
         .as_ref()
         .and_then(|p| p.record())
@@ -762,13 +732,36 @@ fn build(
             rows.push(*r);
         }
     }
+    if let Some((s, _)) = &task {
+        for r in s.record().map_or(&[][..], |r| &r.layout[..]) {
+            if !rows.contains(r) {
+                rows.push(*r);
+            }
+        }
+    }
     let d = &gpu.device;
-    validate(&tv.words, first_name)?;
+    validate(&tv.words, producer);
+    if let Some((_, t)) = &task {
+        validate(&t.words, "amplification");
+    }
     if let Some(t) = &tp {
-        validate(&t.words, "pixel")?;
+        validate(&t.words, "pixel");
     }
     if let Some(w) = &gs {
-        validate(w, "rectangle")?;
+        validate(w, "rectangle");
+    }
+    {
+        let mut modules: Vec<(&str, &[u32])> = vec![(producer, &tv.words)];
+        if let Some(t) = &tp {
+            modules.push(("pixel", &t.words));
+        }
+        if let Some(w) = &gs {
+            modules.push(("rectangle", w));
+        }
+        if let Some((_, t)) = &task {
+            modules.push(("amplification", &t.words));
+        }
+        trace::driver(pd, &modules);
     }
     // SAFETY: every object made here is destroyed before returning (modules) or owned by the
     // returned `Built`.
@@ -795,14 +788,22 @@ fn build(
                 return Err(e);
             }
         };
-        let entry = c"main";
-        let first_stage = if mesh_bytes.is_some() {
-            vk::ShaderStageFlags::MESH_EXT
-        } else {
-            vk::ShaderStageFlags::VERTEX
+        let tm = match task.as_ref().map(|(_, t)| module(&t.words)).transpose() {
+            Ok(m) => m,
+            Err(e) => {
+                for m in [Some(vm), pm, gm].into_iter().flatten() {
+                    d.destroy_shader_module(m, None);
+                }
+                return Err(e);
+            }
         };
+        let entry = c"main";
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
-            .stage(first_stage)
+            .stage(if mesh {
+                vk::ShaderStageFlags::MESH_EXT
+            } else {
+                vk::ShaderStageFlags::VERTEX
+            })
             .module(vm)
             .name(entry)];
         if let Some(pm) = pm {
@@ -819,6 +820,15 @@ fn build(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::GEOMETRY)
                     .module(gm)
+                    .name(entry),
+            );
+        }
+        if let Some(tm) = tm {
+            stages.insert(
+                0,
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::TASK_EXT)
+                    .module(tm)
                     .name(entry),
             );
         }
@@ -853,7 +863,7 @@ fn build(
             .line_width(1.0);
         let mask = [fixed.sample_mask];
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(sample_count_flags(g.sample_count))
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
             .sample_mask(&mask)
             .alpha_to_coverage_enable(fixed.alpha_to_coverage);
         let ds_state = &fixed.depth;
@@ -880,9 +890,13 @@ fn build(
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
             vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::PRIMITIVE_TOPOLOGY,
-            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
         ];
+        if !mesh {
+            dynamic.extend([
+                vk::DynamicState::PRIMITIVE_TOPOLOGY,
+                vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+            ]);
+        }
         // Strides are bound with the vertex buffers: without a binding there is nothing to bind
         // them to (VUID-vkCmdDraw-pStrides-04913).
         if !input.bindings.is_empty() {
@@ -898,10 +912,8 @@ fn build(
                 rendering = rendering.stencil_attachment_format(i.format);
             }
         }
-        let info = vk::GraphicsPipelineCreateInfo::default()
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
-            .vertex_input_state(&vi)
-            .input_assembly_state(&ia)
             .viewport_state(&vp)
             .rasterization_state(&rs)
             .multisample_state(&ms)
@@ -910,41 +922,12 @@ fn build(
             .dynamic_state(&dy)
             .layout(layouts.layout)
             .push_next(&mut rendering);
-        if let Some(dir) = crate::dump_spirv_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            for (tag, w) in [
-                ("vert", &tv.words),
-                ("frag", tp.as_ref().map(|t| &t.words).unwrap_or(&tv.words)),
-            ] {
-                let at = dir.join(format!("graphics-{:06}-{tag}.spv", pd.serial));
-                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = std::fs::write(&at, &bytes);
-            }
-            eprintln!("nativ64-gpu: compiling graphics {} (dumped)", pd.serial);
+        if !mesh {
+            info = info.vertex_input_state(&vi).input_assembly_state(&ia);
         }
-        let mesh_first = mesh_bytes.is_some();
-        let made = if child_wanted(mesh_first) {
-            let p = create_in_child(
-                || {
-                    d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
-                        .ok()
-                        .map(|p| p[0])
-                },
-                |p| d.destroy_pipeline(p, None),
-                || {
-                    d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
-                        .map(|p| p[0])
-                        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
-                },
-            )?;
-            Ok(vec![p])
-        } else {
-            d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
-                .map(|p| p.to_vec())
-        };
-        super::device::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
         d.destroy_shader_module(vm, None);
-        for m in [pm, gm].into_iter().flatten() {
+        for m in [pm, gm, tm].into_iter().flatten() {
             d.destroy_shader_module(m, None);
         }
         let pipeline = match made {
@@ -953,92 +936,17 @@ fn build(
         };
         Ok(Built {
             pipeline,
+            mesh,
+            task: task.is_some(),
             layouts,
             rows,
             color,
             depth,
             vertex_slots: input.bindings.iter().map(|b| b.binding).collect(),
-            samples: g.sample_count.max(1),
             strip_cut: fixed.strip_cut != 0,
             topology: topo,
             topology_type: g.topology_type,
         })
-    }
-}
-
-/// Whether pipelines are compiled in a forked child first (`NATIV64_PIPELINE_CHILD`): `all` (or
-/// `1`), `mesh` (a graphics pipeline whose first stage is a mesh stage) or unset/`0` for none.
-fn child_wanted(mesh: bool) -> bool {
-    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let mode = MODE.get_or_init(|| std::env::var("NATIV64_PIPELINE_CHILD").unwrap_or_default());
-    match mode.as_str() {
-        "all" | "1" => true,
-        "mesh" | "mesh-only" => mesh,
-        _ => false,
-    }
-}
-
-/// A pipeline created in a forked child first: a driver compiler crash (a SIGSEGV inside
-/// libnvidia-gpucomp, seen on some translated programs) ends the child instead of the title, and
-/// the parent skips the pipeline. `probe` makes the pipeline, `destroy` frees it (the child runs
-/// both and reports one byte), and `real` runs in the parent only when the probe succeeded (the
-/// driver's compiler is deterministic, so it succeeds there too).
-fn create_in_child(
-    probe: impl Fn() -> Option<vk::Pipeline>,
-    destroy: impl Fn(vk::Pipeline),
-    real: impl FnOnce() -> Result<vk::Pipeline, String>,
-) -> Result<vk::Pipeline, String> {
-    // SAFETY: `fds` is a live pair; the child's only work is one create, one destroy, a one-byte
-    // write and `_exit` (no allocation the parent could have held a lock on).
-    unsafe {
-        let mut fds = [0i32; 2];
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return Err("a pipe for a pipeline child".into());
-        }
-        let (r, w) = (fds[0], fds[1]);
-        match libc::fork() {
-            -1 => {
-                libc::close(r);
-                libc::close(w);
-                Err("fork for a pipeline child".into())
-            }
-            0 => {
-                libc::close(r);
-                let made = probe();
-                let ok = made.is_some();
-                if let Some(p) = made {
-                    destroy(p);
-                }
-                let b = [u8::from(ok)];
-                libc::write(w, b.as_ptr().cast(), 1);
-                libc::_exit(0)
-            }
-            pid => {
-                libc::close(w);
-                // a compiler that hangs must not hang the title either
-                let mut pfd = libc::pollfd {
-                    fd: r,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = libc::poll(&mut pfd, 1, 120_000);
-                let mut b = [0u8; 1];
-                let n = if ready > 0 {
-                    libc::read(r, b.as_mut_ptr().cast(), 1)
-                } else {
-                    0
-                };
-                libc::close(r);
-                libc::kill(pid, libc::SIGKILL);
-                let mut status = 0;
-                libc::waitpid(pid, &mut status, 0);
-                if n == 1 && b[0] == 1 {
-                    real()
-                } else {
-                    Err("the driver's compiler crashed in a child process".into())
-                }
-            }
-        }
     }
 }
 
@@ -1075,44 +983,31 @@ fn build_compute(
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
-    let (words, static_samplers, rows) = match injected(pd.serial) {
+    let (mut words, static_samplers, rows) = match injected(pd.serial) {
         Some((words, rows)) => (words, Vec::new(), rows),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t = io::translate_stage(&cs, &[], None).map_err(|e| e.to_string())?;
+            let t = io::translate_stage(&cs, &[], None, gpu.subgroups.size)
+                .map_err(|e| e.to_string())?;
             if t.memory_addresses {
-                log_once(
-                    "a stage reads memory through an address it loaded: reads are bounded".into(),
-                );
+                return Err("a stage that reads memory through an address it loaded".into());
             }
             let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
             (t.words, t.samplers, rows)
         }
     };
+    gpu.subgroups
+        .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
     let layouts = bindless.layouts(&static_samplers, samplers)?;
-    validate(&words, "compute")?;
-    static BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    validate(&words, "compute");
+    trace::driver(pd, &[("compute", &words)]);
     let d = &gpu.device;
     // SAFETY: the module is destroyed before returning; the pipeline is owned by the `Built`.
     unsafe {
         let module = d
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
             .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-        // `NATIV64_DUMP_SPIRV=<dir>`: write each module just before the driver compiles it, and
-        // name it, so a driver crash in the compiler points at its shader
-        if let Some(dir) = crate::dump_spirv_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            let at = dir.join(format!("compute-{n:06}.spv"));
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            if std::fs::write(&at, &bytes).is_ok() {
-                eprintln!(
-                    "nativ64-gpu: compiling compute-{n:06} (dumped to {})",
-                    at.display()
-                );
-            }
-        }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(
                 vk::PipelineShaderStageCreateInfo::default()
@@ -1121,26 +1016,7 @@ fn build_compute(
                     .name(c"main"),
             )
             .layout(layouts.layout);
-        let made = if child_wanted(false) {
-            let p = create_in_child(
-                || {
-                    d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
-                        .ok()
-                        .map(|p| p[0])
-                },
-                |p| d.destroy_pipeline(p, None),
-                || {
-                    d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
-                        .map(|p| p[0])
-                        .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
-                },
-            )?;
-            Ok(vec![p])
-        } else {
-            d.create_compute_pipelines(gpu.pipeline_cache, &[info], None)
-                .map(|p| p.to_vec())
-        };
-        super::device::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let made = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
         d.destroy_shader_module(module, None);
         let pipeline = match made {
             Ok(p) => p[0],
@@ -1148,6 +1024,8 @@ fn build_compute(
         };
         Ok(Built {
             pipeline,
+            mesh: false,
+            task: false,
             layouts,
             rows,
             color: Vec::new(),
@@ -1156,7 +1034,6 @@ fn build_compute(
             strip_cut: false,
             topology_type: 0,
             topology: vk::PrimitiveTopology::POINT_LIST,
-            samples: 1,
         })
     }
 }
@@ -1166,25 +1043,10 @@ fn check_fixed(f: &FixedState, g: &GraphicsState) -> Result<(), String> {
     if f.conservative {
         return Err("conservative rasterization".into());
     }
-    // MSAA targets are supported: the pipeline's sample count must match its target's
-    // (`draw.rs` checks that), and a sample count Vulkan has no flag for is refused.
-    if g.sample_count > 1 && sample_count_flags(g.sample_count) == vk::SampleCountFlags::TYPE_1 {
+    if g.sample_count > 1 {
         return Err(format!("{} samples per pixel", g.sample_count));
     }
     Ok(())
-}
-
-/// The Vulkan sample count of `n` (1 for anything unsupported).
-fn sample_count_flags(n: u32) -> vk::SampleCountFlags {
-    match n {
-        2 => vk::SampleCountFlags::TYPE_2,
-        4 => vk::SampleCountFlags::TYPE_4,
-        8 => vk::SampleCountFlags::TYPE_8,
-        16 => vk::SampleCountFlags::TYPE_16,
-        32 => vk::SampleCountFlags::TYPE_32,
-        64 => vk::SampleCountFlags::TYPE_64,
-        _ => vk::SampleCountFlags::TYPE_1,
-    }
 }
 
 /// The DXGI format of the other member of an sRGB / UNORM pair of 8-bit formats.
@@ -1194,29 +1056,15 @@ pub fn srgb_twin(dxgi: u32) -> Option<u32> {
         29 => Some(28),
         87 => Some(91),
         91 => Some(87),
+        88 => Some(93),
+        93 => Some(88),
         _ => None,
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod a8_tests {
     use super::*;
-
-    #[test]
-    fn sample_counts_are_the_targets_or_refused() {
-        let f = FixedState::default();
-        let with = |sample_count| GraphicsState {
-            sample_count,
-            ..GraphicsState::default()
-        };
-        assert!(check_fixed(&f, &with(4)).is_ok(), "4x MSAA is supported");
-        assert!(check_fixed(&f, &with(1)).is_ok());
-        assert!(
-            check_fixed(&f, &with(3)).is_err(),
-            "there is no 3-sample flag"
-        );
-        assert_eq!(sample_count_flags(8), vk::SampleCountFlags::TYPE_8);
-    }
 
     #[test]
     fn a8_blend_uses_the_alpha_state_for_the_one_channel() {
@@ -1242,5 +1090,21 @@ mod tests {
             0
         );
         assert!(io::a8_target(65) && !io::a8_target(28));
+    }
+
+    #[test]
+    fn x8_blend_reads_destination_alpha_as_one() {
+        let b = Blend {
+            enable: true,
+            src: 7,
+            dst: 8,
+            src_alpha: 8,
+            dst_alpha: 7,
+            ..Blend::default()
+        };
+        let x = x8_blend(&b);
+        assert_eq!((x.src, x.dst, x.src_alpha, x.dst_alpha), (2, 1, 1, 2));
+        assert_eq!(srgb_twin(88), Some(93));
+        assert_eq!(srgb_twin(93), Some(88));
     }
 }

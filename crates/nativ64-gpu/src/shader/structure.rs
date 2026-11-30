@@ -21,9 +21,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
+mod dependence;
 mod uniform;
+mod wave;
+pub use dependence::{wave_dependence, WaveDependence};
 use uniform::narrows;
 pub use uniform::{Dom, LaneUse};
+pub use wave::{Scan, WaveOp};
 
 use super::gfx10::{Enc, Instr, Operand};
 use super::ir::{dominators, BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
@@ -103,12 +107,6 @@ struct MaskOp {
     wr: bool,
 }
 
-/// Whether `i` is one of the wave-sized mask operations (the emitter reads its sources as
-/// masks; every other instruction that reads one reads it as data).
-pub fn is_mask_op(i: &Instr) -> bool {
-    mask_op(i).is_some()
-}
-
 /// The wave-sized scalar operation `i` is, when it is one of the mask operations.
 fn mask_op(i: &Instr) -> Option<MaskOp> {
     if !matches!(i.enc, Enc::Sop1 | Enc::Sop2) {
@@ -177,7 +175,7 @@ fn mask_srcs<'a>(inst: &'a Inst, op: MaskOp) -> impl Iterator<Item = Src> + 'a {
 }
 
 /// True for the vector instructions that read a mask per lane in their last source (or VCC).
-pub fn takes_lane_mask(name: &str) -> bool {
+fn takes_lane_mask(name: &str) -> bool {
     ["v_cndmask", "v_addc", "v_subb", "v_subbrev", "v_div_fmas"]
         .iter()
         .any(|p| name.starts_with(p))
@@ -185,16 +183,6 @@ pub fn takes_lane_mask(name: &str) -> bool {
 }
 
 /// Instructions whose result depends on other lanes, whatever their operands.
-/// The scalar `s_bcnt*` / `s_ff1*` / `s_flbit*` of a mask: a wave-sized count, which the ALU
-/// computes from the active lanes.
-fn is_ballot_count(n: &str) -> bool {
-    n.starts_with("s_bcnt")
-        || n.starts_with("s_ff1")
-        || n.starts_with("s_flbit")
-        || n == "s_ff0_i32_b64"
-        || n == "s_ff0_i32_b32"
-}
-
 pub fn cross_lane_by_nature(i: &Instr) -> bool {
     let n = i.name();
     i.dpp.is_some()
@@ -206,16 +194,6 @@ pub fn cross_lane_by_nature(i: &Instr) -> bool {
         || n.starts_with("ds_swizzle")
         || n.starts_with("ds_permute")
         || n.starts_with("ds_bpermute")
-}
-
-/// The cross-lane instructions that are genuinely untranslated: `ds_permute`, and a wave64
-/// `ds_bpermute` (it spans two subgroups). Everything else - DPP, `v_readlane`/`v_writelane`,
-/// `v_permlane`, `ds_swizzle`, `v_mbcnt`, `v_readfirstlane` - translates.
-fn untranslated_cross_lane(i: &Instr) -> bool {
-    let n = i.name();
-    n.starts_with("ds_permute")
-        || (n.starts_with("ds_bpermute")
-            && (!i.wave32 || std::env::var_os("NATIV64_NO_DS_BPERMUTE").is_some()))
 }
 
 /// The typing of the wave-sized values.
@@ -243,6 +221,8 @@ pub struct Masks {
     pub uniform_vals: Vec<Option<Dom>>,
     /// VGPRs that only spill SGPRs into lanes (`v_writelane` / `v_readlane` at constant lanes).
     pub slots: HashSet<u16>,
+    /// The results of the `v_readlane`s of those that give a spilled lane mask back.
+    pub slot_masks: HashSet<Val>,
     /// The wave instructions items 1-4 of the chunk 7 design give a meaning to, by the byte
     /// offset of the instruction. They are not in `cross_lane`.
     pub lanes: HashMap<usize, LaneUse>,
@@ -289,7 +269,23 @@ impl Masks {
 /// `saveexec` forms) whose inputs are masks or the constants 0 / -1, or a phi of such values.
 /// Typing starts optimistic and drops what its inputs refute, so loop-carried masks type.
 pub fn type_masks(f: &Func) -> Masks {
+    // what a mask slot gives back is a mask: typing it can type the operations on it, which
+    // can type more spills, so the typing runs again with the new seeds until nothing moves
+    let mut seeds = HashSet::new();
+    for _ in 0..4 {
+        let m = type_masks_with(f, &seeds);
+        let more = m.slot_masks.clone();
+        if more == seeds {
+            return m;
+        }
+        seeds = more;
+    }
+    type_masks_with(f, &HashSet::new())
+}
+
+fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
     let mut m = Masks::default();
+    m.masks.extend(seeds.iter().copied());
     for &(r, v) in &f.args {
         if is_exec(r) {
             m.masks.insert(v);
@@ -367,8 +363,12 @@ pub fn type_masks(f: &Func) -> Masks {
     }
     uniform_masks(f, &mut m);
     m.uniform_vals = uniform::uniform_vals(f, &m);
-    m.slots = uniform::slot_vgprs(f, &m);
+    (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m);
     m.lanes = uniform::lane_uses(f, &m, &m.slots);
+    // a whole-wave section the simulation understands replaces what the instructions in it
+    // were taken for one by one
+    let sections = wave::sections(f);
+    m.lanes.extend(sections);
     for blk in &f.blocks {
         for inst in &blk.insts {
             if let Some(name) = cross_lane_use(&m, inst) {
@@ -390,6 +390,8 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
             m.uniform.insert(v, Some(v));
         }
     }
+    // scalar copies of an EXEC value: restoring one gives back the same lanes
+    let mut copy_of: HashMap<Val, (Reg, Val)> = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b].insts {
             let execs: Vec<Src> = inst
@@ -399,6 +401,38 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                 .map(|(_, s)| *s)
                 .collect();
             let name = inst.instr.name();
+            if name.starts_with("s_mov_b") {
+                for (k, &(r, v)) in inst.dsts.iter().enumerate() {
+                    if is_exec(r) {
+                        continue;
+                    }
+                    if let Some(&Src::Val(o)) = inst.srcs.first().and_then(|d| d.get(k)) {
+                        if matches!(m.uniform.get(&o), Some(Some(e)) if *e == o) {
+                            copy_of.insert(v, (f.vals[o.0 as usize].reg, o));
+                        } else if let Some(&e) = copy_of.get(&o) {
+                            copy_of.insert(v, e);
+                        }
+                    }
+                }
+            }
+            // A wave64 restore needs both matching halves from the same EXEC write.
+            // An isolated low-half restore cannot establish the lanes of the full wave.
+            let restored = |reg| {
+                let k = usize::from(reg == Reg::ExecHi);
+                let Src::Val(c) = *inst.srcs.first()?.get(k)? else {
+                    return None;
+                };
+                let &(origin, e) = copy_of.get(&c)?;
+                (origin == reg).then_some(e)
+            };
+            let restore_pair = f.wave32
+                || match (restored(Reg::ExecLo), restored(Reg::ExecHi)) {
+                    (Some(lo), Some(hi)) => {
+                        inst.dsts.iter().any(|(r, _)| *r == Reg::ExecHi)
+                            && f.vals[lo.0 as usize].def == f.vals[hi.0 as usize].def
+                    }
+                    _ => false,
+                };
             for &(r, v) in &inst.dsts {
                 if is_exec(r) && m.masks.contains(&v) {
                     m.uniform.insert(v, Some(v));
@@ -410,6 +444,12 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                         execs.get(k).copied()
                     } else if name.starts_with("s_and_") || name.starts_with("s_andn2_") {
                         inst.srcs.first().and_then(|o| o.get(k)).copied()
+                    } else if name.starts_with("s_mov_b") {
+                        if restore_pair {
+                            restored(r).map(Src::Val)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -472,10 +512,10 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
     if m.lanes.contains_key(&i.at) {
         return None;
     }
-    if is_ballot_count(i.name()) {
-        return None;
+    if i.dpp.is_some() {
+        return Some(format!("{} (dpp)", i.name()));
     }
-    if untranslated_cross_lane(i) {
+    if cross_lane_by_nature(i) {
         return Some(i.name().to_string());
     }
     let reads_mask = inst.srcs.iter().flatten().any(|s| m.is_mask_src(s));
@@ -490,9 +530,17 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
             Some(i.name().to_string())
         };
     }
-    // any other read of a mask is a read of the console's mask dword, which the emitter turns
-    // into the lane's ballot bit (`as_data`): per-lane, not cross-lane
-    None
+    if is_vector(i) && takes_lane_mask(i.name()) {
+        let n = inst.srcs.len();
+        let others = inst.srcs[..n.saturating_sub(1)]
+            .iter()
+            .flatten()
+            .any(|s| m.is_mask_src(s));
+        if !others {
+            return None;
+        }
+    }
+    Some(i.name().to_string())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -994,10 +1042,6 @@ pub enum Node {
         depth: usize,
     },
     Return,
-    /// A CFG that is not reducible (two entries of one loop): the whole function becomes a
-    /// loop over a state variable, each block a case of the switch - the classic fallback that
-    /// keeps the translation of a program whose flow a tree cannot describe.
-    Machine,
 }
 
 /// The nodes as text, for tests and dumps: `b3` code, `block 5 {..}`, `loop 1 {..}`,
@@ -1045,7 +1089,6 @@ pub fn render(nodes: &[Node]) -> String {
                 }
             }
             Node::Return => "ret".to_string(),
-            Node::Machine => "machine".to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1278,14 +1321,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
     divergent_scalar(f, &masks, &mut branches)?;
     let guards = guards(f, &masks, &branches);
     let demotes = demotes(f);
-    // a reducible CFG becomes Ramsey's tree; one with a loop that has two entries (irreducible)
-    // becomes a state machine in the emitter, the fallback that still runs every block in its
-    // own case
-    let tree = match build_tree(f) {
-        Ok(t) => t,
-        Err(StructError::Irreducible { .. }) => vec![Node::Machine],
-        Err(e) => return Err(e),
-    };
+    let tree = build_tree(f)?;
     Ok(Structured {
         masks,
         branches,

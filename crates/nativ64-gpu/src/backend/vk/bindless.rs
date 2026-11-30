@@ -8,9 +8,13 @@
 //!   and adds, per list of static samplers a pipeline pair uses, a set 1 of immutable samplers
 //!   and the pipeline layout with it (`Bindless::layouts`).
 //! * `ViewTable`: one 32-byte record per descriptor-registry index (`descriptor::VIEWS`),
-//!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 0, u32 0}`, in a
+//!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 element, u32 dst_sel}`
+//!   (`dst_sel`: the four RDNA component selectors; `element`: the typed decoding of the format, `shader::resource::typed_code`), in a
 //!   host-visible, device-addressable buffer that grows by doubling. Kind 1 is a buffer (the
-//!   address already translated to the device); kind 0 is anything else (10b fills images).
+//!   address already translated to the device). Kind 2 is a sampled texture, `{2, dxgi format,
+//!   u32 word1, u32 word2, u32 word3, 0, 0, 0}`: words 1 to 3 of the image descriptor the
+//!   console would hold (size, mip range, type), for programs that compute with them. Kind 0 is
+//!   anything else.
 //! * `HostBuf`: a persistently mapped, device-addressable buffer (the table and the arena).
 //!
 //! shortcuts: the view table is host-visible memory only (no staging into device-local
@@ -18,11 +22,13 @@
 //! next submission.
 
 use super::gpumem::GpuMemory;
+use super::replay::mip_count;
 use super::sampler::{SamplerCache, Spec};
+use super::textures::placed_desc;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::descriptor::View;
 use crate::d3d12::resource::info_of_checked;
-use crate::shader::resource::SamplerDesc;
+use crate::shader::resource::{buffer_selectors, dxgi_typed, typed_bytes, SamplerDesc};
 use ash::vk;
 use std::collections::HashMap;
 
@@ -176,14 +182,7 @@ pub struct Bindless<'g> {
     /// Descriptors per binding: registry indices from here on cannot be written.
     pub count: u32,
     statics: HashMap<Vec<SamplerDesc>, StaticSet>,
-    /// The import ranges a flat/global address is translated through (set 0, binding 3).
-    imports: HostBuf<'g>,
-    /// The count of loops a shader stopped at `NATIV64_LOOP_CLAMP` (set 0, binding 4).
-    clamp_log: HostBuf<'g>,
 }
-
-/// Words of the import table: one count then `(start, end, device address)` per import.
-const IMPORTS_CAPACITY: usize = (4 << 20) / 24;
 
 impl<'g> Bindless<'g> {
     pub fn new(gpu: &'g Gpu) -> Result<Bindless<'g>> {
@@ -218,7 +217,7 @@ impl<'g> Bindless<'g> {
                 vk::DescriptorType::STORAGE_IMAGE,
                 vk::DescriptorType::SAMPLER,
             ];
-            let mut bindings: Vec<_> = kinds
+            let bindings: Vec<_> = kinds
                 .iter()
                 .enumerate()
                 .map(|(i, &t)| {
@@ -229,31 +228,8 @@ impl<'g> Bindless<'g> {
                         .stage_flags(stages)
                 })
                 .collect();
-            // binding 3: the import ranges a flat/global address is translated through
-            bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(3)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(stages),
-            );
-            // binding 4: the loop clamp's counter
-            bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(4)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(stages),
-            );
-            let flags = [
-                vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                    | vk::DescriptorBindingFlags::PARTIALLY_BOUND,
-                vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                    | vk::DescriptorBindingFlags::PARTIALLY_BOUND,
-                vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                    | vk::DescriptorBindingFlags::PARTIALLY_BOUND,
-                vk::DescriptorBindingFlags::empty(),
-            ];
+            let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 3];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = vk_try(
@@ -276,18 +252,11 @@ impl<'g> Bindless<'g> {
                 layout: vk::PipelineLayout::null(),
                 count: n,
                 statics: HashMap::new(),
-                imports: HostBuf::new(gpu, 8 + IMPORTS_CAPACITY * 24)?,
-                clamp_log: HostBuf::new(gpu, 16)?,
             };
-            let mut sizes: Vec<_> = kinds
+            let sizes: Vec<_> = kinds
                 .iter()
                 .map(|&t| vk::DescriptorPoolSize::default().ty(t).descriptor_count(n))
                 .collect();
-            sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(2),
-            );
             this.pool = vk_try(
                 "vkCreateDescriptorPool",
                 d.create_descriptor_pool(
@@ -307,28 +276,8 @@ impl<'g> Bindless<'g> {
                         .set_layouts(&layouts),
                 ),
             )?[0];
-            let info = [vk::DescriptorBufferInfo::default()
-                .buffer(this.imports.buffer)
-                .offset(0)
-                .range(vk::WHOLE_SIZE)];
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(this.set)
-                .dst_binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&info)];
-            d.update_descriptor_sets(&write, &[]);
-            let cinfo = [vk::DescriptorBufferInfo::default()
-                .buffer(this.clamp_log.buffer)
-                .offset(0)
-                .range(vk::WHOLE_SIZE)];
-            let cwrite = [vk::WriteDescriptorSet::default()
-                .dst_set(this.set)
-                .dst_binding(4)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&cinfo)];
-            d.update_descriptor_sets(&cwrite, &[]);
             let push = [vk::PushConstantRange::default()
-                .stage_flags(PUSH_STAGES)
+                .stage_flags(gpu.push_stages())
                 .offset(0)
                 .size(8)];
             this.layout = vk_try(
@@ -342,30 +291,6 @@ impl<'g> Bindless<'g> {
             )?;
             Ok(this)
         }
-    }
-
-    /// Zeroes the loop clamp's counter (before a submission).
-    pub fn clear_clamp_log(&mut self) {
-        self.clamp_log.write(0, &[0u8; 4]);
-    }
-
-    /// How many loops a shader stopped at the clamp in the last submission.
-    pub fn clamp_count(&self) -> u32 {
-        let b = self.clamp_log.read(0, 4);
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    }
-
-    /// Fills the import table a flat/global address is translated through (set 0, binding 3).
-    pub fn update_imports(&mut self, ranges: &[(u64, u64, u64)]) {
-        let n = ranges.len().min(IMPORTS_CAPACITY);
-        let mut bytes = Vec::with_capacity(8 + n * 24);
-        bytes.extend((n as u64).to_le_bytes());
-        for &(start, end, dev) in &ranges[..n] {
-            bytes.extend(start.to_le_bytes());
-            bytes.extend(end.to_le_bytes());
-            bytes.extend(dev.to_le_bytes());
-        }
-        self.imports.write(0, &bytes);
     }
 
     /// The pipeline layout for `samplers` (the pair's static samplers, set 1 binding k being
@@ -439,7 +364,7 @@ impl<'g> Bindless<'g> {
                 }
             };
             let push = [vk::PushConstantRange::default()
-                .stage_flags(PUSH_STAGES)
+                .stage_flags(self.gpu.push_stages())
                 .offset(0)
                 .size(8)];
             let layout = match d.create_pipeline_layout(
@@ -492,39 +417,25 @@ enum Rec {
     /// A buffer view whose memory translated: the record.
     /// With the title address span it points into.
     Buffer([u8; RECORD], (u64, u64)),
-    /// Kind 0: not a buffer (10b handles images and samplers).
+    /// A sampled texture view: the record.
+    Texture([u8; RECORD]),
+    /// Kind 0: neither (unordered texture views and samplers).
     None,
     /// A buffer view whose memory does not translate (yet).
     Retry,
 }
 
 /// The record of one registry view: a buffer view of memory that translates is kind 1.
-/// The formats of the buffer views recorded so far, by count (`NATIV64_BUFFER_FORMATS=1`
-/// prints it at every submission): the DXGI formats a `*_format_*` shader can meet.
-static FORMATS: std::sync::Mutex<Option<std::collections::BTreeMap<u32, u64>>> =
-    std::sync::Mutex::new(None);
-
-/// Whether the buffer format histogram is on (read once: a record is made per view).
-fn formats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_BUFFER_FORMATS").is_some())
-}
-
-/// Counts a recorded buffer view's format when the histogram is on.
-fn count_format(format: u32) {
-    if !formats_on() {
-        return;
-    }
-    let mut m = FORMATS.lock().unwrap_or_else(|p| p.into_inner());
-    let m = m.get_or_insert_with(std::collections::BTreeMap::new);
-    *m.entry(format).or_default() += 1;
-}
-
 fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
     match buffer_view(view) {
-        None => Rec::None,
+        None => texture_words(view).map_or(Rec::None, |(format, words)| {
+            let mut r = [0u8; RECORD];
+            for (k, w) in [2, format].into_iter().chain(words).enumerate() {
+                r[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Rec::Texture(r)
+        }),
         Some((format, address, size, stride)) => match mem.translate(address, size.max(1)) {
-            #[allow(unreachable_patterns)]
             None => Rec::Retry,
             Some(m) => {
                 let mut r = [0u8; RECORD];
@@ -535,11 +446,88 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
                 let size = u32::try_from(size).unwrap_or(u32::MAX);
                 r[16..20].copy_from_slice(&size.to_le_bytes());
                 r[20..24].copy_from_slice(&stride.to_le_bytes());
-                count_format(format);
+                r[24..28].copy_from_slice(&dxgi_typed(format).to_le_bytes());
+                let mapping = match view {
+                    View::Shader(_, Some(w)) => w[2],
+                    View::Placed(false, _, w) => w[2],
+                    _ => 0x1688,
+                };
+                // a mapping without the "explicit" tag (bits 12 and up = 1) is the identity
+                let mapping = if mapping >> 12 != 1 { 0x1688 } else { mapping };
+                r[28..32].copy_from_slice(&buffer_selectors(mapping).to_le_bytes());
                 Rec::Buffer(r, (address, address.saturating_add(len)))
             }
         },
     }
+}
+
+/// `(dxgi format, image descriptor words 1 to 3)` of a sampled view of a 2D, 3D or cube
+/// texture: word 1 bits 30-31 and word 2 bits 0-11 are the width - 1, word 2 bits 14-27 the
+/// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (9 2D,
+/// 10 3D, 11 cube, 13 2D array) **[unverified]**: the public `SQ_IMG_RSRC_WORD*` layout; the
+/// other bits (format, swizzle, tiling) are 0.
+fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
+    let (rd, desc) = match view {
+        View::Shader(res, desc) => (info_of_checked(*res as *mut _)?.0, *desc),
+        View::Placed(false, rd, vd) => {
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&vd[..10]);
+            (placed_desc(rd), (w[1] != 0).then_some(w))
+        }
+        _ => return None,
+    };
+    if rd.dimension != TEXTURE2D && rd.dimension != TEXTURE3D {
+        return None;
+    }
+    let mips = mip_count(&rd).max(1);
+    let (format, ty, base, levels) = match desc {
+        None => {
+            let ty = match (rd.dimension, rd.depth_or_array_size) {
+                (TEXTURE3D, _) => 10,
+                (_, 0 | 1) => 9,
+                _ => 13,
+            };
+            (rd.format, ty, 0, mips)
+        }
+        // `{format, view dimension, mapping, most detailed mip, mip levels, ...}`
+        Some(w) => {
+            let ty = match w[1] {
+                4 => 9,
+                5 => 13,
+                8 => 10,
+                9 | 10 => 11,
+                _ => return None,
+            };
+            (w[0], ty, w[3].min(mips - 1), w[4])
+        }
+    };
+    let last = base.saturating_add(levels.max(1) - 1).min(mips - 1);
+    let width = (rd.width.max(1) - 1) as u32;
+    let height = rd.height.max(1) - 1;
+    Some((
+        format,
+        [
+            (width & 3) << 30,
+            (width >> 2 & 0xfff) | (height & 0x3fff) << 14,
+            (base & 0xf) << 12 | (last & 0xf) << 16 | ty << 28,
+        ],
+    ))
+}
+
+const TEXTURE2D: u32 = 3;
+const TEXTURE3D: u32 = 4;
+
+/// `(element size in bytes, stride the record carries)` of a buffer view: raw views count
+/// dwords, structured ones their stride, typed ones their format's size.
+fn element(format: u32, stride: u32, raw: bool) -> (u64, u32) {
+    if raw {
+        return (4, 0);
+    }
+    let stride = match stride {
+        0 => typed_bytes(dxgi_typed(format)),
+        s => s,
+    };
+    (u64::from(stride.max(1)), stride)
 }
 
 /// `(dxgi format, title address, size in bytes, stride)` of a view of a buffer.
@@ -564,13 +552,8 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                         w[6],
                         w[7] & 1 != 0,
                     );
-                    let elem = if raw { 4 } else { u64::from(stride.max(1)) };
-                    (
-                        w[0],
-                        base + first * elem,
-                        u64::from(count) * elem,
-                        if raw { 0 } else { stride },
-                    )
+                    let (elem, stride) = element(w[0], stride, raw);
+                    (w[0], base + first * elem, u64::from(count) * elem, stride)
                 }
                 Some(_) => return None,
                 None => (0, base, rd.width, 0),
@@ -590,13 +573,8 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                         w[5],
                         w[8] & 1 != 0,
                     );
-                    let elem = if raw { 4 } else { u64::from(stride.max(1)) };
-                    (
-                        w[0],
-                        base + first * elem,
-                        u64::from(count) * elem,
-                        if raw { 0 } else { stride },
-                    )
+                    let (elem, stride) = element(w[0], stride, raw);
+                    (w[0], base + first * elem, u64::from(count) * elem, stride)
                 }
                 Some(_) => return None,
                 None => (0, base, rd.width, 0),
@@ -616,14 +594,9 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                 vd[6],
                 vd[7] & 1 != 0,
             );
-            let elem = if raw { 4 } else { u64::from(stride.max(1)) };
+            let (elem, stride) = element(vd[0], stride, raw);
             let skip = first.saturating_mul(elem).min(width);
-            (
-                vd[0],
-                address + skip,
-                width - skip,
-                if raw { 0 } else { stride },
-            )
+            (vd[0], address + skip, width - skip, stride)
         }
         _ => return None,
     })
@@ -687,6 +660,29 @@ impl<'g> ViewTable<'g> {
         }
     }
 
+    /// Per title range `(start, end)` (in address order, not overlapping), whether a record
+    /// points into it.
+    pub fn points_into(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
+        let mut hit = vec![false; ranges.len()];
+        for &(a, b) in &self.spans {
+            if a >= b {
+                continue;
+            }
+            // the ranges starting before `b`; those ending past `a` overlap (ends are in
+            // order too, the ranges not overlapping)
+            let n = ranges.partition_point(|&(s, _)| (s as u64) < b);
+            for (h, _) in hit[..n]
+                .iter_mut()
+                .zip(&ranges[..n])
+                .rev()
+                .take_while(|(_, &(_, e))| e as u64 > a)
+            {
+                *h = true;
+            }
+        }
+        hit
+    }
+
     fn grow(&mut self, need: usize) -> Result<()> {
         if need <= self.capacity {
             return Ok(());
@@ -712,6 +708,7 @@ impl<'g> ViewTable<'g> {
                 self.buf.write(index * RECORD, &r);
                 self.spans[index] = span;
             }
+            Rec::Texture(r) => self.buf.write(index * RECORD, &r),
             Rec::Retry => {
                 self.retry.push(index);
                 self.buf.write(index * RECORD, &[0u8; RECORD]);
@@ -738,10 +735,7 @@ impl<'g> ViewTable<'g> {
             self.retry.extend(changed.iter().map(|c| c.0 as usize));
             return;
         }
-        // views tried before and not translated, then the new ones. A title that keeps
-        // registering views whose memory does not translate (the loading stage's placed
-        // resources) would otherwise retry thousands of them on every submission; the budget
-        // spreads that over submissions, rotating so that none is forgotten.
+        // views tried before and not translated, then the new ones
         let mut again = std::mem::take(&mut self.retry);
         again.sort_unstable();
         again.dedup();
@@ -767,7 +761,7 @@ impl<'g> ViewTable<'g> {
 #[cfg(test)]
 mod tests {
     use super::super::draw::tests::title_memory;
-    use super::super::replay::tests::{buffer, texture};
+    use super::super::replay::tests::{buffer, resource_at, texture};
     use super::super::tests::gpu_or_skip;
     use super::*;
     use crate::d3d12::descriptor::{create_constant_buffer_view, create_shader_resource_view};
@@ -829,6 +823,49 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_view_gives_the_size_words_of_its_image_descriptor() {
+        // a 1920x1080 2D texture of 11 mips, viewed from mip 2 on
+        let res = texture_with(1920, 1080, 11);
+        let view = View::Shader(res, Some([28, 4, 0x1688, 2, u32::MAX, 0, 0, 0, 0, 0]));
+        let (format, w) = texture_words(&view).unwrap();
+        assert_eq!(format, 28);
+        let width = (w[0] >> 30 | (w[1] & 0xfff) << 2) + 1;
+        let height = (w[1] >> 14 & 0x3fff) + 1;
+        assert_eq!((width, height), (1920, 1080));
+        assert_eq!((w[2] >> 12 & 0xf, w[2] >> 16 & 0xf, w[2] >> 28), (2, 10, 9));
+        // a buffer is not a texture
+        assert_eq!(texture_words(&View::Constant(0x1000, 16)), None);
+    }
+
+    fn texture_with(width: u64, height: u32, mips: u16) -> usize {
+        resource_at(
+            0x1000,
+            crate::d3d12::resource::ResourceDesc {
+                dimension: TEXTURE2D,
+                alignment: 0,
+                width,
+                height,
+                depth_or_array_size: 1,
+                mip_levels: mips,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn typed_buffer_views_count_elements_of_their_format() {
+        assert_eq!(element(57, 0, false), (2, 2)); // r16 uint
+        assert_eq!(element(42, 0, false), (4, 4)); // r32 uint
+        assert_eq!(element(0, 48, false), (48, 48)); // structured
+        assert_eq!(element(39, 0, true), (4, 0)); // raw
+        assert_eq!(element(26, 0, false), (1, 0)); // no decoding
+    }
+
+    #[test]
     fn a_constant_buffer_view_is_indexed_by_vec4() {
         assert_eq!(
             buffer_view(&View::Constant(0x1000, 1536)),
@@ -885,6 +922,7 @@ mod tests {
         let r = table.buf.read(index_of(srv) * RECORD, RECORD);
         assert_eq!(u32_at(&r, 0), 1, "a buffer view is kind 1");
         assert_eq!(u64_at(&r, 8), first + 32);
+        assert_eq!(u32_at(&r, 28), 0xfac);
         assert_eq!((u32_at(&r, 16), u32_at(&r, 20)), (128, 16));
         let r = table.buf.read(index_of(cbv) * RECORD, RECORD);
         assert_eq!(
@@ -893,11 +931,16 @@ mod tests {
         );
         // read by vec4 index (`idxen`): the record's stride is 16
         assert_eq!(u32_at(&r, 20), 16);
-        // memory that is not GPU memory and a texture stay kind 0; only the first is retried
-        for slot in [&*lost, &*tex] {
-            let r = table.buf.read(index_of(slot) * RECORD, RECORD);
-            assert_eq!(u32_at(&r, 0), 0);
-        }
+        // a texture: its size words (4x4, one mip, 2D)
+        let r = table.buf.read(index_of(tex) * RECORD, RECORD);
+        assert_eq!((u32_at(&r, 0), u32_at(&r, 4)), (2, 28));
+        assert_eq!(
+            [u32_at(&r, 8), u32_at(&r, 12), u32_at(&r, 16)],
+            [3 << 30, 3 << 14, 9 << 28]
+        );
+        // memory that is not GPU memory stays kind 0 and is retried
+        let r = table.buf.read(index_of(lost) * RECORD, RECORD);
+        assert_eq!(u32_at(&r, 0), 0);
         // (the registry is global: other tests' views may be in the list too)
         assert!(table.retry.contains(&index_of(lost)));
         assert!(!table.retry.contains(&index_of(tex)));

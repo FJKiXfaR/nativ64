@@ -61,6 +61,11 @@ a title allocates) and the sandbox id (`RETAIL`); its other slots are traps that
 and stop the run, so every run reports the next one to implement. Every other API is refused and
 logged.
 
+Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
+`debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its
+dispatch starts (software ones too), `crt` prints each invalid parameter the C runtime rejects
+with the nativ64 function that raised it, `all` turns on every channel.
+
 `GameInput.dll` is imported by ordinal: `src/gameinput.rs` has an `ORDINALS` table like
 `ws2_32`, wired in `lookup_ordinal`. It exposes an `IGameInput` with one virtual gamepad (always
 connected; device callbacks enumerate it, readings answer `GetGamepadState`). Buttons come from
@@ -69,8 +74,9 @@ first reading query, default hold 0.3 s: `4@25,4@35` presses A twice; sticks and
 `<axis>=<value>@<seconds>[+<duration>]` with the axis `lx`, `ly`, `rx`, `ry` (-1..1) or `lt`,
 `rt` (0..1), e.g. `ry=-1@40+2` scrolls a focused panel down) and from
 `gameinput::set_keyboard_buttons`, which the Wayland window backend calls from its keyboard
-events (OR-ed with the script). Keys are raw evdev codes, i.e. physical positions of a QWERTY
-layout (the keymap is ignored); key repeat is ignored and focus loss releases everything.
+events (OR-ed with the script and physical gamepad). Keys are raw evdev codes, i.e. physical
+positions of a QWERTY layout (the keymap is ignored); key repeat is ignored and focus loss
+releases keyboard buttons.
 Enter / Space = A; Escape / Backspace = B; X = X; Y = Y; arrows = dpad; Tab = View; M = Menu;
 Q / E = left / right shoulder (0x400 / 0x800). There are no triggers or sticks in the reading,
 so those have no keys. A real controller can drive it too: when the loader is started with
@@ -82,6 +88,9 @@ gamepad events** (no `BTN_*` codes in their evdev capabilities) carry no buttons
 Escape = B, X/Y, arrows, Tab/M, Q/E) into the pad's buttons. `NATIV64_GAMEPAD_LOG=1` prints every
 joystick event and key a pad sends. Both readers retry while their device is missing, so a
 controller switched on after the title starts still works. Reading callbacks are stored and never fire.
+Set `NATIV64_GAMEPAD=0` before the first GameInput use to leave the physical pad
+unread (the keyboard and the scripted pad still work); with the variable unset the loader starts
+no reader either.
 
 ## Windowing (`src/windowing.rs`)
 

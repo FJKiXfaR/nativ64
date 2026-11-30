@@ -404,25 +404,6 @@ struct Lowered {
     srcs: Vec<Vec<Rd>>,
     imps: Vec<Reg>,
     olds: Vec<Reg>,
-    /// Sources that may be undefined: an undefined one reads as zero (the dynamic register
-    /// reads of `v_movrels_b32` name every VGPR, only some of which exist).
-    lenient: bool,
-    /// `v_movreld_b32`: the destination operand is the index; the write becomes one conditional
-    /// write per VGPR.
-    dynamic_write: bool,
-}
-
-/// The register number of an instruction's `VDst` field (a constant, not a source read).
-fn vdst_code(i: &Instr) -> Option<u16> {
-    let k = i
-        .info
-        .slots
-        .iter()
-        .position(|s| matches!(s, Slot::VDst(_) | Slot::VDstS(_)))?;
-    match i.operands.get(k) {
-        Some(Operand::Reg { code, .. }) => Some(*code),
-        _ => None,
-    }
 }
 
 fn bad(at: usize, kind: IrErrorKind) -> IrError {
@@ -506,10 +487,6 @@ fn operand_dword(code: u16, k: u16, f64: bool, at: usize) -> Result<Rd, IrError>
                 }))
             }
         }
-        // the hardware's special source operands: the flat/scratch/shared bases are our own
-        // (the shader never sees the console's flat scratch) and the POPS exiting wave id only
-        // orders primitives, so a constant keeps the program's arithmetic well defined
-        230 | 231 | 235..=239 => Ok(Rd::Const(0)),
         251 | 252 => err("vccz / execz used as a value"),
         253 => {
             if k == 0 {
@@ -700,48 +677,6 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         | Enc::Flat => {}
         e => return Err(bad(i.at, IrErrorKind::UnsupportedEncoding(e.name()))),
     }
-    if name == "v_movreld_b32" {
-        // `V[vdst + M0] = src0`: the destination field is a constant register number and the
-        // index is M0 (as the reference recompiler has it); the write expands to one
-        // conditional write per VGPR in `rename`.
-        let mut lo = Lowered {
-            dynamic_write: true,
-            ..Lowered::default()
-        };
-        for (slot, op) in i.info.slots.iter().zip(&i.operands) {
-            if matches!(slot, Slot::VDst(_) | Slot::VDstS(_)) {
-                continue;
-            }
-            let Some(w) = slot_width(slot, i.wave32) else {
-                continue;
-            };
-            lo.srcs.push(src_dwords(op, w, i)?);
-        }
-        lo.imps.push(Reg::M0);
-        return Ok(Some(lo));
-    }
-    if name == "v_movrels_b32" {
-        // `vDst = V[src0 + M0]`: the index is M0 and src0 only names the base register; every
-        // VGPR is a possible value, so the 256 of the wave's register file are the sources and
-        // the emitter builds the select tree.
-        let mut lo = Lowered {
-            lenient: true,
-            ..Lowered::default()
-        };
-        for (slot, op) in i.info.slots.iter().zip(&i.operands) {
-            if matches!(slot, Slot::VDst(_) | Slot::VDstS(_)) {
-                let Some(w) = slot_width(slot, i.wave32) else {
-                    continue;
-                };
-                lo.dsts.extend(dst_dwords(op, w, i)?);
-            }
-        }
-        for v in 0..256u16 {
-            lo.srcs.push(vec![Rd::Reg(Reg::V(v))]);
-        }
-        lo.imps.push(Reg::M0);
-        return Ok(Some(lo));
-    }
     if name.contains("movrel") || name.starts_with("s_set_gpr_idx") {
         return Err(bad(
             i.at,
@@ -819,16 +754,6 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
             _ => {
                 seen_src = true;
                 lo.srcs.push(src_dwords(op, w, i)?);
-            }
-        }
-    }
-    // `v_swap_b32` writes both registers: the destination takes the source, and the source's
-    // register takes the old destination
-    if name == "v_swap_b32" {
-        if let Some(Operand::Reg { code, .. }) = i.operands.get(1) {
-            if let Ok(Rd::Reg(r)) = operand_dword(*code, 0, false, i.at) {
-                lo.dsts.push(r);
-                lo.olds.push(r);
             }
         }
     }
@@ -1266,6 +1191,18 @@ fn fold(i: &Instr, srcs: &[Vec<Src>], scc_in: Option<Src>, code: &[u8]) -> Optio
             let r = ((all[0] as i32) >> (all[1] & 31)) as u32;
             Some(fold1(r, r != 0))
         }
+        // a bit reversal leaves SCC alone; the 64-bit form swaps the halves
+        ("s_brev_b32", _) => Some(Folded {
+            vals: vec![Src::Const(all[0].reverse_bits())],
+            scc: None,
+        }),
+        ("s_brev_b64", _) if all.len() == 2 => Some(Folded {
+            vals: vec![
+                Src::Const(all[1].reverse_bits()),
+                Src::Const(all[0].reverse_bits()),
+            ],
+            scc: None,
+        }),
         ("s_mul_i32", _) => Some(Folded {
             vals: vec![Src::Const(all[0].wrapping_mul(all[1]))],
             scc: None,
@@ -1747,8 +1684,6 @@ fn fetch_lowered(i: &Instr, regs: &EntryRegs) -> Lowered {
         srcs: vec![vec![Rd::Reg(Reg::S(4)), Rd::Reg(Reg::S(5))]],
         imps: mask_regs(i.wave32),
         olds: Vec::new(),
-        lenient: false,
-        dynamic_write: false,
     }
 }
 
@@ -1779,10 +1714,7 @@ impl Builder<'_> {
         Src::Val(v)
     }
 
-    /// The value of `reg` now. `strict`: an undefined register is an error, else `undef` - a
-    /// VGPR the console's own code reads before writing is `undef` even when strict (the
-    /// hardware would read whatever the wave held; zero is the conventional stand-in and the
-    /// console compilers do leave such reads on paths whose EXEC is empty).
+    /// The value of `reg` now. `strict`: an undefined register is an error, else `undef`.
     fn read(&mut self, st: &State, reg: Reg, at: usize, strict: bool) -> Result<Src, IrError> {
         if let Some(s) = st.get(&reg) {
             return Ok(*s);
@@ -1790,16 +1722,7 @@ impl Builder<'_> {
         if self.regs.has(reg) {
             return Ok(self.arg(reg));
         }
-        // a VGPR read before any write anywhere on the path: the console's wave would hold
-        // something (or the path's EXEC is empty); zero stands in, unless a debugger asks for
-        // the old error
-        if strict && matches!(reg, Reg::V(_)) && std::env::var_os("NATIV64_STRICT_VGPR").is_none() {
-            return Ok(Src::Undef);
-        }
         if strict {
-            if std::env::var_os("NATIV64_UNDEF_DEBUG").is_some() {
-                eprintln!("undef debug: {reg} at +{at:#x}");
-            }
             Err(bad(at, IrErrorKind::UndefinedRead(reg)))
         } else {
             Ok(Src::Undef)
@@ -1902,18 +1825,7 @@ impl Builder<'_> {
                 st.insert(reg, Src::Val(dst));
             }
             for (instr, l) in &raw[b].insts {
-                if std::env::var_os("NATIV64_UNDEF_DEBUG").is_some() {
-                    let r = self.rename(instr, l, &mut st, &mut blocks[b], b);
-                    if let Err(e) = r {
-                        eprintln!("undef debug: block +{:#x}:", raw[b].at);
-                        for (i2, l2) in &raw[b].insts {
-                            eprintln!("  {} dsts {:?} srcs {:?}", i2.name(), l2.dsts, l2.srcs);
-                        }
-                        return Err(e);
-                    }
-                } else {
-                    self.rename(instr, l, &mut st, &mut blocks[b], b)?;
-                }
+                self.rename(instr, l, &mut st, &mut blocks[b], b)?;
             }
             blocks[b].term = match &raw[b].term {
                 RawTerm::Jump(t) => Term::Jump(*t),
@@ -2018,7 +1930,7 @@ impl Builder<'_> {
             for r in s {
                 v.push(match r {
                     Rd::Const(c) => Src::Const(*c),
-                    Rd::Reg(r) => self.read(st, *r, at, !l.lenient)?,
+                    Rd::Reg(r) => self.read(st, *r, at, true)?,
                 });
             }
             srcs.push(v);
@@ -2047,50 +1959,6 @@ impl Builder<'_> {
                 }
                 return Ok(());
             }
-        }
-        if l.dynamic_write {
-            // one conditional write per VGPR: `if (M0 == k) V[base + k] = value`
-            let base = vdst_code(instr).ok_or_else(|| {
-                bad(
-                    at,
-                    IrErrorKind::Unsupported("v_movreld_b32 operands".into()),
-                )
-            })?;
-            let old = std::env::var_os("NATIV64_OLD_MOVREL").is_some();
-            let index = if old {
-                srcs.first()
-                    .and_then(|s| s.first())
-                    .copied()
-                    .unwrap_or(Src::Undef)
-            } else {
-                self.read(st, Reg::M0, at, false)?
-            };
-            let Some(value) = srcs.get(usize::from(old)).and_then(|s| s.first()).copied() else {
-                return Err(bad(
-                    at,
-                    IrErrorKind::Unsupported("v_movreld_b32 operands".into()),
-                ));
-            };
-            for k in base..256u16 {
-                let reg = Reg::V(k);
-                let old = self.read(st, reg, at, false)?;
-                let index_at = block.insts.len();
-                let v = self.new_val(
-                    reg,
-                    ValDef::Inst {
-                        block: bid,
-                        index: index_at,
-                    },
-                );
-                st.insert(reg, Src::Val(v));
-                block.insts.push(Inst {
-                    instr: instr.clone(),
-                    dsts: vec![(reg, v)],
-                    srcs: vec![vec![index], vec![value], vec![old]],
-                    imps: Vec::new(),
-                });
-            }
-            return Ok(());
         }
         let index = block.insts.len();
         let mut dsts = Vec::new();
@@ -2280,32 +2148,43 @@ fn simplify_phis(f: &mut Func) {
                 b.phis.retain(|p| !repl.contains_key(&p.dst));
             }
         }
-        // dead phis
-        let mut uses: HashMap<Val, usize> = HashMap::new();
-        let mut count = |s: &Src| {
+        // Dead phis, in one pass: a phi is live when an instruction, an import or a branch
+        // reads it, or a live phi does (cycles of phis nothing else reads go together). Peeling
+        // one layer per round took thousands of rounds on a shader of 14k blocks.
+        let mut live: HashSet<Val> = HashSet::new();
+        let mut work: Vec<Val> = Vec::new();
+        let mut mark = |s: &Src, work: &mut Vec<Val>| {
             if let Src::Val(v) = s {
-                *uses.entry(*v).or_default() += 1;
+                if live.insert(*v) {
+                    work.push(*v);
+                }
             }
         };
         for b in &f.blocks {
-            for p in &b.phis {
-                for (_, s) in &p.args {
-                    if *s != Src::Val(p.dst) {
-                        count(s);
-                    }
-                }
-            }
             for i in &b.insts {
-                i.srcs.iter().flatten().for_each(&mut count);
-                i.imps.iter().for_each(|(_, s)| count(s));
+                i.srcs.iter().flatten().for_each(|s| mark(s, &mut work));
+                i.imps.iter().for_each(|(_, s)| mark(s, &mut work));
             }
             if let Term::Branch { cond, .. } = &b.term {
-                cond.iter().for_each(|(_, s)| count(s));
+                cond.iter().for_each(|(_, s)| mark(s, &mut work));
             }
         }
+        let phi_args: HashMap<Val, &[(BlockId, Src)]> = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.phis.iter().map(|p| (p.dst, &p.args[..])))
+            .collect();
+        while let Some(v) = work.pop() {
+            if let Some(args) = phi_args.get(&v) {
+                for (_, s) in args.iter() {
+                    mark(s, &mut work);
+                }
+            }
+        }
+        drop(phi_args);
         for b in &mut f.blocks {
             let before = b.phis.len();
-            b.phis.retain(|p| uses.contains_key(&p.dst));
+            b.phis.retain(|p| live.contains(&p.dst));
             changed |= b.phis.len() != before;
         }
         if !changed {

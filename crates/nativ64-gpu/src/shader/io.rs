@@ -1,5 +1,5 @@
-//! Stage inputs and outputs of the hardware VS and PS (`docs/shaders.md`, Inputs and outputs;
-//! chunk 8): what the stage data and the container signatures say about the entry registers,
+//! Stage inputs and outputs of the hardware stages (`docs/shaders.md`, Inputs and outputs;
+//! chunks 8, 9b and 10c): what the stage data and the container signatures say about the entry registers,
 //! the vertex attributes, the pixel inputs and the render targets, and the linking of a
 //! VS+PS pair by semantic. The emitter (`spirv/emit/stage.rs`) turns a `StageIo` into the
 //! entry point.
@@ -59,6 +59,24 @@ fn element(sig: Option<&Signature>, row: u8, mask: u8) -> Option<&SigElement> {
         .or_else(|| on_row().next())
 }
 
+/// Half inputs require one complete, unambiguous signature row; do not use the ordinary
+/// legacy row fallback to infer which half is exported.
+fn half_element(sig: Option<&Signature>, row: u8) -> Option<&SigElement> {
+    let mut rows = sig?
+        .elements
+        .iter()
+        .filter(|e| e.register == u32::from(row));
+    let e = rows.next()?;
+    (rows.next().is_none()
+        && e.system_value == 0
+        && e.stream == 0
+        // Native float16 signatures use FLOAT16 (6), independently of MinPrecision.
+        // FLOAT32 (3) also occurs with native half transport after compilation.
+        && matches!(e.component_type, 3 | 6)
+        && e.mask != 0)
+        .then_some(e)
+}
+
 /// A semantic: upper-cased name and index.
 type Semantic = (String, u32);
 
@@ -80,16 +98,14 @@ pub struct VsAttr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VsIo {
-    /// LDS bytes the program asked for (a vertex program has its own).
-    pub lds_bytes: u32,
-    /// The descriptor rows the program uses: an image find its kind here.
-    pub used: Vec<UsedRow>,
     pub user: Range<u16>,
     /// The user SGPRs the layout marks as tables or heaps (root types 3, 5, 6).
     pub tables: BTreeSet<u16>,
     pub attrs: Vec<VsAttr>,
     /// `exp param n` → location (an output nothing reads has none and is dropped).
     pub params: BTreeMap<u8, u32>,
+    /// Half-float transport at each linked location.
+    pub halves: BTreeMap<u32, HalfInput>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
 }
@@ -113,6 +129,15 @@ pub enum PsVgpr {
     Other(&'static str),
 }
 
+/// The linked representation of an exported dword containing half floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfInput {
+    /// Preserve both halves as raw bits; interpolation must be flat.
+    Flat,
+    /// Unpack before interpolation. A paired input has a second vec4 location.
+    Interpolated { high: Option<u32> },
+}
+
 /// A pixel input (`v_interp attr n`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PsAttr {
@@ -124,14 +149,14 @@ pub struct PsAttr {
     pub flat: bool,
     pub linear: bool,
     pub fp16: bool,
+    /// Two 16-bit values per dword (two signature rows share one input).
+    pub pack2: bool,
+    /// Present only when the exporting stage has agreed to this representation.
+    pub half: Option<HalfInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PsIo {
-    /// LDS bytes the program asked for (a pixel program has its own).
-    pub lds_bytes: u32,
-    /// The descriptor rows the program uses: an image finds its kind here.
-    pub used: Vec<UsedRow>,
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
     pub vgprs: BTreeMap<u16, PsVgpr>,
@@ -142,10 +167,10 @@ pub struct PsIo {
     pub a8: Vec<bool>,
 }
 
-/// A used-resource row of a program: a descriptor at a byte offset of the table the user SGPR
-/// `sgpr` holds, and what it is (`UsedResource::kind`: 0 SRV, 3 UAV).
+/// A used-resource row of a compute program: a descriptor at a byte offset of the table the
+/// user SGPR `sgpr` holds, and what it is (`UsedResource::kind`: 0 SRV, 3 UAV).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UsedRow {
+pub struct CsUsed {
     pub sgpr: u16,
     pub offset: u32,
     pub kind: u8,
@@ -164,29 +189,39 @@ pub struct CsIo {
     /// Thread-id VGPRs v0.. (1 to 3): `LocalInvocationId` x, y, z.
     pub thread_ids: u16,
     /// The descriptor rows the program uses: an image load or store finds its kind here.
-    pub used: Vec<UsedRow>,
+    pub used: Vec<CsUsed>,
     /// LDS size in bytes.
     pub lds_bytes: u32,
 }
 
-/// The mesh stage's I/O: the wave's lane is a vertex, and the exports name attributes.
+/// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
+/// what it outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeshIo {
+    /// The user SGPRs: s8 is user dword 0 (`MESH_USER_SGPR`).
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
-    /// The parameter exports (`exp param n`) and the location each writes.
-    pub params: BTreeMap<u8, u32>,
-    /// `pos1..` carry clip distances (`PA_CL_VS_OUT_CNTL`, an output row of usage 7).
-    pub clip: bool,
-    /// The vertex attributes the program exports (a `VsOutput` each, their locations in `OSG1`
-    /// order).
-    pub outputs: Vec<VsOutput>,
-    /// Lanes per thread group.
-    pub group_lanes: u16,
-    pub max_vertices: u16,
-    pub max_primitives: u16,
+    /// Thread-group size in lanes (`LocalSize` x).
+    pub group_lanes: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// Output topology of the stage data (2: triangles).
     pub topology: u8,
+    /// `exp param n` → location (an output nothing reads has none and is dropped).
+    pub params: BTreeMap<u8, u32>,
+    /// Half-float transport at each linked location.
+    pub halves: BTreeMap<u32, HalfInput>,
+    /// The stage data lists clip distance outputs (usage 7).
+    pub clip: bool,
+    /// The stage data lists a per-primitive output (bit 7 of its parameter byte).
+    pub per_primitive: bool,
+    pub used: Vec<CsUsed>,
+    /// LDS size in bytes.
+    pub lds_bytes: u32,
 }
+
+/// The first user SGPR of a mesh program: 8 system SGPRs come before the user data.
+pub const MESH_USER_SGPR: u16 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageIo {
@@ -215,31 +250,48 @@ impl StageIo {
         }
     }
 
+    /// The root block's index (`user_data[i]`, `table_base[i]`) of user SGPR `sgpr`: the
+    /// layout's user dword, which a mesh program reads 8 SGPRs higher.
+    pub fn root_index(&self, sgpr: u16) -> u16 {
+        match self {
+            Self::Mesh(_) => sgpr.saturating_sub(MESH_USER_SGPR),
+            _ => sgpr,
+        }
+    }
+
     /// What the descriptor at byte `offset` of the table in user SGPR `sgpr` is (0 SRV, 3 UAV,
-    /// ...), from the program's used-resource rows.
+    /// ...): only compute and mesh programs know, from their used-resource rows.
     pub fn descriptor_kind(&self, sgpr: u16, offset: u32) -> Option<u8> {
         let used = match self {
-            Self::Vertex(v) => &v.used,
-            Self::Pixel(p) => &p.used,
             Self::Compute(c) => &c.used,
-            // a mesh stage carries no used-resource rows
-            Self::Mesh(_) => return None,
+            Self::Mesh(m) => &m.used,
+            _ => return None,
         };
         used.iter()
             .find(|u| u.sgpr == sgpr && u.offset == offset)
             .map(|u| u.kind)
     }
+
+    /// Whether a used-resource row calls some descriptor a UAV (compute and mesh programs;
+    /// the other stages carry no rows and have none).
+    pub fn has_uav_rows(&self) -> bool {
+        match self {
+            Self::Compute(c) => &c.used,
+            Self::Mesh(m) => &m.used,
+            _ => return false,
+        }
+        .iter()
+        .any(|u| u.kind == 3)
+    }
 }
 
 /// The user SGPRs the layout marks as tables (type 3) or heaps (types 5 and 6): each holds the
 /// low 32 bits of an address the root block carries in full.
-fn table_sgprs(rec: &Record, base: u16) -> BTreeSet<u16> {
-    // `first_user_dword` is an index in the stage's user data: the SGPR is the base plus it (0
-    // for vertex, pixel and compute, 8 for the mesh stage's user SGPRs)
+fn table_sgprs(rec: &Record) -> BTreeSet<u16> {
     rec.layout
         .iter()
         .filter(|l| matches!(l.root_type, 3 | 5 | 6) && l.user_sgprs > 0)
-        .map(|l| base + u16::from(l.first_user_dword))
+        .map(|l| u16::from(l.first_user_dword))
         .collect()
 }
 
@@ -248,11 +300,43 @@ fn table_sgprs(rec: &Record, base: u16) -> BTreeSet<u16> {
 pub struct Link {
     /// VS `exp param n` → location.
     pub params: BTreeMap<u8, u32>,
+    /// Half-float transport at each linked location.
+    pub halves: BTreeMap<u32, HalfInput>,
     /// PS `attr n` → location, `None` when no VS output has its semantic.
     pub attrs: BTreeMap<u8, Option<u32>>,
+    /// Ambiguous or incompatible links are refused before either stage is emitted.
+    pub refusal: Option<String>,
 }
 
-/// The semantic of each VS parameter export.
+impl Link {
+    /// Check complete vec4 locations (zero-based, strictly below `limit`). Callers
+    /// with device limits can lower the portable 32-location translation ceiling.
+    pub fn check_locations(&self, limit: u32) -> Result<(), SpirvError> {
+        let mut occupied: BTreeSet<_> = self.params.values().copied().collect();
+        for (&loc, half) in &self.halves {
+            let valid = occupied.contains(&loc) && self.attrs.values().any(|a| *a == Some(loc));
+            let high_valid = match half {
+                HalfInput::Interpolated { high: Some(high) } => occupied.insert(*high),
+                _ => true,
+            };
+            if !valid || !high_valid {
+                return Err(SpirvError::Unsupported(spirv::Unsupported {
+                    chunk: 8,
+                    op: "overlapping or unmatched half-precision interface locations".into(),
+                }));
+            }
+        }
+        if occupied.iter().any(|&loc| loc >= limit) {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 8,
+                op: format!("a linked interface exceeding {limit} vec4 locations"),
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// The semantic of each vertex or mesh parameter export.
 fn vs_params(outputs: &[VsOutput], sig: Option<&Signature>) -> Vec<(u8, Option<Semantic>)> {
     outputs
         .iter()
@@ -269,16 +353,55 @@ fn ps_semantics(inputs: &[PsInput], sig: Option<&Signature>) -> Vec<(u8, Option<
         .collect()
 }
 
-/// Links a VS and a PS by semantic name and index: the location of a matched pair is the PS
+/// The signature row whose halves ride in the upper half of each packed fp16 export, by the
+/// export's own row. Export records do not name it (their second row repeats the first):
+/// the compiler gives each packed export, in row order, the next generic signature row that
+/// no export record names. This held for every real VS/mesh and PS pair of the corpus.
+fn packed_uppers(outputs: &[VsOutput], sig: Option<&Signature>) -> BTreeMap<u8, u8> {
+    let Some(sig) = sig else {
+        return BTreeMap::new();
+    };
+    let named: BTreeSet<u8> = outputs
+        .iter()
+        .filter(|o| o.usage == 6)
+        .map(|o| o.row)
+        .collect();
+    let mut free: BTreeSet<u8> = sig
+        .elements
+        .iter()
+        .filter(|e| e.system_value == 0)
+        .filter_map(|e| u8::try_from(e.register).ok())
+        .filter(|r| !named.contains(r))
+        .collect();
+    let packed: BTreeSet<u8> = outputs
+        .iter()
+        .filter(|o| o.usage == 6 && o.flags & 2 != 0)
+        .map(|o| o.row)
+        .collect();
+    let mut uppers = BTreeMap::new();
+    for row in packed {
+        if let Some(&upper) = free.range(row + 1..).next() {
+            free.remove(&upper);
+            uppers.insert(row, upper);
+        }
+    }
+    uppers
+}
+
+/// Links a vertex or mesh program and a PS by semantic name and index: the location of a matched pair is the PS
 /// input's attribute number, which both sides use. A VS output nothing reads gets none; a PS
 /// input no VS output feeds reads its default.
 pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
-    let (Some(StageData::Vertex(v)), Some(StageData::Pixel(p))) =
-        (vs.record().map(|r| &r.data), ps.record().map(|r| &r.data))
-    else {
+    let outputs = match vs.record().map(|r| &r.data) {
+        Some(StageData::Vertex(v)) => &v.outputs,
+        Some(StageData::Mesh(m)) => &m.outputs,
+        _ => return Link::default(),
+    };
+    let Some(StageData::Pixel(p)) = ps.record().map(|r| &r.data) else {
         return Link::default();
     };
-    let outs = vs_params(&v.outputs, vs.output_signature.as_ref());
+    let outs = vs_params(outputs, vs.output_signature.as_ref());
+    let uppers = packed_uppers(outputs, vs.output_signature.as_ref());
     let mut l = Link::default();
     for (attr, sem) in ps_semantics(&p.inputs, ps.input_signature.as_ref()) {
         let hit = sem.as_ref().and_then(|s| {
@@ -291,7 +414,100 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         }
         l.attrs.insert(attr, hit.map(|_| u32::from(attr)));
     }
+    let mut next = p
+        .inputs
+        .iter()
+        .map(|i| u32::from(i.attr) + 1)
+        .max()
+        .unwrap_or(0);
+    for i in &p.inputs {
+        if i.flags & 0x18 == 0 {
+            continue;
+        }
+        let refuse = |l: &mut Link, why: &str| l.refusal = Some(why.into());
+        if i.flags & 8 == 0 {
+            refuse(&mut l, "a packed pixel input without the fp16 flag");
+            continue;
+        }
+        let Some(loc) = l.attrs[&i.attr] else {
+            // An unused declaration needs no producer. The interpolation read checks
+            // for the missing link, so a used fp16 input still cannot read an f32 default.
+            continue;
+        };
+        let matches: Vec<_> = outputs
+            .iter()
+            .filter(|o| l.params.get(&o.param) == Some(&loc))
+            .collect();
+        if matches.len() != 1 || p.inputs.iter().filter(|j| j.attr == i.attr).count() != 1 {
+            refuse(&mut l, "an ambiguous half-precision export link");
+            continue;
+        }
+        let o = matches[0];
+        let lower_in = half_element(ps.input_signature.as_ref(), i.row);
+        let lower_out = half_element(vs.output_signature.as_ref(), o.row);
+        let agrees = |input: Option<&SigElement>, output: Option<&SigElement>| {
+            matches!((input, output), (Some(a), Some(b))
+                if semantic(a) == semantic(b) && b.mask & a.mask == a.mask)
+        };
+        if i.usage != 6
+            || i.flags & !0x1b != 0
+            || !agrees(lower_in, lower_out)
+            || outs
+                .iter()
+                .filter(|(_, sem)| *sem == lower_in.map(semantic))
+                .count()
+                != 1
+        {
+            refuse(
+                &mut l,
+                "an ambiguous half-precision signature or input mode",
+            );
+            continue;
+        }
+        // A packed input whose second row repeats the first reads no upper semantic: it links
+        // like an unpaired one, and a high-half read of it stays refused.
+        let paired = i.flags & 0x10 != 0 && i.row2 != i.row;
+        if paired {
+            let upper_in = half_element(ps.input_signature.as_ref(), i.row2);
+            let upper_out = uppers
+                .get(&o.row)
+                .and_then(|&r| half_element(vs.output_signature.as_ref(), r));
+            if !agrees(upper_in, upper_out) || upper_in.map(semantic) == lower_in.map(semantic) {
+                refuse(
+                    &mut l,
+                    "a packed pixel input with mismatched upper-half semantics",
+                );
+                continue;
+            }
+        }
+        let half = if i.flags & 1 != 0 {
+            HalfInput::Flat
+        } else {
+            let high = paired.then(|| {
+                let loc = next;
+                next += 1;
+                loc
+            });
+            HalfInput::Interpolated { high }
+        };
+        l.halves.insert(loc, half);
+    }
+    if let Err(e) = l.check_locations(32) {
+        l.refusal = Some(e.to_string());
+    }
     l
+}
+
+/// `exp param n` → location: the link's, or the parameter's own number without one.
+fn param_locations(outputs: &[VsOutput], link: Option<&Link>) -> BTreeMap<u8, u32> {
+    match link {
+        Some(l) => l.params.clone(),
+        None => outputs
+            .iter()
+            .filter(|o| o.usage == 6)
+            .map(|o| (o.param, u32::from(o.param)))
+            .collect(),
+    }
 }
 
 fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
@@ -313,22 +529,13 @@ fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
             }
         })
         .collect();
-    let params = match link {
-        Some(l) => l.params.clone(),
-        None => d
-            .outputs
-            .iter()
-            .filter(|o| o.usage == 6)
-            .map(|o| (o.param, u32::from(o.param)))
-            .collect(),
-    };
+    let params = param_locations(&d.outputs, link);
     Some(VsIo {
-        used: used_rows(rec),
         user: ir::user_range(rec),
-        tables: table_sgprs(rec, 0),
-        lds_bytes: rec.lds_bytes,
+        tables: table_sgprs(rec),
         attrs,
         params,
+        halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
     })
 }
@@ -381,34 +588,22 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
                     default: i.default,
                     flat: i.flags & 1 != 0,
                     linear: i.flags & 2 != 0,
-                    fp16: i.flags & 0x18 != 0,
+                    fp16: i.flags & 8 != 0,
+                    // A second row repeating the first names no upper semantic (see `link`).
+                    pack2: i.flags & 0x10 != 0 && i.row2 != i.row,
+                    half: location.and_then(|loc| link?.halves.get(&loc).copied()),
                 },
             )
         })
         .collect();
     Some(PsIo {
-        lds_bytes: rec.lds_bytes,
-        used: used_rows(rec),
         user: ir::user_range(rec),
-        tables: table_sgprs(rec, 0),
+        tables: table_sgprs(rec),
         vgprs,
         attrs,
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
     })
-}
-
-/// The descriptor rows of `rec` that name a table slot (SRV or UAV).
-fn used_rows(rec: &Record) -> Vec<UsedRow> {
-    rec.used
-        .iter()
-        .filter(|u| u.root_type == 3 && matches!(u.kind, 0 | 3))
-        .map(|u| UsedRow {
-            sgpr: u16::from(u.first_user_dword),
-            offset: u.table_offset.wrapping_mul(4),
-            kind: u.kind,
-        })
-        .collect()
 }
 
 fn cs_io(rec: &Record) -> Option<CsIo> {
@@ -422,41 +617,53 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         .collect();
     Some(CsIo {
         user: 0..d.user_sgprs(),
-        tables: table_sgprs(rec, 0),
+        tables: table_sgprs(rec),
         group: d.group,
         group_ids,
         thread_ids: d.thread_id_vgprs(),
-        used: used_rows(rec),
+        used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
     })
 }
 
-fn mesh_io(rec: &Record) -> Option<MeshIo> {
+/// The used table rows (SRV, UAV); `first` is the SGPR of user dword 0 where the layout
+/// counts from it.
+fn used_rows(rec: &Record, first: u16) -> Vec<CsUsed> {
+    rec.used
+        .iter()
+        .filter(|u| u.root_type == 3 && matches!(u.kind, 0 | 3))
+        .map(|u| CsUsed {
+            sgpr: first + u16::from(u.first_user_dword),
+            offset: u.table_offset.wrapping_mul(4),
+            kind: u.kind,
+        })
+        .collect()
+}
+
+fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
     let StageData::Mesh(d) = &rec.data else {
         return None;
     };
-    // the mesh entry SGPRs are the user SGPRs from s8 and the system ones above them
-    let user = 8..8 + u16::from(d.user_sgprs).max(1);
-    let clip = d.outputs.iter().any(|o| o.usage == 7);
     Some(MeshIo {
-        user,
-        tables: table_sgprs(rec, 8),
-        clip,
-        params: d
-            .outputs
-            .iter()
-            .filter(|o| o.usage == 6)
-            .map(|o| (o.param, u32::from(o.param)))
+        user: MESH_USER_SGPR..MESH_USER_SGPR + u16::from(d.user_sgprs),
+        tables: table_sgprs(rec)
+            .into_iter()
+            .map(|n| MESH_USER_SGPR + n)
             .collect(),
-        outputs: d.outputs.clone(),
-        group_lanes: d.group_lanes,
-        max_vertices: d.max_vertices,
-        max_primitives: d.max_primitives,
+        group_lanes: u32::from(d.group_lanes),
+        max_vertices: u32::from(d.max_vertices),
+        max_primitives: u32::from(d.max_primitives),
         topology: d.topology,
+        params: param_locations(&d.outputs, link),
+        halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
+        clip: d.outputs.iter().any(|o| o.usage == 7),
+        per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
+        used: used_rows(rec, MESH_USER_SGPR),
+        lds_bytes: rec.lds_bytes,
     })
 }
 
-/// The stage's I/O, or `None` for a stage other than vertex, pixel and compute. `link` is the
+/// The stage's I/O, or `None` for a stage other than vertex, pixel, compute and mesh. `link` is the
 /// pair's linking; without it a stage numbers its own parameters (VS `param n`, PS `attr n`).
 pub fn stage_io(p: &ParsedShader, targets: &[u32], link: Option<&Link>) -> Option<StageIo> {
     let rec = p.record()?;
@@ -464,7 +671,7 @@ pub fn stage_io(p: &ParsedShader, targets: &[u32], link: Option<&Link>) -> Optio
         StageData::Vertex(_) => vs_io(p, rec, link).map(StageIo::Vertex),
         StageData::Pixel(_) => ps_io(rec, targets, link).map(StageIo::Pixel),
         StageData::Compute(_) => cs_io(rec).map(StageIo::Compute),
-        StageData::Mesh(_) => mesh_io(rec).map(StageIo::Mesh),
+        StageData::Mesh(_) => mesh_io(rec, link).map(StageIo::Mesh),
     }
 }
 
@@ -494,7 +701,7 @@ pub fn stage_code(p: &ParsedShader, rec: &Record) -> Vec<u8> {
 /// Why a stage does not translate.
 #[derive(Debug)]
 pub enum StageError {
-    /// Not a vertex or pixel program.
+    /// Not a program with a stage record.
     NotAStage,
     Ir(IrError),
     Structure(StructError),
@@ -504,7 +711,7 @@ pub enum StageError {
 impl fmt::Display for StageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAStage => f.write_str("not a vertex or pixel program"),
+            Self::NotAStage => f.write_str("not a program with a stage record"),
             Self::Ir(e) => write!(f, "IR error: {e}"),
             Self::Structure(e) => write!(f, "structuring: {e}"),
             Self::Spirv(e) => write!(f, "{e}"),
@@ -524,6 +731,8 @@ pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
         "a compute entry with the thread-group info SGPR"
     } else if d.rsrc2 & 1 != 0 {
         "a compute entry with a scratch offset"
+    } else if rec.wave32() {
+        "a wave32 compute program"
     } else {
         return Ok(());
     };
@@ -533,14 +742,58 @@ pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
     }))
 }
 
-/// Translates one vertex, pixel or compute program to its entry point (`Vertex`, `Fragment`,
-/// `GLCompute`). `targets` are the DXGI formats of the render targets (pixel only; float where
-/// missing).
+/// The stage's waves are whatever invocations the host groups: no program can rely on which
+/// vertices or pixels share one, nor on every lane being launched.
+pub fn host_composes_waves(rec: &Record) -> bool {
+    matches!(rec.data, StageData::Vertex(_) | StageData::Pixel(_))
+}
+
+/// Refuses wave-dependent operations unless the host subgroup can stand for a console wave:
+/// it is as wide, or the waves are `host_composed` and a wave64 program runs on 32, each
+/// subgroup being a console wave whose lanes 32..63 were not launched. Otherwise a narrower
+/// subgroup misses lanes; a wider one mixes independent console waves.
+pub fn refuse_wave(
+    func: &ir::Func,
+    st: &structure::Structured,
+    subgroup_size: u32,
+    host_composed: bool,
+) -> Result<(), SpirvError> {
+    let wave = if func.wave32 { 32 } else { 64 };
+    if subgroup_size == wave || (host_composed && wave == 64 && subgroup_size == 32) {
+        return Ok(());
+    }
+    let Some(d) = structure::wave_dependence(func, st) else {
+        return Ok(());
+    };
+    Err(SpirvError::Unsupported(spirv::Unsupported {
+        chunk: 7,
+        op: format!(
+            "a wave{wave} program with {} (at +{:#x}) on subgroups of {subgroup_size}",
+            d.what, d.at
+        ),
+    }))
+}
+
+/// Translates one vertex, pixel, compute or mesh program to its entry point (`Vertex`,
+/// `Fragment`, `GLCompute`, `MeshEXT`). `targets` are the DXGI formats of the render targets (pixel only; float where
+/// missing). `subgroup_size` is the host's: see `refuse_wave`.
 pub fn translate_stage(
     p: &ParsedShader,
     targets: &[u32],
     link: Option<&Link>,
+    subgroup_size: u32,
 ) -> Result<Translated, StageError> {
+    if let Some(why) = link.and_then(|l| l.refusal.as_ref()) {
+        return Err(StageError::Spirv(SpirvError::Unsupported(
+            spirv::Unsupported {
+                chunk: 8,
+                op: why.clone(),
+            },
+        )));
+    }
+    if let Some(l) = link {
+        l.check_locations(32).map_err(StageError::Spirv)?;
+    }
     let rec = p.record().ok_or(StageError::NotAStage)?;
     let io = stage_io(p, targets, link).ok_or(StageError::NotAStage)?;
     refuse_entry(rec).map_err(StageError::Spirv)?;
@@ -548,20 +801,22 @@ pub fn translate_stage(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let st = structure::structure(&func).map_err(StageError::Structure)?;
-    spirv::translate_io(&func, &st, &io, &code).map_err(StageError::Spirv)
+    refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec)).map_err(StageError::Spirv)?;
+    spirv::translate_io(&func, &st, &io).map_err(StageError::Spirv)
 }
 
-/// Translates a VS+PS pair with the locations they share. The static samplers are one list
+/// Translates a VS+PS (or mesh+PS) pair with the locations they share. The static samplers are one list
 /// for the pair (set 1): the VS's keep their bindings, the PS's are deduplicated against them
 /// and renumbered after them; both results carry the whole list.
 pub fn translate_pair(
     vs: &ParsedShader,
     ps: &ParsedShader,
     targets: &[u32],
+    subgroup_size: u32,
 ) -> Result<(Translated, Translated), StageError> {
     let l = link(vs, ps);
-    let mut v = translate_stage(vs, targets, Some(&l))?;
-    let mut p = translate_stage(ps, targets, Some(&l))?;
+    let mut v = translate_stage(vs, targets, Some(&l), subgroup_size)?;
+    let mut p = translate_stage(ps, targets, Some(&l), subgroup_size)?;
     let mut shared = v.samplers.clone();
     let renumber: Vec<u32> = p
         .samplers
@@ -592,6 +847,12 @@ pub fn rect_interface(
     targets: &[u32],
 ) -> Option<RectInterface> {
     let link = ps.map(|ps| link(vs, ps));
+    if link
+        .as_ref()
+        .is_some_and(|l| !l.halves.is_empty() || l.refusal.is_some())
+    {
+        return None;
+    }
     let StageIo::Vertex(v) = stage_io(vs, &[], link.as_ref())? else {
         return None;
     };
@@ -651,99 +912,5 @@ fn renumber_static_samplers(words: &mut [u32], map: &[u32]) {
                 words[at + 3] = k;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shader::native::{UsedResource, VsData};
-
-    fn used(kind: u8, table_offset: u32, first_user_dword: u8) -> UsedResource {
-        UsedResource {
-            kind,
-            root_type: 3,
-            table_offset,
-            lower_bound: 0,
-            stride: 16,
-            descriptor_dwords: 4,
-            first_user_dword,
-            root_slot: 0,
-        }
-    }
-
-    fn record(used: Vec<UsedResource>) -> Record {
-        Record {
-            at: 0,
-            code_offset: 0,
-            code_size: 0,
-            flags: 0,
-            lds_bytes: 0,
-            vgprs: 0,
-            sgprs: 0,
-            layout: vec![],
-            used,
-            data: StageData::Vertex(VsData {
-                inputs: vec![],
-                outputs: vec![],
-            }),
-        }
-    }
-
-    #[test]
-    fn used_rows_name_the_table_slots() {
-        // The table offset is in dwords in the record and in bytes here; CBVs and samplers are
-        // not rows an image lookup can use.
-        let rows = used_rows(&record(vec![
-            used(0, 8, 9),
-            used(2, 16, 1),
-            used(3, 20, 17),
-        ]));
-        assert_eq!(
-            rows,
-            vec![
-                UsedRow {
-                    sgpr: 9,
-                    offset: 32,
-                    kind: 0
-                },
-                UsedRow {
-                    sgpr: 17,
-                    offset: 80,
-                    kind: 3
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn every_stage_answers_a_descriptor_kind() {
-        let rows = vec![UsedRow {
-            sgpr: 9,
-            offset: 32,
-            kind: 0,
-        }];
-        let io = StageIo::Vertex(VsIo {
-            lds_bytes: 0,
-            used: rows.clone(),
-            user: 0..16,
-            tables: BTreeSet::new(),
-            attrs: vec![],
-            params: BTreeMap::new(),
-            clip: false,
-        });
-        assert_eq!(io.descriptor_kind(9, 32), Some(0));
-        assert_eq!(io.descriptor_kind(9, 36), None);
-        let io = StageIo::Pixel(PsIo {
-            lds_bytes: 0,
-            used: rows,
-            user: 0..16,
-            tables: BTreeSet::new(),
-            vgprs: BTreeMap::new(),
-            attrs: BTreeMap::new(),
-            targets: vec![],
-            a8: vec![],
-        });
-        assert_eq!(io.descriptor_kind(9, 32), Some(0));
     }
 }

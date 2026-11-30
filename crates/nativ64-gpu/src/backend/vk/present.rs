@@ -30,15 +30,6 @@ pub fn rgba8(rb: &Readback) -> Option<Vec<u8>> {
                 .for_each(|p| p.swap(0, 2));
             Some(v)
         }
-        // Two-channel mask images (the A8 mask target and the glyph atlases are R8 above):
-        // the channels are shown as grey and blue, so a mask's coverage is visible in a PNG.
-        vk::Format::R8G8_UNORM => {
-            let mut v = Vec::with_capacity(rb.bytes.len() * 2);
-            for &[r, g] in rb.bytes.as_chunks::<2>().0 {
-                v.extend_from_slice(&[r, g, 0, 255]);
-            }
-            Some(v)
-        }
         _ => None,
     }
 }
@@ -73,15 +64,10 @@ pub fn dump_wanted(frame: u64) -> bool {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     });
-    // `NATIV64_DUMP_EVERY` picks the spacing between dumps (the default keeps the power-of-two
-    // frames and one a second)
     frame >= from
         && (frame.is_power_of_two()
-            || if every > 0 {
-                frame.is_multiple_of(every)
-            } else {
-                frame.is_multiple_of(60)
-            })
+            || frame.is_multiple_of(60)
+            || (every > 0 && frame.is_multiple_of(every)))
 }
 
 impl<'g> VkBackend<'g> {
@@ -103,8 +89,7 @@ impl<'g> VkBackend<'g> {
     pub fn present(&mut self, resource: usize, rect: Option<Rect>, window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
-        // the input script may wait for a presented frame (`NATIV64_INPUT_WAIT_FRAME`)
-        nativ64::gameinput::note_presented_frame(self.frames);
+        let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);
         }
@@ -127,27 +112,29 @@ impl<'g> VkBackend<'g> {
             self.dump_targets();
         }
         let Some(win) = window else { return };
+        let source_format = self.images[&resource]
+            .as_ref()
+            .expect("a colour image")
+            .info
+            .format;
         if !self.swapchains.contains_key(&win.hwnd) {
-            let sc = match self.gpu.create_swapchain(win.surface, win.size) {
-                Ok(sc) => {
-                    log_once(format!(
-                        "swapchain on the window: {}x{}, format {:?}",
-                        sc.extent().0,
-                        sc.extent().1,
-                        sc.format()
-                    ));
-                    Some(sc)
-                }
-                Err(e) => {
-                    log_once(format!("no swapchain for the window: {e}"));
-                    None
-                }
-            };
+            let sc =
+                match self
+                    .gpu
+                    .create_swapchain_for_format(win.surface, win.size, source_format)
+                {
+                    Ok(sc) => Some(sc),
+                    Err(e) => {
+                        log_once(format!("no swapchain for the window: {e}"));
+                        None
+                    }
+                };
             self.swapchains.insert(win.hwnd, sc);
         }
         let Some(Some(sc)) = self.swapchains.get_mut(&win.hwnd) else {
             return;
         };
+        sc.set_source_format(source_format);
         sc.resize(win.size.0, win.size.1);
         // The source region: the rectangle clamped to the image, or all of it.
         let r = rect
@@ -168,12 +155,16 @@ impl<'g> VkBackend<'g> {
                 base_array_layer: 0,
                 layer_count: 1,
             };
-            let off = |x: i32, y: i32| vk::Offset3D { x, y, z: 0 };
+            // A 2D blit spans depth 0..1: a zero-thickness Z range breaks the blit VUIDs.
+            let off = |x: i32, y: i32, z: i32| vk::Offset3D { x, y, z };
             let region = [vk::ImageBlit {
                 src_subresource: layer,
-                src_offsets: [off(r[0], r[1]), off(r[2], r[3])],
+                src_offsets: [off(r[0], r[1], 0), off(r[2], r[3], 1)],
                 dst_subresource: layer,
-                dst_offsets: [off(0, 0), off(extent.width as i32, extent.height as i32)],
+                dst_offsets: [
+                    off(0, 0, 0),
+                    off(extent.width as i32, extent.height as i32, 1),
+                ],
             }];
             // SAFETY: `cb` is recording; the source is in GENERAL, the target in
             // TRANSFER_DST_OPTIMAL; the source image outlives the submission.
@@ -190,9 +181,6 @@ impl<'g> VkBackend<'g> {
             };
         });
         if let Err(e) = result {
-            if format!("{e}").contains("device has been lost") {
-                self.device_lost = true;
-            }
             log_once(format!("present failed: {e}"));
         }
     }

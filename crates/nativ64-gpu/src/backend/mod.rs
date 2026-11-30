@@ -9,7 +9,6 @@
 mod trace;
 pub mod vk;
 
-use self::vk::draw;
 use crate::d3d12::command::{Command, Rect};
 use nativ64::windowing::{main_window, window_client_size, window_surface};
 use std::path::PathBuf;
@@ -24,11 +23,6 @@ pub trait Backend: Send {
     /// Show `resource` (a resource of ours, as a pointer) after the earlier submissions,
     /// restricted to `rect` when given.
     fn present(&mut self, resource: usize, rect: Option<Rect>);
-    /// Whether the device was lost: `with` then destroys what is left of it, opens a new one and
-    /// retries the call (`vkWaitForFences`/`vkQueueSubmit`/`vkQueuePresentKHR` say so).
-    fn lost(&self) -> bool {
-        false
-    }
 }
 
 /// Counts and completes at once.
@@ -69,9 +63,6 @@ impl Backend for VulkanBackend {
         trace::execute(lists);
         self.0.execute(lists);
     }
-    fn lost(&self) -> bool {
-        self.0.device_lost
-    }
     fn present(&mut self, resource: usize, rect: Option<Rect>) {
         let window = main_window().and_then(|hwnd| {
             let surface = window_surface(hwnd)?;
@@ -83,9 +74,6 @@ impl Backend for VulkanBackend {
                 size,
             })
         });
-        if window.is_none() {
-            crate::backend::vk::log_once("present: no host window (the frame is not shown)".into());
-        }
         let (now, before) = (self.0.stats, self.1);
         self.1 = now;
         let (a, b) = (now.draw_skips, before.draw_skips);
@@ -101,21 +89,9 @@ impl Backend for VulkanBackend {
     }
 }
 
-/// The chosen backend and the GPU context it borrows. `gpu` is the raw pointer of the context
-/// the backend was made from (`&'static` for the backend's lifetime, `Box` again when the device
-/// is torn down), `retry` is set while the choice might still change (null only for lack of a
+/// The chosen backend, with whether the choice may still change (null only for lack of a
 /// window or a dump directory).
-struct Current {
-    backend: Box<dyn Backend>,
-    gpu: Option<*mut vk::Gpu>,
-    retry: bool,
-}
-
-/// SAFETY: the raw GPU pointer is only used under the same mutex, and only after the backend
-/// that borrowed it has been dropped.
-unsafe impl Send for Current {}
-
-static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+static CURRENT: Mutex<Option<(Box<dyn Backend>, bool)>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -128,12 +104,8 @@ fn dump_dir() -> Option<PathBuf> {
 }
 
 /// The backend for this run, and whether to choose again at the next call.
-fn select() -> Current {
-    let null = |retry| Current {
-        backend: Box::new(NullBackend::default()) as Box<dyn Backend>,
-        gpu: None,
-        retry,
-    };
+fn select() -> (Box<dyn Backend>, bool) {
+    let null = |retry| (Box::new(NullBackend::default()) as Box<dyn Backend>, retry);
     if std::env::var("NATIV64_GPU_BACKEND").as_deref() == Ok("null") {
         return null(false);
     }
@@ -157,103 +129,28 @@ fn select() -> Current {
                     "headless"
                 }
             );
-            let gpu: *mut vk::Gpu = Box::into_raw(Box::new(gpu));
-            // SAFETY: the pointer outlives the backend that borrows it (destroyed in `with`
-            // only after the backend is dropped).
-            let gpu_ref: &'static vk::Gpu = unsafe { &*gpu };
-            let mut b = vk::VkBackend::new(gpu_ref);
+            let gpu: &'static vk::Gpu = Box::leak(Box::new(gpu));
+            let mut b = vk::VkBackend::new(gpu);
             if let Some(d) = dump {
                 b.set_dump_dir(d);
             }
-            Current {
-                backend: Box::new(VulkanBackend(b, Default::default())),
-                gpu: Some(gpu),
-                retry: false,
-            }
+            (Box::new(VulkanBackend(b, Default::default())), false)
         }
         Err(e) => {
-            eprintln!("nativ64-gpu: no Vulkan ({e}); null backend until the next try");
-            null(!matches!(
-                std::env::var("NATIV64_GPU_BACKEND").as_deref(),
-                Ok("null")
-            ))
+            eprintln!("nativ64-gpu: no Vulkan ({e}); null backend");
+            null(false)
         }
     }
 }
 
-/// Run `f` on the run's backend, choosing it first when needed. A lost device (a mesh shader
-/// that faults it, say) is torn down - its backend dropped, the device destroyed - a fresh one
-/// opened in its place, and `f` retried once: the new backend rebuilds its pipelines, views and
-/// uploads as the retried lists ask for them, so the title's frame continues.
-pub fn with<R>(mut f: impl FnMut(&mut dyn Backend) -> R) -> R {
+/// Run `f` on the run's backend, choosing it first when needed.
+pub fn with<R>(f: impl FnOnce(&mut dyn Backend) -> R) -> R {
     let mut cur = lock(&CURRENT);
-    if cur.as_ref().is_none_or(|c| c.retry) {
+    if cur.as_ref().is_none_or(|(_, retry)| *retry) {
         *cur = Some(select());
     }
-    let r = f(cur.as_mut().unwrap().backend.as_mut());
-    if !cur.as_ref().unwrap().backend.lost() {
-        LOSSES_IN_A_ROW.store(0, std::sync::atomic::Ordering::Relaxed);
-        return r;
-    }
-    // one loss is recovered without giving anything up (the retried submission may pass on the
-    // new device); only a loss that repeats before a frame is shown names a draw to skip
-    let repeated = LOSSES_IN_A_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1;
-    // the lost device: the backend's objects go with it, then the device itself
-    let old = cur.take().expect("a selected backend");
-    {
-        let Current { backend, gpu, .. } = old;
-        drop(backend);
-        if let Some(gpu) = gpu {
-            // SAFETY: the only borrow of the pointer was the backend, dropped just now.
-            drop(unsafe { Box::from_raw(gpu) });
-        }
-    }
-    eprintln!(
-        "nativ64-gpu: the device was lost: its objects and device are destroyed, a new device \
-         and backend replace it (the lost pipelines are skipped from now on)"
-    );
-    let rebuilds = REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if repeated {
-        // the same submission lost the device twice: the fault is deterministic there, so the
-        // most recent draw is named bad and the submission is dropped (its frame comes from the
-        // next one)
-        let last: Vec<usize> = draw::last_drawn().iter().rev().take(1).copied().collect();
-        draw::note_bad_serials(&last);
-        eprintln!(
-            "nativ64-gpu: the device was lost again before a frame was shown ({rebuilds} rebuilds): \
-             the failing submission is dropped, its frame comes from the next one"
-        );
-    } else {
-        // the first loss of the frame: the retried submission may well pass on the new device
-        let _ = rebuilds;
-    }
-    if rebuilds >= MAX_REBUILDS {
-        eprintln!(
-            "nativ64-gpu: {MAX_REBUILDS} device rebuilds: the driver keeps losing the device \
-             (the fault is in a translated program, see native-gaps.md); stopping the replay \
-             instead of rebuilding again"
-        );
-        std::process::exit(9);
-    }
-    *cur = Some(select());
-    let cur = cur.as_mut().expect("a backend");
-    if repeated {
-        // hand the call back without replaying it: retrying a submission that just faulted the
-        // device keeps the loop going
-        return r;
-    }
-    f(cur.backend.as_mut())
+    f(cur.as_mut().unwrap().0.as_mut())
 }
-
-/// Rebuilds allowed in one run: past this the same fault is not going to heal itself, and each
-/// rebuild re-uploads the title's textures (the GPU memory goes from a few GB back to a full
-/// load).
-const MAX_REBUILDS: u32 = 6;
-static REBUILDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// How many device losses happened since a frame was last shown; the second one in a row names
-/// the draw to skip.
-static LOSSES_IN_A_ROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(test)]
 mod tests {

@@ -76,8 +76,6 @@ pub enum FBin {
     Add,
     Sub,
     Mul,
-    Min,
-    Max,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,53 +142,11 @@ pub trait Backend {
     fn pack_half(&mut self, a: Self::V) -> Self::V;
     /// The f16 in the low half as f32 bits.
     fn unpack_half(&mut self, a: Self::V) -> Self::V;
-    /// The two f16s of a dword as f32 bits.
-    fn unpack_half2(&mut self, a: Self::V) -> (Self::V, Self::V);
-    /// Two f32s as a packed pair of f16s (round to nearest even).
-    fn pack_half2(&mut self, a: Self::V, b: Self::V) -> Self::V;
     fn select(&mut self, c: Self::B, a: Self::V, b: Self::V) -> Self::V;
     fn bnot(&mut self, a: Self::B) -> Self::B;
     fn band(&mut self, a: Self::B, b: Self::B) -> Self::B;
     fn bor(&mut self, a: Self::B, b: Self::B) -> Self::B;
     fn bxor(&mut self, a: Self::B, b: Self::B) -> Self::B;
-    /// The value of the group's lowest active invocation (`v_readfirstlane`).
-    fn broadcast_first(&mut self, a: Self::V) -> Self::V;
-    /// This invocation's lane in the wave (`v_mbcnt`).
-    fn lane_id(&mut self) -> Self::V;
-    /// The number of invocations active in the wave (`s_bcnt1` of the exec mask).
-    fn active_count(&mut self) -> Self::V;
-    /// The lowest active lane in the wave (`s_ff1` of the exec mask).
-    fn active_first(&mut self) -> Self::V;
-    /// The ballot of a per-lane bit: its low and high dwords (`v_mbcnt` of a mask).
-    fn ballot_words(&mut self, bit: Self::B) -> (Self::V, Self::V);
-    /// A 64-bit float operation on two dword pairs (the low dword first); None when the
-    /// backend has no f64 (the tests' and the interpreter's backends do not).
-    fn f64bin(
-        &mut self,
-        _op: F64Bin,
-        _a: (Self::V, Self::V),
-        _b: (Self::V, Self::V),
-        _c: Option<(Self::V, Self::V)>,
-    ) -> Option<(Self::V, Self::V)> {
-        None
-    }
-    /// An f64 (two dwords) as f32 bits; None when the backend has no f64.
-    fn f64_to_f32(&mut self, _a: (Self::V, Self::V)) -> Option<Self::V> {
-        None
-    }
-    /// f32 bits as an f64 (two dwords); None when the backend has no f64.
-    fn f32_to_f64(&mut self, _a: Self::V) -> Option<(Self::V, Self::V)> {
-        None
-    }
-}
-
-/// The f64 arithmetic a `v_*_f64` instruction does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum F64Bin {
-    Add,
-    Sub,
-    Mul,
-    Fma,
 }
 
 /// A value of an operand or result: bits, or a lane mask.
@@ -221,13 +177,33 @@ pub struct Ctx<'a, K: Backend> {
     /// The console lane index of this invocation (`LocalInvocationIndex` modulo the wave
     /// size; 0 in the probe). `None` where a stage cannot tell it (vertex, pixel).
     pub lane: Option<K::V>,
+    /// What the caller computed across lanes for an instruction that crosses them (`LaneUse`).
+    pub wave: Wave<K>,
+}
+
+/// What the caller made of the lane-crossing part of an instruction.
+pub enum Wave<K: Backend> {
+    /// Nothing: the instruction is lane-local (or `exec` refuses it by name).
+    None,
+    /// The result itself (`ds_swizzle`, a ballot, a reduction).
+    Result(Opd<K>),
+    /// A DPP instruction whose source 0 the caller has already swapped in `srcs`.
+    Source,
 }
 
 /// The plan chunk an instruction that is not ALU belongs to, `None` for the ALU ones.
 pub fn non_alu_chunk(i: &Instr) -> Option<u8> {
     let n = i.name();
-    // a DPP instruction is translated before the table runs: its source is a shuffle
-    if n.starts_with("v_readfirstlane") || n.starts_with("ds_permute") {
+    if i.dpp.is_some()
+        || n.starts_with("v_readlane")
+        || n.starts_with("v_readfirstlane")
+        || n.starts_with("v_writelane")
+        || n.starts_with("v_mbcnt")
+        || n.starts_with("v_permlane")
+        || n.starts_with("ds_swizzle")
+        || n.starts_with("ds_permute")
+        || n.starts_with("ds_bpermute")
+    {
         return Some(7);
     }
     if matches!(
@@ -276,22 +252,11 @@ impl Backend for Dry {
     fn ldexp(&mut self, _: (), _: ()) {}
     fn pack_half(&mut self, _: ()) {}
     fn unpack_half(&mut self, _: ()) {}
-    fn unpack_half2(&mut self, _: ()) -> ((), ()) {
-        ((), ())
-    }
-    fn pack_half2(&mut self, _: (), _: ()) {}
     fn select(&mut self, _: (), _: (), _: ()) {}
     fn bnot(&mut self, _: ()) {}
     fn band(&mut self, _: (), _: ()) {}
     fn bor(&mut self, _: (), _: ()) {}
     fn bxor(&mut self, _: (), _: ()) {}
-    fn broadcast_first(&mut self, _: ()) {}
-    fn lane_id(&mut self) {}
-    fn active_count(&mut self) {}
-    fn active_first(&mut self) {}
-    fn ballot_words(&mut self, _bit: Self::B) -> (Self::V, Self::V) {
-        ((), ())
-    }
 }
 
 /// Runs the table on host numbers.
@@ -425,8 +390,6 @@ impl Backend for Cpu {
             FBin::Add => a + b,
             FBin::Sub => a - b,
             FBin::Mul => a * b,
-            FBin::Min => a.min(b),
-            FBin::Max => a.max(b),
         }
         .to_bits()
     }
@@ -488,12 +451,6 @@ impl Backend for Cpu {
     fn unpack_half(&mut self, a: u32) -> u32 {
         f16_to_f32(a)
     }
-    fn unpack_half2(&mut self, a: u32) -> (u32, u32) {
-        (f16_to_f32(a & 0xffff), f16_to_f32(a >> 16))
-    }
-    fn pack_half2(&mut self, a: u32, b: u32) -> u32 {
-        f32_to_f16_rte(a) | (f32_to_f16_rte(b) << 16)
-    }
     fn select(&mut self, c: bool, a: u32, b: u32) -> u32 {
         if c {
             a
@@ -512,25 +469,6 @@ impl Backend for Cpu {
     }
     fn bxor(&mut self, a: bool, b: bool) -> bool {
         a ^ b
-    }
-    fn broadcast_first(&mut self, a: u32) -> u32 {
-        // one invocation per run: it is its own first active lane
-        a
-    }
-    fn lane_id(&mut self) -> u32 {
-        // one invocation per run: lane 0
-        0
-    }
-    fn active_count(&mut self) -> u32 {
-        // one invocation per run
-        1
-    }
-    fn active_first(&mut self) -> u32 {
-        0
-    }
-    fn ballot_words(&mut self, bit: bool) -> (u32, u32) {
-        // one invocation per run: lane 0
-        (u32::from(bit), 0)
     }
 }
 
@@ -598,7 +536,10 @@ pub fn exec<K: Backend>(b: &mut K, c: &Ctx<K>) -> Result<Vec<Opd<K>>, Unsupporte
     let i = &c.inst.instr;
     let name = i.name();
     // The structurer only lets a `v_readfirstlane` through when its source is uniform: a copy.
-    if let Some(chunk) = non_alu_chunk(i).filter(|_| !is_wave_exempt(name)) {
+    // The other wave instructions come with what the caller made of them (`Ctx::wave`).
+    if let Some(chunk) =
+        non_alu_chunk(i).filter(|_| !is_wave_exempt(name) && matches!(c.wave, Wave::None))
+    {
         return Err(Unsupported {
             chunk,
             op: name.to_string(),
@@ -621,7 +562,18 @@ pub fn exec<K: Backend>(b: &mut K, c: &Ctx<K>) -> Result<Vec<Opd<K>>, Unsupporte
         name,
         mods,
     };
-    let res = x.run()?;
+    let res = match c.wave {
+        // a compare that only sets SCC: the value is the flag
+        Wave::Result(w) if x.width() == 0 => Res {
+            data: vec![],
+            scc: Some(x.as_v(w)),
+        },
+        Wave::Result(w) => {
+            let scc = if x.writes_scc() { x.scc_nz(&[w]) } else { None };
+            Res { data: vec![w], scc }
+        }
+        _ => x.run()?,
+    };
     x.finish(res)
 }
 
@@ -1329,9 +1281,6 @@ impl<K: Backend> Res<K> {
 /// Opcodes whose result is an f32 (the VOP3 clamp and output modifiers apply).
 fn float_result(n: &str) -> bool {
     n.starts_with("v_cvt_f32_")
-        || n.starts_with("v_cvt_f16_")
-        // the f16 forms compute floats too (a clamp or omod applies to them as well)
-        || (n.ends_with("_f16") && !n.starts_with("v_cmp") && !n.starts_with("v_cvt_"))
         || (n.ends_with("_f32")
             && !n.starts_with("v_cmp")
             && !n.starts_with("v_frexp_exp")
@@ -1725,18 +1674,6 @@ impl<K: Backend> X<'_, K> {
                 })
             }
             "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" | "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
-                // a mask the IR keeps per lane is the wave's own: count the active lanes
-                if matches!(self.src(0, 0)?, Opd::B(_)) {
-                    if !name.starts_with("s_bcnt1") {
-                        return Err(self.un());
-                    }
-                    let total = self.b.active_count();
-                    let s = self.scc_nz(&[Opd::V(total)]);
-                    return Ok(Res {
-                        data: vec![Opd::V(total)],
-                        scc: s,
-                    });
-                }
                 let words = if name.ends_with("b64") { 2 } else { 1 };
                 let mut total = self.k(0);
                 for k in 0..words {
@@ -1756,19 +1693,6 @@ impl<K: Backend> X<'_, K> {
                 })
             }
             "s_ff1_i32_b32" | "s_ff0_i32_b32" | "s_ff1_i32_b64" | "s_ff0_i32_b64" => {
-                // a mask the IR keeps per lane is the wave's own: the lowest active lane
-                if matches!(self.src(0, 0)?, Opd::B(_)) {
-                    if !name.starts_with("s_ff1") {
-                        return Err(self.un());
-                    }
-                    let first = self.b.active_first();
-                    let found = self.ick(ICmp::Ne, first, u32::MAX);
-                    let s = self.bv(found);
-                    return Ok(Res {
-                        data: vec![Opd::V(first)],
-                        scc: Some(s),
-                    });
-                }
                 let words = if name.ends_with("b64") { 2 } else { 1 };
                 let mut r = self.k(u32::MAX);
                 for k in (0..words).rev() {
@@ -1933,35 +1857,6 @@ impl<K: Backend> X<'_, K> {
                 let (a, b) = (self.fsrc(0)?, self.fsrc(1)?);
                 self.fc(o, a, b)
             }
-            "f16" => {
-                if op == "f" || op == "t" || op == "tru" {
-                    let c = self.b.kb(op != "f");
-                    return Ok(Some(Res::b(c)));
-                }
-                if self.i.mods.opsel != 0 {
-                    return Err(self.un());
-                }
-                let o = match op {
-                    "lt" => FCmp::OLt,
-                    "eq" => FCmp::OEq,
-                    "le" => FCmp::OLe,
-                    "gt" => FCmp::OGt,
-                    "lg" => FCmp::ONe,
-                    "ge" => FCmp::OGe,
-                    "o" => FCmp::Ord,
-                    "u" => FCmp::Uno,
-                    "nge" => FCmp::ULt,
-                    "nlg" => FCmp::UEq,
-                    "ngt" => FCmp::ULe,
-                    "nle" => FCmp::UGt,
-                    "neq" => FCmp::UNe,
-                    "nlt" => FCmp::UGe,
-                    _ => return Err(self.un()),
-                };
-                let (a, b) = (self.v(0)?, self.v(1)?);
-                let (a, b) = (self.b.unpack_half(a), self.b.unpack_half(b));
-                self.fc(o, a, b)
-            }
             "i32" | "u32" | "i16" | "u16" => {
                 if op == "f" || op == "t" {
                     let c = self.b.kb(op == "t");
@@ -2093,77 +1988,14 @@ impl<K: Backend> X<'_, K> {
         match name {
             // -- moves and bit operations
             "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => Ok(Res::v(self.v(0)?)),
-            // the two registers trade values: the destination takes the source, the source's
-            // register takes the old destination
-            "v_swap_b32" => {
-                let a = self.v(0)?;
-                let reg = self
-                    .c
-                    .inst
-                    .dsts
-                    .get(1)
-                    .map(|d| d.0)
-                    .ok_or_else(|| self.un())?;
-                let old = self.imp(reg).ok_or_else(|| self.un())?;
-                let b = self.as_v(old);
-                Ok(Res {
-                    data: vec![Opd::V(a), Opd::V(b)],
-                    scc: None,
-                })
-            }
-            "v_not_b32" => {
-                let a = self.v(0)?;
-                Ok(Res::v(self.b.iun(IUn::Not, a)))
-            }
-            "v_bfrev_b32" => {
-                let a = self.v(0)?;
-                Ok(Res::v(self.b.iun(IUn::BitRev, a)))
-            }
-            "v_ffbl_b32" => {
-                let a = self.v(0)?;
-                Ok(Res::v(self.b.iun(IUn::FindLsb, a)))
-            }
             // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {
-                    // the count of the set bits of a real mask below this lane (a ballot): the
-                    // first source's dwords are the mask, the lane's own bit below it is the
-                    // count, the second source is added
-                    let Some(a) = self.c.srcs.first().and_then(|v| v.first()).copied() else {
-                        return Err(Unsupported {
-                            chunk: 7,
-                            op: format!("{name} of a mask"),
-                        });
-                    };
-                    let prev = self.v(1)?;
-                    let (lo, hi) = match a {
-                        Opd::B(bit) => self.b.ballot_words(bit),
-                        Opd::V(lo) => (lo, self.k(0)),
-                    };
-                    let a = if name == "v_mbcnt_lo_u32_b32" { lo } else { hi };
-                    let lane = self.b.lane_id();
-                    let k32 = self.k(32);
-                    let k31 = self.k(31);
-                    let below = if name == "v_mbcnt_lo_u32_b32" {
-                        lane
-                    } else {
-                        // the high half: the lanes 32..63, so lane - 32 (0 when below)
-                        let z = self.k(0);
-                        let lt = self.b.icmp(ICmp::ULt, lane, k32);
-                        let sub = self.b.ibin(IBin::Sub, lane, k32);
-                        self.b.select(lt, z, sub)
-                    };
-                    let sh = self.b.ibin(IBin::And, below, k31);
-                    let one = self.k(1);
-                    let one_sh = self.b.ibin(IBin::Shl, one, sh);
-                    let mask = self.b.ibin(IBin::Sub, one_sh, one);
-                    let full = self.b.icmp(ICmp::UGe, below, k32);
-                    let ones = self.k(u32::MAX);
-                    let mask = self.b.select(full, ones, mask);
-                    let x = self.b.ibin(IBin::And, a, mask);
-                    let n = self.b.iun(IUn::BitCount, x);
-                    let r = self.b.ibin(IBin::Add, n, prev);
-                    return Ok(Res::v(r));
+                    // the count of a real mask: a ballot (chunk 7c)
+                    return Err(Unsupported {
+                        chunk: 7,
+                        op: format!("{name} of a mask"),
+                    });
                 }
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {
@@ -2183,7 +2015,18 @@ impl<K: Backend> X<'_, K> {
                 };
                 Ok(Res::v(r))
             }
-
+            "v_not_b32" => {
+                let a = self.v(0)?;
+                Ok(Res::v(self.b.iun(IUn::Not, a)))
+            }
+            "v_bfrev_b32" => {
+                let a = self.v(0)?;
+                Ok(Res::v(self.b.iun(IUn::BitRev, a)))
+            }
+            "v_ffbl_b32" => {
+                let a = self.v(0)?;
+                Ok(Res::v(self.b.iun(IUn::FindLsb, a)))
+            }
             "v_ffbh_u32" | "v_ffbh_i32" => {
                 let a = self.v(0)?;
                 let op = if name.ends_with("u32") {
@@ -2506,28 +2349,6 @@ impl<K: Backend> X<'_, K> {
                 };
                 self.fout(r)
             }
-            "v_mad_u64_u32" => {
-                // (u64) a * b + c, two dwords; SCC is the carry out of the high half
-                let a = self.v(0)?;
-                let b = self.v(1)?;
-                let lo = self.ib(IBin::Mul, a, b);
-                let hi = self.ib(IBin::UMulHi, a, b);
-                let clo = self.vk(2, 0)?;
-                let chi = self.vk(2, 1)?;
-                let (lo, hi) = (lo, hi);
-                let rlo = self.ib(IBin::Add, lo, clo);
-                let mut carry = self.ic(ICmp::ULt, rlo, lo);
-                let t = self.ib(IBin::Add, hi, chi);
-                let cv = self.bv(carry);
-                let rhi = self.ib(IBin::Add, t, cv);
-                let c2 = self.ic(ICmp::ULt, rhi, hi);
-                carry = self.b.bor(carry, c2);
-                let s = self.bv(carry);
-                Ok(Res {
-                    data: vec![Opd::V(rlo), Opd::V(rhi)],
-                    scc: Some(s),
-                })
-            }
             "v_min3_f32" => f3!(self, |a, b, c| {
                 let t = self.fminmax(a, b, false);
                 self.fminmax(t, c, false)
@@ -2637,182 +2458,6 @@ impl<K: Backend> X<'_, K> {
                 let fl = self.b.fun(FUn::Floor, a);
                 Ok(Res::v(self.f2i(fl)))
             }
-            // f16 arithmetic: the halves are converted to f32, computed and packed back
-            "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" => {
-                let op = match name {
-                    "v_add_f16" => FBin::Add,
-                    "v_sub_f16" => FBin::Sub,
-                    "v_min_f16" => FBin::Min,
-                    "v_max_f16" => FBin::Max,
-                    _ => FBin::Mul,
-                };
-                let a = self.v(0)?;
-                let b = self.v(1)?;
-                let a = self.b.unpack_half(a);
-                let b = self.b.unpack_half(b);
-                let r = self.b.fbin(op, a, b);
-                Ok(Res::v(self.b.pack_half(r)))
-            }
-            "v_pk_add_f16" | "v_pk_sub_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" => {
-                let op = match name {
-                    "v_pk_add_f16" => FBin::Add,
-                    "v_pk_sub_f16" => FBin::Sub,
-                    "v_pk_min_f16" => FBin::Min,
-                    "v_pk_max_f16" => FBin::Max,
-                    _ => FBin::Mul,
-                };
-                let (a, b) = (self.v(0)?, self.v(1)?);
-                let (a0, a1) = self.b.unpack_half2(a);
-                let (b0, b1) = self.b.unpack_half2(b);
-                let r0 = self.b.fbin(op, a0, b0);
-                let r1 = self.b.fbin(op, a1, b1);
-                Ok(Res::v(self.b.pack_half2(r0, r1)))
-            }
-            // packed 16-bit shifts: each half shifts by its own half of the first source
-            "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => {
-                let (a, b) = (self.v(0)?, self.v(1)?);
-                let (a0, a1) = (self.and_k(a, 0xffff), self.shr_k(a, 16));
-                let shl = self.shl_k(b, 16);
-                let b0 = self.shr_k(shl, 16);
-                let b1 = self.shr_k(b, 16);
-                let op = if name == "v_pk_lshlrev_b16" {
-                    IBin::Shl
-                } else if name == "v_pk_lshrrev_b16" {
-                    IBin::Shr
-                } else {
-                    IBin::Sar
-                };
-                // the amount is the low 4 bits of its half, and the result is 16 bits
-                let r0 = self.shift(op, b0, a0);
-                let r1 = self.shift(op, b1, a1);
-                let r0 = self.and_k(r0, 0xffff);
-                let r1 = self.shl_k(r1, 16);
-                Ok(Res::v(self.ib(IBin::Or, r0, r1)))
-            }
-            "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
-                let a = self.v(0)?;
-                let b = self.v(1)?;
-                let c = self.v(2)?;
-                let (a, b, c) = (
-                    self.b.unpack_half(a),
-                    self.b.unpack_half(b),
-                    self.b.unpack_half(c),
-                );
-                let op = if name == "v_med3_f16" {
-                    FBin::Add
-                } else if name == "v_min3_f16" {
-                    FBin::Min
-                } else {
-                    FBin::Max
-                };
-                // median: min(max(a, b), max(min(a, b), c))
-                let r = if name == "v_med3_f16" {
-                    let lo = self.b.fbin(FBin::Min, a, b);
-                    let hi = self.b.fbin(FBin::Max, a, b);
-                    let t = self.b.fbin(FBin::Min, lo, c);
-                    self.b.fbin(FBin::Max, hi, t)
-                } else {
-                    let t = self.b.fbin(op, a, b);
-                    self.b.fbin(op, t, c)
-                };
-                Ok(Res::v(self.b.pack_half(r)))
-            }
-            "v_sin_f16" | "v_cos_f16" => {
-                let a = self.v(0)?;
-                let a = self.b.unpack_half(a);
-                let tau = self.fk(std::f32::consts::TAU);
-                let t = self.fb(FBin::Mul, a, tau);
-                let op = if name == "v_sin_f16" {
-                    FUn::Sin
-                } else {
-                    FUn::Cos
-                };
-                let r = self.b.fun(op, t);
-                Ok(Res::v(self.b.pack_half(r)))
-            }
-            "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16" | "v_log_f16"
-            | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" => {
-                let a = self.v(0)?;
-                let a = self.b.unpack_half(a);
-                let op = match name {
-                    "v_rcp_f16" => FUn::Rcp,
-                    "v_sqrt_f16" => FUn::Sqrt,
-                    "v_rsq_f16" => FUn::Rsq,
-                    "v_exp_f16" => FUn::Exp2,
-                    "v_log_f16" => FUn::Log2,
-                    "v_floor_f16" => FUn::Floor,
-                    "v_ceil_f16" => FUn::Ceil,
-                    "v_trunc_f16" => FUn::Trunc,
-                    _ => FUn::RoundEven,
-                };
-                let r = self.b.fun(op, a);
-                Ok(Res::v(self.b.pack_half(r)))
-            }
-            // 64-bit float arithmetic: a value is a pair of dwords
-            "v_add_f64" | "v_sub_f64" | "v_mul_f64" | "v_fma_f64" => {
-                let a = (self.vk(0, 0)?, self.vk(0, 1)?);
-                let b = (self.vk(1, 0)?, self.vk(1, 1)?);
-                let (op, c) = match name {
-                    "v_add_f64" => (F64Bin::Add, None),
-                    "v_sub_f64" => (F64Bin::Sub, None),
-                    "v_mul_f64" => (F64Bin::Mul, None),
-                    _ => (F64Bin::Fma, Some((self.vk(2, 0)?, self.vk(2, 1)?))),
-                };
-                match self.b.f64bin(op, a, b, c) {
-                    Some((lo, hi)) => Ok(Res {
-                        data: vec![Opd::V(lo), Opd::V(hi)],
-                        scc: None,
-                    }),
-                    None => Err(self.un()),
-                }
-            }
-            "v_cvt_f32_f64" => {
-                let a = (self.vk(0, 0)?, self.vk(0, 1)?);
-                self.b.f64_to_f32(a).map(Res::v).ok_or_else(|| self.un())
-            }
-            "v_cvt_f64_f32" => {
-                let a = self.v(0)?;
-                match self.b.f32_to_f64(a) {
-                    Some((lo, hi)) => Ok(Res {
-                        data: vec![Opd::V(lo), Opd::V(hi)],
-                        scc: None,
-                    }),
-                    None => Err(self.un()),
-                }
-            }
-            "v_fmac_f16" => {
-                let a = self.v(0)?;
-                let b = self.v(1)?;
-                let c = self.old_dst()?;
-                let (a, b, c) = (
-                    self.b.unpack_half(a),
-                    self.b.unpack_half(b),
-                    self.b.unpack_half(c),
-                );
-                let r = self.b.fma(a, b, c);
-                Ok(Res::v(self.b.pack_half(r)))
-            }
-            "v_fma_f16" | "v_mad_f16" => {
-                let a = self.v(0)?;
-                let b = self.v(1)?;
-                let c = self.v(2)?;
-                let (a, b, c) = (
-                    self.b.unpack_half(a),
-                    self.b.unpack_half(b),
-                    self.b.unpack_half(c),
-                );
-                let r = self.b.fma(a, b, c);
-                Ok(Res::v(self.b.pack_half(r)))
-            }
-            "v_pk_fma_f16" | "v_pk_mad_f16" => {
-                let (a, b, cc) = (self.v(0)?, self.v(1)?, self.v(2)?);
-                let (a0, a1) = self.b.unpack_half2(a);
-                let (b0, b1) = self.b.unpack_half2(b);
-                let (c0, c1) = self.b.unpack_half2(cc);
-                let r0 = self.b.fma(a0, b0, c0);
-                let r1 = self.b.fma(a1, b1, c1);
-                Ok(Res::v(self.b.pack_half2(r0, r1)))
-            }
             "v_cvt_f32_f16" => {
                 let a = self.v(0)?;
                 let r = self.b.unpack_half(a);
@@ -2900,6 +2545,7 @@ pub fn supported(inst: &Inst) -> Result<(), Unsupported> {
         dst_mask: vec![false; inst.dsts.len()],
         active: None,
         lane: Some(()),
+        wave: Wave::None,
     };
     exec(&mut Dry, &ctx).map(|_| ())
 }

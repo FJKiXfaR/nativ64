@@ -7,14 +7,18 @@
 mod bindless;
 mod compute;
 mod device;
-pub(crate) mod draw;
+mod draw;
+mod fault;
 mod format;
 mod gpumem;
 mod image;
+mod imgheap;
 mod inspect;
 mod instance;
 mod memory;
-mod pdump;
+mod mesh;
+#[cfg(test)]
+mod mesh_tests;
 mod pipeline;
 mod present;
 mod profile;
@@ -23,6 +27,7 @@ mod residency;
 mod rootblock;
 mod sampler;
 mod staging;
+pub(crate) mod subgroup;
 mod swapchain;
 mod textures;
 mod watch;
@@ -34,6 +39,8 @@ use std::sync::{Mutex, OnceLock};
 
 pub use compute::DispatchSkips;
 pub use device::Gpu;
+#[cfg(test)]
+pub(crate) use device::{entry, loader_lock};
 pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
 pub use present::Window;
@@ -81,7 +88,7 @@ fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
 }
 
 /// Print `msg` to stderr unless the same message was already printed.
-pub(crate) fn log_once(msg: String) {
+fn log_once(msg: String) {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
     if seen.lock().unwrap().insert(msg.clone()) {
@@ -89,16 +96,49 @@ pub(crate) fn log_once(msg: String) {
     }
 }
 
-/// Opens the GPU and builds every dumped pipeline into its cache (`nativ64-precompile`).
-pub fn precompile_pipelines(dir: &std::path::Path) -> std::result::Result<usize, String> {
-    let gpu = Gpu::open().map_err(|e| format!("no Vulkan device: {e}"))?;
-    let mut backend = VkBackend::new(&gpu);
-    backend.precompile(dir)
+/// Like `log_once`, for messages that carry variable values (addresses, counts): once per
+/// pattern, the numbers left out of the key, so the set stays bounded. The first message of
+/// a pattern is printed in full.
+fn log_once_pattern(msg: String) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if seen.lock().unwrap().insert(number_pattern(&msg)) {
+        eprintln!("nativ64-gpu: {msg}");
+    }
+}
+
+/// `msg` with every word that starts with a digit (`12`, `0x1f00`) replaced by `#`.
+fn number_pattern(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut in_number = false;
+    let mut prev_alnum = false;
+    for c in msg.chars() {
+        let alnum = c.is_ascii_alphanumeric();
+        if in_number && alnum {
+            continue;
+        }
+        in_number = c.is_ascii_digit() && !prev_alnum;
+        if in_number {
+            out.push('#');
+        } else {
+            out.push(c);
+        }
+        prev_alnum = alnum;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_pattern_drops_values() {
+        assert_eq!(
+            number_pattern("vertex buffer 0x1f00, groups [2, 30, 1] for v4"),
+            "vertex buffer #, groups [#, #, #] for v4"
+        );
+    }
 
     /// Held by every test that drains the process-wide list of changed memory
     /// (`GpuMemory::sync`, which `execute` calls): run beside one that expects a change, it

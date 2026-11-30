@@ -66,6 +66,7 @@ pub mod crypt32;
 mod filetime;
 pub mod gameinput;
 pub mod handles;
+mod log;
 pub mod mfplat;
 pub mod mfplat_attrs;
 pub mod mfreadwrite;
@@ -78,6 +79,7 @@ pub mod process;
 mod scanf;
 pub mod seh;
 mod slots;
+mod topology;
 pub mod vcruntime140;
 pub mod windowing;
 pub mod winhttp;
@@ -97,7 +99,6 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_com::EXPORTS,
     api_ms_win_core_console::EXPORTS,
     api_ms_win_core_debug::EXPORTS,
-    api_ms_win_core_debug::ASM_EXPORTS,
     api_ms_win_core_datetime::EXPORTS,
     api_ms_win_core_winrt::EXPORTS,
     api_ms_win_core_winrt_error::EXPORTS,

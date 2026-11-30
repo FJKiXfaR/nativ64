@@ -127,8 +127,9 @@ struct PhysicalPool {
     /// Reverse table: host address of each 64 KiB page that views a pool slot (filled by the map
     /// calls and `alias_pages`, cleared on remap, unmap and free).
     views: std::collections::HashMap<usize, usize>,
-    /// Views each slot has now (entries only above zero: at most one per entry of `views`).
-    mapped: std::collections::HashMap<usize, u32>,
+    /// The addresses viewing each slot now (entries only when not empty: one address per
+    /// entry of `views`).
+    mapped: std::collections::HashMap<usize, Vec<usize>>,
 }
 
 fn pool() -> &'static Mutex<PhysicalPool> {
@@ -226,13 +227,19 @@ fn view_protect(base: usize) -> u32 {
 /// Drops the reverse-table entries of `n` pages from `base`.
 fn forget_views(p: &mut PhysicalPool, base: usize, n: usize) {
     for i in 0..n {
-        if let Some(s) = p.views.remove(&(base + i * PHYSICAL_PAGE)) {
-            if let Some(c) = p.mapped.get_mut(&s) {
-                *c -= 1;
-                if *c == 0 {
-                    p.mapped.remove(&s);
-                }
-            }
+        let a = base + i * PHYSICAL_PAGE;
+        if let Some(s) = p.views.remove(&a) {
+            drop_view(p, s, a);
+        }
+    }
+}
+
+/// Removes `address` from the views of `slot`.
+fn drop_view(p: &mut PhysicalPool, slot: usize, address: usize) {
+    if let Some(v) = p.mapped.get_mut(&slot) {
+        v.retain(|&x| x != address);
+        if v.is_empty() {
+            p.mapped.remove(&slot);
         }
     }
 }
@@ -241,14 +248,9 @@ fn forget_views(p: &mut PhysicalPool, base: usize, n: usize) {
 fn add_view(p: &mut PhysicalPool, address: usize, slot: usize) {
     // a view replaced without `forget_views` first: drop the old slot's count
     if let Some(old) = p.views.insert(address, slot) {
-        if let Some(c) = p.mapped.get_mut(&old) {
-            *c -= 1;
-            if *c == 0 {
-                p.mapped.remove(&old);
-            }
-        }
+        drop_view(p, old, address);
     }
-    *p.mapped.entry(slot).or_insert(0) += 1;
+    p.mapped.entry(slot).or_default().push(address);
 }
 
 /// Whether a physical page viewed in `start..end` is also viewed at another address (an
@@ -263,8 +265,26 @@ pub fn is_aliased(start: usize, end: usize) -> bool {
     (first..end).step_by(PHYSICAL_PAGE).any(|a| {
         p.views
             .get(&a)
-            .is_some_and(|s| p.mapped.get(s).copied().unwrap_or(0) > 1)
+            .is_some_and(|s| p.mapped.get(s).is_some_and(|v| v.len() > 1))
     })
+}
+
+/// The other 64 KiB pages that view the slots `start..end` views (outside the range), sorted:
+/// where writes to the range's memory can come from without touching its own mapping.
+pub fn alias_views(start: usize, end: usize) -> Vec<usize> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let first = start & !(PHYSICAL_PAGE - 1);
+    let mut out: Vec<usize> = (first..end)
+        .step_by(PHYSICAL_PAGE)
+        .filter_map(|a| p.views.get(&a).and_then(|s| p.mapped.get(s)))
+        .filter(|v| v.len() > 1)
+        .flatten()
+        .copied()
+        .filter(|&b| !(first..end).contains(&b))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Makes the `pages` pages at `dst` a second view of the physical pages that `src` views, so
@@ -357,6 +377,98 @@ fn host_prot(protect: u32) -> libc::c_int {
 pub fn is_pool_backed(address: usize) -> bool {
     let p = pool().lock().unwrap_or_else(|e| e.into_inner());
     p.views.contains_key(&(address & !(PHYSICAL_PAGE - 1)))
+}
+
+/// For each 64 KiB page of `at..end`: whether it views a pool slot with no data (`SEEK_DATA`).
+/// Pages that view consecutive slots take one `lseek` for the run. None without a pool.
+fn hole_pages(at: usize, end: usize) -> Option<Vec<bool>> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let fd = p.fd?;
+    if p.views.is_empty() || end <= at {
+        return None;
+    }
+    let first = at & !(PHYSICAL_PAGE - 1);
+    let slots: Vec<Option<usize>> = (first..end)
+        .step_by(PHYSICAL_PAGE)
+        .map(|a| p.views.get(&a).copied())
+        .collect();
+    let mut holes = vec![false; slots.len()];
+    let mut i = 0;
+    while i < slots.len() {
+        let Some(slot) = slots[i] else {
+            i += 1;
+            continue;
+        };
+        // the run of pages viewing slot, slot + 1, ...
+        let mut n = 1;
+        while slots.get(i + n) == Some(&Some(slot + n)) {
+            n += 1;
+        }
+        let to = ((slot + n) * PHYSICAL_PAGE) as libc::off_t;
+        // each data page found is not a hole; the search goes on after it
+        let mut j = 0;
+        while j < n {
+            let from = ((slot + j) * PHYSICAL_PAGE) as libc::off_t;
+            // SAFETY: plain lseek on the pool's own descriptor (only mapped, never read or
+            // written through its offset).
+            let data = unsafe { libc::lseek(fd, from, libc::SEEK_DATA) };
+            let stop = if data < 0 || data >= to {
+                n
+            } else {
+                data as usize / PHYSICAL_PAGE - slot
+            };
+            holes[i + j..i + stop].fill(true);
+            j = stop + 1;
+        }
+        i += n;
+    }
+    Some(holes)
+}
+
+/// True when every 64 KiB page of `at..at + len` views a pool slot the title never wrote: the
+/// range reads as zeros, and stays so until a write fills a slot (no page is read here).
+pub fn all_holes(at: usize, len: usize) -> bool {
+    at.checked_add(len)
+        .and_then(|end| hole_pages(at, end))
+        .is_some_and(|h| h.iter().all(|&x| x))
+}
+
+/// Bytes `copy_skipping_holes` gave as zeros instead of reading them (since the start).
+pub static HOLES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A copy of `at..at + len` in which the 64 KiB pages that view a pool slot with no data yet
+/// (`SEEK_DATA`: the title never wrote it) are zeros, not read; None when no page of the range
+/// is such a hole (read the memory itself). A read fault on a shared mapping fills the file, so
+/// reading a hole through its view would allocate pool memory that only ever holds zeros.
+///
+/// # Safety
+/// The pages of `at..at + len` that are not holes are readable.
+pub unsafe fn copy_skipping_holes(at: usize, len: usize) -> Option<Vec<u8>> {
+    let end = at.checked_add(len)?;
+    let holes = hole_pages(at, end)?;
+    if !holes.contains(&true) {
+        return None;
+    }
+    // zeroed by the kernel: the hole pages of the copy are not touched either
+    let mut out = vec![0u8; len];
+    let first = at & !(PHYSICAL_PAGE - 1);
+    for (i, &hole) in holes.iter().enumerate() {
+        let page = first + i * PHYSICAL_PAGE;
+        let (from, to) = (page.max(at), (page + PHYSICAL_PAGE).min(end));
+        if hole {
+            HOLES_SKIPPED.fetch_add((to - from) as u64, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        // SAFETY: a page of the range that is not a hole (caller).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                from as *const u8,
+                out.as_mut_ptr().add(from - at),
+                to - from,
+            )
+        };
+    }
+    Some(out)
 }
 
 /// The pool: bytes of the pages the title holds, and bytes the memfd really holds (`st_blocks`,
@@ -611,8 +723,7 @@ nativ64::win32! {
             p.live.remove(&slot);
             p.free.push(slot);
             p.in_use -= 1;
-            p.mapped.remove(&slot);
-            let views: Vec<usize> = p.views.iter().filter(|(_, s)| **s == slot).map(|(a, _)| *a).collect();
+            let views = p.mapped.remove(&slot).unwrap_or_default();
             for a in views {
                 p.views.remove(&a);
                 let protect = view_protect(a);
@@ -784,60 +895,6 @@ nativ64::win32! {
             }
         }
     }
-}
-
-/// For each 64 KiB page of `at..end`: whether it views a pool slot with no data (`SEEK_DATA`).
-/// Pages that view consecutive slots take one `lseek` for the run. None without a pool.
-fn hole_pages(at: usize, end: usize) -> Option<Vec<bool>> {
-    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
-    let fd = p.fd?;
-    if p.views.is_empty() || end <= at {
-        return None;
-    }
-    let first = at & !(PHYSICAL_PAGE - 1);
-    let slots: Vec<Option<usize>> = (first..end)
-        .step_by(PHYSICAL_PAGE)
-        .map(|a| p.views.get(&a).copied())
-        .collect();
-    let mut holes = vec![false; slots.len()];
-    let mut i = 0;
-    while i < slots.len() {
-        let Some(slot) = slots[i] else {
-            i += 1;
-            continue;
-        };
-        // the run of pages viewing slot, slot + 1, ...
-        let mut n = 1;
-        while slots.get(i + n) == Some(&Some(slot + n)) {
-            n += 1;
-        }
-        let to = ((slot + n) * PHYSICAL_PAGE) as libc::off_t;
-        // each data page found is not a hole; the search goes on after it
-        let mut j = 0;
-        while j < n {
-            let from = ((slot + j) * PHYSICAL_PAGE) as libc::off_t;
-            // SAFETY: plain lseek on the pool's own descriptor (only mapped, never read or
-            // written through its offset).
-            let data = unsafe { libc::lseek(fd, from, libc::SEEK_DATA) };
-            let stop = if data < 0 || data >= to {
-                n
-            } else {
-                data as usize / PHYSICAL_PAGE - slot
-            };
-            holes[i + j..i + stop].fill(true);
-            j = stop + 1;
-        }
-        i += n;
-    }
-    Some(holes)
-}
-
-/// True when every 64 KiB page of `at..at + len` views a pool slot the title never wrote: the
-/// range reads as zeros, and stays so until a write fills a slot (no page is read here).
-pub fn all_holes(at: usize, len: usize) -> bool {
-    at.checked_add(len)
-        .and_then(|end| hole_pages(at, end))
-        .is_some_and(|h| h.iter().all(|&x| x))
 }
 
 #[cfg(test)]
@@ -1055,6 +1112,52 @@ mod tests {
             );
             XMemFreePhysicalPages(2, more.as_ptr());
             XMemFreePhysicalPages(2, pages[2..].as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_copy_gives_zeros_for_pages_never_written_without_filling_them() {
+        unsafe {
+            let (base, pages) = region_with_pages(3, 3);
+            std::ptr::write_bytes((base + PHYSICAL_PAGE) as *mut u8, 0x5a, PHYSICAL_PAGE);
+            assert!(!slot_has_data(pages[0]) && slot_has_data(pages[1]));
+            // from the middle of page 0 to the middle of page 2
+            let (at, len) = (base + 100, 2 * PHYSICAL_PAGE);
+            let copy = copy_skipping_holes(at, len).expect("holes in the range");
+            assert_eq!(copy.len(), len);
+            let split = PHYSICAL_PAGE - 100;
+            assert!(copy[..split].iter().all(|&b| b == 0));
+            assert!(copy[split..split + PHYSICAL_PAGE]
+                .iter()
+                .all(|&b| b == 0x5a));
+            assert!(copy[split + PHYSICAL_PAGE..].iter().all(|&b| b == 0));
+            assert!(
+                !slot_has_data(pages[0]) && !slot_has_data(pages[2]),
+                "the holes were not read"
+            );
+            // no hole: the memory is read as it is
+            assert!(copy_skipping_holes(base + PHYSICAL_PAGE, PHYSICAL_PAGE).is_none());
+            XMemFreePhysicalPages(3, pages.as_ptr());
+        }
+    }
+
+    #[test]
+    fn all_holes_tells_ranges_of_unwritten_slots_with_one_seek_per_run() {
+        unsafe {
+            let (base, pages) = region_with_pages(4, 4);
+            assert!(all_holes(base, 4 * PHYSICAL_PAGE));
+            assert!(all_holes(base + 100, 10));
+            // data in the third page of the run: the pages after it are still holes
+            std::ptr::write_bytes((base + 2 * PHYSICAL_PAGE + 8) as *mut u8, 1, 1);
+            let end = base + 4 * PHYSICAL_PAGE;
+            assert_eq!(hole_pages(base, end).unwrap(), [true, true, false, true]);
+            assert!(!all_holes(base, 4 * PHYSICAL_PAGE));
+            assert!(all_holes(base, 2 * PHYSICAL_PAGE));
+            assert!(all_holes(base + 3 * PHYSICAL_PAGE, PHYSICAL_PAGE));
+            XMemFreePhysicalPages(4, pages.as_ptr());
+            // memory that is not the pool is never "holes"
+            let plain = [0u8; 16];
+            assert!(!all_holes(plain.as_ptr() as usize, plain.len()));
         }
     }
 

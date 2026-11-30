@@ -6,7 +6,8 @@
 //! u32 user_data[32]   at   0   a stage's `s[n]` in its user range is `user_data[n]`
 //! u64 table_base[32]  at 128   per user SGPR the layout marks as a table: the full address
 //! u64 view_table      at 384   device address of the view table
-//! u64 mem_lo, mem_hi  at 392   the device address range of the imports (see `Fill::range`)
+//! u32 table_reach[32] at 392   per table: the bytes imported from `table_base[n]` on (a slot
+//!                              past them was never written: the shader reads it as no view)
 //! ```
 //!
 //! A row of the layout (`first dword` = SGPR n, `user sgprs` = count, `slot` = root parameter)
@@ -28,12 +29,12 @@ use std::ffi::c_void;
 pub const USER_DWORDS: usize = 32;
 const TABLE_BASE: usize = 4 * USER_DWORDS;
 const VIEW_TABLE: usize = TABLE_BASE + 8 * USER_DWORDS;
+const TABLE_REACH: usize = VIEW_TABLE + 8;
 /// Size of the block.
-pub const BLOCK: usize = VIEW_TABLE + 8 + 16;
-const MEM_RANGE: usize = VIEW_TABLE + 8;
+pub const BLOCK: usize = TABLE_REACH + 4 * USER_DWORDS;
 /// Distance between two blocks in the arena (the push constant is any address; this keeps
 /// each block on its own cache lines).
-pub const STRIDE: usize = 512;
+pub const STRIDE: usize = 640;
 
 /// The root arguments a list set on its graphics root signature, or (`RootArgs::compute`) on
 /// its compute one.
@@ -50,16 +51,6 @@ pub struct RootArgs {
 }
 
 impl RootArgs {
-    /// The start address of the bound resource heap (0 when none is bound).
-    pub(super) fn resource_heap(&self) -> u64 {
-        self.resource_heap
-    }
-
-    /// The descriptor table bound at root parameter `slot` (0 when unset).
-    pub(super) fn table(&self, slot: u32) -> u64 {
-        self.tables.get(&slot).copied().unwrap_or(0)
-    }
-
     /// The arguments of the compute root signature.
     pub fn compute() -> Self {
         RootArgs {
@@ -142,18 +133,11 @@ pub enum FillError {
 
 /// The root block for `rows`, or why it cannot be built. `translate` maps a title address to a
 /// device address (None: it is not memory we can import).
-/// Where the root block's addresses come from: the import table (it updates the range as it
-/// translates, so the range covers the root descriptors the block holds).
-pub trait Mem {
-    fn translate(&mut self, a: u64) -> Option<u64>;
-    fn device_range(&mut self) -> (u64, u64);
-}
-
 pub fn fill(
     rows: &[RootLayout],
     args: &RootArgs,
     view_table: u64,
-    mem: &mut dyn Mem,
+    translate: &mut dyn FnMut(u64) -> Option<(u64, u64)>,
 ) -> Result<[u8; BLOCK], FillError> {
     let mut b = [0u8; BLOCK];
     // what each user dword was given: (root type, slot)
@@ -161,12 +145,11 @@ pub fn fill(
     let user = |b: &mut [u8; BLOCK], n: usize, v: u32| {
         b[4 * n..4 * n + 4].copy_from_slice(&v.to_le_bytes())
     };
-    let tr = |mem: &mut dyn Mem, a: u64, what: &str| -> Result<u64, FillError> {
+    let mut tr = |a: u64, what: &str| -> Result<(u64, u64), FillError> {
         if a == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
-        mem.translate(a)
-            .ok_or_else(|| FillError::Memory(format!("{what} at {a:#x} is not GPU memory")))
+        translate(a).ok_or_else(|| FillError::Memory(format!("{what} at {a:#x} is not GPU memory")))
     };
     for r in rows {
         let (n, count) = (usize::from(r.first_user_dword), r.user_sgprs as usize);
@@ -202,8 +185,7 @@ pub fn fill(
                 }
             }
             1 => {
-                let a = tr(
-                    mem,
+                let (a, _) = tr(
                     args.views.get(&slot).copied().unwrap_or(0),
                     "a root descriptor",
                 )?;
@@ -225,41 +207,18 @@ pub fn fill(
                 if from == 0 {
                     return Err(FillError::Memory(format!("{what} is not set")));
                 }
-                let a = tr(mem, from, what)?;
+                let (a, reach) = tr(from, what)?;
                 user(&mut b, n, a as u32);
                 b[TABLE_BASE + 8 * n..TABLE_BASE + 8 * n + 8].copy_from_slice(&a.to_le_bytes());
+                let reach = u32::try_from(reach).unwrap_or(u32::MAX);
+                b[TABLE_REACH + 4 * n..TABLE_REACH + 4 * n + 4]
+                    .copy_from_slice(&reach.to_le_bytes());
             }
             _ => {}
         }
     }
     b[VIEW_TABLE..VIEW_TABLE + 8].copy_from_slice(&view_table.to_le_bytes());
-    let (lo, hi) = mem.device_range();
-    b[MEM_RANGE..MEM_RANGE + 8].copy_from_slice(&lo.to_le_bytes());
-    b[MEM_RANGE + 8..MEM_RANGE + 16].copy_from_slice(&hi.to_le_bytes());
-    // `NATIV64_DESCRIPTOR_CHECK=1`: a root constant that is a title address is a pointer the
-    // title passes as data (a shader would dereference it as a device address, and fault)
-    if descriptor_check() {
-        for n in 0..USER_DWORDS - 1 {
-            let lo = u32::from_le_bytes(b[4 * n..4 * n + 4].try_into().unwrap());
-            let hi = u32::from_le_bytes(b[4 * n + 4..4 * n + 8].try_into().unwrap());
-            let a = u64::from(lo) | u64::from(hi) << 32;
-            if a != 0 && crate::hostmem::peek(a, 4).is_some() {
-                super::log_once(format!(
-                    "root block: user dword {n} holds the title address {a:#x} (a pointer the \
-                     title passes as a constant; a shader would dereference a device address)"
-                ));
-            }
-        }
-    }
     Ok(b)
-}
-
-/// Whether `NATIV64_DESCRIPTOR_CHECK` is on (reports title addresses found in root constants).
-fn descriptor_check() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("NATIV64_DESCRIPTOR_CHECK").is_ok_and(|v| v != "0" && !v.is_empty())
-    })
 }
 
 #[cfg(test)]
@@ -284,18 +243,6 @@ mod tests {
 
     fn u64_at(b: &[u8], at: usize) -> u64 {
         u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-    }
-
-    /// A `Mem` from a translate function, for the tests that do not have an import table.
-    struct TestMem<F: Fn(u64) -> Option<u64>>(F);
-
-    impl<F: Fn(u64) -> Option<u64>> Mem for TestMem<F> {
-        fn translate(&mut self, a: u64) -> Option<u64> {
-            (self.0)(a)
-        }
-        fn device_range(&mut self) -> (u64, u64) {
-            (0, u64::MAX)
-        }
     }
 
     #[test]
@@ -343,8 +290,8 @@ mod tests {
             row(3, 8, 1, 14, 2), // another row of the same SGPR: same values
             row(4, 0, 0, 0, 3),
         ];
-        // device = host + 0x100
-        let mut tr = TestMem(|a| Some(a + 0x100));
+        // device = host + 0x100, 0x40 bytes imported from there on
+        let mut tr = |a: u64| Some((a + 0x100, 0x40));
         let b = fill(&rows, &args, 0xabc0, &mut tr).unwrap();
         assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x1000 + 0x100, 1));
         assert_eq!(
@@ -355,7 +302,10 @@ mod tests {
         assert_eq!(u32_at(&b, 4 * 14), 0x40 + 0x100);
         assert_eq!(u64_at(&b, 128 + 8 * 14), 0x2_0000_0140);
         assert_eq!(u64_at(&b, 384), 0xabc0);
-        assert_eq!(BLOCK, 408);
+        assert_eq!(u32_at(&b, 392 + 4 * 14), 0x40);
+        assert_eq!(u32_at(&b, 392 + 4 * 8), 0, "a root descriptor has no reach");
+        assert_eq!(BLOCK, 520);
+        const { assert!(STRIDE >= BLOCK && STRIDE.is_multiple_of(64)) };
         // a new root signature forgets the arguments
         args.apply(&Command::RootSignature {
             compute: false,
@@ -379,21 +329,18 @@ mod tests {
             view: RootView::Cbv,
             address: 0x5000,
         });
-        let Err(FillError::Memory(e)) =
-            fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut TestMem(|_| None))
-        else {
+        let Err(FillError::Memory(e)) = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut |_| None) else {
             panic!()
         };
         assert!(e.contains("0x5000"), "{e}");
-        let Err(FillError::Layout(e)) =
-            fill(&[row(0, 0, 4, 30, 0)], &args, 0, &mut TestMem(|_| None))
+        let Err(FillError::Layout(e)) = fill(&[row(0, 0, 4, 30, 0)], &args, 0, &mut |_| None)
         else {
             panic!()
         };
         assert!(e.contains("past the root block"), "{e}");
         // two meanings for one user SGPR
         let both = [row(1, 0, 2, 8, 0), row(0, 0, 4, 8, 1)];
-        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &mut TestMem(Some)) else {
+        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &mut |a| Some((a, 1))) else {
             panic!()
         };
         assert!(e.contains("user SGPR 8"), "{e}");

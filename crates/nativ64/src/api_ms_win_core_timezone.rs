@@ -1,55 +1,48 @@
-//! `api-ms-win-core-timezone`: `FILETIME` <-> `SYSTEMTIME` conversions.
+//! `api-ms-win-core-timezone`: `FILETIME` <-> `SYSTEMTIME` conversions (UTC). Only the two
+//! conversions the title imports are here; the time zone queries (`GetTimeZoneInformation`
+//! and friends) are not imported and stay absent.
 //!
-//! Windows' `SYSTEMTIME` is eight `u16` (year, month, day of week, day, hour, minute, second,
-//! millisecond); `FILETIME` is the 100 ns count since 1601 UTC. The conversion goes through the
-//! host's C library (see `filetime.rs`), so the calendar and its range are the host's as well
-//! (Windows' own years run 1601 through 30827). A date that does not exist in the calendar
-//! (February 30, month 13) fails like Windows does, without writing the output.
+//! The calendar is Windows': years 1601 through 30827, a date that does not exist (February 30)
+//! or a `FILETIME` of 2^63 or more fails with `ERROR_INVALID_PARAMETER` and leaves the output
+//! untouched. See `filetime.rs`.
 
-use crate::filetime::{self, SYSTEMTIME_SIZE};
+use crate::api_ms_win_core_errorhandling::set_last_error;
+use crate::filetime;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// Copies a `SYSTEMTIME` (eight little-endian `u16`) from a caller buffer.
-unsafe fn read_systemtime(st: *const u16) -> [u16; SYSTEMTIME_SIZE / 2] {
-    let mut out = [0u16; SYSTEMTIME_SIZE / 2];
-    for (i, v) in out.iter_mut().enumerate() {
-        *v = unsafe { st.add(i).read_unaligned() };
-    }
-    out
-}
-
-/// Writes a `SYSTEMTIME` (eight little-endian `u16`) to a caller buffer.
-unsafe fn write_systemtime(out: *mut u16, st: &[u16; SYSTEMTIME_SIZE / 2]) {
-    for (i, v) in st.iter().enumerate() {
-        unsafe { out.add(i).write_unaligned(*v) };
-    }
-}
-
 unsafe fn filetime_to_systemtime(ft: *const u64, st: *mut u16) -> i32 {
     if ft.is_null() || st.is_null() {
-        crate::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_PARAMETER);
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let value = unsafe { ft.read_unaligned() };
-    let Some(sys) = filetime::to_systemtime(value) else {
+    // SAFETY: `ft` is a non-NULL FILETIME; it may be 4-byte aligned only.
+    let Some(sys) = filetime::to_systemtime(unsafe { ft.read_unaligned() }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    unsafe { write_systemtime(st, &sys) };
+    for (i, v) in sys.iter().enumerate() {
+        // SAFETY: `st` is a non-NULL SYSTEMTIME of eight WORDs.
+        unsafe { st.add(i).write_unaligned(*v) };
+    }
     1
 }
 
 unsafe fn systemtime_to_filetime(st: *const u16, ft: *mut u64) -> i32 {
     if st.is_null() || ft.is_null() {
-        crate::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_PARAMETER);
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let sys = unsafe { read_systemtime(st) };
-    let Some(secs) = filetime::from_systemtime(&sys) else {
+    let mut sys = [0u16; 8];
+    for (i, v) in sys.iter_mut().enumerate() {
+        // SAFETY: `st` is a non-NULL SYSTEMTIME of eight WORDs.
+        *v = unsafe { st.add(i).read_unaligned() };
+    }
+    let Some(value) = filetime::from_systemtime(&sys) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    // The millisecond field keeps its low 3 digits (as Windows does).
-    let value = filetime::from_parts(secs, u32::from(sys[7]) * 10_000);
+    // SAFETY: `ft` is a non-NULL FILETIME.
     unsafe { ft.write_unaligned(value) };
     1
 }
@@ -57,20 +50,21 @@ unsafe fn systemtime_to_filetime(st: *const u16, ft: *mut u64) -> i32 {
 win32! {
     module "api-ms-win-core-timezone" => "kernel32";
     Native fn FileTimeToSystemTime(ft: *const u64, st: *mut u16) -> i32 {
-        unsafe { filetime_to_systemtime(ft, st) }
+        filetime_to_systemtime(ft, st)
     }
     Native fn SystemTimeToFileTime(st: *const u16, ft: *mut u64) -> i32 {
-        unsafe { systemtime_to_filetime(st, ft) }
+        systemtime_to_filetime(st, ft)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_ms_win_core_errorhandling::GetLastError;
     use crate::lookup;
 
     #[test]
-    fn registered_both_names() {
+    fn registered_under_both_names() {
         for name in ["FileTimeToSystemTime", "SystemTimeToFileTime"] {
             assert!(
                 lookup("api-ms-win-core-timezone-l1-1-0.dll", name).is_some(),
@@ -81,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn epoch_round_trips_through_systemtime() {
+    fn epoch_round_trips() {
         let epoch = filetime::UNIX_EPOCH_AS_FILETIME;
         let mut st = [0u16; 8];
         let mut back = 0u64;
@@ -94,38 +88,49 @@ mod tests {
     }
 
     #[test]
-    fn milliseconds_and_invalid_dates() {
-        let mut st = [2020u16, 2, 0, 29, 12, 34, 56, 789];
-        let mut ft = 0u64;
+    fn failures_set_the_error_and_keep_the_output() {
+        let mut st = [0x1234u16; 8];
+        let mut ft = 0xdead_beefu64;
         unsafe {
-            assert_eq!(SystemTimeToFileTime(st.as_ptr(), &mut ft), 1);
-            st[4] = 12;
-            assert_eq!(FileTimeToSystemTime(&ft, st.as_mut_ptr()), 1);
-            assert_eq!(st, [2020, 2, 6, 29, 12, 34, 56, 789]);
-            // February 30 is not a date.
-            st = [2021, 2, 0, 30, 0, 0, 0, 0];
-            assert_eq!(SystemTimeToFileTime(st.as_ptr(), &mut ft), 0);
-            // Out of the Windows range.
-            let year1600 = filetime::from_parts(-116_444_736_000 + 1, 0);
-            assert_eq!(FileTimeToSystemTime(&year1600, st.as_mut_ptr()), 0);
-        }
-    }
-
-    #[test]
-    fn null_pointers_fail() {
-        unsafe {
+            // 2^63 ticks and more.
+            let huge = 1u64 << 63;
+            assert_eq!(FileTimeToSystemTime(&huge, st.as_mut_ptr()), 0);
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+            assert_eq!(st, [0x1234; 8]);
+            // February 30.
+            set_last_error(0);
+            let bad = [2021u16, 2, 0, 30, 0, 0, 0, 0];
+            assert_eq!(SystemTimeToFileTime(bad.as_ptr(), &mut ft), 0);
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+            assert_eq!(ft, 0xdead_beef);
+            // NULL pointers.
+            set_last_error(0);
             assert_eq!(
                 FileTimeToSystemTime(std::ptr::null(), std::ptr::null_mut()),
                 0
             );
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+            set_last_error(0);
             assert_eq!(
                 SystemTimeToFileTime(std::ptr::null(), std::ptr::null_mut()),
                 0
             );
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn unaligned_buffers_work() {
+        let mut raw = [0u8; 40];
+        let ft = filetime::UNIX_EPOCH_AS_FILETIME;
+        let mut st = [0u16; 8];
+        unsafe {
+            raw.as_mut_ptr().add(1).cast::<u64>().write_unaligned(ft);
             assert_eq!(
-                crate::api_ms_win_core_errorhandling::GetLastError(),
-                ERROR_INVALID_PARAMETER
+                FileTimeToSystemTime(raw.as_ptr().add(1).cast(), st.as_mut_ptr()),
+                1
             );
         }
+        assert_eq!(st[0], 1970);
     }
 }

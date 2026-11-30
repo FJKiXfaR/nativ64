@@ -134,42 +134,6 @@ static RECENT: std::sync::Mutex<std::collections::VecDeque<(u32, usize)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 const RECENT_MAX: usize = 512;
 
-/// The imports called before the last hardware fault (newest last): the pre-crash view, since
-/// the fault hook snapshots the ring before any handler (the crash reporter) adds its calls.
-static BEFORE_FAULT: std::sync::Mutex<Option<Vec<(String, usize)>>> = std::sync::Mutex::new(None);
-
-/// Snapshots the import ring: installed as the SEH fault hook.
-pub fn snapshot_imports() {
-    let mut slot = BEFORE_FAULT.lock().unwrap_or_else(|p| p.into_inner());
-    *slot = Some(recent_imports());
-}
-
-/// The imports called before the last hardware fault (empty when the hook has not run).
-pub fn imports_before_fault() -> Vec<(String, usize)> {
-    BEFORE_FAULT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-        .unwrap_or_default()
-}
-
-/// The last imports called (their names, newest last) with the guest return address of the
-/// call, which names the code that asked for the import.
-pub fn recent_imports() -> Vec<(String, usize)> {
-    let recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
-    let traced = TRACED.lock().unwrap_or_else(|p| p.into_inner());
-    recent
-        .iter()
-        .map(|&(i, ret)| {
-            let name = traced
-                .get(i as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("<trace {i}>"));
-            (name, ret)
-        })
-        .collect()
-}
-
 /// Substrings from `NATIV64_TRACE_FILTER` (comma-separated); `None` traces every import.
 fn trace_filter() -> &'static Option<Vec<String>> {
     static FILTER: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();

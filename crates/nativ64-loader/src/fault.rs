@@ -37,172 +37,6 @@ fn say(args: std::fmt::Arguments) {
 }
 
 /// Prints `image+0xOFF` / `dll+0xOFF` for a guest `rip`.
-/// `image+0x…`, `dll+0x…` or a bare address for `rip`.
-pub fn location(rip: u64) -> String {
-    let mut out = String::new();
-    let base = IMAGE_BASE.load(Ordering::Relaxed);
-    let size = IMAGE_SIZE.load(Ordering::Relaxed) as u64;
-    if base != 0 && rip >= base && rip < base + size {
-        out.push_str(&format!("image+{:#x}", rip - base));
-        return out;
-    }
-    for i in 0..DLL_COUNT.load(Ordering::Acquire).min(MAX_DLLS) {
-        let b = DLL_BASE[i].load(Ordering::Relaxed);
-        if rip >= b && rip < DLL_END[i].load(Ordering::Relaxed) {
-            let mut n = [0u8; NAME_LEN];
-            for (d, s) in n.iter_mut().zip(&DLL_NAME[i]) {
-                *d = s.load(Ordering::Relaxed);
-            }
-            let len = n.iter().position(|&c| c == 0).unwrap_or(NAME_LEN);
-            out.push_str(&format!(
-                "{}+{:#x}",
-                String::from_utf8_lossy(&n[..len]),
-                rip - b
-            ));
-            return out;
-        }
-    }
-    out.push_str(&format!("{rip:#x}"));
-    out
-}
-
-/// The address the running binary's first mapping starts at minus its file offset: the load
-/// base of nativ64 itself (set at [`install`]; 0 when unknown).
-static HOST_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The process's mappings, readable from the signal handler (one read, no allocation).
-struct MapsCell(std::cell::UnsafeCell<[u8; 1048576]>);
-// SAFETY: only the signal handler and the reader below touch it, and a crash ends the process.
-unsafe impl Sync for MapsCell {}
-static MAPS: MapsCell = MapsCell(std::cell::UnsafeCell::new([0; 1048576]));
-static MAPS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Reads `/proc/self/maps` into [`MAPS`] (open/read only: safe in a signal handler).
-fn load_maps() {
-    let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY) };
-    if fd < 0 {
-        return;
-    }
-    let n = unsafe { libc::read(fd, MAPS.0.get().cast::<libc::c_void>(), 262144) };
-    unsafe { libc::close(fd) };
-    MAPS_LEN.store(n.max(0) as usize, Ordering::Relaxed);
-}
-
-/// The `/proc/self/maps` line of a host address: `(start, file offset, path)`.
-fn mapping_of(addr: u64) -> Option<(u64, u64, [u8; 96])> {
-    let n = MAPS_LEN.load(Ordering::Relaxed);
-    if n == 0 {
-        return None;
-    }
-    // SAFETY: `MAPS` was filled by `load_maps` before this call.
-    let buf = unsafe { &*MAPS.0.get() };
-    let buf = &buf[..n];
-    let parse = |b: &[u8]| -> Option<u64> {
-        std::str::from_utf8(b)
-            .ok()
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-    };
-    for line in buf.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b' ');
-        let range = fields.next().unwrap_or(b"");
-        let dash = range.iter().position(|&b| b == b'-')?;
-        let (lo, hi) = (parse(&range[..dash]), parse(&range[dash + 1..]));
-        let (Some(lo), Some(hi)) = (lo, hi) else {
-            continue;
-        };
-        if addr < lo || addr >= hi {
-            continue;
-        }
-        let _ = fields.next();
-        let off = fields.next().and_then(parse).unwrap_or(0);
-        let mut path = [0u8; 96];
-        if let Some(slash) = line.iter().position(|&b| b == b'/') {
-            let p = &line[slash..];
-            let k = p.len().min(path.len() - 1);
-            path[..k].copy_from_slice(&p[..k]);
-        }
-        return Some((lo, off, path));
-    }
-    None
-}
-
-/// The load base of `/proc/self/exe`: the mapping of the running binary with its file offset
-/// subtracted.
-fn find_host_base() -> u64 {
-    let exe = std::fs::read_link("/proc/self/exe").ok();
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        return 0;
-    };
-    let Some(link) = &exe else { return 0 };
-    let want = link.to_str().unwrap_or("");
-    for line in maps.lines() {
-        let mut fields = line.split(' ');
-        let range = fields.next().unwrap_or("");
-        let perms = fields.next().unwrap_or("");
-        let off = fields.next().unwrap_or("0");
-        let path = fields.collect::<Vec<_>>().join(" ");
-        if path.trim().is_empty() || !path.trim().ends_with(want) || !perms.starts_with('r') {
-            continue;
-        }
-        let Some((lo, _)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(lo), Ok(off)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(off, 16)) else {
-            continue;
-        };
-        return lo.saturating_sub(off);
-    }
-    0
-}
-
-/// Prints where a host address lies: the module and the offset into it (resolvable with
-/// `addr2line` for the module's binary).
-fn say_host_address(addr: u64) {
-    match mapping_of(addr) {
-        Some((start, off, path)) => {
-            let n = path.iter().position(|&b| b == 0).unwrap_or(path.len());
-            let file = String::from_utf8_lossy(&path[..n]).into_owned();
-            say(format_args!(
-                "\nnativ64: host {addr:#x} in {file}+{:#x}",
-                addr - start + off
-            ));
-        }
-        None => say(format_args!("\nnativ64: host {addr:#x} is in no mapping")),
-    }
-}
-
-/// The host call chain of a fault, each frame as module+offset (glibc's unwinder, which does
-/// not need frame pointers).
-fn say_host_backtrace() {
-    let mut buf = [std::ptr::null_mut(); 32];
-    // SAFETY: `buf` is a valid array of pointers; `backtrace` is glibc's.
-    let n = unsafe { libc::backtrace(buf.as_mut_ptr(), buf.len() as libc::c_int) };
-    say(format_args!("nativ64: host stack ({n} frames):"));
-    let base = HOST_BASE.load(Ordering::Relaxed);
-    for frame in buf.iter().take(n as usize) {
-        let addr = *frame as u64;
-        if let Some((start, off, path)) = mapping_of(addr) {
-            let k = path.iter().position(|&b| b == 0).unwrap_or(path.len());
-            let file = String::from_utf8_lossy(&path[..k]).into_owned();
-            say(format_args!(" {file}+{:#x}", addr - start + off));
-        } else if base != 0 && addr >= base && addr - base < (16 << 20) {
-            say(format_args!(" nativ64+{:#x}", addr - base));
-        } else {
-            say(format_args!(" {addr:#x}"));
-        }
-    }
-    say(format_args!(
-        "\n (maps {} bytes{})",
-        MAPS_LEN.load(Ordering::Relaxed),
-        if MAPS_LEN.load(Ordering::Relaxed) >= 1048576 {
-            ", truncated"
-        } else {
-            ""
-        }
-    ));
-    say(format_args!("\n"));
-}
-
 fn say_location(rip: u64) {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     let size = IMAGE_SIZE.load(Ordering::Relaxed) as u64;
@@ -228,6 +62,68 @@ fn say_location(rip: u64) {
 
 /// For a fatal fault in host code (our binary, a system library): its file and the offset there,
 /// for addr2line. Not for the sampler: `dladdr` takes the loader's lock, which the sampled thread
+/// may hold.
+fn say_host_location(rip: u64) {
+    // SAFETY: `dladdr` only reads the loader's tables; `di` is plain data it fills.
+    let mut di: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(rip as *const libc::c_void, &mut di) } != 0
+        && !di.dli_fbase.is_null()
+        && !di.dli_fname.is_null()
+    {
+        // SAFETY: a NUL-terminated path the loader keeps for the process lifetime.
+        let file = unsafe { std::ffi::CStr::from_ptr(di.dli_fname) }.to_string_lossy();
+        let file = file.rsplit('/').next().unwrap_or("?");
+        say(format_args!(" ({file}+{:#x})", rip - di.dli_fbase as u64));
+    }
+}
+
+/// For a fatal fault in our binary: candidate return addresses into it found in the first two
+/// pages of the stack, as `<- file+0xOFF` (data pointers into the binary show up too; addr2line
+/// tells them apart). The faulting rip alone often lands in a shared helper (a copy, a hash).
+fn say_host_frames(rip: u64, rsp: u64) {
+    let base_of = |v: u64| {
+        // SAFETY: as in `say_host_location`.
+        let mut di: libc::Dl_info = unsafe { std::mem::zeroed() };
+        (unsafe { libc::dladdr(v as *const libc::c_void, &mut di) } != 0)
+            .then_some(di.dli_fbase as u64)
+    };
+    let Some(ours) = base_of(say_host_frames as fn(u64, u64) as usize as u64) else {
+        return;
+    };
+    if base_of(rip) != Some(ours) {
+        return;
+    }
+    let mut addr = rsp & !7;
+    let mut found = 0;
+    let mut buf = [0u64; 512];
+    'pages: for _ in 0..2 {
+        let len = 4096 - (addr & 0xfff) as usize;
+        let local = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: len,
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut libc::c_void,
+            iov_len: len,
+        };
+        // SAFETY: reads our own memory into `buf`; an unmapped page fails instead of faulting.
+        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        if n != len as isize {
+            break;
+        }
+        for &v in &buf[..len / 8] {
+            if v > ours && base_of(v) == Some(ours) {
+                say(format_args!(" <- {:#x}", v - ours));
+                found += 1;
+                if found == 16 {
+                    break 'pages;
+                }
+            }
+        }
+        addr += len as u64;
+    }
+}
+
 /// The report of an exception nobody handled (`nativ64::seh`'s fatal hook): same shape as a
 /// fault in host code, then ends the process.
 fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord) {
@@ -238,33 +134,6 @@ fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord) {
     ));
     say_location(r.address as u64);
     say(format_args!("\n"));
-    // The imports called just before the fault and the guest stack above it: what a crash in
-    // the title (no symbols) needs to be diagnosed.
-    let ctx = nativ64::seh::last_fault_context();
-    if !ctx.is_null() {
-        let line = unsafe { nativ64::seh::backtrace_line(ctx as *mut u8, 48) };
-        say(format_args!("{line}\n"));
-    }
-    let before = crate::stubs::imports_before_fault();
-    if !before.is_empty() {
-        say(format_args!(
-            "nativ64: the {} imports before the fault (the ring up to the fault):\n",
-            before.len()
-        ));
-        for (name, ret) in before.iter().rev().take(40).rev() {
-            say(format_args!("  {name} from {}\n", location(*ret as u64)));
-        }
-    }
-    let recent = crate::stubs::recent_imports();
-    if !recent.is_empty() {
-        say(format_args!(
-            "nativ64: the {} imports before the fault:\n",
-            recent.len()
-        ));
-        for (name, ret) in recent {
-            say(format_args!("  {name} from {}\n", location(ret as u64)));
-        }
-    }
     unsafe { libc::_exit(139) }
 }
 
@@ -402,9 +271,9 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
         "nativ64: fatal {name} ({sig}) at address {addr:#x}, rip {rip:#x}"
     ));
     say_location(rip);
-    load_maps();
-    say_host_address(rip);
-    say_host_backtrace();
+    say_host_location(rip);
+    let rsp = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64 };
+    say_host_frames(rip, rsp);
     say(format_args!("\n"));
     unsafe { libc::_exit(139) }
 }
@@ -431,9 +300,7 @@ pub fn install(base: u64, size: usize) {
         std::env::var_os("NATIV64_NO_SEH").is_some_and(|v| v != "0" && !v.is_empty()),
         Ordering::Relaxed,
     );
-    HOST_BASE.store(find_host_base(), Ordering::Relaxed);
     nativ64::seh::set_fatal_hook(report_unhandled);
-    nativ64::seh::set_fault_hook(crate::stubs::snapshot_imports);
     if std::env::var_os("NATIV64_TRACE_FAULTS").is_some_and(|v| v != "0" && !v.is_empty()) {
         nativ64::seh::set_fault_trace();
     }
@@ -942,155 +809,6 @@ pub(crate) unsafe fn emulate_clzero(
     true
 }
 
-/// Emulates the cache write-back hints the console CPU has and this host may lack: `clwb`
-/// (`66 0f ae /6`), `clflushopt` (`66 0f ae /7`) and `clflush` (`0f ae /7`). All three are
-/// hints: x86 caches are coherent, so writing a line back or dropping it leaves no state a
-/// program can observe. The title uses them to hand CPU-written data to the GPU, which reads the
-/// same memory here, so doing nothing is exact enough for now; it may need a real flush once
-/// CPU writes land in device-local memory.
-///
-/// Returns the instruction's length, `None` when `code` is not one of them. Only memory forms
-/// are hints: `66 0f ae /6` with `modrm >> 6 == 3` is not `clwb`, and without the `66` prefix
-/// `/6` is `xsaveopt`, which is not ours to skip.
-///
-/// # Safety
-/// `code` points at the faulting instruction, readable for as many bytes as it is long; `fwd` is
-/// how many bytes are readable from it.
-pub(crate) unsafe fn emulate_cache_hint(code: *const u8, fwd: usize) -> Option<usize> {
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefixed = fwd > 0 && b(0) == 0x66;
-    let mut at = usize::from(prefixed);
-    if fwd > at && b(at) & 0xf0 == 0x40 {
-        at += 1;
-    }
-    if fwd < at + 3 || b(at) != 0x0f || b(at + 1) != 0xae {
-        return None;
-    }
-    let modrm = b(at + 2);
-    let reg = (modrm >> 3) & 7;
-    // /6 with 66 is CLWB (without it, XSAVEOPT); /7 is CLFLUSH(OPT), the 66 form being the
-    // "optimized" one. Only a memory operand is a hint.
-    if modrm >> 6 == 3 || !matches!((prefixed, reg), (true, 6 | 7) | (false, 7)) {
-        return None;
-    }
-    let rm = modrm & 7;
-    let mut len = at + 3;
-    let sib = rm == 4;
-    if sib {
-        if fwd < len + 1 {
-            return None;
-        }
-        len += 1;
-    }
-    let disp = match modrm >> 6 {
-        0 if rm == 5 => 4,
-        0 if sib && b(len - 1) & 7 == 5 => 4,
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    len += disp;
-    (len <= fwd).then_some(len)
-}
-
-/// The base register of a cache-hint instruction: `(length, register)` for the plain `[reg]`
-/// operand the flush loops use, `None` for every other form.
-///
-/// # Safety
-/// `code` points at the faulting instruction, readable for as many bytes as it is long.
-unsafe fn cache_hint_base(code: *const u8, fwd: usize) -> Option<(usize, usize)> {
-    let len = unsafe { emulate_cache_hint(code, fwd) }?;
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let mut at = usize::from(fwd > 0 && b(0) == 0x66);
-    let rex = if fwd > at && b(at) & 0xf0 == 0x40 {
-        let r = b(at);
-        at += 1;
-        r
-    } else {
-        0
-    };
-    let modrm = b(at + 2);
-    if modrm >> 6 != 0 || matches!(modrm & 7, 4 | 5) {
-        return None;
-    }
-    Some((len, usize::from(modrm & 7 | (rex & 1) << 3)))
-}
-
-/// Emulates the buffer-flushing loop compilers build around `clwb` in one trap, so a title's
-/// "write this resource back" loop does not pay a SIGILL per 64-byte line:
-///
-/// ```text
-/// top: clwb [a]              ; a = rax, r9, ... any plain base register
-///      add  a, 0x40
-///      cmp  a, b
-///      jbe  top
-/// ```
-///
-/// The hints themselves write back cache lines that are coherent here anyway, so the whole loop
-/// has no memory effect; only the arithmetic and the flags are applied, in constant time.
-/// Returns true when `code` is that loop.
-///
-/// # Safety
-/// `code` points at the faulting instruction, readable for `fwd` bytes.
-pub(crate) unsafe fn emulate_cache_hint_loop(regs: &mut Regs, code: *const u8, fwd: usize) -> bool {
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let Some((len, a)) = (unsafe { cache_hint_base(code, fwd) }) else {
-        return false;
-    };
-    let add = len;
-    if fwd < add + 9 {
-        return false;
-    }
-    // add rA, 0x40: REX.W 83 /0 ib.
-    let rex_a = b(add);
-    if rex_a & 0xf8 != 0x48
-        || b(add + 1) != 0x83
-        || b(add + 2) & 0xf8 != 0xc0
-        || b(add + 3) != 0x40
-        || usize::from(b(add + 2) & 7 | (rex_a & 1) << 3) != a
-    {
-        return false;
-    }
-    // cmp rA, rB: REX.W 39 /r.
-    let cmp = add + 4;
-    let rex_c = b(cmp);
-    if rex_c & 0xf8 != 0x48 || b(cmp + 1) != 0x39 {
-        return false;
-    }
-    let modrm = b(cmp + 2);
-    if modrm >> 6 != 3 {
-        return false;
-    }
-    let rm = usize::from(modrm & 7 | (rex_c & 1) << 3);
-    let limit = usize::from((modrm >> 3) & 7 | (rex_c & 4) << 1);
-    if rm != a {
-        return false;
-    }
-    // jbe back to `code`.
-    let jbe = cmp + 3;
-    if b(jbe) != 0x76 {
-        return false;
-    }
-    let target = (code as isize + jbe as isize + 2 + b(jbe + 1) as i8 as isize) as usize;
-    if target != code as usize {
-        return false;
-    }
-    let start = regs.gpr[a];
-    let limit_value = regs.gpr[limit];
-    let end = if limit_value >= start {
-        // The loop runs once per line starting at `start` while the incremented value stays
-        // below the limit: the last pass leaves `a` just past it.
-        let passes = (limit_value - start) / 0x40 + 1;
-        start.wrapping_add(passes.wrapping_mul(0x40))
-    } else {
-        start.wrapping_add(0x40)
-    };
-    regs.gpr[a] = end;
-    regs.eflags = regs.eflags & !CMP_FLAGS | cmp_flags(end, limit_value);
-    regs.rip += (jbe + 2) as u64;
-    true
-}
-
 /// Emulates the AMD-only SSE4a `extrq` / `insertq` (register forms: `66 0f 78 /0 ib ib`,
 /// `66 0f 79`, `f2 0f 78 ib ib`, `f2 0f 79`, optional REX) on the saved XMM registers, as the
 /// vendor manual defines them; returns the instruction's length, `None` for anything else.
@@ -1184,24 +902,6 @@ unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
         g[libc::REG_RIP as usize] = (rip + 3) as i64;
         return true;
     }
-    // Cache write-back hints: `clwb` (`66 0f ae /6`) and `clflushopt` (`66 0f ae /7`), plus
-    // `clflush` (`0f ae /7`) for a host without it. Hints only, so they are no-ops here.
-    let off = rip as usize & 0xfff;
-    let fwd = 0x1000 - off;
-    // A whole `clwb; add; cmp; jbe` flush loop is one trap: per-instruction skipping would cost
-    // a signal per 64-byte line, which a title's resource flush loops turn into seconds.
-    if emulate_cache_hint_loop(&mut regs, rip as *const u8, fwd) {
-        for (r, i) in regs.gpr.iter().zip(GREG) {
-            g[i as usize] = *r as i64;
-        }
-        g[libc::REG_RIP as usize] = regs.rip as i64;
-        g[libc::REG_EFL as usize] = regs.eflags as i64;
-        return true;
-    }
-    if let Some(len) = emulate_cache_hint(rip as *const u8, fwd) {
-        g[libc::REG_RIP as usize] = (rip + len as u64) as i64;
-        return true;
-    }
     // SSE4a `extrq` / `insertq` (the console CPU is AMD; Intel hosts lack them).
     let fp = (*uc).uc_mcontext.fpregs;
     if !fp.is_null() && matches!(*code, 0x66 | 0xf2) {
@@ -1213,7 +913,8 @@ unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
         }
     }
     // Stay inside the page of the faulting instruction: the neighbouring one may be unmapped.
-    if !emulate_clzero(&mut regs, rip as *const u8, off, fwd) {
+    let off = rip as usize & 0xfff;
+    if !emulate_clzero(&mut regs, rip as *const u8, off, 0x1000 - off) {
         return false;
     }
     for (r, i) in regs.gpr.iter().zip(GREG) {
@@ -1469,172 +1170,6 @@ mod tests {
             for i in 0..4096 {
                 let inside = (64..64 + 256).contains(&i);
                 assert_eq!(*data.add(i) == 0, inside, "byte {i}");
-            }
-        }
-    }
-
-    #[test]
-    fn cache_hint_lengths() {
-        // (bytes, length): CLWB with the console's own register form and every displacement
-        // shape, CLFLUSHOPT, CLFLUSH.
-        let cases: [(&[u8], usize); 8] = [
-            (&[0x66, 0x41, 0x0f, 0xae, 0x31], 5), // clwb [r9] - the title's own encoding
-            (&[0x66, 0x0f, 0xae, 0x30], 4),       // clwb [rax]
-            (&[0x66, 0x0f, 0xae, 0x70, 0x40], 5), // clwb [rax+0x40]
-            (&[0x66, 0x0f, 0xae, 0x7c, 0x24, 0x18], 6), // clwb [rsp+0x18] (SIB, disp8)
-            (&[0x66, 0x0f, 0xae, 0x3d, 0, 0, 0, 0], 8), // clwb [rip+0] (disp32)
-            (&[0x66, 0x0f, 0xae, 0x3c, 0x25, 0, 0, 0, 0], 9), // clwb [disp32] (SIB base 5)
-            (&[0x66, 0x0f, 0xae, 0x38], 4),       // clflushopt [rax]
-            (&[0x0f, 0xae, 0x78, 0x08], 4),       // clflush [rax+8]
-        ];
-        for (bytes, len) in cases {
-            assert_eq!(
-                unsafe { emulate_cache_hint(bytes.as_ptr(), bytes.len()) },
-                Some(len),
-                "{bytes:x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn not_cache_hints() {
-        // Not `/7` (or `/6` with 66): `fxsave`, `xsaveopt`, `ldmxcsr`, `clwb` register form,
-        // another opcode, and an instruction that runs past what is readable.
-        for bytes in [
-            &[0x0f, 0xae, 0x00][..],             // fxsave [rax]
-            &[0x0f, 0xae, 0x30][..],             // xsaveopt [rax]
-            &[0x0f, 0xae, 0x10][..],             // ldmxcsr [rax]
-            &[0x66, 0x0f, 0xae, 0xf0][..],       // clwb xmm/register form is not a thing
-            &[0x0f, 0x01, 0xfc][..],             // clzero
-            &[0x66, 0x0f, 0xae][..],             // truncated
-            &[0x66, 0x0f, 0xae, 0x7c, 0x24][..], // truncated SIB/disp
-        ] {
-            assert_eq!(
-                unsafe { emulate_cache_hint(bytes.as_ptr(), bytes.len()) },
-                None,
-                "{bytes:x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn cache_hint_loop_is_skipped_in_one_trap() {
-        // clwb [rax]; add rax,0x40; cmp rax,rcx; jbe back (the title's flush loop shape).
-        let code = [
-            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x76, 0xf3,
-        ];
-        let mut regs = Regs {
-            rip: 0x1000,
-            ..Regs::default()
-        };
-        regs.gpr[0] = 0x1000;
-        regs.gpr[1] = 0x107f;
-        assert!(unsafe { emulate_cache_hint_loop(&mut regs, code.as_ptr(), code.len()) });
-        // Passes at 0x1000 and 0x1040; 0x1080 is past 0x107f.
-        assert_eq!(regs.gpr[0], 0x1080);
-        assert_eq!(regs.rip, 0x1000 + 13);
-        assert_eq!(regs.eflags & CMP_FLAGS, cmp_flags(0x1080, 0x107f));
-    }
-
-    #[test]
-    fn cache_hint_loop_with_a_rex_base_and_no_passes_left() {
-        // clwb [r9]; add r9,0x40; cmp r9,rcx; jbe back, with r9 already past rcx.
-        let code = [
-            0x66, 0x41, 0x0f, 0xae, 0x31, 0x49, 0x83, 0xc1, 0x40, 0x49, 0x39, 0xc9, 0x76, 0xf2,
-        ];
-        let mut regs = Regs {
-            rip: 0x2000,
-            ..Regs::default()
-        };
-        regs.gpr[9] = 0x8000;
-        regs.gpr[1] = 0x4000;
-        assert!(unsafe { emulate_cache_hint_loop(&mut regs, code.as_ptr(), code.len()) });
-        assert_eq!(regs.gpr[9], 0x8040);
-        assert_eq!(regs.rip, 0x2000 + 14);
-        assert_eq!(regs.eflags & CMP_FLAGS, cmp_flags(0x8040, 0x4000));
-        // A limit that is not the compared register, or a jump elsewhere, is not that loop.
-        let mut other = code;
-        other[10] = 0xca; // cmp r10, rcx: the compared register is not the flushed one
-        let mut r = Regs {
-            rip: 0x2000,
-            ..Regs::default()
-        };
-        assert!(!unsafe { emulate_cache_hint_loop(&mut r, other.as_ptr(), other.len()) });
-        let mut away = code;
-        away[13] = 0xf0; // jbe somewhere else
-        assert!(!unsafe { emulate_cache_hint_loop(&mut r, away.as_ptr(), away.len()) });
-    }
-
-    #[test]
-    fn cpu_without_clwb_runs_a_real_flush_loop() {
-        // cpuid leaf 7 EBX bit 24: CLWB. Present: the loop never traps and the test says nothing.
-        if std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 24) != 0 {
-            return;
-        }
-        let _g = GUEST.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            let page = libc::mmap(
-                std::ptr::null_mut(),
-                8192,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            ) as *mut u8;
-            assert_ne!(page as isize, -1);
-            // mov rax,rdi; mov rcx,rsi; top: clwb [rax]; add rax,0x40; cmp rax,rcx; jbe top; ret
-            let code: [u8; 20] = [
-                0x48, 0x89, 0xf8, 0x48, 0x89, 0xf1, 0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40,
-                0x48, 0x39, 0xc8, 0x76, 0xf3, 0xc3,
-            ];
-            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
-            let data = page.add(4096);
-            std::ptr::write_bytes(data, 0xff, 256);
-            install(page as u64, 4096);
-            setup_thread();
-            let f: extern "C" fn(*mut u8, *mut u8) -> u64 = std::mem::transmute(page);
-            // The loop passes at +0, +64, +128, +192 and leaves rax at +256.
-            let end = f(data, data.add(192));
-            assert_eq!(end, data as u64 + 256);
-            // A write-back hint leaves the data as it was.
-            for i in 0..256 {
-                assert_eq!(*data.add(i), 0xff, "byte {i}");
-            }
-        }
-    }
-
-    #[test]
-    fn cpu_without_clwb_runs_real_instruction() {
-        // cpuid leaf 7 EBX bit 24: CLWB. Present: the CPU never traps, nothing to test.
-        let has = std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 24) != 0;
-        if has {
-            return;
-        }
-        let _g = GUEST.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            let page = libc::mmap(
-                std::ptr::null_mut(),
-                8192,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            ) as *mut u8;
-            assert_ne!(page as isize, -1);
-            // mov rax, rdi; clwb [rax]; mov eax,42; ret
-            let code: [u8; 13] = [
-                0x48, 0x89, 0xf8, 0x66, 0x0f, 0xae, 0x30, 0xb8, 0x2a, 0, 0, 0, 0xc3,
-            ];
-            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
-            let data = page.add(4096);
-            std::ptr::write_bytes(data, 0xff, 64);
-            install(page as u64, 4096);
-            setup_thread();
-            let f: extern "C" fn(*mut u8) -> u32 = std::mem::transmute(page);
-            assert_eq!(f(data), 42);
-            // A write-back hint leaves memory as it was.
-            for i in 0..64 {
-                assert_eq!(*data.add(i), 0xff, "byte {i}");
             }
         }
     }

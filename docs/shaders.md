@@ -501,6 +501,250 @@ facts in `Masks`, the table and emitter in `spirv/`):
   whole-wave tails), `v_permlanex16` 1151 (cs 923), `s_ff1` cs 787, `v_writelane` cs 709.
   `--structure --stats` now prints the first failing blob of each error kind.
 
+**As built (7c)** (same corpus; `structure/wave.rs`, `structure/uniform.rs`, the subgroup
+operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
+- **Whole-wave sections** (item 5). A section is the code of one block from an
+  `s_or_saveexec` with all-ones to the `s_mov` that restores the saved EXEC. It is simulated on
+  32 or 64 lanes; each lane holds a constant, or the combination by one operation of a set of
+  lanes of one value. Modelled: `s_mov exec, const`, DPP16 (quad, row shifts / rotates /
+  mirrors / share / xmask) and DPP8, `v_permlane(x)16`, `v_readlane` at a constant lane,
+  `v_readfirstlane`, add / min / max (u32, i32, f32) and and / or / xor, and the
+  inclusive-minus-own subtraction. A value read after the section must be a `Reduce`,
+  `InclusiveScan` or `ExclusiveScan` of its input over all lanes: it becomes
+  `OpGroupNonUniform*` (`LaneUse::WaveOut`) and the rest of the lane-crossing instructions are
+  dropped (`WaveSkip`). The input must be defined inside the section, before its use (the
+  `v_cndmask` that sets inactive lanes to the identity); the emitter keeps its value in a
+  variable of its own. The old value of a VGPR that is written in every lane is not a read, so
+  a later section may reuse the temporaries. Anything else refuses the whole section. The DPP
+  row rotate direction is **[unverified]** (reductions and scans do not depend on it as far as
+  the corpus shows). Float sums take the host's order.
+- **Quad operations** (item 6). `ds_swizzle_b32` in quad mode (or bitmask mode that leaves the
+  bits above the quad alone), DPP `quad_perm` and a `dpp8` that is the same in both quads:
+  `QuadBroadcast`, `QuadSwap`, or a select over broadcasts on the host lane's low two bits.
+  Helper invocations get no special handling beyond what the host's quad operations give
+  **[unverified on a device]**.
+- **Masks as data** (item 7). `s_bcnt1` = ballot bit count; `s_ff1` read only by `v_readlane` =
+  `BallotFindLSB` then `Shuffle`; `v_mbcnt` of a mask = exclusive ballot count; `s_cmp_eq/lg`
+  of a mask with zero or with a mask = `Any` / `All`. In a program that reads the console lane
+  index, the three that number host lanes stay refused. A spill slot may hold a lane mask (the
+  lane's bit); each `v_readlane` takes the kind of the writes it can see, so a compiler may
+  reuse a lane for both kinds (a read that may see both refuses the VGPR).
+- **Refusals** (item 8) are what the structurer already reports as cross-lane, by instruction
+  name: `v_readlane` at a computed lane, `v_writelane` outside slots, `ds_bpermute`, DPP and
+  `v_permlanex16` outside a modelled section, swizzles that leave the quad.
+- Every program with a subgroup operation declares `MaximallyReconvergesKHR`.
+- **Wave evaluator**: `interp_wave` runs the lanes in lock step with a host width (subgroup
+  results computed per group of that width).
+- **Host requirements** (`backend/vk/subgroup.rs`, the one list): basic, vote, arithmetic,
+  ballot, shuffle and quad in compute and fragment, `subgroupSize` of 4 or more. Vertex
+  support is per pipeline (lavapipe has none: such a vertex program is refused there), as are
+  quads outside compute and fragment (`quadOperationsInAllStages`).
+  `VK_KHR_shader_maximal_reconvergence` is enabled when present; else its declaration is
+  removed from the modules and divergent subgroup operations follow the driver's own
+  reconvergence.
+- **Device test**: `translate_wave` is the probe over one workgroup of 32 or 64 lanes; one
+  program per subgroup feature is compared lane by lane with `interp_wave` on the backend's
+  device (in CI, lavapipe). Passes with subgroups of 8 (lavapipe), 32 (NVIDIA) and 16 or
+  narrower (Intel, which reports 32; the backend refuses it for another feature).
+- Wave64 on a narrower host is not the console's result: such programs are refused where they
+  depend on the other lanes (Wave64 on narrower subgroups, below).
+- **Not done**: the lock-step run still requires every lane to take the same path and reads the
+  `Wave` vote as `Lane`; scalar bits as masks still read bit 0; no product reductions;
+  sections that span blocks.
+- **Corpus** (before = 7b head, after = 7c):
+
+  | | IR | structure before | structure after | SPIR-V valid before | after |
+  |---|---|---|---|---|---|
+  | all | 19066 | 10328 | **13321** (19058 ignoring cross-lane) | 2843 | **3492** |
+  | cs | 2718 | 1086 | 1124 | 275 | 279 |
+  | mesh | 6681 | 5158 | 5236 | 0 | 0 (all stop at `s_load`, chunk 9) |
+  | ps | 8517 | 2985 | 5862 | 2020 | 2665 |
+  | vs | 1150 | 1099 | 1099 | 548 | 548 |
+
+  Cross-lane uses left, by programs: `v_readfirstlane` of a value not proved uniform and in no
+  waterfall (ps 2652, cs 1447, mesh 1445), `v_mov_b32` reading a mask (cs 666, ps 578; seen:
+  a scalar `s_cselect -1, 0` moved to a VGPR), `v_readlane` (ps 221, cs 201), unmodelled
+  sections (`v_permlanex16` ps 148, cs 88), `s_ff1` read as data (cs 236, ps 79).
+- **Split form**: not decided. The largest blocker is `v_readfirstlane`, which items 1-8 leave
+  refused when uniformity is not proved; sampled cases are a loop counter or a scalar copied
+  into a VGPR and merged under lane-wise flow, so a sharper uniformity (or a host-wide
+  broadcast-first with the `WaveReadLaneFirst` meaning) should be measured before XCL's split
+  form.
+
+**As built (7e, first lane)** (`structure/uniform.rs`, `spirv/emit.rs`):
+- A `v_readfirstlane` whose source is not proved uniform and feeds no waterfall is
+  `LaneUse::FirstLane` instead of a cross-lane refusal. Emission: `OpGroupNonUniformBroadcastFirst`
+  where EXEC is proved, else the first lane of the EXEC guard (`BallotFindLSB` + `Shuffle`). It
+  is the first lane of the host subgroup, so the wave rule refuses it ("the first active lane")
+  unless the subgroup width equals the wave width. Guarded reads use a safe shuffle index
+  and fall back to broadcast-first when EXEC is empty. Pixel reads exclude helpers; programs
+  containing WQM are refused until the EXEC WQM state is proved at the read.
+- Sharper uniformity: `s_mov exec, X` where `X` is a scalar copy of an EXEC value gives the
+  lanes of that value back (`within`), so the masks uniform over the saved EXEC stay uniform
+  over the restored one. Copies retain their origin dword and EXEC definition; a wave64
+  restore must restore both matching dwords from the same write (a save / restore around a
+  scalar-uniform branch no longer makes the phis of its region lane-wise).
+- **Corpus** (`--subgroup 32` / `64`): structured 13321 -> 17373; valid on 32 6878 -> 6903
+  (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
+  refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
+
+**As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
+`spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
+PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
+exported dword before rasterization: the low halves occupy an f32 vec4, and paired high
+halves a second f32 vec4 at a fresh location. The PS declares the same locations and
+interpolation decorations. `v_interp_p1ll_f16` / `p1lv_f16` start the sum;
+`v_interp_p2_f16` selects the attribute half (including attribute bit 8), rounds the
+interpolated f32 with `OpFConvert` under `OpExecutionMode RoundingModeRTE 16` (requiring
+`shaderFloat16` and `shaderRoundingModeRTEFloat16`),
+and replaces only the destination half selected by
+`op_sel[3]`. Flat fp16 inputs instead share a `uint Flat` vec4: `v_interp_mov p0` reads the
+unchanged dword, and f16 interpolation extracts the requested bits without a float roundtrip.
+All conversion is shader code and interface metadata; there is no new per-draw allocation.
+RTE is set on the entry point with capability `RoundingModeRTE`, rather than the
+`FPRoundingMode` decoration: in Shader modules that decoration requires a 16-bit storage
+capability and a conversion used by a storage write, not our internal half2 bitcast.
+See [SPIR-V floating-point controls](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_float_controls.html)
+and [the shader decoration validation rules](https://github.com/KhronosGroup/SPIRV-Tools/blob/main/source/val/validate_decorations.cpp).
+**[unverified]** The console may interpolate from f16-rounded P0/P10/P20 deltas rather than
+unpacked vertex values. This can differ from this translation by about one f16 ulp, and more
+on overflow. **[unverified]** f16 denormals may flush without `shaderDenormPreserveFloat16`;
+this translation does not request denormal preservation.
+
+The link requires a unique float signature row (FLOAT32=3 or FLOAT16=6) for the lower
+semantic, producer coverage of its declared components, and matching second-row semantics
+for a packed pair. A packed export record (flags 3) repeats its own row as its second row:
+the upper half it carries is the next generic signature row, after its own, that no export
+record names, assigned to packed exports in row order. Every real VS/mesh and PS pair of
+the corpus (11065 packed inputs) follows this rule. A packed PS input whose second row
+repeats the first names no upper semantic: it links as unpaired, and a high-half read of it
+is refused. FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
+precision 0. The native PS input byte called `mask` is not an xyzw component mask for fp16:
+inputs with byte 0x3 read all four physical parameter channels. Signature masks describe
+logical semantic rows, not a restriction on native interpolation operands. Missing exports are refused only when read, so unused
+fp16 declarations need no producer. Ambiguous signatures, inconsistent
+fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, an
+unpaired high-half read and standalone fp16 PS reads remain `Unsupported`. f16 interpolation
+without the fp16 input flag is refused because it reads raw parameter bits on the console.
+The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
+checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
+f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
+and `mov p10/p20` also remain refused. Rectangle lists with half inputs are refused because
+their geometry-stage interface still assumes ordinary f32 outputs. Lockstep tests execute
+the emitted vertex and pixel SPIR-V on the CPU around reference flat/linear rasterization,
+covering paired and unpacked inputs, both halves and a mismatched link; SPIR-V validation
+checks the resulting interfaces.
+
+`nativ64-shader --spirv --stats [--subgroup <n>] <blob.dxbc>...` keeps standalone totals and
+also reports fp16/packed PS candidates, standalone validated PS, synthetic pairs translated,
+synthetic pairs validated, and newly validated PS. Each candidate gets a synthetic VS
+exporting every declared generic input, with matching lower/upper signature rows, through
+the same semantic linker and translator as `--pair`. Both stages must pass `spirv-val`
+under Vulkan 1.2 to count as validated; the subgroup restriction is unchanged. Refusals and
+validation failures are reported separately. This measures PS coverage with a compatible
+exporter, not captured draw-pair coverage; synthetic values are never rendered.
+The report prints input rows, flags, signature types/masks and `SPI_PS_INPUT_ADDR` for
+the first example of each fp16 mode. It separately indexes real VS/mesh exporters by
+semantic, requires all generic inputs and the half link to match, and translates/validates
+one real pair per compatible PS (first compatible exporter in argument order). These are
+declaration-compatible candidates, not reconstructed draws: the corpus has no draw-to-PSO
+association. Different compatible exporters can have different translation failures.
+
+The initial 3506 synthetic refusals were a type check bug: `half_semantic` accepted only
+FLOAT32, whereas every half input in this corpus has FLOAT16 signatures. Examples (blob
+hash prefixes, native row/row2, signature masks, flags): `0001087dc1ee6f01` 4/5, 0x7/0xf,
+0x1a; `0004ad68c705f6a1` 1/2, 0xf/0xf, 0x1a; `000bb96ba80929f6` 3/4, 0x7/0xf, 0x1a.
+The observed input flags are 0x1a (linear packed fp16), 0x09 (flat fp16) and 0x0a
+(linear unpacked fp16). Multi-element half rows remain conservatively refused: their
+component mapping needs support beyond the current one-semantic-per-row link.
+Real VS and mesh signatures also declare type 6; matching a semantic alone is insufficient
+because their native output rows/packing can differ from the PS. The console driver gets
+both compiled stage records and the pipeline association and can configure/patch the
+parameter interface; a directory of independently dumped blobs does not preserve that
+association. The synthetic exporter explicitly supplies the matching physical interface.
+
+### Wave64 on narrower subgroups
+
+A subgroup operation covers the invocations of one host subgroup. On 32 lanes a 64-lane sum
+gives each half its own sum, a prefix restarts at lane 32, `s_bcnt1` counts half the mask, and
+the scalars of the two halves can differ. A wider subgroup can mix independent console waves
+in a ballot or broadcast. Correctness
+comes first: wave-dependent programs require equal wave and subgroup widths.
+
+**Rule** (`structure/dependence.rs`, `io::refuse_wave`). Translation takes the host's
+`subgroupSize` (`translate_stage`, `translate_pair`; part of the pipeline cache key). A program
+whose wave (32 or 64) differs from the subgroup width is `Unsupported` (the same path as
+every other gap, so the
+pipeline is not replayed and the log names the reason and the offset) when a compute or mesh
+stage of it, or a vertex or pixel stage outside the case below, has:
+
+| Depends on the wave: refused | Accepted on any size |
+|---|---|
+| lane count, first lane, rank of a mask (`s_bcnt1`, `s_ff1`, `mbcnt`) | quad operations (4 lanes of one subgroup everywhere) |
+| `v_readlane` of the lane a `s_ff1` found | `v_readlane` / `v_readfirstlane` of a value proved uniform (a copy), waterfall |
+| a mask compared with zero or a mask, unless both are wave-uniform | spill slots, the console lane index of compute |
+| reductions and scans | a min / max / and / or reduction or inclusive scan of a wave-uniform value |
+| the wave-wide branch of a speculated region (7a), unless its mask is wave-uniform | such a vote on a mask every lane of the wave agrees on (constants, all-ones EXEC) |
+
+**Vertex and pixel on 32** (`io::host_composes_waves`). A wave64 vertex or pixel program runs
+on subgroups of exactly 32: each subgroup stands for a console wave whose lanes 32..63 were not
+launched, as in the last, partial wave of a draw. The host composes these waves as the console's
+hardware does, so ballots, first lanes, votes and reductions over the subgroup are that wave's
+results (XCL runs these stages the same way, `../xcl-mirror/docs/wave64-on-wave32.md`, "Vertex
+and pixel shaders"). What a half-filled wave would get wrong there, reads and writes of absent
+lanes, does not arise here: spill slots are variables, whole-wave sections become one subgroup
+operation, and a `v_readlane` at a computed lane, other `v_writelane`s and `ds_bpermute` are
+refused. **[unverified]** that no program assumes a wave with more than 32 launched lanes; masks
+are tracked for the invocations present only, as in any partial subgroup of a 64-wide host.
+
+A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
+stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
+
+**Corpus** (`nativ64-shader --spirv --stats --subgroup <n>`, release, same 19101 blobs):
+
+| | structured | of them depending on the wave on 32 | SPIR-V valid on 64 | valid on 32 | refused |
+|---|---|---|---|---|---|
+| all | 13321 | 1318 | 3492 | 3429 | 63 |
+| cs | 1124 | 101 | 279 | 265 | 14 |
+| mesh | 5236 | 216 | 0 | 0 | 0 (all stop at `s_load`, chunk 9) |
+| ps | 5862 | 979 | 2665 | 2616 | 49 |
+| vs | 1099 | 22 | 548 | 548 | 0 |
+
+First dependence of the 1318 (block order): the wave-wide branch in 1297 (ps 969, mesh 216,
+cs 90, vs 22), a lane count in 10 (cs 6, ps 4), the first lane of a mask in 6 (ps), a
+reduction in 5 (cs). The 63 refused today are a floor: the others of the 1318 stop at another
+gap first and will be refused once it closes. A finer proof for the speculated branch (the
+scalars it changes read only by the lanes that entered) might accept some; not measured.
+
+**What the rule does not cover**
+
+- `subgroupSize` is the device's default, not a promise per pipeline. A device that reports 64
+  may run a stage at 32 (AMD compiles some stages wave32) and no pipeline asks for a size or
+  full subgroups yet: step 1 below closes it.
+- Compute lanes are assumed to follow `LocalInvocationIndex` inside a subgroup (they did in
+  the device test).
+- Width-independent approximations stay as they were: scalar bits used as lane masks read
+  bit 0 (7a).
+
+**Proposed fix (chunk 7d, to be approved)**
+
+1. **Required subgroup size** (`VK_EXT_subgroup_size_control`, core in 1.3): where the stage is
+   in `requiredSubgroupSizeStages` and `maxSubgroupSize` is 64 or more, ask for the program's
+   wave size, with full subgroups in compute. Little code and the host runs the program as
+   translated, for every stage. Only some hosts (AMD); a compute group whose X size is not a
+   multiple of 64 must be relinearised (`LocalSize` of the whole group, ids derived from the
+   index).
+2. **Split form** for compute and mesh elsewhere: one invocation carries console lanes `i`
+   and `i + 32`, on 32 full host lanes. Registers and masks become pairs; every vector and
+   memory instruction is emitted twice, each half under its own `active`; a per-lane branch is
+   taken when either half takes it, so flow goes back to predication; reductions combine the
+   halves first, prefixes add the low half's total to the high one, ballots give two words,
+   `v_readlane k` picks half `k / 32`. Exact, but a second emission mode with its own tests,
+   about twice the vector code and registers in each invocation (more VRAM for spills), and
+   `Proved` guards lost. Only wave-dependent programs would use it.
+3. **Pixel and vertex** cannot be split (the host composes their waves): on 32 they run as
+   half-filled waves (above, built). Other widths stay refused.
+
 ## Inputs and outputs
 
 **User SGPRs.** A VS/PS/CS receives user-data dword i in `s[i]`; merged stages and mesh have 8
@@ -535,6 +779,7 @@ u32 user_data[32]   the values the console would load into user SGPRs (constants
 u64 param_base[N]   per root slot: table → address of its first descriptor in heap memory,
                     root descriptor → its address; heaps (types 5, 6) → heap start
 u64 view_table      address of the view table (Resources)
+u32 table_reach[32] per table user SGPR: the bytes imported from its address on
 ```
 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
@@ -555,7 +800,8 @@ x/y/z/w; front face; ancillary; sample coverage; fixed pos) **[spec]**. Raising:
 `v_interp_p1` + `v_interp_p2` of `attr n` with one barycentric pair = an `Input` variable at
 that attribute's location: perspective center = default, centroid = `Centroid`, sample =
 `Sample`, linear = `NoPerspective`; `v_interp_mov p0` = `Flat` (D3D and Vulkan both take the
-first vertex as provoking); f16 forms read the half. Barycentric VGPRs used other than by
+first vertex as provoking); linked fp16 inputs are unpacked before interpolation and f16
+forms read and round the selected half (flat inputs retain their raw bits). Barycentric VGPRs used other than by
 `v_interp` = error (or `VK_KHR_fragment_shader_barycentric`, later). Position → `FragCoord`,
 front face → `FrontFacing`, ancillary → `SampleId`, coverage → `SampleMask`.
 
@@ -803,8 +1049,9 @@ it says otherwise.
      `v_interp_p1` (VINTRP and VOP3 forms) computes the whole value and `v_interp_p2` passes its
      old destination through; the decoration comes from the barycentric group of p1's VGPR
      (centroid, sample, linear = `NoPerspective`; the input's flat flag gives `Flat`);
-     `v_interp_mov p0` is `Flat`. One mode per attribute (two is `Unsupported`), f16 forms,
-     `mov p10/p20` and fp16 inputs are `Unsupported { chunk: 8 }`. A barycentric VGPR read other
+     `v_interp_mov p0` is `Flat`. One mode per attribute (two is `Unsupported`). Linked fp16
+     inputs use the transport described in "As built (8, f16 interpolation)" above;
+     `mov p10/p20` remains `Unsupported { chunk: 8 }`. A barycentric VGPR read other
      than by `v_interp` is refused; phis that only merge the entry value count as the entry value.
      An input with no vertex output of its semantic reads its default (`default & 3`: 0,0,0,0 /
      0,0,0,1 / 1,1,1,0 / 1,1,1,1, **[unverified]**, from the usual `SPI_PS_INPUT_CNTL` encoding).
@@ -859,7 +1106,14 @@ it says otherwise.
    * Sources, decided by tracing the descriptor operand's first dword through SSA: **Loaded**
      = SMEM load whose base low dword is a table user SGPR `n` (high dword folded to 0):
      slot address = `table_base[n] + offset (+ one dynamic value)`; registry index = u32 at
-     slot + 4. **Built** = anything else (words computed by the program from user data or
+     slot + 4 when the slot lies within `table_reach[n]` and its u32 is `"nVEW"`, else
+     `NULL_VIEW` (index 0, which the registry never hands out: an empty record, the hole
+     image, the default sampler). A slot the title never filled, or filled itself, holds any
+     number there, and an index past the view table and the descriptor arrays faults the GPU
+     (NVIDIA Xid 13). A slot past the reach is in pages the import of the table left out
+     (never written when it was imported, `gpumem.rs` `resident_extent`), whose device
+     address may not be mapped; **shortcut**: a slot the title writes there later reads as
+     no view until the table is imported again. **Built** = anything else (words computed by the program from user data or
      constants, e.g. a root SRV address ORed into a V#): decoded at run time as an RDNA2 V#
      (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29, num_records = w2). S# that
      fold to constants (static samplers written by the code: `s_movk_i32 s0, 0x400`...) are
@@ -879,8 +1133,8 @@ it says otherwise.
    the tracing and the instructions; the design above stands, with what is said here).
    `io::translate_stage` returns `Translated { words, samplers }` (`translate_pair` two of
    them): `samplers[k]` is the static sampler at set 1, binding k.
-   * Root block: `RootBlock { u32 user_data[32]; u64 table_base[32]; u64 view_table }`, offsets
-     0, 128, 384, read in the entry block (the pointer dominates every later use).
+   * Root block: `RootBlock { u32 user_data[32]; u64 table_base[32]; u64 view_table;
+     u32 table_reach[32] }`, offsets 0, 128, 384, 392, read in the entry block (the pointer dominates every later use).
      `StageIo::tables()` lists the user SGPRs the layout marks as tables or heaps (root types
      3, 5, 6, `first dword`); the layout's `used` rows are **not** cross-checked against the
      loads yet (a row's descriptor size and kind are not compared with what the code does).
@@ -909,8 +1163,15 @@ it says otherwise.
      `SampledImageArrayNonUniformIndexing`, `ShaderNonUniform`). The S# is four constants
      (decoded to a `SamplerDesc`, deduplicated, set 1 binding k) or `Loaded` (`samplers[index]`,
      set 0 binding 2). `OpImageSampleImplicitLod` for `image_sample` (refused in a vertex
-     stage), `ExplicitLod` for `_l` (last address dword) and `_lz` (0.0). Refused: a16, d16,
-     tfe, lwe, unorm, MSAA, 1D array, the other sample variants (`_b`, `_c`, `_d`, `_o`) by name.
+     stage), `ExplicitLod` for `_l` (last address dword) and `_lz` (0.0). `image_sample_c_lz`:
+     `OpImageSampleDrefExplicitLod` at Lod 0.0, the compare value the first address dword, the
+     result one value (dmask 0x1 only; 3D refused, SPIR-V has no Dref on 3D); a constant S# it
+     uses has `SamplerDesc::depth` set, which the backend makes a comparison sampler of the S#
+     function (`compareOp` = the S# code). `a16`: the coordinates and the level are f16 pairs
+     (low half first, `UnpackHalf2x16`) after the compare value and the gradients, which keep a
+     dword each (llvm-mc: 5 dwords for a 2D `image_sample_d ... a16`); `d16`: results packed as
+     half pairs as d16 loads (see below). Refused: tfe, lwe, unorm, MSAA, 1D array, the other
+     sample variants (`_b`, `_c`, `_o`) by name; `_d` is translated (see below).
      Cube: the hardware address `(s, t, face)` is turned back into a direction (`2 * (x - 1.5)`
      per face plane, the usual face order and signs) **[unverified]**: the `1.5` and the face
      numbering are from the ISA text, not from a captured cube sample.
@@ -952,6 +1213,73 @@ it says otherwise.
      221, ps a sampler neither constant nor loaded 174, ps `image_gather4_lz` 148, cs
      `s_load_dwordx8` 126, ps `image_load` 112, ps and vs loaded descriptor words used as
      numbers 109 and 84, ps `image_get_lod` 64, ps `image_store` 50.
+   **As built (chunk 9b, the mesh stage)** (`io.rs::MeshIo`, `spirv/emit/mesh.rs`).
+   * **Shapes seen [seen]** (6685 mesh programs of the corpus): all are groups of 128 lanes
+     with at most 128 vertices and 128 triangles, 13 to 17 user SGPRs, no per-primitive
+     output; every one reads the wave info only as `s_bfe_u32 s3, s3, 0x40018`, sends one
+     `MSG_GS_ALLOC_REQ` and exports `prim`, `pos0`, `param0..17` and, for 1438, `pos1`.
+   * **Entry.** User dword `i` of the layout is `s[8+i]` (`MeshIo::user`, `root_index`):
+     the root block stays indexed by the layout's user dword, as the backend fills it, and
+     tables and used rows are named by SGPR. Confirmed on a program whose layout puts a
+     table at user dword 9 and whose code loads through `s17` at the offsets of its used rows
+     **[seen]**. `s3` = wave index (`LocalInvocationIndex / 64`) in bits 24-27, nothing else
+     (another use is refused); `v5` = flat group index × group size, `x + nx * (y + ny * z)`
+     (**[unverified]**: the order for a dispatch of more than one dimension). The console
+     lane index is `LocalInvocationIndex % 64`.
+   * **Outputs.** Thread `i` exports vertex `i` and primitive `i` (**[unverified]** as a
+     statement about the hardware; it is what the programs compute). The program runs as a
+     function called by the entry point and exports into `Private` variables; `s_sendmsg
+     MSG_GS_ALLOC_REQ` (thread 0) stores `m0` (vertices in bits 0-11, primitives from bit
+     12) in a `Workgroup` dword. After the call: workgroup barrier,
+     `OpSetMeshOutputsEXT` (counts clamped to the declared maxima), then each thread writes
+     vertex `i` (`Position`, linked parameters, `ClipDistance` sized to the highest distance
+     exported) if `i < vertices` and triangle `i` if `i < primitives`: indices are the
+     9-bit fields at bits 0, 10, 20 of the `exp prim` dword, bit 31 (null primitive) gives
+     the degenerate triangle (0, 0, 0).
+   * **Resources** as in 9a; also `image_load` (the used rows give the kind) and LDS;
+     `image_sample` with implicit derivatives is refused.
+   * **Barriers.** A program with no `ds_*`, store or atomic shares nothing between its
+     threads: its `s_barrier`s (one sits under thread 0's branch, on the empty-group path)
+     only order the allocation and the exports, and are dropped. With shared memory they are
+     kept, and refused under a per-lane branch.
+   * **Linking.** `translate_pair` accepts mesh + PS: locations by semantic as for VS + PS.
+   * Refused by name: topologies other than triangles, per-primitive outputs (none seen;
+     they would need `PerPrimitiveEXT` on both stages), more vertices or primitives than
+     lanes or than 256, messages other than the allocation, a program without it.
+   * Tests: synthetic mesh blobs (`spirv-val`): entry modes and built-ins, clip distances,
+     the pair with a PS, one refusal each. Not executed on a device: the backend has no mesh
+     pipeline yet (chunk 10d: `DispatchMesh`, `ExecuteIndirect`; device needs
+     `VK_EXT_mesh_shader`, 128-invocation mesh groups and subgroup operations in the mesh
+     stage).
+   **As built (chunk 9b, texture size words)** (`spirv/emit/resource.rs`,
+   `backend/vk/bindless.rs`). The design's fallback for descriptor words used as numbers,
+   as far as the corpus needs it **[seen]** (a sample of 1 blob in 8: of 267 programs that
+   compute with loaded words, 259 read only words 1 to 3 of an `s_load_dwordx8`, the size of
+   a texture). A sampled view of a 2D, 3D or cube texture now has a view record of kind 2,
+   `{2, format, word1, word2, word3, 0, 0, 0}`: width - 1 (word 1 bits 30-31, word 2 bits
+   0-11), height - 1 (word 2 bits 14-27), base and last level (word 3 bits 12-19) and type
+   (bits 28-31); format, swizzle, tiling and depth bits are 0 (**[unverified]**: the public
+   `SQ_IMG_RSRC_WORD*` layout, matching the shifts the programs apply to words 1 to 3). A
+   table load whose words 1 to 3 are computed with reads them from the record (0 for a
+   record of another kind); dword 0 stays the registry index. Words 0 and 4 to 7, and the
+   words of a 4-dword descriptor, used as numbers are still refused. Unordered texture views
+   have no such record yet.
+   **As built (chunk 9b, typed buffer loads)** (`resource.rs::typed_code`,
+   `spirv/emit/resource.rs`). `buffer_load_format_x..xyzw` and `tbuffer_load_format_x..xyzw`
+   with the addressing and bounds of MUBUF. The element decoding is one dword (components,
+   log2 of their bytes, numeric type): from the instruction's format for MTBUF, from V# word 3
+   bits 12-18 (a constant table of the unified formats) for a built buffer, from the view
+   record's new dword 6 for a loaded one (the backend decodes the view's DXGI format; a typed
+   view's record now has its element size as stride, 0 before). Components are converted at
+   run time (unorm, snorm, uint, sint, float of 8, 16, 32 bits, from aligned dwords); a
+   missing fourth component is 1, the others 0; a component past the end reads 0 bytes.
+   Assumed **[unverified]**: the identity destination swizzle (`DST_SEL` of word 3 is not
+   read), components aligned to their size. Of the packed layouts only 10_10_10_2 from bit 0
+   (`R10G10B10A2`, hardware name `2_10_10_10`) is decoded. Not decoded (a built or loaded
+   buffer reads 0, an MTBUF is refused): the other packed ones (10_11_11, 11_11_10...),
+   scaled and BGRA formats.
+   The `d16` forms and typed stores are still refused. Tests: conversions run on a device
+   (`NATIV64_SPIRV_RUN=1`), translation for loaded buffers, records in the backend.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,
@@ -996,8 +1324,8 @@ it says otherwise.
      which reaches the GPU untranslated: `Translated` gains `memory_addresses: bool`, set when
      a raw SMEM load or a Built V# has a base that does not trace to user data; the backend
      skips such pipelines with a log.
-   * **Root block per draw**: `{u32 user_data[32]; u64 table_base[32]; u64 view_table}` (392
-     bytes, chunk 9a) written into a per-submit host-visible arena (256-byte aligned
+   * **Root block per draw**: `{u32 user_data[32]; u64 table_base[32]; u64 view_table;
+     u32 table_reach[32]}` (520 bytes, 640 apart, chunk 9a) written into a per-submit host-visible arena (256-byte aligned
      records), its device address in an 8-byte push constant (VS | FS). Filled from the
      list's current root signature and arguments (`RootSignature`, `RootTable`,
      `RootConstants`, `RootView`; graphics and compute kept apart) by the **stage's layout
@@ -1419,8 +1747,15 @@ it says otherwise.
      (other masks refused by name). `images[]` (set 0 binding 1) variables per dim, sampled
      type f32, format `Unknown`, capabilities `StorageImageReadWithoutFormat` /
      `WriteWithoutFormat`. `a16` on load/store: each address dword holds two u16 coordinates
-     (low half first), zero-extended; `unorm`, `glc`, `slc`, `dlc` ignored on load/store; `d16`,
-     `tfe`, `lwe` refused. NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
+     (low half first), zero-extended; `unorm`, `glc`, `slc`, `dlc` ignored on load/store; a
+     `d16` store, `tfe`, `lwe` refused. `d16` loads pack the channels as half pairs
+     (`PackHalf2x16`); the high half of an odd last dword is 0 (LLVM treats it as undefined).
+     UINT/SINT d16 would need u16 packing, not `PackHalf2x16`: refuse when integer images
+     arrive. A load through a descriptor with no constant origin (runtime-indexed, or a phi of
+     two slots) is an SRV fetch in a vertex or pixel program, which has no used-resource rows
+     **[unverified]**; it is refused when the program also writes images. `image_gather4_lz`:
+     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_sample_d`:
+     explicit gradients on 1D, 2D, 2D array and 3D (cube refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
      `ds_read2*` b32/b64) → a `Workgroup` u32 array of the record's LDS size (address in bytes
      + offset, / 4; out of range: write dropped, read 0); `s_barrier` →
      `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`, refused by
@@ -1462,8 +1797,8 @@ it says otherwise.
    DS: `ds_read` / `ds_write` b32..b128 and the `2` / `2st64` pairs on a `Workgroup` u32 array of
    the record's LDS size (out of range: read 0, write dropped); `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
-   store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 / tfe /
-   lwe, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
+   store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
+   tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
    `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** (Vulkan wants `DerivativeGroupLinearKHR` in
    compute; 7 programs failed `spirv-val` on it before the refusal; lane-linear quads, the HLSL
@@ -1514,6 +1849,11 @@ it says otherwise.
        tables, so the UAV entries of its ranges are wanted; `sync_textures` makes their images
        (uploading the host content first) and then marks them GPU-owned, so they are never
        uploaded again nor evicted. A submission with only dispatches syncs textures too.
+     * Whole-heap shaders (a resource heap row): which slots they read is not known, and the
+       heaps hold far more textures than fit (about 12 GiB in the heaviest scene seen
+       **[seen]**), so they mark nothing as wanted: what only they reach takes the room left
+       in the image budget (`VkBackend::fill_extras`, `docs/gpu.md`). Until the shaders report
+       the indices they read, such a texture without room samples the 1x1 zero view.
      * Deviations: a 3D UAV view is the whole mip (its range of W slices is logged, not applied);
        integer UAV formats are refused (no f32 variable would match); a UAV on a 1D texture, a
        placed UAV or a depth image is a hole. Counter resources are ignored.

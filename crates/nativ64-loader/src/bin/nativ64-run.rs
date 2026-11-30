@@ -21,6 +21,10 @@ fn install_gamepad() {
     let Ok(v) = std::env::var("NATIV64_GAMEPAD") else {
         return;
     };
+    if v == "0" {
+        // the documented "no physical pad" value: no js node, no evdev scan
+        return;
+    }
     let path = if v.is_empty() || v == "1" {
         None
     } else {

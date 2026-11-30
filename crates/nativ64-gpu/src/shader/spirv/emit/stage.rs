@@ -1,43 +1,47 @@
-//! The real entry points of the vertex and pixel stages (chunk 8, `docs/shaders.md`, Inputs
+//! The real entry points of the vertex, pixel, compute and mesh (`mesh.rs`) stages (chunk 8, `docs/shaders.md`, Inputs
 //! and outputs): the entry registers from the root block and the built-ins, the vertex fetch
 //! call as `Input` variables, `v_interp` raised to `Input` variables, exports written to
 //! `Output` variables, and the pixel discard as a demote.
 
 use std::collections::{BTreeMap, HashMap};
 
-use spirv::{BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
+use spirv::{
+    BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op as GL, Op,
+    StorageClass,
+};
 
+use super::mesh::MeshState;
 use super::resource::{self, Res};
 use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::{Enc, Operand, Slot};
-use crate::shader::io::{Class, PsAttr, PsVgpr, StageIo, VsAttr};
+use crate::shader::io::{Class, HalfInput, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
-use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
+use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
 
 /// How a pixel input is interpolated: `(flat, no perspective, centroid, sample)`.
 type Mode = (bool, bool, bool, bool);
+
+/// One location and its typed export channels.
+type ParamExport = (u32, Class, Vec<(u32, u32)>);
 
 /// The variables of the entry point, created on first use.
 pub(super) struct Stage<'a> {
     io: &'a StageIo,
     /// Every `Input`, `Output` and push constant variable (the entry point's interface).
-    vars: Vec<u32>,
+    pub(super) vars: Vec<u32>,
     builtins: HashMap<u32, u32>,
     attrs: HashMap<u32, u32>,
     outputs: HashMap<(u32, Class), u32>,
     position: Option<u32>,
-    /// The mesh stage's per-vertex position array and per-primitive index array.
-    mesh_pos: Option<u32>,
-    mesh_prim: Option<u32>,
     clip: Option<u32>,
     depth: Option<u32>,
     stencil: Option<u32>,
     mask_out: Option<u32>,
-    interps: BTreeMap<u8, (Mode, u32)>,
-    /// The barycentric input variables, by `(no perspective, centroid, sample)`.
-    baries: BTreeMap<(bool, bool, bool), u32>,
+    interps: BTreeMap<u32, (Mode, u32)>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
+    /// A mesh program's outputs (chunk 9b).
+    pub(super) mesh: MeshState,
 }
 
 impl<'a> Stage<'a> {
@@ -49,16 +53,18 @@ impl<'a> Stage<'a> {
             attrs: HashMap::new(),
             outputs: HashMap::new(),
             position: None,
-            mesh_pos: None,
-            mesh_prim: None,
             clip: None,
             depth: None,
             stencil: None,
             mask_out: None,
             interps: BTreeMap::new(),
-            baries: BTreeMap::new(),
             res: Res::new(analysis),
+            mesh: MeshState::default(),
         }
+    }
+
+    pub(super) fn io(&self) -> &'a StageIo {
+        self.io
     }
 
     pub(super) fn interface(&self) -> Vec<u32> {
@@ -75,23 +81,11 @@ impl<'a> Stage<'a> {
     }
 
     pub(super) fn exec_modes(&self, m: &mut super::Module, main: u32) {
+        if let StageIo::Mesh(mesh) = self.io {
+            super::mesh::exec_modes(mesh, m, main);
+        }
         if let StageIo::Compute(c) = self.io {
             m.exec_mode(main, ExecutionMode::LocalSize, &c.group);
-        }
-        if let StageIo::Mesh(mesh) = self.io {
-            let (v, p) = (u32::from(mesh.max_vertices), u32::from(mesh.max_primitives));
-            m.exec_mode(
-                main,
-                ExecutionMode::LocalSize,
-                &[u32::from(mesh.group_lanes), 1, 1],
-            );
-            m.exec_mode(main, ExecutionMode::OutputVertices, &[v]);
-            m.exec_mode(main, ExecutionMode::OutputPrimitivesEXT, &[p]);
-            match mesh.topology {
-                // 1: lines, 2: triangles
-                1 => m.exec_mode(main, ExecutionMode::OutputLinesEXT, &[]),
-                _ => m.exec_mode(main, ExecutionMode::OutputTrianglesEXT, &[]),
-            }
         }
         if matches!(self.io, StageIo::Pixel(_)) {
             m.exec_mode(main, ExecutionMode::OriginUpperLeft, &[]);
@@ -213,29 +207,9 @@ impl<'a> Tr<'a> {
         v
     }
 
-    fn load_builtin(&mut self, b: BuiltIn, ty: u32) -> u32 {
+    pub(super) fn load_builtin(&mut self, b: BuiltIn, ty: u32) -> u32 {
         let v = self.builtin_in(b, ty);
         self.g.load(ty, v)
-    }
-
-    /// Whether this invocation's mesh output slot (its thread index) is inside `count` slots:
-    /// a group can be wider than the program's declared maxima (128 lanes, 126 primitives), and
-    /// writing past the output array is a GPU memory write, not a dropped value.
-    fn mesh_output_slot(&mut self, tid: u32, count: u16) -> u32 {
-        let tb = self.g.t_bool();
-        let k = self.g.k(u32::from(count));
-        self.g.op(Op::ULessThan, tb, &[tid, k])
-    }
-
-    /// `gl_WorkGroupID.x`: the builtin is a 3-component vector, the dispatch's x the only one a
-    /// compute or mesh program counts in.
-    fn workgroup_id_x(&mut self) -> u32 {
-        let tu = self.g.t_u32();
-        let v3 = self.g.m.global(Op::TypeVector, None, &[tu, 3]);
-        let v = self.builtin_in(BuiltIn::WorkgroupId, v3);
-        let all = self.g.load(v3, v);
-        // the component index is a literal, not an id
-        self.g.op(Op::CompositeExtract, tu, &[all, 0])
     }
 
     /// The value of an entry register, as a `Src` the program reads.
@@ -244,22 +218,109 @@ impl<'a> Tr<'a> {
     pub(super) fn lane_index(&mut self, wave32: bool) -> R<Option<u32>> {
         let tu = self.g.t_u32();
         match self.stage.as_ref().map(|s| s.io) {
-            None => Ok(Some(self.g.k(0))),
-            Some(StageIo::Compute(_)) | Some(StageIo::Mesh(_)) => {
+            None => match self.wave_lanes {
+                None => Ok(Some(self.g.k(0))),
+                Some(_) => {
+                    let i = self.local_index();
+                    let mask = self.g.k(if wave32 { 31 } else { 63 });
+                    Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
+                }
+            },
+            Some(StageIo::Compute(_) | StageIo::Mesh(_)) => {
                 let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
             }
-            // a vertex or pixel program has no workgroup: its lane is the subgroup's lane
-            // (the console's upper wave64 half has no hardware lanes there)
-            Some(_) => Ok(Some(super::alu::Backend::lane_id(&mut self.g))),
+            Some(_) => Ok(None),
         }
+    }
+
+    /// `LocalInvocationIndex` of a wave probe, which has no stage to hold it.
+    pub(super) fn local_index(&mut self) -> u32 {
+        let tu = self.g.t_u32();
+        let var = match self.local_id {
+            Some(v) => v,
+            None => {
+                let p = self.g.t_ptr(StorageClass::Input, tu);
+                let v = self.g.m.global_var(p, StorageClass::Input, None);
+                self.g.m.decorate(
+                    v,
+                    Decoration::BuiltIn,
+                    &[BuiltIn::LocalInvocationIndex as u32],
+                );
+                self.extra_iface.push(v);
+                self.local_id = Some(v);
+                v
+            }
+        };
+        self.g.load(tu, var)
+    }
+
+    /// `SubgroupLocalInvocationId`: the host lane, whose low two bits are the lane of the quad.
+    fn subgroup_id(&mut self) -> u32 {
+        let tu = self.g.t_u32();
+        let var = match self.sg_id {
+            Some(v) => v,
+            None => {
+                let p = self.g.t_ptr(StorageClass::Input, tu);
+                let v = self.g.m.global_var(p, StorageClass::Input, None);
+                self.g.m.decorate(
+                    v,
+                    Decoration::BuiltIn,
+                    &[BuiltIn::SubgroupLocalInvocationId as u32],
+                );
+                if matches!(self.stage.as_ref().map(|s| s.io), Some(StageIo::Pixel(_))) {
+                    self.g.m.decorate(v, Decoration::Flat, &[]);
+                }
+                self.extra_iface.push(v);
+                self.sg_id = Some(v);
+                v
+            }
+        };
+        self.g.load(tu, var)
+    }
+
+    /// Lane `k` of every quad reads the value of lane `sel[k]` of its quad.
+    pub(super) fn quad_perm(&mut self, a: u32, sel: [u8; 4]) -> u32 {
+        if sel.iter().all(|&s| s == sel[0]) {
+            return self.g.quad_broadcast(a, u32::from(sel[0]));
+        }
+        for (dir, swap) in [[1, 0, 3, 2], [2, 3, 0, 1], [3, 2, 1, 0]]
+            .iter()
+            .enumerate()
+        {
+            if sel == *swap {
+                return self.g.quad_swap(a, dir as u32);
+            }
+        }
+        let tu = self.g.t_u32();
+        let tb = self.g.t_bool();
+        let id = self.subgroup_id();
+        let three = self.g.k(3);
+        let q = self.g.op(Op::BitwiseAnd, tu, &[id, three]);
+        let mut cache: HashMap<u8, u32> = HashMap::new();
+        let mut pick = |t: &mut Self, j: u8| -> u32 {
+            *cache
+                .entry(j)
+                .or_insert_with(|| t.g.quad_broadcast(a, u32::from(j)))
+        };
+        let mut r = pick(self, sel[3]);
+        for k in (0..3).rev() {
+            let b = pick(self, sel[k]);
+            let kk = self.g.k(k as u32);
+            let is = self.g.op(Op::IEqual, tb, &[q, kk]);
+            r = self.g.select(is, b, r);
+        }
+        r
     }
 
     pub(super) fn begin_stage(&mut self) -> R<()> {
         let io = self.io();
         let tu = self.g.t_u32();
         self.check_barycentrics()?;
+        if let StageIo::Mesh(m) = io {
+            self.check_mesh(m)?;
+        }
         // the root block's address is read once, in the entry block, where it dominates
         // every use
         let root = self.root_pointer();
@@ -270,10 +331,11 @@ impl<'a> Tr<'a> {
                 Reg::ExecLo | Reg::ExecHi => Opd::B(self.g.kb(true)),
                 Reg::VccLo | Reg::VccHi | Reg::M0 | Reg::Scc | Reg::T(_) => Opd::V(self.g.k(0)),
                 Reg::S(n) if io.user().contains(&n) => {
-                    if n >= 32 {
+                    let k = io.root_index(n);
+                    if k >= 32 {
                         return unsupported(&format!("user data s{n}"));
                     }
-                    Opd::V(self.user_dword(root, u32::from(n)))
+                    Opd::V(self.user_dword(root, u32::from(k)))
                 }
                 Reg::S(n) if matches!(io, StageIo::Compute(_)) => {
                     let StageIo::Compute(c) = io else {
@@ -286,23 +348,7 @@ impl<'a> Tr<'a> {
                     let id = self.load_builtin(BuiltIn::WorkgroupId, v3);
                     Opd::V(self.g.op(Op::CompositeExtract, tu, &[id, u32::from(axis)]))
                 }
-                Reg::S(n) if matches!(io, StageIo::Mesh(_)) => {
-                    // the NGG primitive shader's entry state as the working recompiler
-                    // (xcl's `mesh_init`) sets it: the wave index in the group goes to
-                    // s3[27:24], every other system SGPR is zero (the shader's allocation
-                    // counts come from its own `GS_ALLOC_REQ` path)
-                    let v = match n {
-                        3 => {
-                            let tu = self.g.t_u32();
-                            let wave = self.mesh_wave_index();
-                            let k24 = self.g.k(24);
-                            self.g.op(Op::ShiftLeftLogical, tu, &[wave, k24])
-                        }
-                        0..=7 => 0,
-                        _ => return unsupported(&format!("entry {reg}")),
-                    };
-                    Opd::V(self.g.k(v))
-                }
+                Reg::S(3) if matches!(io, StageIo::Mesh(_)) => Opd::V(self.mesh_wave_info()),
                 Reg::S(n) => {
                     // below the user SGPRs: the VS fetch routine's address (s4, s5); above:
                     // the PS primitive mask and ordered-section id, only read for m0
@@ -338,11 +384,11 @@ impl<'a> Tr<'a> {
         self.g.m.decorate(arr, Decoration::ArrayStride, &[4]);
         let arr64 = self.g.m.global(Op::TypeArray, None, &[t64, n]);
         self.g.m.decorate(arr64, Decoration::ArrayStride, &[8]);
-        // user_data[32], table_base[32], view_table, mem_lo, mem_hi
+        // user_data[32], table_base[32], view_table, table_reach[32]
         let root = self
             .g
             .m
-            .global(Op::TypeStruct, None, &[arr, arr64, t64, t64, t64]);
+            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr]);
         self.g.m.decorate(root, Decoration::Block, &[]);
         self.g.m.member_decorate(root, 0, Decoration::Offset, &[0]);
         self.g
@@ -354,9 +400,6 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .member_decorate(root, 3, Decoration::Offset, &[392]);
-        self.g
-            .m
-            .member_decorate(root, 4, Decoration::Offset, &[400]);
         self.g.m.name(root, "RootBlock");
         let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
         let zero = self.g.k(0);
@@ -364,15 +407,6 @@ impl<'a> Tr<'a> {
         let addr = self.g.load(t64, a);
         let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
         self.g.op(Op::ConvertUToPtr, pr, &[addr])
-    }
-
-    /// The console wave the invocation is in, within its mesh workgroup (the thread index
-    /// divided by the 64-lane wave).
-    fn mesh_wave_index(&mut self) -> u32 {
-        let tu = self.g.t_u32();
-        let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-        let k6 = self.g.k(6);
-        self.g.op(Op::ShiftRightLogical, tu, &[tid, k6])
     }
 
     /// `user_data[n]` of the root block.
@@ -400,18 +434,6 @@ impl<'a> Tr<'a> {
                 let (a, b) = (self.load_builtin(id, tu), self.load_builtin(base, tu));
                 Ok(self.g.op(Op::ISub, tu, &[a, b]))
             }
-            StageIo::Mesh(m) => {
-                // v5 = group * threads + thread: the console's global thread id, which the
-                // program uses as its output index
-                if n != 5 {
-                    return unsupported(&format!("entry v{n}"));
-                }
-                let gid = self.workgroup_id_x();
-                let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                let kt = self.g.k(u32::from(m.group_lanes));
-                let base = self.g.op(Op::IMul, tu, &[gid, kt]);
-                Ok(self.g.op(Op::IAdd, tu, &[base, tid]))
-            }
             StageIo::Compute(c) => {
                 if n >= c.thread_ids {
                     return unsupported(&format!("entry v{n}"));
@@ -420,13 +442,14 @@ impl<'a> Tr<'a> {
                 let id = self.load_builtin(BuiltIn::LocalInvocationId, v3);
                 Ok(self.g.op(Op::CompositeExtract, tu, &[id, u32::from(n)]))
             }
+            StageIo::Mesh(m) => {
+                if n != 5 {
+                    return unsupported(&format!("entry v{n}"));
+                }
+                Ok(self.mesh_first_vertex(m))
+            }
             StageIo::Pixel(p) => match p.vgprs.get(&n).copied() {
-                Some(PsVgpr::Bary {
-                    linear,
-                    centroid,
-                    sample,
-                    pair,
-                }) => self.bary_value((linear, centroid, sample), pair),
+                Some(PsVgpr::Bary { .. }) => Ok(self.g.k(0)),
                 Some(PsVgpr::Pos(c)) => {
                     let tf = self.g.t_f32();
                     let v4 = self.vec4(Class::Float);
@@ -507,6 +530,7 @@ impl<'a> Tr<'a> {
                 .is_some_and(|n| matches!(p.vgprs.get(&n), Some(PsVgpr::Bary { .. }))),
             _ => false,
         };
+        let err = || unsupported("barycentric coordinates used outside v_interp");
         for blk in &self.f.blocks {
             for i in &blk.insts {
                 if i.instr.name().starts_with("v_interp") {
@@ -515,8 +539,8 @@ impl<'a> Tr<'a> {
                 // the implicit VGPR reads are the old values of the written registers
                 let imps = i.imps.iter().filter(|(r, _)| !matches!(r, Reg::V(_)));
                 let srcs = i.srcs.iter().flatten().chain(imps.map(|(_, s)| s));
-                if srcs.into_iter().any(bary) && std::env::var_os("NATIV64_BARY_DEBUG").is_some() {
-                    eprintln!("barycentric read by {}", i.instr.name());
+                if srcs.into_iter().any(bary) {
+                    return err();
                 }
             }
         }
@@ -551,14 +575,8 @@ impl<'a> Tr<'a> {
         if name == "s_barrier" {
             return self.barrier().map(|()| Some(Vec::new()));
         }
-        if name.starts_with("s_sendmsg") {
-            return self.sendmsg(c);
-        }
-        if name == "v_movrels_b32" {
-            return self.movrels(c);
-        }
-        if name == "v_movreld_b32" {
-            return self.movreld(c);
+        if name.starts_with("s_sendmsg") && matches!(self.io(), StageIo::Mesh(_)) {
+            return self.mesh_message(c).map(|()| Some(Vec::new()));
         }
         if name == "s_swappc_b64" {
             return self.fetch(c).map(Some);
@@ -570,136 +588,7 @@ impl<'a> Tr<'a> {
         if name.starts_with("v_interp") {
             return self.interp(c).map(|v| Some(vec![v]));
         }
-        // lane exchange: `v_readlane_b32` reads another lane's register, `v_writelane_b32`
-        // writes one lane's register (the others keep theirs)
-        if name == "v_readlane_b32" || name == "v_writelane_b32" {
-            return self.lane_exchange(c).map(Some);
-        }
-        if name.starts_with("v_permlane16") || name.starts_with("v_permlanex16") {
-            return self.permlane(c).map(Some);
-        }
-        if name.starts_with("ds_bpermute") {
-            return self.ds_bpermute(c).map(Some);
-        }
         self.resource_exec(c, b, k)
-    }
-
-    /// `ds_bpermute_b32`: the LDS scratch is implicit - each lane's data lands at its own
-    /// dword, and the lane reads the one the byte address names (a subgroup shuffle).
-    fn ds_bpermute(&mut self, c: &Ctx<Gen>) -> R<Vec<Opd<Gen>>> {
-        let (Some(addr), Some(data)) = (
-            c.srcs.first().and_then(|s| s.first()).copied(),
-            c.srcs.get(1).and_then(|s| s.first()).copied(),
-        ) else {
-            return bad("a ds_bpermute without its operands");
-        };
-        let tu = self.g.t_u32();
-        let addr = self.plain(addr)?;
-        let data = self.plain(data)?;
-        let two = self.g.k(2);
-        let lane = self.g.op(Op::ShiftRightLogical, tu, &[addr, two]);
-        // the console wave's lanes, wraparound included (a wave32 program stays in one subgroup)
-        let mask = self.g.k(if self.f.wave32 { 31 } else { 63 });
-        let lane = self.g.op(Op::BitwiseAnd, tu, &[lane, mask]);
-        Ok(vec![Opd::V(self.g.shuffle(data, lane))])
-    }
-
-    /// `v_permlane16_b32` / `v_permlanex16_b32`: each lane takes its value from the lane the
-    /// 64-bit selector (`{src2, src1}`, four bits per lane position) names in its 16-lane row
-    /// (`permlane16`) or in the other row of its 32-lane group (`permlanex16`).
-    fn permlane(&mut self, c: &Ctx<Gen>) -> R<Vec<Opd<Gen>>> {
-        let name = c.inst.instr.name();
-        let (Some(val), Some(s1), Some(s2)) = (
-            c.srcs.first().and_then(|s| s.first()).copied(),
-            c.srcs.get(1).and_then(|s| s.first()).copied(),
-            c.srcs.get(2).and_then(|s| s.first()).copied(),
-        ) else {
-            return bad("a permlane without its operands");
-        };
-        let tu = self.g.t_u32();
-        let tb = self.g.t_bool();
-        let (zero, one, two, four, fifteen, sixteen, thirty_two, not15, not31) = (
-            self.g.k(0),
-            self.g.k(1),
-            self.g.k(2),
-            self.g.k(4),
-            self.g.k(15),
-            self.g.k(16),
-            self.g.k(32),
-            self.g.k(!15u32),
-            self.g.k(!31u32),
-        );
-        let val = self.plain(val)?;
-        let (s1, s2) = (self.plain(s1)?, self.plain(s2)?);
-        let lane = <Gen as super::alu::Backend>::lane_id(&mut self.g);
-        // the lane position (0-15) picks the selector's byte
-        let pos = self.g.op(Op::BitwiseAnd, tu, &[lane, fifteen]);
-        let sh = self.g.op(Op::ShiftLeftLogical, tu, &[pos, two]);
-        let too_far = self.g.op(Op::UGreaterThanEqual, tb, &[sh, thirty_two]);
-        let sh_lo = self.g.select(too_far, zero, sh);
-        let rel = self.g.op(Op::ISub, tu, &[sh, thirty_two]);
-        let sh_hi = self.g.select(too_far, rel, zero);
-        let a = self.g.op(Op::ShiftRightLogical, tu, &[s1, sh_lo]);
-        let b = self.g.op(Op::ShiftRightLogical, tu, &[s2, sh_hi]);
-        let pick = self.g.select(too_far, b, a);
-        let sel = self.g.op(Op::BitwiseAnd, tu, &[pick, fifteen]);
-        // the row: this one, or the other of the 32-lane group
-        let row = if name.starts_with("v_permlanex16") {
-            let bit = self.g.op(Op::BitwiseAnd, tu, &[lane, sixteen]);
-            let flipped = self.g.op(Op::BitwiseXor, tu, &[bit, sixteen]);
-            let base = self.g.op(Op::BitwiseAnd, tu, &[lane, not31]);
-            let r = self.g.op(Op::BitwiseOr, tu, &[base, flipped]);
-            self.g.op(Op::BitwiseAnd, tu, &[r, not15])
-        } else {
-            self.g.op(Op::BitwiseAnd, tu, &[lane, not15])
-        };
-        let src_lane = self.g.op(Op::BitwiseOr, tu, &[row, sel]);
-        let _ = (one, four);
-        Ok(vec![Opd::V(self.g.shuffle(val, src_lane))])
-    }
-
-    /// A source value as a number (a mask becomes its lane's zero or one).
-    fn plain(&mut self, o: Opd<Gen>) -> R<u32> {
-        Ok(match o {
-            Opd::V(v) => v,
-            Opd::B(b) => {
-                let (one, zero) = (self.g.k(1), self.g.k(0));
-                self.g.select(b, one, zero)
-            }
-        })
-    }
-
-    /// `v_readlane_b32` / `v_writelane_b32`: one lane's value moved to (or from) the lane the
-    /// scalar selector names.
-    fn lane_exchange(&mut self, c: &Ctx<Gen>) -> R<Vec<Opd<Gen>>> {
-        let name = c.inst.instr.name();
-        let value = c.srcs.first().and_then(|s| s.first()).copied();
-        let lane = c.srcs.get(1).and_then(|s| s.first()).copied();
-        let (Some(value), Some(lane)) = (value, lane) else {
-            return bad("a lane exchange without its operand");
-        };
-        let tu = self.g.t_u32();
-        let (one, zero) = (self.g.k(1), self.g.k(0));
-        let value = match value {
-            Opd::V(v) => v,
-            Opd::B(b) => self.g.select(b, one, zero),
-        };
-        let lane = match lane {
-            Opd::V(v) => v,
-            Opd::B(b) => self.g.select(b, one, zero),
-        };
-        if name == "v_readlane_b32" {
-            let v = self.g.shuffle(value, lane);
-            return Ok(vec![Opd::V(v)]);
-        }
-        let (reg, _) = c.inst.dsts[0];
-        let var = self.var(reg, false)?;
-        let old = self.g.load(tu, var);
-        let me = <Gen as super::alu::Backend>::lane_id(&mut self.g);
-        let tb = self.g.t_bool();
-        let is = self.g.op(Op::IEqual, tb, &[me, lane]);
-        let v = self.g.select(is, value, old);
-        Ok(vec![Opd::V(v)])
     }
 
     /// `s_andn2 live, live, exec`: the lanes in EXEC are killed. They become helper lanes.
@@ -791,7 +680,7 @@ impl<'a> Tr<'a> {
     // Pixel input
 
     /// The value of channel `chan` of a pixel input read in `mode`.
-    fn attr_value(&mut self, attr: u8, a: &PsAttr, mode: Mode, chan: u8) -> R<u32> {
+    fn attr_value(&mut self, a: &PsAttr, mode: Mode, chan: u8, high: bool) -> R<u32> {
         let Some(loc) = a.location else {
             // no vertex output feeds it: the stage data's default (0,0,0,0 / 0,0,0,1 /
             // 1,1,1,0 / 1,1,1,1)
@@ -803,11 +692,37 @@ impl<'a> Tr<'a> {
             };
             return Ok(self.g.k(if one { 0x3f80_0000 } else { 0 }));
         };
-        let var = match self.st().interps.get(&attr) {
+        if let Some(HalfInput::Interpolated { high: Some(upper) }) = a.half {
+            for location in [loc, upper] {
+                if self
+                    .st()
+                    .interps
+                    .get(&location)
+                    .is_some_and(|(m, _)| *m != mode)
+                {
+                    return unsupported("an attribute interpolated in two ways");
+                }
+            }
+        }
+        let loc = match a.half {
+            Some(HalfInput::Interpolated { high: upper }) if high => upper.ok_or_else(|| {
+                SpirvError::Unsupported(Unsupported {
+                    chunk: 8,
+                    op: "an unpaired high half".into(),
+                })
+            })?,
+            _ => loc,
+        };
+        let class = if a.half == Some(HalfInput::Flat) {
+            Class::Uint
+        } else {
+            Class::Float
+        };
+        let var = match self.st().interps.get(&loc) {
             Some(&(m, v)) if m == mode => v,
             Some(_) => return unsupported("an attribute interpolated in two ways"),
             None => {
-                let ty = self.vec4(Class::Float);
+                let ty = self.vec4(class);
                 let v = self.global(StorageClass::Input, ty);
                 self.g.m.decorate(v, Decoration::Location, &[loc]);
                 let (flat, linear, centroid, sample) = mode;
@@ -825,53 +740,14 @@ impl<'a> Tr<'a> {
                         self.g.m.decorate(v, Decoration::Sample, &[]);
                     }
                 }
-                self.st().interps.insert(attr, (mode, v));
+                self.st().interps.insert(loc, (mode, v));
                 v
             }
         };
-        let (tf, v4) = (self.g.t_f32(), self.vec4(Class::Float));
+        let (tf, v4) = (self.scalar(class), self.vec4(class));
         let all = self.g.load(v4, var);
         let x = self.g.op(Op::CompositeExtract, tf, &[all, u32::from(chan)]);
-        Ok(self.g.as_bits(x))
-    }
-
-    /// The console's barycentric coordinate `pair` (0 = i, 1 = j) as the hardware gives it: the
-    /// `BaryCoordKHR` (`BaryCoordNoPerspKHR` for the linear modes) builtin of the fragment
-    /// stage. Component x of the builtin is vertex 0's weight, so i and j are its y and z.
-    fn bary_value(&mut self, mode: (bool, bool, bool), pair: u8) -> R<u32> {
-        let (linear, centroid, sample) = mode;
-        let var = match self.st().baries.get(&mode) {
-            Some(&v) => v,
-            None => {
-                self.g
-                    .m
-                    .extra_capability(5284, "SPV_KHR_fragment_shader_barycentric");
-                let tf0 = self.g.t_f32();
-                let ty = self.g.m.global(Op::TypeVector, None, &[tf0, 3]);
-                let v = self.global(StorageClass::Input, ty);
-                let builtin = if linear {
-                    BuiltIn::BaryCoordNoPerspKHR
-                } else {
-                    BuiltIn::BaryCoordKHR
-                };
-                self.g.m.decorate(v, Decoration::BuiltIn, &[builtin as u32]);
-                if centroid {
-                    self.g.m.decorate(v, Decoration::Centroid, &[]);
-                }
-                if sample {
-                    self.g.m.decorate(v, Decoration::Sample, &[]);
-                }
-                self.st().baries.insert(mode, v);
-                v
-            }
-        };
-        let tf1 = self.g.t_f32();
-        let v3 = self.g.m.global(Op::TypeVector, None, &[tf1, 3]);
-        let all = self.g.load(v3, var);
-        let tf = self.g.t_f32();
-        let component = 1 + u32::from(pair);
-        let x = self.g.op(Op::CompositeExtract, tf, &[all, component]);
-        Ok(self.g.as_bits(x))
+        Ok(self.as_reg_bits(class, x))
     }
 
     /// `v_interp_p1` + `v_interp_p2` of one attribute channel become the channel of an `Input`
@@ -883,6 +759,15 @@ impl<'a> Tr<'a> {
             return unsupported(name);
         };
         let dst = c.inst.dsts.first().map(|d| d.0);
+        if name.ends_with("_f16")
+            && (i.mods.abs != 0
+                || i.mods.neg != 0
+                || i.mods.opsel & 7 != 0
+                || i.mods.clamp
+                || i.mods.omod != 0)
+        {
+            return unsupported("f16 interpolation with source, clamp or output modifiers");
+        }
         if name == "v_interp_p2_f32" {
             let old = c.imps.iter().find(|(r, _)| Some(*r) == dst);
             return match old {
@@ -893,11 +778,60 @@ impl<'a> Tr<'a> {
         let Some((attr, chan)) = attr_of(i) else {
             return bad("an interpolation without its attribute");
         };
+        // bit 8 of the attribute field: the upper half of a packed pair of f16 inputs
+        let high = i
+            .info
+            .slots
+            .iter()
+            .position(|s| matches!(s, Slot::Attr))
+            .and_then(|k| match i.operands.get(k)? {
+                Operand::Imm(v) => Some(v >> 8 & 1 != 0),
+                _ => None,
+            });
+        let high = if i.enc == Enc::Vintrp {
+            false
+        } else {
+            match high {
+                Some(high) => high,
+                None => return unsupported("an f16 pixel input without a known half selector"),
+            }
+        };
         let Some(a) = ps.attrs.get(&attr) else {
             return unsupported("interpolation of an attribute the stage data does not list");
         };
         if a.usage != 6 {
             return unsupported("a pixel input that is not a generic attribute");
+        }
+        if high && (!a.fp16 || !a.pack2) {
+            return unsupported("the high half of an input without a packed fp16 pair");
+        }
+        if a.pack2 && !a.fp16 {
+            return unsupported("a packed pixel input without the fp16 flag");
+        }
+        if a.fp16 {
+            // The native fp16 input byte is not an xyzw component mask (0x3
+            // declarations in the corpus read z/w too). The instructions select
+            // physical parameter channels; signature masks describe logical rows.
+            // The linker checks semantic coverage, and transports the raw vec4.
+            let agrees = match a.half {
+                Some(HalfInput::Flat) => a.flat,
+                Some(HalfInput::Interpolated { high }) => !a.flat && high.is_some() == a.pack2,
+                None => false,
+            };
+            if !agrees || a.location.is_none() {
+                return unsupported(
+                    "a half-precision pixel input with a missing or mismatched export link",
+                );
+            }
+            if !name.ends_with("_f16") && !(a.flat && name == "v_interp_mov_f32") {
+                return unsupported("an fp16 pixel input read by f32 interpolation");
+            }
+        } else if name.ends_with("_f16") {
+            return unsupported(
+                "f16 interpolation of a raw parameter half without the fp16 input flag",
+            );
+        } else if a.half.is_some() {
+            return unsupported("an f32 pixel input with a half-precision export link");
         }
         let mode = if name == "v_interp_mov_f32" {
             if i.intrp.vsrc != 2 {
@@ -921,18 +855,45 @@ impl<'a> Tr<'a> {
                     sample,
                     ..
                 }) => (a.flat, linear || a.linear, centroid, sample),
-                // the program computed (or overwrote) its barycentric value: fall back to the
-                // mode the stage data declares for the attribute
-                _ => (a.flat, a.linear, false, false),
+                _ => return unsupported("interpolation with computed barycentrics"),
             }
         };
-        let bits = self.attr_value(attr, a, mode, chan)?;
-        // the f16 forms (and a half-precision attribute) hand the arithmetic f16 bits
-        Ok(Opd::V(if name.contains("f16") || a.fp16 {
-            self.g.pack_half(bits)
+        let bits = self.attr_value(a, mode, chan, high)?;
+        if name != "v_interp_p2_f16" {
+            // `p1ll` / `p1lv` only start the sum `p2_f16` completes
+            return Ok(Opd::V(bits));
+        }
+        // the sum, as f16, in the half of the destination `op_sel[3]` names; the other half
+        // stays as it was
+        let m = i.mods;
+        if m.clamp || m.omod != 0 {
+            return unsupported("v_interp_p2_f16 with a clamp or an output modifier");
+        }
+        let Some(&(_, old)) = c.imps.iter().find(|(r, _)| Some(*r) == dst) else {
+            return bad("v_interp_p2_f16 without the old value of its destination");
+        };
+        let old = self.bits_of(old);
+        let h = if a.half == Some(HalfInput::Flat) {
+            let bits = if high {
+                let shift = self.g.k(16);
+                self.g.ibin(IBin::Shr, bits, shift)
+            } else {
+                bits
+            };
+            let mask = self.g.k(0xffff);
+            self.g.ibin(IBin::And, bits, mask)
         } else {
-            bits
-        }))
+            self.g.pack_half_rte(bits)
+        };
+        let (keep, new) = if m.opsel & 8 != 0 {
+            let sixteen = self.g.k(16);
+            (0xffff, self.g.ibin(IBin::Shl, h, sixteen))
+        } else {
+            (0xffff_0000, h)
+        };
+        let mask = self.g.k(keep);
+        let kept = self.g.ibin(IBin::And, old, mask);
+        Ok(Opd::V(self.g.ibin(IBin::Or, kept, new)))
     }
 
     // -----------------------------------------------------------------------------------
@@ -956,6 +917,39 @@ impl<'a> Tr<'a> {
         v
     }
 
+    /// Convert raw export dwords according to the shared link, before rasterization.
+    pub(super) fn half_exports(
+        &mut self,
+        loc: u32,
+        half: Option<HalfInput>,
+        chans: &[(u32, u32)],
+    ) -> Vec<ParamExport> {
+        match half {
+            Some(HalfInput::Flat) => vec![(loc, Class::Uint, chans.to_vec())],
+            Some(HalfInput::Interpolated { high }) => {
+                let mut low = Vec::new();
+                let mut upper = Vec::new();
+                for &(ch, bits) in chans {
+                    let v2 = self.g.t_v2();
+                    let pair = self.g.ext(v2, GL::UnpackHalf2x16, &[bits]);
+                    let tf = self.g.t_f32();
+                    let x = self.g.op(Op::CompositeExtract, tf, &[pair, 0]);
+                    low.push((ch, self.g.as_bits(x)));
+                    if high.is_some() {
+                        let y = self.g.op(Op::CompositeExtract, tf, &[pair, 1]);
+                        upper.push((ch, self.g.as_bits(y)));
+                    }
+                }
+                let mut out = vec![(loc, Class::Float, low)];
+                if let Some(high) = high {
+                    out.push((high, Class::Float, upper));
+                }
+                out
+            }
+            None => vec![(loc, Class::Float, chans.to_vec())],
+        }
+    }
+
     fn export(&mut self, c: &Ctx<Gen>) -> R<()> {
         let e = c.inst.instr.exp;
         if e.compr {
@@ -975,6 +969,7 @@ impl<'a> Tr<'a> {
         let io = self.io();
         match (e.target, io) {
             (9, _) => Ok(()),
+            (_, StageIo::Mesh(m)) => self.mesh_export(c, m, e.target, &chans),
             (12, StageIo::Vertex(_)) => {
                 let v4 = self.vec4(Class::Float);
                 let var = match self.st().position {
@@ -998,7 +993,7 @@ impl<'a> Tr<'a> {
                     Ok(())
                 })
             }
-            (13 | 14, StageIo::Vertex(_)) => {
+            (13 | 14, StageIo::Vertex(vs)) if vs.clip => {
                 let base = 4 * (e.target as u32 - 13);
                 let tf = self.g.t_f32();
                 let n = self.g.k(8);
@@ -1024,63 +1019,29 @@ impl<'a> Tr<'a> {
                     Ok(())
                 })
             }
-            (15, StageIo::Vertex(_)) => unsupported("exp pos3"),
-            (13 | 14, StageIo::Mesh(m)) if m.clip => {
-                let base = 4 * (e.target as u32 - 13);
-                let tf = self.g.t_f32();
-                let n8 = self.g.k(8);
-                let nv = self.g.k(u32::from(m.max_vertices));
-                let inner = self.g.m.global(Op::TypeArray, None, &[tf, n8]);
-                let arr = self.g.m.global(Op::TypeArray, None, &[inner, nv]);
-                let var = match self.st().clip {
-                    Some(v) => v,
-                    None => {
-                        self.g.m.capability(Capability::ClipDistance);
-                        let v = self.global(StorageClass::Output, arr);
-                        self.g
-                            .m
-                            .decorate(v, Decoration::BuiltIn, &[BuiltIn::ClipDistance as u32]);
-                        self.st().clip = Some(v);
-                        v
-                    }
-                };
-                let tu = self.g.t_u32();
-                let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                let inside = self.mesh_output_slot(tid, m.max_vertices);
-                let active = match c.active {
-                    Some(a) => {
-                        let tb = self.g.t_bool();
-                        Some(self.g.op(Op::LogicalAnd, tb, &[a, inside]))
-                    }
-                    None => Some(inside),
-                };
-                self.guarded(active, |t| {
-                    for &(ch, bits) in &chans {
-                        let tf = t.g.t_f32();
-                        let tp = t.g.t_ptr(StorageClass::Output, tf);
-                        let k = t.g.k(base + ch);
-                        let p = t.g.op(Op::AccessChain, tp, &[var, tid, k]);
-                        let x = t.g.as_f32(bits);
-                        t.g.store(p, x);
-                    }
-                    Ok(())
-                })
-            }
-            (13..=15, StageIo::Mesh(_)) => unsupported("exp pos1..3 without clip distances"),
+            (13..=15, StageIo::Vertex(_)) => unsupported("exp pos1..3 other than clip distances"),
             (32..=63, StageIo::Vertex(vs)) => {
                 let Some(&loc) = vs.params.get(&(e.target - 32)) else {
                     return Ok(()); // nothing reads this parameter
                 };
-                let var = self.out_var(loc, Class::Float);
-                self.guarded(c.active, |t| {
-                    let tf = t.g.t_f32();
-                    for &(ch, bits) in &chans {
-                        let p = t.out_chan(var, tf, ch);
-                        let x = t.g.as_f32(bits);
-                        t.g.store(p, x);
+                let exports = self.half_exports(loc, vs.halves.get(&loc).copied(), &chans);
+                for (loc, class, chans) in exports {
+                    let existing = self.st().outputs.contains_key(&(loc, class));
+                    let var = self.out_var(loc, class);
+                    if class == Class::Uint && !existing {
+                        self.g.m.decorate(var, Decoration::Flat, &[]);
                     }
-                    Ok(())
-                })
+                    self.guarded(c.active, |t| {
+                        let ty = t.scalar(class);
+                        for &(ch, bits) in &chans {
+                            let p = t.out_chan(var, ty, ch);
+                            let x = t.typed_from_bits(class, bits);
+                            t.g.store(p, x);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
             }
             (0..=7, StageIo::Pixel(ps)) => {
                 let class = ps
@@ -1113,144 +1074,6 @@ impl<'a> Tr<'a> {
                 })
             }
             (8, StageIo::Pixel(_)) => self.export_z(c, &chans),
-            // the mesh stage: `exp pos0` is this thread's vertex position and `exp prim` its
-            // primitive's three indices (10 bits each, bit 31 culls it)
-            (12, StageIo::Mesh(m)) => {
-                let var = match self.st().mesh_pos {
-                    Some(v) => v,
-                    None => {
-                        let v4 = self.vec4(Class::Float);
-                        let n = self.g.k(u32::from(m.max_vertices));
-                        let arr = self.g.m.global(Op::TypeArray, None, &[v4, n]);
-                        let v = self.global(StorageClass::Output, arr);
-                        self.g
-                            .m
-                            .decorate(v, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
-                        self.st().mesh_pos = Some(v);
-                        v
-                    }
-                };
-                let tu = self.g.t_u32();
-                let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                self.guarded(c.active, |t| {
-                    let tf = t.g.t_f32();
-                    let v4 = t.vec4(Class::Float);
-                    let p = t.g.t_ptr(StorageClass::Output, v4);
-                    let ptr = t.g.op(Op::AccessChain, p, &[var, tid]);
-                    // the exported channels; the rest of the position reads as the console
-                    // leaves it (w = 1: a position the rasteriser keeps)
-                    let zero_f = t.g.fconst(0.0);
-                    let mut comps = [zero_f; 4];
-                    if let Some(w) = comps.get_mut(3) {
-                        *w = t.g.fconst(1.0);
-                    }
-                    for &(ch, bits) in &chans {
-                        if let Some(c) = comps.get_mut(ch as usize) {
-                            *c = t.g.as_f32(bits);
-                        }
-                    }
-                    let _ = tf;
-                    let v = t.g.op(Op::CompositeConstruct, v4, &comps);
-                    t.g.store(ptr, v);
-                    Ok(())
-                })
-            }
-            (20, StageIo::Mesh(m)) => {
-                let var = match self.st().mesh_prim {
-                    Some(v) => v,
-                    None => {
-                        let tu = self.g.t_u32();
-                        let v3 = self.g.m.global(Op::TypeVector, None, &[tu, 3]);
-                        let n = self.g.k(u32::from(m.max_primitives));
-                        let arr = self.g.m.global(Op::TypeArray, None, &[v3, n]);
-                        let v = self.global(StorageClass::Output, arr);
-                        self.g.m.decorate(
-                            v,
-                            Decoration::BuiltIn,
-                            &[BuiltIn::PrimitiveTriangleIndicesEXT as u32],
-                        );
-                        self.st().mesh_prim = Some(v);
-                        v
-                    }
-                };
-                let tu = self.g.t_u32();
-                let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                let Some(&(_, bits)) = chans.first() else {
-                    return bad("a primitive export without indices");
-                };
-                self.guarded(c.active, |t| {
-                    let tu = t.g.t_u32();
-                    let tb = t.g.t_bool();
-                    let v3 = t.g.m.global(Op::TypeVector, None, &[tu, 3]);
-                    let p = t.g.t_ptr(StorageClass::Output, v3);
-                    let ptr = t.g.op(Op::AccessChain, p, &[var, tid]);
-                    // bit 31 means "no primitive": zero indices are a primitive with no area
-                    let k31 = t.g.k(31);
-                    let z = t.g.k(0);
-                    let b31 = t.g.op(Op::ShiftRightLogical, tu, &[bits, k31]);
-                    let culled = t.g.op(Op::INotEqual, tb, &[b31, z]);
-                    let mut idx = [z; 3];
-                    // a primitive index is a vertex slot (10 bits on the console); a wrong
-                    // value past the mesh's vertices would make the rasterizer read out of the
-                    // position array, so clamp it to the last valid slot
-                    let maxv = t.g.k(u32::from(m.max_vertices.saturating_sub(1)));
-                    for (k, slot) in idx.iter_mut().enumerate() {
-                        let sh = t.g.k(10 * k as u32);
-                        let i = t.g.op(Op::ShiftRightLogical, tu, &[bits, sh]);
-                        let mask = t.g.k(0x3ff);
-                        let i = t.g.op(Op::BitwiseAnd, tu, &[i, mask]);
-                        let i = t.g.ibin(super::super::alu::IBin::UMin, i, maxv);
-                        *slot = t.g.select(culled, z, i);
-                    }
-                    let v = t.g.op(Op::CompositeConstruct, v3, &idx);
-                    t.g.store(ptr, v);
-                    Ok(())
-                })
-            }
-            (32..=63, StageIo::Mesh(m)) => {
-                let Some(&loc) = m.params.get(&(e.target - 32)) else {
-                    return Ok(()); // nothing reads this parameter
-                };
-                let var = match self.st().outputs.get(&(loc, Class::Float)) {
-                    Some(&v) => v,
-                    None => {
-                        let v4 = self.vec4(Class::Float);
-                        let n = self.g.k(u32::from(m.max_vertices));
-                        let arr = self.g.m.global(Op::TypeArray, None, &[v4, n]);
-                        let v = self.global(StorageClass::Output, arr);
-                        self.g.m.decorate(v, Decoration::Location, &[loc]);
-                        self.st().outputs.insert((loc, Class::Float), v);
-                        v
-                    }
-                };
-                let tu = self.g.t_u32();
-                let tid = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
-                let inside = self.mesh_output_slot(tid, m.max_vertices);
-                let active = match c.active {
-                    Some(a) => {
-                        let tb = self.g.t_bool();
-                        Some(self.g.op(Op::LogicalAnd, tb, &[a, inside]))
-                    }
-                    None => Some(inside),
-                };
-                self.guarded(active, |t| {
-                    let tf = t.g.t_f32();
-                    let v4 = t.vec4(Class::Float);
-                    let p = t.g.t_ptr(StorageClass::Output, v4);
-                    let ptr = t.g.op(Op::AccessChain, p, &[var, tid]);
-                    let zero_f = t.g.fconst(0.0);
-                    let mut comps = [zero_f; 4];
-                    for &(ch, bits) in &chans {
-                        if let Some(c) = comps.get_mut(ch as usize) {
-                            *c = t.g.as_f32(bits);
-                        }
-                    }
-                    let _ = tf;
-                    let v = t.g.op(Op::CompositeConstruct, v4, &comps);
-                    t.g.store(ptr, v);
-                    Ok(())
-                })
-            }
             _ => unsupported(&format!("exp target {}", e.target)),
         }
     }
