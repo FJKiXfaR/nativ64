@@ -551,6 +551,53 @@ mod tests {
 
     /// Parses and translates a dumped FSPX container when `NATIV64_FSPX_BLOB` names one: the
     /// title's upscaler blobs are not versioned (they are game data), so the check is opt-in.
+    /// Translates every dumped FSPX container in `NATIV64_FSPX_DIR` (the upscaler DLL's
+    /// programs): prints the failures and their first refusal, so a batch can be measured
+    /// without running the title.
+    #[test]
+    fn the_dumped_fspx_programs_translate() {
+        let Some(dir) = std::env::var_os("NATIV64_FSPX_DIR") else {
+            return;
+        };
+        let mut ok = 0;
+        let mut failed = Vec::new();
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("the dump directory")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "dxbc"))
+            .collect();
+        entries.sort();
+        for path in &entries {
+            let bytes = std::fs::read(path).expect("a blob");
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let p = match parse(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    failed.push(format!("{name}: parse: {e}"));
+                    continue;
+                }
+            };
+            match super::io::translate_stage(&p, &[], None, 32) {
+                Ok(_) => ok += 1,
+                Err(e) => failed.push(format!("{name}: {e}")),
+            }
+        }
+        eprintln!("fspx dump: {} of {} translate", ok, entries.len());
+        for f in &failed {
+            eprintln!("  {f}");
+        }
+        assert!(
+            failed.is_empty(),
+            "{} programs do not translate",
+            failed.len()
+        );
+    }
+
     #[test]
     fn a_dumped_fspx_container_translates() {
         let Some(path) = std::env::var_os("NATIV64_FSPX_BLOB") else {

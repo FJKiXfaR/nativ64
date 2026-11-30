@@ -610,6 +610,8 @@ pub struct FspxProgram {
     pub wave64: bool,
     /// VGPRs the program uses, from RSRC1's granularity (4 per granule wave64, 8 wave32).
     pub vgprs: u16,
+    /// `COMPUTE_PGM_RSRC1` as stored: its SGPR granules (bits 9:6) give the SGPR allocation.
+    pub rsrc1: u32,
     /// Thread-group size from the packet, `[x, y, z]`.
     pub threads: [u32; 3],
     /// `COMPUTE_PGM_RSRC2`.
@@ -713,6 +715,7 @@ fn parse_fspx(part: &[u8]) -> Result<FspxProgram, ShaderError> {
     Ok(FspxProgram {
         wave64,
         vgprs,
+        rsrc1,
         threads: [threads(0)?, threads(1)?, threads(2)?],
         rsrc2,
         code: code.to_vec(),

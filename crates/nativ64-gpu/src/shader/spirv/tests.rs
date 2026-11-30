@@ -1227,6 +1227,14 @@ fn packed_half_ops() {
         &["v_pk_fma_f16 v3, v0, v1, v2"],
         &[(three(a, b, c), one(0x4700_4000))],
     );
+    // the destination is the accumulator: 1*1.5+1 in the low half, 2*3+1 in the high one
+    check(
+        &["v_pk_fmac_f16 v3, v0, v1"],
+        &[(
+            Box::leak(Box::new([(V0, a), (V1, b), (V3, 0x3c00_3c00)])),
+            one(0x4700_4100),
+        )],
+    );
     // the op_sel field sends the high half of v0 to the low result
     check(
         &["v_pk_add_f16 v3, v0, v1 op_sel:[1,0]"],

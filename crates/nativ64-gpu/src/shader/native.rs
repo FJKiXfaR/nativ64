@@ -416,7 +416,10 @@ impl NativeProgram {
                 root_slot,
             });
         }
-        let user_sgprs = fspx.rsrc2 >> 1 & 0x1f;
+        // COMPUTE_PGM_RSRC1's SGPR field counts granules of eight; the allocation may reach
+        // the hardware's 112 even when no user data is that wide.
+        let sgpr_granules = (fspx.rsrc1 >> 6) & 0xf;
+        let sgprs = ((sgpr_granules + 1) * 8).min(112);
         let cs = Record {
             at: 0,
             entry: 4,
@@ -430,7 +433,7 @@ impl NativeProgram {
             // field position is pinned.
             lds_bytes: 32 * 1024,
             vgprs: u32::from(fspx.vgprs),
-            sgprs: user_sgprs + 8,
+            sgprs,
             layout,
             used,
             data: StageData::Compute(CsData {
@@ -769,6 +772,7 @@ pub(super) mod tests {
             crate::shader::container::FspxProgram {
                 wave64: true,
                 vgprs: 8,
+                rsrc1: 0,
                 threads: [8, 8, 1],
                 rsrc2: 0,
                 code,

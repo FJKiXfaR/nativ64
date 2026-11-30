@@ -900,3 +900,4 @@ f902927df2008404	v_cmp_lt_f16_sdwa vcc_lo, 1.0, v1 src0_sel:WORD_0 src1_sel:WORD
 000100f40400000c	[w64] s_load_dword s4, s[0:1], s6 offset:0x4
 000100f4fcff1f0c	[w64] s_load_dword s4, s[0:1], s6 offset:-0x4
 00080080	[w64] s_add_u32 s0, s0, s8
+00030678	v_pk_fmac_f16 v3, v0, v1

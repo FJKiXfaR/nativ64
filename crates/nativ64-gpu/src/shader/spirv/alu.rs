@@ -1090,6 +1090,28 @@ impl<K: Backend> X<'_, K> {
         Ok(Res::v(self.b.pack_half(r)))
     }
 
+    /// `v_pk_fmac_f16`: per half, `d = a * b + old(d)` (the destination register is the
+    /// accumulator), each half computed as f32 and rounded back to f16.
+    fn packed_fmac_f16(&mut self) -> R<Res<K>> {
+        let old = self.old_dst()?;
+        let mut word = self.k(0);
+        for hi in [false, true] {
+            let a = self.packed_f16_src(0, hi)?;
+            let b = self.packed_f16_src(1, hi)?;
+            let cbits = if hi {
+                self.shr_k(old, 16)
+            } else {
+                self.and_k(old, 0xffff)
+            };
+            let c = self.b.unpack_half(cbits);
+            let r = self.b.fma(a, b, c);
+            let h = self.b.pack_half(r);
+            let h = if hi { self.shl_k(h, 16) } else { h };
+            word = self.ib(IBin::Or, word, h);
+        }
+        Ok(Res::v(word))
+    }
+
     /// The unary f16 ops (`v_exp_f16` is 2^x): the low half in, the low half out.
     fn unary_f16(&mut self, name: &str) -> R<Res<K>> {
         let a = self.packed_f16_src(0, false)?;
@@ -2717,6 +2739,7 @@ impl<K: Backend> X<'_, K> {
             "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16" => {
                 self.packed_f16(name)
             }
+            "v_pk_fmac_f16" => self.packed_fmac_f16(),
             "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" | "v_fma_f16" => {
                 self.scalar_f16(name)
             }
