@@ -135,7 +135,7 @@ fn print_ir(p: &shader::ParsedShader) -> bool {
     };
     let code = p.native.code(rec);
     let regs = shader::ir::EntryRegs::from_stage(rec);
-    match shader::ir::build(code, gfx10::ENTRY, rec.wave32(), &regs) {
+    match shader::ir::build(code, rec.entry as usize, rec.wave32(), &regs) {
         Ok(f) => {
             print!("{f}");
             true
@@ -765,7 +765,7 @@ fn spirv_write(blob: &str, out: &str) -> ExitCode {
         };
     }
     let regs = ir::EntryRegs::from_stage(rec);
-    let func = match ir::build(p.native.code(rec), gfx10::ENTRY, rec.wave32(), &regs) {
+    let func = match ir::build(p.native.code(rec), rec.entry as usize, rec.wave32(), &regs) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{blob}: IR error: {e}");

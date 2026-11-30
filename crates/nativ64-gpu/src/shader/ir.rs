@@ -1217,6 +1217,19 @@ fn fold(i: &Instr, srcs: &[Vec<Src>], scc_in: Option<Src>, code: &[u8]) -> Optio
             vals: vec![Src::Const(all[0].wrapping_mul(all[1]))],
             scc: None,
         }),
+        // bitfield mask: width and offset from the low five bits each; SCC is untouched
+        ("s_bfm_b32", _) => {
+            let (width, offset) = (all[0] & 31, all[1] & 31);
+            let r = if width == 0 {
+                0
+            } else {
+                (((1u64 << width) - 1) as u32).wrapping_shl(offset)
+            };
+            Some(Folded {
+                vals: vec![Src::Const(r)],
+                scc: None,
+            })
+        }
         (_, Some(b)) => {
             let n = if wide { 2 } else { 1 };
             let f: fn(u32, u32) -> u32 = match b {

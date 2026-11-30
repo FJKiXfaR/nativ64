@@ -48,6 +48,23 @@ fn straight_line_folds_scalar_constants() {
 }
 
 #[test]
+fn bitfield_mask_of_constants_folds() {
+    // s_bfm_b32 s0, 12, 12 (= 0xfff000) ; v_add_f32 v2, s0, v1 ; s_waitcnt ; s_endpgm
+    let f = ir(&[0x9200_8c8c, 0x0604_0200, 0xbf8c_c07f, 0xbf81_0000]);
+    check(
+        &f,
+        "wave64
+         %0:v1 = arg
+         %1:v2 = arg
+         %2:exec_lo = arg
+         %3:exec_hi = arg
+         b0: ; +0x0 preds []
+           %4:v2 = v_add_f32 #0xfff000, %0 ; exec_lo=%2, exec_hi=%3, v2=%1
+           s_endpgm",
+    );
+}
+
+#[test]
 fn wrexec_writes_the_sgpr_then_exec() {
     let f = ir(&[
         0x7c020300, // v_cmp_lt_f32 vcc, v0, v1

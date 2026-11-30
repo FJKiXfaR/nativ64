@@ -2568,6 +2568,14 @@ impl<'a> Tr<'a> {
             let var = self.static_sampler(desc);
             self.g.load(ts, var)
         } else {
+            if std::env::var_os("NATIV64_SAMPLER_DEBUG").is_some() {
+                eprintln!(
+                    "nativ64: sampler debug: {} at +{:#x}: operand words {:?}",
+                    c.inst.instr.name(),
+                    c.inst.instr.at,
+                    samp
+                );
+            }
             return refuse("a sampler that is neither constant nor loaded from a table");
         };
         let tsi = self.g.m.global(Op::TypeSampledImage, None, &[img]);
