@@ -28,7 +28,7 @@ const FORMAT: u32 = 2;
 /// Bump whenever the translator's output changes for the same input (any change under
 /// `shader/io.rs`, `shader/spirv/`, `shader/structure/` or `shader/gfx10.rs`). A stale entry is
 /// then simply not found.
-const TRANSLATOR_REVISION: u32 = 3;
+const TRANSLATOR_REVISION: u32 = 4;
 
 /// `NATIV64_SHADER_CACHE_LOG=1`: print each lookup's hit/miss and the time it took.
 fn log_lookups() -> bool {
@@ -277,12 +277,13 @@ pub fn translate_pair(
     targets: &[u32],
     subgroup: u32,
     host: Host,
+    dual_source: bool,
 ) -> Result<(Translated, Translated), StageError> {
     let Some(dir) = dir() else {
-        return io::translate_pair_on(vs, ps, targets, subgroup, host);
+        return io::translate_pair_on(vs, ps, targets, subgroup, host, dual_source);
     };
     let h = key(
-        &[vs_bytes, ps_bytes, &[1]],
+        &[vs_bytes, ps_bytes, &[1, u8::from(dual_source)]],
         ProgramKind::Vertex,
         targets,
         subgroup,
@@ -295,7 +296,7 @@ pub fn translate_pair(
         let first = entries.pop().expect("two entries were read");
         return Ok((first, second));
     }
-    let (a, b) = io::translate_pair_on(vs, ps, targets, subgroup, host)?;
+    let (a, b) = io::translate_pair_on(vs, ps, targets, subgroup, host, dual_source)?;
     store(&path, &[&a, &b]);
     MISSES.fetch_add(1, Ordering::Relaxed);
     Ok((a, b))

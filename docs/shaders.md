@@ -623,9 +623,9 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
 PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
-exported dword before rasterization: the low halves occupy an f32 vec4, and paired high
-halves a second f32 vec4 at a fresh location. The PS declares the same locations and
-interpolation decorations. `v_interp_p1ll_f16` / `p1lv_f16` start the sum;
+exported dword before rasterization: the low halves occupy an f32 vec4, and packed high
+halves a second f32 vec4 at a fresh location, even for an unpaired input. The PS declares
+the same locations and interpolation decorations. `v_interp_p1ll_f16` / `p1lv_f16` start the sum;
 `v_interp_p2_f16` selects the attribute half (including attribute bit 8), rounds the
 interpolated f32 with `OpFConvert` under `OpExecutionMode RoundingModeRTE 16` (requiring
 `shaderFloat16` and `shaderRoundingModeRTEFloat16`),
@@ -645,33 +645,41 @@ this translation does not request denormal preservation.
 
 The link requires a unique float signature row (FLOAT32=3 or FLOAT16=6) for the lower
 semantic, producer coverage of its declared components, and matching second-row semantics
-for a packed pair. A packed export record (flags 3) repeats its own row as its second row:
-the upper half it carries is the next generic signature row, after its own, that no export
+for a packed pair. The high half is physically bits 16 through 31 of the same parameter
+dword the producer exported, regardless of signature rows. This also handles a producer
+packing (x|y, z|w): PS reads of channel x low, x high and y low recover xyz.
+For the semantic check of a paired input only, a packed export record (flags 3) repeats its
+own row; its upper semantic is the next generic signature row, after its own, that no export
 record names, assigned to packed exports in row order. Every real VS/mesh and PS pair of
-the corpus (11065 packed inputs) follows this rule. A packed PS input whose second row
-repeats the first names no upper semantic: it links as unpaired, and a high-half read of it
-is refused. FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
+the corpus (11065 packed inputs) follows this semantic rule. A packed PS input whose second
+row repeats the first names no upper semantic to check, but still transports both halves.
+**[unverified]** Flags bit 4 (0x10) is the hardware's "high half valid" bit.
+FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
 precision 0. The native PS input byte called `mask` is not an xyzw component mask for fp16:
 inputs with byte 0x3 read all four physical parameter channels. Signature masks describe
 logical semantic rows, not a restriction on native interpolation operands. Missing exports are refused only when read, so unused
 fp16 declarations need no producer. Ambiguous signatures, inconsistent
-fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, an
-unpaired high-half read and standalone fp16 PS reads remain `Unsupported`. f16 interpolation
-without the fp16 input flag is refused because it reads raw parameter bits on the console.
+fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, a
+high-half read without the packed bit and standalone fp16 PS reads remain `Unsupported`.
+f16 interpolation without the fp16 input flag is refused because it reads raw parameter bits
+on the console.
 The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
 checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
 f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
 and `mov p10/p20` also remain refused. Rectangle lists with half inputs are refused because
 their geometry-stage interface still assumes ordinary f32 outputs. Lockstep tests execute
 the emitted vertex and pixel SPIR-V on the CPU around reference flat/linear rasterization,
-covering paired and unpacked inputs, both halves and a mismatched link; SPIR-V validation
-checks the resulting interfaces.
+covering paired, unpaired packed and unpacked inputs, both halves and a mismatched link;
+SPIR-V validation checks the resulting interfaces.
 
 `nativ64-shader --spirv --stats [--subgroup <n>] <blob.dxbc>...` keeps standalone totals and
 also reports fp16/packed PS candidates, standalone validated PS, synthetic pairs translated,
-synthetic pairs validated, and newly validated PS. Each candidate gets a synthetic VS
-exporting every declared generic input, with matching lower/upper signature rows, through
-the same semantic linker and translator as `--pair`. Both stages must pass `spirv-val`
+synthetic pairs validated, and newly validated PS. It also counts completed unpaired packed
+high-half reads (`v_interp_p2_f16`) in translated synthetic pairs and synthetic links refused
+for exceeding the location budget. Each candidate gets a synthetic VS exporting every
+declared generic input, with matching lower signature rows and matching upper semantics for
+paired inputs, through the same semantic linker and translator as `--pair`.
+Both stages must pass `spirv-val`
 under Vulkan 1.2 to count as validated; the subgroup restriction is unchanged. Refusals and
 validation failures are reported separately. This measures PS coverage with a compatible
 exporter, not captured draw-pair coverage; synthetic values are never rendered.
@@ -873,6 +881,22 @@ the location linked below. PS `exp mrt n` (after the 32_ABGR patch: raw 32-bit c
 the UNORM/FP16 conversion); `exp mrtz` → `FragDepth` / stencil (`SPV_EXT_shader_stencil_export`)
 / `SampleMask` per its enable mask; `exp null` → nothing.
 
+**Dual-source blending.** The pipeline's fixed state uses `D3D12_BLEND` values:
+16/17 = SRC1_COLOR / INV_SRC1_COLOR, 18/19 = SRC1_ALPHA / INV_SRC1_ALPHA
+([Microsoft enum](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_blend)).
+These are not the CB_BLEND hardware codes (SRC1 starts at 15 there; X2W
+`src/startup_stubs/cb_blend.h`). The second source is the MRT1 export (EXP target 1):
+AMD RDNA2 section 11.1 identifies targets 0..7 as MRT0..7, X2W
+`tools/startup/gfx2hlsl.py` maps MRT1 to SV_Target1, and Microsoft's
+[dual-source contract](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-output-merger-stage#dual-source-color-blending)
+feeds outputs 0 and 1 to the single target at slot 0. Facts only; no reference code copied.
+For an enabled SRC1 blend factor, the backend enables the optional `dualSrcBlend` device
+feature when supported and requests a PS variant: MRT0/MRT1 become `Location 0` with
+`Index 0/1`, both using target 0's type and A8 conversion. Ordinary MRT exports keep their
+locations. Missing device support, multiple targets, or an export beyond MRT1 refuse the
+pipeline. The [Vulkan dual-source rules](https://docs.vulkan.org/spec/latest/chapters/framebuffer.html#framebuffer-ds-blending)
+define the Index binding. Synthetic tests cover the factors, refusals and both export modes.
+
 **Linking.** Pipelines are translated per VS+PS pair, so locations are assigned once: each VS
 output row (`OSG1`) is matched by semantic name and index with a PS input row (`ISG1`), both
 sides get the same location; an unmatched PS input reads its stage-data default.
@@ -948,6 +972,15 @@ store, its load back, and the two narrow loads (`0x8001` → `0xffff8001` and `0
 - **Stages**: hardware VS → `Vertex`, PS → `Fragment` (`OriginUpperLeft`, `DepthReplacing` if
   it writes depth, `EarlyFragmentTests` from `DB_SHADER_CONTROL`, later), CS → `GLCompute`
   (later). Wave64 and wave32 translate the same; the wave size only sizes masks.
+
+**f16 compares.** `v_cmp_*_f16` and `v_cmpx_*_f16` in VOPC/VOP3 widen the low half
+with `UnpackHalf2x16`, then use the f32 ordered/unordered predicates, with abs/neg after
+widening. Inline float selectors are narrowed from the IR's f32 constants first; registers
+and literals retain raw half bits. SDWA selects the high word when requested. LLVM gfx1013
+accepts those SDWA forms but rejects VOP3 `op_sel` on these compares. `class_f16` instead
+classifies the half bits directly, retaining subnormal and signalling/quiet NaN classes
+(AMD RDNA2 section 12.9). Synthetic fixtures cover every predicate and class in both
+encodings, cmpx EXEC, modifiers, inline/literal inputs, zeros, infinities and subnormals.
 
 ## Validation and cache
 

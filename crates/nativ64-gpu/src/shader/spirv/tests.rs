@@ -1560,6 +1560,186 @@ fn float_compares() {
 }
 
 #[test]
+fn half_float_compares() {
+    let table = [
+        ("f", [0, 0, 0, 0, 0]),
+        ("lt", [1, 0, 0, 0, 0]),
+        ("eq", [0, 0, 1, 0, 0]),
+        ("le", [1, 0, 1, 0, 0]),
+        ("gt", [0, 1, 0, 0, 0]),
+        ("lg", [1, 1, 0, 0, 0]),
+        ("ge", [0, 1, 1, 0, 0]),
+        ("o", [1, 1, 1, 0, 0]),
+        ("u", [0, 0, 0, 1, 1]),
+        ("nge", [1, 0, 0, 1, 1]),
+        ("nlg", [0, 0, 1, 1, 1]),
+        ("ngt", [1, 0, 1, 1, 1]),
+        ("nle", [0, 1, 0, 1, 1]),
+        ("neq", [1, 1, 0, 1, 1]),
+        ("nlt", [0, 1, 1, 1, 1]),
+        ("tru", [1, 1, 1, 1, 1]),
+    ];
+    // 1 < 2, 2 > 1, equality, quiet NaN, signalling NaN. The unused high halves
+    // carry contradictory values (NaNs and zero), so a dword/f32 comparison cannot pass.
+    let pairs = [
+        (0x7e00_3c00, 0x0000_4000),
+        (0x0000_4000, 0x7e00_3c00),
+        (0x7e00_3c00, 0x0000_3c00),
+        (0x0000_7e00, 0x7e00_3c00),
+        (0x7e00_3c00, 0x0000_7c01),
+    ];
+    for (op, truth) in table {
+        for (asm, dst) in [
+            (format!("v_cmp_{op}_f16 vcc_lo, v0, v1"), VCC),
+            (format!("v_cmp_{op}_f16_e64 s2, v0, v1"), S2),
+            (format!("v_cmpx_{op}_f16 v0, v1"), EXEC),
+            (format!("v_cmpx_{op}_f16_e64 v0, v1"), EXEC),
+        ] {
+            let fun = func(&[&asm]);
+            let s = structure(&fun).unwrap();
+            let p = translate(&fun, &s).unwrap();
+            validate(&p.words);
+            let run = runner(&p);
+            for ((a, b), expected) in pairs.into_iter().zip(truth) {
+                let ins = [(V0, a), (V1, b)];
+                let out = interp(&fun, &s, &ins).unwrap();
+                assert_eq!(get(&out, dst), expected, "{asm}: {a:#x}, {b:#x}");
+                on_gpu(&run, &p, &[&asm], &ins, &out);
+            }
+        }
+    }
+}
+
+#[test]
+fn half_float_compare_classes() {
+    // Class bits 0..9: sNaN, qNaN, -inf, -normal, -subnormal, -0,
+    // +0, +subnormal, +normal, +inf. Widening first would lose the subnormal class.
+    let values = [
+        0x7c01, 0x7e00, 0xfc00, 0xbc00, 0x8001, 0x8000, 0, 1, 0x3c00, 0x7c00,
+    ];
+    for (asm, dst) in [
+        ("v_cmp_class_f16 vcc_lo, v0, v1", VCC),
+        ("v_cmp_class_f16_e64 s2, v0, v1", S2),
+        ("v_cmpx_class_f16 v0, v1", EXEC),
+        ("v_cmpx_class_f16_e64 v0, v1", EXEC),
+    ] {
+        let fun = func(&[asm]);
+        let s = structure(&fun).unwrap();
+        let p = translate(&fun, &s).unwrap();
+        validate(&p.words);
+        let run = runner(&p);
+        for (class, value) in values.into_iter().enumerate() {
+            for mask in [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 0x3ff, 0xffff_fc00] {
+                let ins = [(V0, 0x7e00_0000 | value), (V1, mask)];
+                let out = interp(&fun, &s, &ins).unwrap();
+                assert_eq!(
+                    get(&out, dst),
+                    (mask >> class) & 1,
+                    "{asm}: {value:#x}, {mask:#x}"
+                );
+                on_gpu(&run, &p, &[asm], &ins, &out);
+            }
+        }
+    }
+    check(
+        &["v_cmp_class_f16_e64 s2, 1.0, v1"],
+        &[(&[(V1, 1 << 8)], &[(S2, 1)]), (&[(V1, 1 << 6)], &[(S2, 0)])],
+    );
+    // The inline 1/(2*pi) selector is 0x3118 as f16; class masks use its bits too.
+    check(
+        &["v_cmp_class_f16_e64 s2, v0, 0.15915494"],
+        &[(&[(V0, 0x8001)], &[(S2, 1)]), (&[(V0, 0x7c01)], &[(S2, 0)])],
+    );
+}
+
+#[test]
+fn half_float_compare_operands_and_exec() {
+    check(
+        &["v_cmp_lt_f16 vcc_lo, v0, v1"],
+        &[
+            (&[(V0, 0x8000), (V1, 0)], &[(VCC, 0)]),      // signed zeros
+            (&[(V0, 0xfc00), (V1, 0x7c00)], &[(VCC, 1)]), // infinities
+            (&[(V0, 0x7c00), (V1, 0x7c00)], &[(VCC, 0)]),
+            (&[(V0, 0xc000), (V1, 0xbc00)], &[(VCC, 1)]), // -2 < -1
+            (&[(V0, 0x8001), (V1, 0x8000)], &[(VCC, 1)]), // negative subnormal
+            (&[(V0, 0), (V1, 1)], &[(VCC, 1)]),           // positive subnormal
+        ],
+    );
+    check(
+        &["v_cmp_class_f16_e64 s2, -v0, v1"],
+        &[
+            (&[(V0, 0x8001), (V1, 1 << 7)], &[(S2, 1)]),
+            (&[(V0, 0), (V1, 1 << 5)], &[(S2, 1)]),
+        ],
+    );
+    check(
+        &["v_cmp_class_f16_e64 s2, |v0|, v1"],
+        &[(&[(V0, 0xfc00), (V1, 1 << 9)], &[(S2, 1)])],
+    );
+    check(
+        &["v_cmp_eq_f16 vcc_lo, v0, v1"],
+        &[(&[(V0, 0x8000), (V1, 0)], &[(VCC, 1)])],
+    );
+    check(
+        &["v_cmp_lt_f16_e64 s2, -v0, |v1|"],
+        &[
+            (&[(V0, 0xc000), (V1, 0xc200)], &[(S2, 1)]), // 2 < 3
+            (&[(V0, 0x4000), (V1, 0x4200)], &[(S2, 1)]), // -2 < 3
+            (&[(V0, 0xc000), (V1, 0x3c00)], &[(S2, 0)]),
+        ],
+    );
+    check(
+        &["v_cmp_eq_f16_sdwa vcc_lo, v0, v1 src0_sel:WORD_1 src1_sel:WORD_0"],
+        &[
+            (&[(V0, 0x4000_3c00), (V1, 0x7e00_4000)], &[(VCC, 1)]),
+            (&[(V0, 0x3c00_4000), (V1, 0x7e00_4000)], &[(VCC, 0)]),
+        ],
+    );
+    check(
+        &["v_cmp_lt_f16_sdwa vcc_lo, -|v0|, v1 src0_sel:WORD_1 src1_sel:WORD_1"],
+        &[(&[(V0, 0xc200_7e00), (V1, 0xc000_7e00)], &[(VCC, 1)])],
+    );
+    for asm in [
+        "v_cmp_lt_f16 vcc_lo, 1.0, v1",
+        "v_cmp_lt_f16_e64 s2, v0, 2.0",
+        "v_cmp_lt_f16_sdwa vcc_lo, 1.0, v1 src0_sel:WORD_0 src1_sel:WORD_0",
+    ] {
+        let dst = if asm.contains("e64") { S2 } else { VCC };
+        check(&[asm], &[(&[(V0, 0x3c00), (V1, 0x4000)], &[(dst, 1)])]);
+    }
+    check(
+        &["v_cmp_lt_f16 vcc_lo, 0x3555, v1"],
+        &[(&[(V1, 0x3c00)], &[(VCC, 1)])],
+    );
+    for asm in ["v_cmpx_lt_f16 v0, v1", "v_cmpx_lt_f16_e64 v0, v1"] {
+        check(
+            &[asm, "v_mov_b32 v3, 1.0"],
+            &[
+                (
+                    &[(V0, 0x3c00), (V1, 0x4000), (V3, 7)],
+                    &[(EXEC, 1), (V3, f(1.0))],
+                ),
+                (
+                    &[(V0, 0x4000), (V1, 0x3c00), (V3, 7)],
+                    &[(EXEC, 0), (V3, 7)],
+                ),
+            ],
+        );
+    }
+    check(
+        &["[w64] v_cmp_lt_f16 vcc, v0, v1"],
+        &[(&[(V0, 0x3c00), (V1, 0x4000)], &[(VCC, 1), (Reg::VccHi, 1)])],
+    );
+    check(
+        &["[w64] v_cmpx_lt_f16_e64 v0, v1"],
+        &[(
+            &[(V0, 0x4000), (V1, 0x3c00)],
+            &[(EXEC, 0), (Reg::ExecHi, 0)],
+        )],
+    );
+}
+
+#[test]
 fn integer_compares_and_class() {
     let pairs: [(u32, u32); 5] = [(1, 2), (2, 1), (5, 5), (0xffff_ffff, 1), (1, 0xffff_ffff)];
     type Cmp = fn(u32, u32) -> bool;
@@ -2806,6 +2986,7 @@ pub(crate) mod stage {
     use super::*;
     use crate::shader::container::tests::{container, dxil, sig};
     use crate::shader::container::XDAT_NATIVE;
+    use crate::shader::gfx10;
     use crate::shader::io::{self, Link};
     use crate::shader::native::tests::{payload, xbch};
     use crate::shader::native::StageData;
@@ -3193,6 +3374,73 @@ pub(crate) mod stage {
 
     fn entry_model(w: &[u32]) -> u32 {
         insts(w).iter().find(|i| i.0 == 15).unwrap().1[0]
+    }
+
+    #[test]
+    fn dual_source_exports_share_location_zero_with_distinct_indices() {
+        use spirv::Decoration::{Index, Location};
+        let mut lines = VREGS.to_vec();
+        lines.extend(["exp mrt0, v2, v3, v4, v5", "exp mrt1, v2, v3, v4, v5 done"]);
+        let ps = ps_blob(0, &lines);
+        // The ordinary MRT path still writes two separate locations without an Index.
+        let (_, ordinary) = io::translate_pair(&vs_blob(), &ps, &[28, 28], 64).unwrap();
+        validate(&ordinary.words);
+        assert_eq!(count(&ordinary.words, Location as u32, &[0]), 1);
+        assert_eq!(count(&ordinary.words, Location as u32, &[1]), 1);
+        assert!(!decorations(&ordinary.words)
+            .iter()
+            .any(|d| d.1 == Index as u32));
+        // The second source inherits target 0's type and A8 conversion as well.
+        for format in [28, 65] {
+            let (v, p) = io::translate_pair_on(
+                &vs_blob(),
+                &ps,
+                &[format],
+                64,
+                super::super::Host::default(),
+                true,
+            )
+            .unwrap();
+            validate(&v.words);
+            validate(&p.words);
+            let d = decorations(&p.words);
+            let mut vars = Vec::new();
+            for index in [0, 1] {
+                let id = d
+                    .iter()
+                    .find(|d| d.1 == Index as u32 && d.2 == [index])
+                    .unwrap()
+                    .0;
+                assert!(d
+                    .iter()
+                    .any(|d| d.0 == id && d.1 == Location as u32 && d.2 == [0]));
+                vars.push(id);
+            }
+            assert_ne!(vars[0], vars[1]);
+            for var in vars {
+                let channels = insts(&p.words)
+                    .iter()
+                    .filter(|(op, args)| *op == spirv::Op::AccessChain as u32 && args[2] == var)
+                    .count();
+                assert_eq!(channels, if format == 65 { 2 } else { 4 });
+            }
+            assert_eq!(count(&p.words, Location as u32, &[1]), 0);
+            assert_eq!(count(&v.words, Index as u32, &[1]), 0);
+        }
+        lines.pop();
+        lines.push("exp mrt2, v2, v3, v4, v5 done");
+        let refused = io::translate_pair_on(
+            &vs_blob(),
+            &ps_blob(0, &lines),
+            &[28],
+            64,
+            super::super::Host::default(),
+            true,
+        );
+        assert!(
+            matches!(refused, Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+            if u.op.contains("beyond MRT1"))
+        );
     }
 
     fn translate(p: &ParsedShader, link: Option<&Link>) -> Vec<u32> {
@@ -3700,8 +3948,8 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn a_packed_input_repeating_its_row_links_without_an_upper_half() {
-        for (flat, high) in [(false, false), (true, false), (false, true)] {
+    fn a_packed_input_repeating_its_row_keeps_both_physical_halves() {
+        for (flat, high) in [(false, false), (true, false), (false, true), (true, true)] {
             let (vs, mut ps) = half_pair(flat, true, high, false);
             let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
                 unreachable!();
@@ -3709,31 +3957,117 @@ pub(crate) mod stage {
             data.inputs[0].row2 = data.inputs[0].row;
             let link = io::link(&vs, &ps);
             assert_eq!(link.refusal, None);
-            let pair = io::translate_pair(&vs, &ps, &[], 64);
-            if high {
-                // A high-half read has no upper semantic to read.
-                assert!(matches!(
-                    pair,
-                    Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
-                ));
-                continue;
-            }
-            let (v, p) = pair.unwrap();
+            let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
             validate(&v.words);
             validate(&p.words);
             if !flat {
-                assert_eq!(link.halves[&0], io::HalfInput::Interpolated { high: None });
+                assert!(matches!(
+                    link.halves[&0],
+                    io::HalfInput::Interpolated { high: Some(_) }
+                ));
             }
         }
     }
 
     #[test]
-    fn half_inputs_refuse_unpaired_high_reads_and_overlapping_locations() {
-        let (vs, ps) = half_pair(false, false, true, false);
-        assert!(matches!(
-            io::translate_pair(&vs, &ps, &[], 64),
-            Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
-        ));
+    fn unpaired_packed_xyz_inputs_execute_in_lockstep() {
+        use super::super::alu::{f16_to_f32, f32_to_f16_rte};
+        for flags in [0x18, 0x1a] {
+            for export_flags in [0, 3] {
+                let (mut vs, _) = half_pair(false, true, false, false);
+                let mut ps = ps_blob_attr0(
+                    2,
+                    &[
+                        "s_mov_b32 m0, s10",
+                        "v_interp_p1ll_f16 v3, v0, attr0.x",
+                        "v_interp_p2_f16 v3, v1, attr0.x, v3",
+                        "v_interp_p1ll_f16 v4, v0, attr0.x",
+                        "v_interp_p2_f16 v4, v1, attr0.x, v4",
+                        "v_interp_p1ll_f16 v5, v0, attr0.y",
+                        "v_interp_p2_f16 v5, v1, attr0.y, v5",
+                        "exp mrt0, v3, v4, v5, v5 done",
+                    ],
+                    flags,
+                    |p| {
+                        // Unpaired: row2 == row.
+                        p[PS_AT + STAGE + 0x24 + 5] = 1;
+                        // The middle read selects the high half of physical channel x.
+                        for offset in [20 + 4, 28 + 4] {
+                            p[CODE_AT + gfx10::ENTRY + offset + 1] |= 1;
+                        }
+                    },
+                );
+                // Only one xyz semantic: no unnamed signature row can supply its y.
+                for sig in [&mut vs.output_signature, &mut ps.input_signature] {
+                    let sig = sig.as_mut().unwrap();
+                    sig.elements.retain(|e| e.name == "TEXCOORD");
+                    sig.elements[0].mask = 7;
+                    sig.elements[0].rw_mask = 7;
+                }
+                let StageData::Vertex(data) = &mut vs.native.vs.as_mut().unwrap().data else {
+                    unreachable!();
+                };
+                data.outputs[0].flags = export_flags;
+                let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                    unreachable!();
+                };
+                data.inputs.truncate(1);
+                let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+                validate(&v.words);
+                validate(&p.words);
+                let xyz = [[1.0f32, 2.0, 3.0], [4.0, 6.0, 8.0], [10.0, 12.0, 14.0]];
+                let vertices: Vec<_> = xyz
+                    .iter()
+                    .map(|vtx| {
+                        let pack = |a: f32, b: f32| {
+                            f32_to_f16_rte(a.to_bits()) | (f32_to_f16_rte(b.to_bits()) << 16)
+                        };
+                        // The VS exports these raw dwords as (x|y, z|w).
+                        let words = vec![pack(vtx[0], vtx[1]), pack(vtx[2], -99.0), 0, 0];
+                        execute_half_stage(&v.words, &[(0, words)].into_iter().collect())
+                    })
+                    .collect();
+                let mut inputs = BTreeMap::new();
+                for (&loc, channels) in &vertices[0] {
+                    inputs.insert(
+                        loc,
+                        (0..channels.len())
+                            .map(|ch| {
+                                (f32::from_bits(channels[ch]) * 0.25
+                                    + f32::from_bits(vertices[1][&loc][ch]) * 0.25
+                                    + f32::from_bits(vertices[2][&loc][ch]) * 0.5)
+                                    .to_bits()
+                            })
+                            .collect(),
+                    );
+                }
+                let output = execute_half_stage(&p.words, &inputs);
+                for ch in 0..3 {
+                    let expected = xyz[0][ch] * 0.25 + xyz[1][ch] * 0.25 + xyz[2][ch] * 0.5;
+                    assert_eq!(
+                        f16_to_f32(output[&0][ch] & 0xffff),
+                        expected.to_bits(),
+                        "flags={flags:#x}, export_flags={export_flags}, channel={ch}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_inputs_refuse_unpacked_high_reads_and_overlapping_locations() {
+        for flags in [8, 0x0a] {
+            let (vs, mut ps) = half_pair(false, false, true, false);
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs[0].flags = flags;
+            assert!(matches!(
+                io::translate_pair(&vs, &ps, &[], 64),
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+                if u.op == "the high half of an input without a packed fp16 pair"
+            ));
+        }
         let (vs, ps) = half_pair(false, true, true, false);
         let mut link = io::link(&vs, &ps);
         link.halves
@@ -3771,33 +4105,37 @@ pub(crate) mod stage {
 
     #[test]
     fn half_locations_respect_portable_and_device_limits() {
-        let (vs, mut ps) = half_pair(false, true, false, false);
-        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
-            unreachable!();
-        };
-        data.inputs.last_mut().unwrap().attr = 30;
-        let link = io::link(&vs, &ps);
-        assert_eq!(
-            link.halves[&0],
-            io::HalfInput::Interpolated { high: Some(31) }
-        );
-        assert!(link.refusal.is_none());
-        assert!(link.check_locations(32).is_ok());
-        assert!(link.check_locations(31).is_err());
-        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
-            unreachable!();
-        };
-        data.inputs.last_mut().unwrap().attr = 31;
-        assert!(io::link(&vs, &ps)
-            .refusal
-            .unwrap()
-            .contains("32 vec4 locations"));
-        assert!(io::translate_pair(&vs, &ps, &[], 64).is_err());
-        // A forged link is checked again at emission.
-        let mut link = link;
-        link.halves
-            .insert(0, io::HalfInput::Interpolated { high: Some(32) });
-        assert!(io::translate_stage(&vs, &[], Some(&link), 64).is_err());
+        // Both unpaired and paired packed inputs reserve the high location.
+        for row2 in [1, 2] {
+            let (vs, mut ps) = half_pair(false, true, false, false);
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs[0].row2 = row2;
+            data.inputs.last_mut().unwrap().attr = 30;
+            let link = io::link(&vs, &ps);
+            assert_eq!(
+                link.halves[&0],
+                io::HalfInput::Interpolated { high: Some(31) }
+            );
+            assert!(link.refusal.is_none());
+            assert!(link.check_locations(32).is_ok());
+            assert!(link.check_locations(31).is_err());
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs.last_mut().unwrap().attr = 31;
+            assert!(io::link(&vs, &ps)
+                .refusal
+                .unwrap()
+                .contains("32 vec4 locations"));
+            assert!(io::translate_pair(&vs, &ps, &[], 64).is_err());
+            // A forged link is checked again at emission.
+            let mut link = link;
+            link.halves
+                .insert(0, io::HalfInput::Interpolated { high: Some(32) });
+            assert!(io::translate_stage(&vs, &[], Some(&link), 64).is_err());
+        }
     }
 
     #[test]
