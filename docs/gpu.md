@@ -170,6 +170,17 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   of resources per plane. Pacing is the title's frame-interval calls, the token being the frame
   number.
 
+**Open (G3, the blank screen):** with the current replay the title renders its UI correctly
+into a 3840x2160 colour target (verified with `NATIV64_DUMP_TARGETS`: the dumped 4K image is
+the account-picker menu), while the resource the frame presents (1920x1080) is never a draw
+target and stays all-zero - the window shows that empty surface (transparent, i.e. white once
+composited). No copy/resolve/display-plane command reaches the replay stream for it either: on
+the console the display controller scans out the plane resource and scales it to the output,
+and the plane resources `PresentX` names are not the target the UI renders into. Next: find
+which console display call names the scanned-out resource (the title's imports and the
+`XDisplay*`/DXGI-output slots are the place to look), or, as a documented fallback, present the
+largest colour target rendered in the frame when the named resource is empty.
+
 ## Design
 
 ### Virtual console and output
