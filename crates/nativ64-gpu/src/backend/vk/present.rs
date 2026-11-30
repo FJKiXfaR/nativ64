@@ -45,6 +45,38 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()
     writer.write_image_data(rgba).map_err(std::io::Error::other)
 }
 
+/// Set once a present came more than `NATIV64_DUMP_AFTER_SLOW=<ms>` after the previous one: from
+/// then on every frame is dumped (frame numbers drift between runs, a stall marks a scene load).
+static SLOW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The presented frame that came after the stall (0 until then).
+pub static SLOW_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Note a present for `NATIV64_DUMP_AFTER_SLOW`.
+fn note_present_time(frame: u64) {
+    static THRESHOLD: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(ms) = *THRESHOLD.get_or_init(|| {
+        std::env::var("NATIV64_DUMP_AFTER_SLOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    }) else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap();
+    let from: u64 = std::env::var("NATIV64_DUMP_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if frame >= from
+        && last.is_some_and(|t| now.duration_since(t).as_millis() > ms)
+        && !SLOW_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        SLOW_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+    *last = Some(now);
+}
+
 /// Which presented frames are dumped: 1, 2, 4, 8, ... and every 60th, so a long run does not
 /// fill the disk with 4K PNGs. `NATIV64_DUMP_FROM=<n>` skips the frames before `n` (a late frame
 /// is then reached without paying for the dumps of the early ones). `NATIV64_DUMP_EVERY=<n>`
@@ -64,8 +96,18 @@ pub fn dump_wanted(frame: u64) -> bool {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     });
+    if std::env::var_os("NATIV64_DUMP_AFTER_SLOW").is_some() {
+        // Waiting for the stall: no periodic dumps (each costs seconds and shifts the run); then
+        // the dense dump, or only the frame `NATIV64_DUMP_DRAWS` names.
+        return frame >= from
+            && (super::inspect::is_draws_frame(frame)
+                || (SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+                    && std::env::var_os("NATIV64_DUMP_DRAWS").is_none()));
+    }
     frame >= from
-        && (frame.is_power_of_two()
+        && ((SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("NATIV64_DUMP_DRAWS").is_none())
+            || frame.is_power_of_two()
             || frame.is_multiple_of(60)
             || (every > 0 && frame.is_multiple_of(every)))
 }
@@ -167,6 +209,7 @@ impl<'g> VkBackend<'g> {
         // the input script may wait for a presented frame (`NATIV64_INPUT_WAIT_FRAME`)
         nativ64::gameinput::note_presented_frame(self.frames);
         self.draw.mem.end_frame();
+        note_present_time(self.frames);
         let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);
@@ -265,6 +308,15 @@ impl<'g> VkBackend<'g> {
             })
             .filter(|r| r[2] > r[0] && r[3] > r[1])
             .unwrap_or([0, 0, w as i32, h as i32]);
+        static PRESENT_LAYOUT_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PRESENT_LAYOUT_LOG
+            .get_or_init(|| std::env::var("NATIV64_PRESENT_LOG").is_ok_and(|v| v != "0"))
+        {
+            eprintln!(
+                "nativ64-present: layout window {}x{} image {w}x{h} rect {r:?}",
+                win.size.0, win.size.1
+            );
+        }
         let result = sc.present_with(|d, cb, dst, _, extent| {
             let layer = vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
