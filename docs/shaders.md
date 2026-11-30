@@ -1207,7 +1207,7 @@ it says otherwise.
    * `image_get_lod` is translated as `OpImageQueryLod` (the capability `ImageQuery` added
      when used): the first result dword is the LOD (`y`) and the second the mip array index
      (`x`) **[unverified]** (no captured pair to check the order).
-   * Still `Unsupported { chunk: 9 }` by name: the `buffer_atomic*_x2` forms and `csub`,
+   * Still `Unsupported { chunk: 9 }` by name: `csub`,
      tfe / lds on MUBUF, `global_*` / `flat_*`, DS, `image_load/store/resinfo/atomic`,
      `image_gather4*`, `s_store`, `s_dcache*`. A gather cannot take a Lod operand in SPIR-V
      (`Lod` is only valid on the explicit-LOD sample opcodes and `OpImageFetch`), so
@@ -1347,10 +1347,16 @@ it says otherwise.
    Device, semantics none). GLC is the emitter's `dst`: with it the old value is the
    destination (the IR lists it); the compare-and-swap data is {new, compared} as for the
    image atomic. `inc`/`dec` add/subtract 1; the signed min/max bitcast the pointer and value
-   to the signed type. A store past the buffer does nothing. The 64-bit (`_x2`) forms, `csub`
-   and the float atomics (`fmin`, `fmax`, `fcmpswap`) are still refused. Tests: a compute
-   program's `glc` add returns 0 and a second add leaves 32, translated and validated then run
-   on a device; the run's fixtures are the `llvm-mc` encodings.
+   to the signed type. A store past the buffer does nothing. The 64-bit `_x2` forms (swap,
+   cmpswap, add, sub, smin, umin, smax, umax, and, or, xor, inc, dec) take a `u64` built from
+   two dwords (`uvec2` bitcast; the compare-and-swap takes {new, compared} as two of them),
+   need both dwords inside the buffer, return the old value in two destination dwords and
+   declare `SPV_KHR_shader_atomic_int64` (`Int64Atomics`); the device enables
+   `VK_KHR_shader_atomic_int64` when offered. `csub` and the float atomics (`fmin`, `fmax`,
+   `fcmpswap`) are still refused. Tests: a compute program's `glc` add returns 0 and a second
+   add leaves 32, translated and validated then run on a device; the `_x2` test runs add (twice,
+   one `glc`), `umax`, `cmpswap` and `swap` on a device and checks all 64-bit results; the
+   fixtures are the `llvm-mc` encodings.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,

@@ -692,3 +692,15 @@ ff02047e03020180	v_mov_b32 v2, 0x80010203
 000070e000030380	buffer_store_dword v3, off, s[12:15], 0
 040070e000030380	buffer_store_dword v3, off, s[12:15], 0 offset:4
 080070e000030380	buffer_store_dword v3, off, s[12:15], 0 offset:8
+000048e100020380	buffer_atomic_add_x2 v[2:3], off, s[12:15], 0
+080048e100040380	buffer_atomic_add_x2 v[4:5], off, s[12:15], 0 offset:8
+100060e100020380	buffer_atomic_umax_x2 v[2:3], off, s[12:15], 0 offset:16
+004048e100020380	buffer_atomic_add_x2 v[2:3], off, s[12:15], 0 glc
+200044e100060380	buffer_atomic_cmpswap_x2 v[6:9], off, s[12:15], 0 offset:32
+280040e1000a0380	buffer_atomic_swap_x2 v[10:11], off, s[12:15], 0 offset:40
+ff02087e01000000	v_mov_b32 v4, 1
+ff020c7e09000000	v_mov_b32 v6, 9
+ff02147e07000000	v_mov_b32 v10, 7
+180074e000020380	buffer_store_dwordx2 v[2:3], off, s[12:15], 0 offset:24
+ff02067e00000000	v_mov_b32 v3, 0
+ff020a7e01000000	v_mov_b32 v5, 1

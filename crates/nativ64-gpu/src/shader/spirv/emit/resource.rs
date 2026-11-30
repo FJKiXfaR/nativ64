@@ -1430,10 +1430,11 @@ impl<'a> Tr<'a> {
         Ok(self.g.unpack_half(x))
     }
 
-    /// `buffer_atomic_*`: a 32-bit atomic on the dword at the buffer address. GLC makes the old
-    /// value the destination (the IR says so by giving one); a store outside the buffer does
-    /// nothing. The compare-and-swap data is {new, compared} (the same order as the image
-    /// atomic). The 64-bit (`_x2`) forms, `csub` and the float atomics stay refused.
+    /// `buffer_atomic_*`: an atomic on the dword (or, for the `_x2` forms, the 64-bit value) at
+    /// the buffer address. GLC makes the old value the destination (the IR says so by giving
+    /// one); a store outside the buffer does nothing. The compare-and-swap data is
+    /// {new, compared} (the same order as the image atomic). `csub` and the float atomics stay
+    /// refused.
     fn buffer_atomic(
         &mut self,
         c: &Ctx<Gen>,
@@ -1444,6 +1445,8 @@ impl<'a> Tr<'a> {
         name: &str,
     ) -> R<Option<Vec<Opd<Gen>>>> {
         use Op::*;
+        let wide = rest.ends_with("_x2");
+        let rest = rest.strip_suffix("_x2").unwrap_or(rest);
         let (op, signed, ndata) = match rest {
             "swap" => (AtomicExchange, false, 1),
             "cmpswap" => (AtomicCompareExchange, false, 2),
@@ -1456,15 +1459,25 @@ impl<'a> Tr<'a> {
             "and" => (AtomicAnd, false, 1),
             "or" => (AtomicOr, false, 1),
             "xor" => (AtomicXor, false, 1),
-            "inc" => (AtomicIAdd, false, 1),
-            "dec" => (AtomicISub, false, 1),
+            "inc" => (AtomicIAdd, false, 0),
+            "dec" => (AtomicISub, false, 0),
             _ => return refuse(name),
         };
-        if name.ends_with("_x2") {
+        // a 64-bit atomic takes two dwords per value, the old value two destination dwords
+        let ndata = if wide { ndata * 2 } else { ndata };
+        if wide && signed && !matches!(rest, "smin" | "smax") {
             return refuse(name);
         }
-        if c.inst.dsts.len() > 1 {
-            return bad("a buffer atomic with more than one result");
+        if wide {
+            self.g.m.extension("SPV_KHR_shader_atomic_int64");
+            self.g.m.capability(spirv::Capability::Int64Atomics);
+        }
+        let dst_words = if wide { 2 } else { 1 };
+        if c.inst.dsts.len() > dst_words {
+            return bad("a buffer atomic with more results than it writes");
+        }
+        if wide && !c.inst.dsts.is_empty() && c.inst.dsts.len() != 2 {
+            return refuse(&format!("{name} returning half of the old 64-bit value"));
         }
         let Some(data) = c.srcs.first() else {
             return bad("a buffer atomic without its data");
@@ -1472,16 +1485,63 @@ impl<'a> Tr<'a> {
         if data.len() != ndata {
             return bad("a buffer atomic whose data does not match its form");
         }
-        let data: Vec<u32> = data.iter().map(|&d| self.bits_of(d)).collect();
+        let dwords: Vec<u32> = data.iter().map(|&d| self.bits_of(d)).collect();
         let tu = self.g.t_u32();
         let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let ty = if signed { ti } else { tu };
-        let valid = self.in_range(buf, off, 0);
+        let t64 = self.t64();
+        let ti64 = self.g.m.global(Op::TypeInt, None, &[64, 1]);
+        let ty = if !wide {
+            if signed {
+                ti
+            } else {
+                tu
+            }
+        } else if signed {
+            ti64
+        } else {
+            t64
+        };
+        // the value(s) the atomic takes: a 64-bit one is two dwords bitcast from a uvec2
+        let uvec2 = self.g.m.global(Op::TypeVector, None, &[tu, 2]);
+        let values: Vec<u32> = if wide {
+            dwords
+                .chunks(2)
+                .map(|dw| {
+                    let pair = self.g.op(CompositeConstruct, uvec2, dw);
+                    let v = self.g.op(Bitcast, t64, &[pair]);
+                    if signed {
+                        self.g.op(Bitcast, ti64, &[v])
+                    } else {
+                        v
+                    }
+                })
+                .collect()
+        } else if signed {
+            dwords
+                .iter()
+                .map(|&d| self.g.op(Bitcast, ti, &[d]))
+                .collect()
+        } else {
+            dwords
+        };
+        let valid = if wide {
+            let a = self.in_range(buf, off, 0);
+            let b = self.in_range(buf, off, 1);
+            self.and(a, Some(b))
+        } else {
+            self.in_range(buf, off, 0)
+        };
         let ok = self.and(valid, c.active);
         let ret = !c.inst.dsts.is_empty();
-        let tmp = if ret { Some(self.tmp_var()) } else { None };
+        let tmp = if !ret {
+            None
+        } else if wide {
+            Some(self.tmp_var_of(t64))
+        } else {
+            Some(self.tmp_var())
+        };
         if let Some(tmp) = tmp {
-            let zero = self.g.k(0);
+            let zero = if wide { self.k64(0) } else { self.g.k(0) };
             self.g.store(tmp, zero);
         }
         self.guarded(Some(ok), |t| {
@@ -1489,28 +1549,19 @@ impl<'a> Tr<'a> {
             let ptr = t.g.op(ConvertUToPtr, p, &[base]);
             // scope Device, semantics none (relaxed)
             let (scope, sem) = (t.g.k(1), t.g.k(0));
-            let operand = |t: &mut Self, v: u32| -> u32 {
-                if signed {
-                    t.g.op(Bitcast, ti, &[v])
-                } else {
-                    v
-                }
-            };
-            let one = t.g.k(1);
+            let one = if wide { t.k64(1) } else { t.g.k(1) };
             let old = if rest == "inc" || rest == "dec" {
-                let v = operand(t, one);
-                t.g.op(op, ty, &[ptr, scope, sem, v])
+                t.g.op(op, ty, &[ptr, scope, sem, one])
             } else if op == AtomicCompareExchange {
                 // the data is {new value, compared value}
-                let value = operand(t, data[0]);
-                let cmp = operand(t, data[1]);
-                t.g.op(op, ty, &[ptr, scope, sem, sem, value, cmp])
+                t.g.op(op, ty, &[ptr, scope, sem, sem, values[0], values[1]])
             } else {
-                let v = operand(t, data[0]);
-                t.g.op(op, ty, &[ptr, scope, sem, v])
+                t.g.op(op, ty, &[ptr, scope, sem, values[0]])
             };
             if let Some(tmp) = tmp {
-                let old = if signed {
+                let old = if wide {
+                    old
+                } else if signed {
                     t.g.op(Bitcast, tu, &[old])
                 } else {
                     old
@@ -1522,8 +1573,19 @@ impl<'a> Tr<'a> {
         let Some(tmp) = tmp else {
             return Ok(Some(Vec::new()));
         };
-        let old = self.g.load(tu, tmp);
-        Ok(Some(vec![self.lane_result(c, 0, old)]))
+        if !wide {
+            let old = self.g.load(tu, tmp);
+            return Ok(Some(vec![self.lane_result(c, 0, old)]));
+        }
+        // the old 64-bit value comes back in the two dwords of the destination
+        let old = self.g.load(t64, tmp);
+        let pair = self.g.op(Bitcast, uvec2, &[old]);
+        let lo = self.g.op(CompositeExtract, tu, &[pair, 0]);
+        let hi = self.g.op(CompositeExtract, tu, &[pair, 1]);
+        Ok(Some(vec![
+            self.lane_result(c, 0, lo),
+            self.lane_result(c, 1, hi),
+        ]))
     }
 
     /// `buffer_store_format_x..xyzw`: the value converted into the format's field and written

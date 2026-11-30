@@ -5034,6 +5034,66 @@ pub(crate) mod stage {
         assert_eq!(out[8], 0x3ff8_03ff, "packed fields");
     }
 
+    /// The 64-bit (`_x2`) buffer atomics: the value is a u64 (two dwords), the old value comes
+    /// back in two destination dwords.
+    fn cs_wide_buffer_atomics() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v2, 5",
+            "v_mov_b32 v3, 0",
+            "v_mov_b32 v4, 1",
+            "v_mov_b32 v5, 1",
+            // out[0..8] += 5, out[8..16] += 2^32 + 1
+            "buffer_atomic_add_x2 v[2:3], off, s[12:15], 0",
+            "buffer_atomic_add_x2 v[4:5], off, s[12:15], 0 offset:8",
+            // out[16..24] = max(0, 5)
+            "buffer_atomic_umax_x2 v[2:3], off, s[12:15], 0 offset:16",
+            // the old 5 comes back in v[2:3] and is stored at out[24..32]
+            "buffer_atomic_add_x2 v[2:3], off, s[12:15], 0 glc",
+            "buffer_store_dwordx2 v[2:3], off, s[12:15], 0 offset:24",
+            // compare-exchange {9, 0} against 0 at out[32..40]
+            "v_mov_b32 v6, 9",
+            "v_mov_b32 v7, 0",
+            "v_mov_b32 v8, 0",
+            "v_mov_b32 v9, 0",
+            "buffer_atomic_cmpswap_x2 v[6:9], off, s[12:15], 0 offset:32",
+            // swap 7 into out[40..48]
+            "v_mov_b32 v10, 7",
+            "v_mov_b32 v11, 0",
+            "buffer_atomic_swap_x2 v[10:11], off, s[12:15], 0 offset:40",
+        ]);
+        cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1]))
+    }
+
+    #[test]
+    fn wide_buffer_atomics_translate() {
+        let t = translate_full(&cs_wide_buffer_atomics(), None);
+        let w = &t.words;
+        assert_eq!(count_op(w, 234), 3, "three OpAtomicIAdd");
+        assert_eq!(count_op(w, 239), 1, "OpAtomicUMax");
+        assert_eq!(count_op(w, 230), 1, "OpAtomicCompareExchange");
+        assert_eq!(count_op(w, 229), 1, "OpAtomicExchange");
+        // the module declares the 64-bit atomics extension and capability
+        assert!(
+            insts(w).iter().any(|(op, o)| *op == 17 && o.contains(&12)),
+            "Int64Atomics"
+        );
+    }
+
+    #[test]
+    fn wide_buffer_atomics_run_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_wide_buffer_atomics(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 16).unwrap();
+        assert_eq!(&out[0..2], &[10, 0], "out[0..8] += 5 twice");
+        assert_eq!(&out[2..4], &[1, 1], "out[8..16] += 2^32 + 1");
+        assert_eq!(&out[4..6], &[5, 0], "out[16..24] = max(0, 5)");
+        assert_eq!(&out[6..8], &[5, 0], "the old value, returned by glc");
+        assert_eq!(&out[8..10], &[9, 0], "the compare-exchange wrote");
+        assert_eq!(&out[10..12], &[7, 0], "the swap wrote");
+    }
+
     /// d16 format access: an 8_8_8_8_UNORM element converted to halves two per dword on a load,
     /// and a pair of halves converted to the format on a store.
     fn cs_d16_formats() -> ParsedShader {
