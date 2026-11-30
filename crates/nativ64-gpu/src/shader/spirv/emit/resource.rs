@@ -94,7 +94,41 @@ fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
     }
 }
 
+/// The operands of an `Enc::Flat` instruction (`global_*`, `flat_*`, `scratch_*`): the index
+/// into `Inst::srcs` of the address and its dword count, of the data, and of the scalar base
+/// (`None` where the opcode has none). `lower_flat` pushes the present ones in that order.
+fn flat_parts(i: &Inst) -> (Option<(usize, usize)>, Option<usize>, Option<usize>) {
+    use crate::shader::gfx10::ops::Slot;
+    use crate::shader::gfx10::Operand;
+    let (mut addr, mut data, mut saddr) = (None, None, None);
+    let mut at = 0usize;
+    for (slot, op) in i.instr.info.slots.iter().zip(&i.instr.operands) {
+        match slot {
+            Slot::FlatAddr => {
+                if let Operand::Reg { count, .. } = op {
+                    addr = Some((at, *count as usize));
+                    at += 1;
+                }
+            }
+            Slot::Vdata(_) => {
+                data = Some(at);
+                at += 1;
+            }
+            Slot::FlatSaddr => {
+                if let Operand::Reg { .. } = op {
+                    saddr = Some(at);
+                    at += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    (addr, data, saddr)
+}
+
 /// Whether the program reads memory through an address that is not user data: a raw scalar
+/// load, or a buffer the code builds (not loaded from a table), whose words are not
+/// user-derived./// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
 fn reads_memory_addresses(
@@ -106,6 +140,36 @@ fn reads_memory_addresses(
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
             let name = i.instr.name();
+            if matches!(i.instr.enc, Enc::Flat) {
+                // a global/flat access: the address must be user data (a root descriptor's
+                // device address); one read out of memory is not translated
+                let (addr, _, saddr) = flat_parts(i);
+                let mut words: Vec<Src> = Vec::new();
+                if let Some((at, n)) = addr {
+                    if let Some(w) = i.srcs.get(at) {
+                        words.extend(w.iter().take(n).copied());
+                    }
+                }
+                if let Some(at) = saddr {
+                    if let Some(w) = i.srcs.get(at) {
+                        words.extend(w.iter().copied());
+                    }
+                }
+                // a global access's base is the translated root descriptor; the vector address
+                // is an offset into it (a value read from memory is fine there). Without a
+                // base the vector address *is* the address, so it must be user data.
+                let base_only: Vec<Src> = match saddr {
+                    Some(at) => i.srcs.get(at).map(|w| w.to_vec()).unwrap_or_default(),
+                    None => words.clone(),
+                };
+                if base_only.is_empty()
+                    || base_only.iter().any(is_loaded)
+                    || !base_only.iter().all(|s| user_derived(f, *s, 0))
+                {
+                    return true;
+                }
+                continue;
+            }
             let words: Option<&[Src]> = match i.instr.enc {
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k)) {
@@ -1085,6 +1149,7 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
+            Enc::Flat => self.flat(c),
             _ => Ok(None),
         }
     }
@@ -1201,6 +1266,135 @@ impl<'a> Tr<'a> {
             _ => new,
         };
         Opd::V(self.g.select(act, new, old))
+    }
+
+    /// `(lo, hi)` dwords as a `u64`.
+    fn pair64(&mut self, lo: u32, hi: u32) -> u32 {
+        let t = self.t64();
+        let lo = self.zext(lo);
+        let hi = self.zext(hi);
+        let shift = self.g.k(32);
+        let hi = self.g.op(Op::ShiftLeftLogical, t, &[hi, shift]);
+        self.g.op(Op::BitwiseOr, t, &[lo, hi])
+    }
+
+    /// `global_load_*` / `global_store_*` and the `flat_*` twins: the address is the scalar
+    /// base (`s[base:base+1]`, the translated device address of a root descriptor) plus the
+    /// vector address (a `u64` pair, or a zero-extended dword when a base is present) plus the
+    /// instruction's constant offset; the access is a raw device-address load or store (like
+    /// the scalar `s_load` of a root descriptor). `scratch_*` and the flat atomics are refused.
+    fn flat(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        use Op::*;
+        let tu = self.g.t_u32();
+        let i = &c.inst.instr;
+        let name = i.name();
+        if name.starts_with("scratch_") {
+            return refuse(&format!("{name} (scratch memory)"));
+        }
+        let Some(rest) = name
+            .strip_prefix("global_")
+            .or_else(|| name.strip_prefix("flat_"))
+        else {
+            return refuse(name);
+        };
+        if rest.contains("atomic") {
+            return refuse(&format!("{name} (flat/global atomics)"));
+        }
+        let (load, n, narrow) = match rest {
+            "load_ubyte" => (true, 1, Some((1, false))),
+            "load_sbyte" => (true, 1, Some((1, true))),
+            "load_ushort" => (true, 1, Some((2, false))),
+            "load_sshort" => (true, 1, Some((2, true))),
+            "load_dword" => (true, 1, None),
+            "load_dwordx2" => (true, 2, None),
+            "load_dwordx3" => (true, 3, None),
+            "load_dwordx4" => (true, 4, None),
+            "store_dword" => (false, 1, None),
+            "store_dwordx2" => (false, 2, None),
+            "store_dwordx3" => (false, 3, None),
+            "store_dwordx4" => (false, 4, None),
+            _ => return refuse(name),
+        };
+        let (addr, data, saddr) = flat_parts(c.inst);
+        let t64 = self.t64();
+        // the offset counts as signed (the decoder already sign-extends it for global); adding
+        // its two's complement to the address is the same whether or not it is
+        let mut at = self.k64(i.mem.offset as i64 as u64);
+        if let Some((idx, dwords)) = addr {
+            let lo = self.bits_of(c.srcs[idx][0]);
+            if dwords > 1 {
+                let hi = self.bits_of(c.srcs[idx][1]);
+                let pair = self.pair64(lo, hi);
+                at = self.add64(at, pair);
+            } else {
+                let lo = self.zext(lo);
+                at = self.add64(at, lo);
+            }
+        }
+        if let Some(idx) = saddr {
+            let lo = self.bits_of(c.srcs[idx][0]);
+            let hi = self.bits_of(c.srcs[idx][1]);
+            let pair = self.pair64(lo, hi);
+            at = self.add64(at, pair);
+        }
+        let mut out = Vec::new();
+        if let Some((bytes, signed)) = narrow {
+            // load the dword holding the bytes (the access is naturally aligned to its size)
+            let mask = self.k64(!3u64);
+            let aligned = self.g.op(BitwiseAnd, t64, &[at, mask]);
+            let d = match c.active {
+                Some(act) => self.guarded_load(aligned, act)?,
+                None => self.bda_u32(aligned),
+            };
+            let three = self.k64(3);
+            let bits_off = self.g.op(BitwiseAnd, t64, &[at, three]);
+            let bits_off = self.g.op(UConvert, tu, &[bits_off]);
+            let eight = self.g.k(8);
+            let shift = self.g.op(IMul, tu, &[bits_off, eight]);
+            let d = self.g.op(ShiftRightLogical, tu, &[d, shift]);
+            let bits = 8 * bytes as u32;
+            let ones = self.g.k((1u32 << bits) - 1);
+            let v = self.g.op(BitwiseAnd, tu, &[d, ones]);
+            let v = if signed {
+                let zero = self.g.k(0);
+                let kbits = self.g.k(bits);
+                self.g.op(BitFieldSExtract, tu, &[v, zero, kbits])
+            } else {
+                v
+            };
+            out.push(self.lane_result(c, 0, v));
+        } else if load {
+            if c.inst.dsts.len() != n {
+                return bad("a global load whose results do not match its width");
+            }
+            for j in 0..n {
+                let a = self.add_k64(at, 4 * j as u64);
+                let v = match c.active {
+                    Some(act) => self.guarded_load(a, act)?,
+                    None => self.bda_u32(a),
+                };
+                out.push(self.lane_result(c, j, v));
+            }
+        } else {
+            let Some(data) = data else {
+                return bad("a global store without data");
+            };
+            if c.srcs[data].len() < n {
+                return bad("a global store with too few data dwords");
+            }
+            for j in 0..n {
+                let v = self.bits_of(c.srcs[data][j]);
+                let a = self.add_k64(at, 4 * j as u64);
+                match c.active {
+                    Some(act) => self.guarded(Some(act), |t| {
+                        t.bda_store_u32(a, v);
+                        Ok(())
+                    })?,
+                    None => self.bda_store_u32(a, v),
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     fn mubuf(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {

@@ -892,8 +892,14 @@ record size: out of range reads 0, as RDNA2 robust buffers do **[spec]**); MUBUF
 check; MIMG `image_sample*` → `OpImageSample*` on `OpSampledImage(textures[i], samplers[j])`
 (`_l`, `_b`, `_d`, `_c`, `_o`, `_lz` variants), `image_load/store` → `OpImageRead/Write` on
 `images[i]`, `image_get_resinfo` → `OpImageQuerySize(Lod)`; `dmask`, `dim`, `a16`, `d16`
-shape the operands. FLAT/GLOBAL → BDA at the address. DS → a `Workgroup` u32 array of the
-record's LDS size (compute later).
+shape the operands. FLAT/GLOBAL → BDA at the address: `global_load_*`/`global_store_*` (and the
+`flat_*` twins) build the address as the translated scalar base (`s[base:base+1]`, a root
+descriptor) plus the vector address plus the sign-extended offset and load or store through
+it (dword, x2, x3, x4; `ubyte`/`sbyte`/`ushort`/`sshort` load their dword and extract,
+zero- or sign-extended), the vector part zero-extended when a base is present; `scratch_*`
+and the flat/global atomics stay refused. Tests run a compute program on a device: a global
+store, its load back, and the two narrow loads (`0x8001` → `0xffff8001` and `0x8001`). DS → a
+`Workgroup` u32 array of the record's LDS size (compute later).
 
 ## SPIR-V emission
 
@@ -1221,7 +1227,7 @@ it says otherwise.
      when used): the first result dword is the LOD (`y`) and the second the mip array index
      (`x`) **[unverified]** (no captured pair to check the order).
    * Still `Unsupported { chunk: 9 }` by name: `csub`,
-     tfe / lds on MUBUF, `global_*` / `flat_*`, DS, `image_load/store/resinfo/atomic`,
+     tfe / lds on MUBUF, `scratch_*` and the flat/global atomics, DS, `image_load/store/resinfo/atomic`,
      `image_gather4*`, `s_store`, `s_dcache*`. A gather cannot take a Lod operand in SPIR-V
      (`Lod` is only valid on the explicit-LOD sample opcodes and `OpImageFetch`), so
      `image_gather4_lz` needs the manual form: query the size at LOD 0, floor the coordinate

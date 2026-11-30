@@ -713,3 +713,17 @@ ff020a7e01000000	v_mov_b32 v5, 1
 03020a7e	v_mov_b32 v5, s3
 100074e000040380	buffer_store_dwordx2 v[4:5], off, s[12:15], 0 offset:16
 000100f4000000fa	s_load_dword s4, s[0:1], null
+ff02047e2a000000	v_mov_b32 v2, 0x2a
+008070dc00020000	global_store_dword v0, v2, s[0:1]
+008030dc00000003	global_load_dword v3, v0, s[0:1]
+8402087e	v_mov_b32 v4, 4
+008070dc04030000	global_store_dword v4, v3, s[0:1]
+88020c7e	v_mov_b32 v6, 8
+ff020e7e01800000	v_mov_b32 v7, 0x8001
+008070dc06070000	global_store_dword v6, v7, s[0:1]
+00802cdc06000008	global_load_sshort v8, v6, s[0:1]
+8c02127e	v_mov_b32 v9, 12
+008070dc09080000	global_store_dword v9, v8, s[0:1]
+008028dc0600000a	global_load_ushort v10, v6, s[0:1]
+9002187e	v_mov_b32 v12, 16
+008070dc0c0a0000	global_store_dword v12, v10, s[0:1]

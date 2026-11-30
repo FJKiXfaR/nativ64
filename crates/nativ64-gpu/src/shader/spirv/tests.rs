@@ -4405,8 +4405,9 @@ pub(crate) mod stage {
 
     #[test]
     fn chunk_9b_operations_stay_unsupported_by_name() {
+        // `global_*`/`flat_*` translate now (see `global_accesses_*`); the scratch segment and
+        // the flat atomics stay refused, tested in `flat_atomic_and_scratch_are_refused` below
         for (line, name) in [
-            ("global_load_dword v4, v[2:3], off", "global_load_dword"),
             (
                 "image_sample_b v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
                 "image_sample_b",
@@ -5032,6 +5033,48 @@ pub(crate) mod stage {
         assert_eq!(out[6], 0x3800_3c00, "f16 pair");
         // packed 2_10_10_10_UNORM: 1023, 512, 1023, 0
         assert_eq!(out[8], 0x3ff8_03ff, "packed fields");
+    }
+
+    /// `global_load_*` / `global_store_*`: the scalar base (a translated root descriptor in
+    /// `s[0:1]`) plus the vector address and offset, through the device address.
+    fn cs_global_accesses() -> ParsedShader {
+        let lines = [
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v2, 0x2a",
+            "global_store_dword v0, v2, s[0:1]",
+            "global_load_dword v3, v0, s[0:1]",
+            "v_mov_b32 v4, 4",
+            "global_store_dword v4, v3, s[0:1]",
+            "v_mov_b32 v6, 8",
+            "v_mov_b32 v7, 0x8001",
+            "global_store_dword v6, v7, s[0:1]",
+            "global_load_sshort v8, v6, s[0:1]",
+            "v_mov_b32 v9, 12",
+            "global_store_dword v9, v8, s[0:1]",
+            "global_load_ushort v10, v6, s[0:1]",
+            "v_mov_b32 v12, 16",
+            "global_store_dword v12, v10, s[0:1]",
+        ];
+        cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1]))
+    }
+
+    #[test]
+    fn global_accesses_translate() {
+        let t = translate_full(&cs_global_accesses(), None);
+        assert!(!t.memory_addresses, "the address is user data");
+    }
+
+    #[test]
+    fn global_accesses_run_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_global_accesses(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 5).unwrap();
+        assert_eq!(out[0], 0x2a, "the global store wrote the dword");
+        assert_eq!(out[1], 0x2a, "the global load read it back");
+        assert_eq!(out[2], 0x8001, "the value stored for the narrow loads");
+        assert_eq!(out[3], 0xffff_8001, "the sign-extended short");
+        assert_eq!(out[4], 0x8001, "the zero-extended short");
     }
 
     /// The console's "program's own address" (`s_getpc`): the code buffer's device address plus
