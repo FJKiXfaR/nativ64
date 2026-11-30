@@ -79,7 +79,14 @@ layout) answers the closed caption properties (the console defaults: opaque blac
 opaque white text, transparent window, default edge and style, scale 1) with the enabled flag the
 title set through slot 4, `XHighContrastGetMode` as `Off` (a PC has no Xbox high contrast theme),
 and the speech-to-text / speech-synthesizer calls of slots 6-21 as `E_NOTIMPL` once each (there
-is no speech service to drive). Every other API is refused and logged.
+is no speech service to drive). `XGameSave` (`xgamesave.rs`: api 704c3f58-…, interface
+1bfff3af-…) keeps a provider per configuration id under `write_dir()/gamesave/`, a container per
+save slot and a file per blob, so a title's profile survives runs: slots 3-9 are the provider and
+its 256 MiB quota, 10-19 container/blob enumeration, 20-22 blob reads (the caller's buffer holds
+the GDK `XGameSaveBlob` layout), 23-29 updates (writes and deletes applied only at submit), and
+the save-files folder helpers of slots 30-32 are refused because the host has no picker UI. The
+async variants complete through `xasync` at once and their `...Result` slots take the result
+from the block, as the GDK documents for a local save. Every other API is refused and logged.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its
