@@ -363,6 +363,15 @@ fn data(
         graphics,
         serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     };
+    if std::env::var_os("NATIV64_PIPELINE_DEBUG").is_some() {
+        eprintln!(
+            "nativ64-pipeline: #{} graphics {} stages {:?} root {}",
+            d.serial,
+            d.graphics.is_some(),
+            d.stages.iter().map(|s| s.name).collect::<Vec<_>>(),
+            d.root.is_some()
+        );
+    }
     LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     LIVE[1].fetch_add(d.copied_bytes(), std::sync::atomic::Ordering::Relaxed);
     d

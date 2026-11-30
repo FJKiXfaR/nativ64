@@ -620,6 +620,98 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// Replays one `ExecuteIndirect`: the signature names the draw kind and the stride of the
+    /// GPU-written arguments, which are bound to Vulkan as the indirect argument buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn indirect(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        signature: usize,
+        max: u32,
+        arguments: usize,
+        offset: u64,
+        count: usize,
+        count_offset: u64,
+    ) {
+        let Some(sig) = (unsafe { crate::d3d12::signature::signature_data(signature) }) else {
+            log_once("ExecuteIndirect: the signature is not one of ours".into());
+            return;
+        };
+        if max == 0 {
+            return;
+        }
+        let kind = match sig.arguments.as_slice() {
+            [a] => a[0],
+            _ => {
+                log_once(format!(
+                    "ExecuteIndirect: {} arguments in a signature, not replayed",
+                    sig.arguments.len()
+                ));
+                return;
+            }
+        };
+        let indexed = match kind {
+            0 => false,
+            1 => true,
+            k => {
+                log_once(format!(
+                    "ExecuteIndirect: argument type {k} is not replayed"
+                ));
+                return;
+            }
+        };
+        let stride = sig.stride;
+        if stride != if indexed { 20 } else { 16 } {
+            log_once(format!(
+                "ExecuteIndirect: a stride of {stride} for the argument type {kind}"
+            ));
+            return;
+        }
+        // SAFETY: the pointer was recorded from a live resource of ours.
+        let Some((_, address)) = (unsafe { info_of(arguments as *mut _) }) else {
+            log_once("ExecuteIndirect: the argument buffer is not one of ours".into());
+            return;
+        };
+        let args_va = address.wrapping_add(offset);
+        let len = u64::from(stride) * u64::from(max);
+        let Some(args) = self.draw.mem.translate(args_va, len) else {
+            log_once(format!(
+                "ExecuteIndirect: the arguments at {args_va:#x} are not imported"
+            ));
+            return;
+        };
+        let count_arg = if count == 0 {
+            None
+        } else {
+            // SAFETY: as above.
+            let Some((_, address)) = (unsafe { info_of(count as *mut _) }) else {
+                return;
+            };
+            let va = address.wrapping_add(count_offset);
+            let Some(m) = self.draw.mem.translate(va, 4) else {
+                return;
+            };
+            Some((m.buffer, m.offset))
+        };
+        if crate::backend::trace::enabled() {
+            log_once(format!(
+                "ExecuteIndirect: {} indexed, max {max}, stride {stride}, pipeline {}",
+                if indexed { "indexed" } else { "plain" },
+                self.describe_bound_pipeline()
+            ));
+        }
+        self.draw_indirect(
+            d,
+            cb,
+            indexed,
+            (args.buffer, args.offset),
+            max,
+            stride,
+            count_arg,
+        );
+    }
+
     /// Image of `res`, made (and moved to `GENERAL`) at first use; None when the resource is
     /// not ours, not a 2D texture, or in a format without a mapping.
     /// The colour image of `res` when a replay already made one: image, width, height.
@@ -1142,9 +1234,25 @@ impl<'g> VkBackend<'g> {
                 self.stats.mesh_dispatches += 1;
                 self.mesh_command(d, cb, c);
             }
-            C::ExecuteIndirect { .. } => {
+            C::ExecuteIndirect {
+                signature,
+                max,
+                arguments,
+                offset,
+                count,
+                count_offset,
+            } => {
                 self.stats.draws += 1;
-                self.stats.draw_skips.state += 1;
+                self.indirect(
+                    d,
+                    cb,
+                    *signature,
+                    *max,
+                    *arguments,
+                    *offset,
+                    *count,
+                    *count_offset,
+                );
             }
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {

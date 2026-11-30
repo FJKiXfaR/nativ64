@@ -59,6 +59,8 @@ pub struct Gpu {
     pub(super) wsi_instance: bool,
     /// `VK_KHR_swapchain` is enabled on the device.
     pub(super) wsi_device: bool,
+    /// `drawIndirectCount` is enabled: a count buffer can bound an indirect draw.
+    pub(super) draw_indirect_count: bool,
     pub(super) entry: Entry,
     name: String,
     pub(super) instance: Instance,
@@ -305,6 +307,8 @@ impl Gpu {
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
+                let draw_indirect_count =
+                    Features::query(&instance, phys).f12.draw_indirect_count != 0;
                 let (pipeline_cache, cache_note) = load_pipeline_cache(&device);
                 log_once(format!("pipeline cache: {cache_note}"));
                 let mesh = super::mesh::Support::query(&instance, phys)
@@ -312,6 +316,7 @@ impl Gpu {
                 Ok(Gpu {
                     mesh,
                     caps,
+                    draw_indirect_count,
                     subgroups,
                     memory_budget,
                     device,
@@ -435,7 +440,8 @@ impl Gpu {
             .descriptor_binding_storage_image_update_after_bind(true)
             .shader_sampled_image_array_non_uniform_indexing(true)
             .shader_storage_image_array_non_uniform_indexing(true)
-            .sampler_mirror_clamp_to_edge(have_f.f12.sampler_mirror_clamp_to_edge != 0);
+            .sampler_mirror_clamp_to_edge(have_f.f12.sampler_mirror_clamp_to_edge != 0)
+            .draw_indirect_count(have_f.f12.draw_indirect_count != 0);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)

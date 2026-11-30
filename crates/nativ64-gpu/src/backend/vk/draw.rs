@@ -57,6 +57,16 @@ pub struct DrawSkips {
     pub state: u64,
 }
 
+/// One indirect execution (`ExecuteIndirect`): the argument buffer with its stride, and the
+/// count buffer when the title names one.
+pub(super) struct Indirect {
+    pub indexed: bool,
+    pub args: (vk::Buffer, u64),
+    pub stride: u32,
+    pub max: u32,
+    pub count: Option<(vk::Buffer, u64)>,
+}
+
 impl DrawSkips {
     pub fn total(&self) -> u64 {
         self.pipeline + self.memory + self.target + self.state
@@ -586,26 +596,70 @@ impl<'g> VkBackend<'g> {
 
     /// Records a `Draw` or `DrawIndexed`.
     pub(super) fn draw_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
-        match self.try_draw(d, cb, c, &[]) {
+        match self.try_draw(d, cb, c, &[], None) {
             Ok(()) => self.stats.drawn += 1,
-            Err(s) => {
-                let (n, why) = match s {
-                    Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
-                    Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
-                    Skip::Target(w) => (&mut self.stats.draw_skips.target, w),
-                    Skip::State(w) => (&mut self.stats.draw_skips.state, w),
-                };
-                *n += 1;
-                log_once_pattern(format!("draw skipped: {why}"));
-                if crate::backend::trace::enabled() {
-                    // Under NATIV64_TRACE_DRAWS: each (pipeline, reason) once, with the
-                    // pipeline's serial and its stages' shader hashes.
-                    log_once(format!(
-                        "draw skipped: pipeline {}: {why}",
-                        self.describe_bound_pipeline()
-                    ));
-                }
+            Err(s) => self.skip_draw(s),
+        }
+    }
+
+    /// One `ExecuteIndirect`: the arguments live in the title's buffer, bound as the indirect
+    /// argument buffer; the draw itself takes the counts from there.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_indirect(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        indexed: bool,
+        args: (vk::Buffer, u64),
+        max: u32,
+        stride: u32,
+        count: Option<(vk::Buffer, u64)>,
+    ) {
+        let c = if indexed {
+            Command::DrawIndexed {
+                indices: 0,
+                instances: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
             }
+        } else {
+            Command::Draw {
+                vertices: 0,
+                instances: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            }
+        };
+        let indirect = Indirect {
+            indexed,
+            args,
+            stride,
+            max,
+            count,
+        };
+        match self.try_draw(d, cb, &c, &[], Some(indirect)) {
+            Ok(()) => self.stats.drawn += 1,
+            Err(s) => self.skip_draw(s),
+        }
+    }
+
+    fn skip_draw(&mut self, s: Skip) {
+        let (n, why) = match s {
+            Skip::Pipeline(w) => (&mut self.stats.draw_skips.pipeline, w),
+            Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
+            Skip::Target(w) => (&mut self.stats.draw_skips.target, w),
+            Skip::State(w) => (&mut self.stats.draw_skips.state, w),
+        };
+        *n += 1;
+        log_once_pattern(format!("draw skipped: {why}"));
+        if crate::backend::trace::enabled() {
+            // Under NATIV64_TRACE_DRAWS: each (pipeline, reason) once, with the pipeline's
+            // serial and its stages' shader hashes.
+            log_once(format!(
+                "draw skipped: pipeline {}: {why}",
+                self.describe_bound_pipeline()
+            ));
         }
     }
 
@@ -613,7 +667,7 @@ impl<'g> VkBackend<'g> {
     pub(super) fn mesh_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
         use super::profile::{count, Count};
         count(Count::MeshSeen, 1);
-        match self.try_draw(d, cb, c, &[]) {
+        match self.try_draw(d, cb, c, &[], None) {
             Ok(()) => {
                 self.stats.mesh_replayed += 1;
                 count(Count::MeshReplayed, 1);
@@ -672,6 +726,7 @@ impl<'g> VkBackend<'g> {
         cb: vk::CommandBuffer,
         c: &Command,
         over: &[u32],
+        indirect: Option<Indirect>,
     ) -> Result<(), Skip> {
         let mesh = matches!(
             c,
@@ -706,7 +761,7 @@ impl<'g> VkBackend<'g> {
             return skip(Skip::State("no bindless descriptor set".into()));
         }
         let draw = &mut self.draw;
-        let rects = !mesh && draw.list.topology == RECTANGLES;
+        let rects = !mesh && indirect.is_none() && draw.list.topology == RECTANGLES;
         let Some(Some(bl)) = draw.bindless.as_mut() else {
             return skip(Skip::State("no bindless descriptor set".into()));
         };
@@ -785,7 +840,7 @@ impl<'g> VkBackend<'g> {
                     let mut v = over.to_vec();
                     v.resize(built.color.len(), 0);
                     v[i] = t;
-                    return self.try_draw(d, cb, c, &v);
+                    return self.try_draw(d, cb, c, &v, None);
                 }
                 return skip(Skip::Target(format!(
                     "render target {i} is {:?}, the pipeline was made for {:?}",
@@ -878,7 +933,7 @@ impl<'g> VkBackend<'g> {
                 pd.serial, built.topology_type, list.topology
             ));
         }
-        let quads = !mesh && list.topology == QUADS;
+        let quads = !mesh && indirect.is_none() && list.topology == QUADS;
         let topo = if mesh {
             built.topology
         } else {
@@ -1126,77 +1181,124 @@ impl<'g> VkBackend<'g> {
                     vb.join(" ")
                 )
             });
-            match (c, index) {
-                (_, _) if groups.is_some() => {
-                    let g = groups.expect("mesh groups checked above");
-                    self.gpu
-                        .mesh
-                        .as_ref()
-                        .expect("mesh support checked above")
-                        .0
-                        .cmd_draw_mesh_tasks(cb, g[0], g[1], g[2]);
+            if let Some(ind) = indirect {
+                if groups.is_some() || quad_index.is_some() {
+                    return skip(Skip::State(
+                        "an indirect draw of mesh tasks or quads".into(),
+                    ));
                 }
-                (c, _) if quad_index.is_some() => {
-                    let (buffer, count) = quad_index.expect("checked");
-                    d.cmd_bind_index_buffer(cb, buffer, 0, vk::IndexType::UINT32);
-                    let (instances, first_instance, base) = match c {
-                        Command::Draw {
-                            instances,
-                            first_instance,
-                            first_vertex,
-                            ..
-                        } => (instances, first_instance, *first_vertex as i32),
-                        Command::DrawIndexed {
-                            instances,
-                            first_instance,
-                            base_vertex,
-                            ..
-                        } => (instances, first_instance, *base_vertex),
-                        _ => unreachable!("draw_command is called for draws"),
+                if ind.indexed {
+                    let Some((m, ty)) = index else {
+                        return skip(Skip::State("no index buffer".into()));
                     };
-                    if base != 0 {
-                        log_once("a quad draw with a non-zero base vertex".into());
-                    }
-                    d.cmd_draw_indexed(cb, count, *instances, 0, base, *first_instance);
-                }
-                (
-                    Command::Draw {
-                        vertices,
-                        instances,
-                        first_vertex,
-                        first_instance,
-                    },
-                    _,
-                ) => {
-                    if *first_vertex != 0 {
-                        log_once("a draw with a non-zero first vertex".into());
-                    }
-                    d.cmd_draw(cb, *vertices, *instances, *first_vertex, *first_instance);
-                }
-                (
-                    Command::DrawIndexed {
-                        indices,
-                        instances,
-                        first_index,
-                        base_vertex,
-                        first_instance,
-                    },
-                    Some((m, ty)),
-                ) => {
-                    if *base_vertex != 0 {
-                        log_once("an indexed draw with a non-zero base vertex".into());
-                    }
                     d.cmd_bind_index_buffer(cb, m.buffer, m.offset, ty);
-                    d.cmd_draw_indexed(
-                        cb,
-                        *indices,
-                        *instances,
-                        *first_index,
-                        *base_vertex,
-                        *first_instance,
-                    );
                 }
-                _ => unreachable!("draw_command is called for draws"),
+                let (buffer, offset) = ind.args;
+                match (ind.count, ind.indexed) {
+                    (None, false) => d.cmd_draw_indirect(cb, buffer, offset, ind.max, ind.stride),
+                    (None, true) => {
+                        d.cmd_draw_indexed_indirect(cb, buffer, offset, ind.max, ind.stride)
+                    }
+                    (Some((count, count_offset)), false) if self.gpu.draw_indirect_count => d
+                        .cmd_draw_indirect_count(
+                            cb,
+                            buffer,
+                            offset,
+                            count,
+                            count_offset,
+                            ind.max,
+                            ind.stride,
+                        ),
+                    (Some((count, count_offset)), true) if self.gpu.draw_indirect_count => d
+                        .cmd_draw_indexed_indirect_count(
+                            cb,
+                            buffer,
+                            offset,
+                            count,
+                            count_offset,
+                            ind.max,
+                            ind.stride,
+                        ),
+                    _ => {
+                        return skip(Skip::State(
+                            "an indirect draw with a count buffer, without drawIndirectCount"
+                                .into(),
+                        ))
+                    }
+                }
+            } else {
+                match (c, index) {
+                    (_, _) if groups.is_some() => {
+                        let g = groups.expect("mesh groups checked above");
+                        self.gpu
+                            .mesh
+                            .as_ref()
+                            .expect("mesh support checked above")
+                            .0
+                            .cmd_draw_mesh_tasks(cb, g[0], g[1], g[2]);
+                    }
+                    (c, _) if quad_index.is_some() => {
+                        let (buffer, count) = quad_index.expect("checked");
+                        d.cmd_bind_index_buffer(cb, buffer, 0, vk::IndexType::UINT32);
+                        let (instances, first_instance, base) = match c {
+                            Command::Draw {
+                                instances,
+                                first_instance,
+                                first_vertex,
+                                ..
+                            } => (instances, first_instance, *first_vertex as i32),
+                            Command::DrawIndexed {
+                                instances,
+                                first_instance,
+                                base_vertex,
+                                ..
+                            } => (instances, first_instance, *base_vertex),
+                            _ => unreachable!("draw_command is called for draws"),
+                        };
+                        if base != 0 {
+                            log_once("a quad draw with a non-zero base vertex".into());
+                        }
+                        d.cmd_draw_indexed(cb, count, *instances, 0, base, *first_instance);
+                    }
+                    (
+                        Command::Draw {
+                            vertices,
+                            instances,
+                            first_vertex,
+                            first_instance,
+                        },
+                        _,
+                    ) => {
+                        if *first_vertex != 0 {
+                            log_once("a draw with a non-zero first vertex".into());
+                        }
+                        d.cmd_draw(cb, *vertices, *instances, *first_vertex, *first_instance);
+                    }
+                    (
+                        Command::DrawIndexed {
+                            indices,
+                            instances,
+                            first_index,
+                            base_vertex,
+                            first_instance,
+                        },
+                        Some((m, ty)),
+                    ) => {
+                        if *base_vertex != 0 {
+                            log_once("an indexed draw with a non-zero base vertex".into());
+                        }
+                        d.cmd_bind_index_buffer(cb, m.buffer, m.offset, ty);
+                        d.cmd_draw_indexed(
+                            cb,
+                            *indices,
+                            *instances,
+                            *first_index,
+                            *base_vertex,
+                            *first_instance,
+                        );
+                    }
+                    _ => unreachable!("draw_command is called for draws"),
+                }
             }
         }
         Ok(())
