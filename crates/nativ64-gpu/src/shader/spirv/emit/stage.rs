@@ -384,11 +384,14 @@ impl<'a> Tr<'a> {
         self.g.m.decorate(arr, Decoration::ArrayStride, &[4]);
         let arr64 = self.g.m.global(Op::TypeArray, None, &[t64, n]);
         self.g.m.decorate(arr64, Decoration::ArrayStride, &[8]);
-        // user_data[32], table_base[32], view_table, table_reach[32]
+        // user_data[32], table_base[32], view_table, table_reach[32], code_base[5]
+        let five = self.g.k(5);
+        let code_arr = self.g.m.global(Op::TypeArray, None, &[t64, five]);
+        self.g.m.decorate(code_arr, Decoration::ArrayStride, &[8]);
         let root = self
             .g
             .m
-            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr]);
+            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr, code_arr]);
         self.g.m.decorate(root, Decoration::Block, &[]);
         self.g.m.member_decorate(root, 0, Decoration::Offset, &[0]);
         self.g
@@ -400,6 +403,9 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .member_decorate(root, 3, Decoration::Offset, &[392]);
+        self.g
+            .m
+            .member_decorate(root, 4, Decoration::Offset, &[520]);
         self.g.m.name(root, "RootBlock");
         let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
         let zero = self.g.k(0);

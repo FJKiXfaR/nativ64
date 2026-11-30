@@ -8,6 +8,8 @@
 //! u64 view_table      at 384   device address of the view table
 //! u32 table_reach[32] at 392   per table: the bytes imported from `table_base[n]` on (a slot
 //!                              past them was never written: the shader reads it as no view)
+//! u64 code_base[5]    at 520   per stage slot (vs, ps, cs, mesh, task): the device address of
+//!                              the stage's code buffer (the console's `s_getpc` value)
 //! ```
 //!
 //! A row of the layout (`first dword` = SGPR n, `user sgprs` = count, `slot` = root parameter)
@@ -30,8 +32,12 @@ pub const USER_DWORDS: usize = 32;
 const TABLE_BASE: usize = 4 * USER_DWORDS;
 const VIEW_TABLE: usize = TABLE_BASE + 8 * USER_DWORDS;
 const TABLE_REACH: usize = VIEW_TABLE + 8;
+const CODE_BASE: usize = TABLE_REACH + 4 * USER_DWORDS;
+/// Stage slots of `code_base`: vertex, pixel, compute, mesh, amplification (the translator's
+/// `translate_io` slot numbers).
+pub const CODE_SLOTS: usize = 5;
 /// Size of the block.
-pub const BLOCK: usize = TABLE_REACH + 4 * USER_DWORDS;
+pub const BLOCK: usize = CODE_BASE + 8 * CODE_SLOTS;
 /// Distance between two blocks in the arena (the push constant is any address; this keeps
 /// each block on its own cache lines).
 pub const STRIDE: usize = 640;
@@ -133,13 +139,18 @@ pub enum FillError {
 
 /// The root block for `rows`, or why it cannot be built. `translate` maps a title address to a
 /// device address (None: it is not memory we can import).
+#[allow(clippy::too_many_arguments)]
 pub fn fill(
     rows: &[RootLayout],
     args: &RootArgs,
     view_table: u64,
+    code: &[u64; CODE_SLOTS],
     translate: &mut dyn FnMut(u64) -> Option<(u64, u64)>,
 ) -> Result<[u8; BLOCK], FillError> {
     let mut b = [0u8; BLOCK];
+    for (k, &a) in code.iter().enumerate() {
+        b[CODE_BASE + 8 * k..CODE_BASE + 8 * k + 8].copy_from_slice(&a.to_le_bytes());
+    }
     // what each user dword was given: (root type, slot)
     let mut owner = [None; USER_DWORDS];
     let user = |b: &mut [u8; BLOCK], n: usize, v: u32| {
@@ -292,7 +303,9 @@ mod tests {
         ];
         // device = host + 0x100, 0x40 bytes imported from there on
         let mut tr = |a: u64| Some((a + 0x100, 0x40));
-        let b = fill(&rows, &args, 0xabc0, &mut tr).unwrap();
+        let mut code = [0u64; CODE_SLOTS];
+        code[2] = 0x1234_5678_9abc;
+        let b = fill(&rows, &args, 0xabc0, &code, &mut tr).unwrap();
         assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x1000 + 0x100, 1));
         assert_eq!(
             [10, 11, 12].map(|k| u32_at(&b, 4 * k)),
@@ -304,7 +317,10 @@ mod tests {
         assert_eq!(u64_at(&b, 384), 0xabc0);
         assert_eq!(u32_at(&b, 392 + 4 * 14), 0x40);
         assert_eq!(u32_at(&b, 392 + 4 * 8), 0, "a root descriptor has no reach");
-        assert_eq!(BLOCK, 520);
+        assert_eq!(BLOCK, 560);
+        // the code addresses follow the table reach
+        assert_eq!(u64_at(&b, 520), 0);
+        assert_eq!(u64_at(&b, 520 + 8 * 2), 0x1234_5678_9abc);
         const { assert!(STRIDE >= BLOCK && STRIDE.is_multiple_of(64)) };
         // a new root signature forgets the arguments
         args.apply(&Command::RootSignature {
@@ -312,11 +328,11 @@ mod tests {
             signature: 1,
         });
         // (the descriptor and the constants read as 0, but a table that is not set fails)
-        let Err(FillError::Memory(e)) = fill(&rows, &args, 0, &mut tr) else {
+        let Err(FillError::Memory(e)) = fill(&rows, &args, 0, &[0; CODE_SLOTS], &mut tr) else {
             panic!()
         };
         assert!(e.contains("not set"), "{e}");
-        let b = fill(&rows[..2], &args, 0, &mut tr).unwrap();
+        let b = fill(&rows[..2], &args, 0, &[0; CODE_SLOTS], &mut tr).unwrap();
         assert_eq!(u32_at(&b, 4 * 8), 0);
     }
 
@@ -329,18 +345,31 @@ mod tests {
             view: RootView::Cbv,
             address: 0x5000,
         });
-        let Err(FillError::Memory(e)) = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut |_| None) else {
+        let Err(FillError::Memory(e)) = fill(
+            &[row(1, 0, 2, 8, 0)],
+            &args,
+            0,
+            &[0; CODE_SLOTS],
+            &mut |_| None,
+        ) else {
             panic!()
         };
         assert!(e.contains("0x5000"), "{e}");
-        let Err(FillError::Layout(e)) = fill(&[row(0, 0, 4, 30, 0)], &args, 0, &mut |_| None)
-        else {
+        let Err(FillError::Layout(e)) = fill(
+            &[row(0, 0, 4, 30, 0)],
+            &args,
+            0,
+            &[0; CODE_SLOTS],
+            &mut |_| None,
+        ) else {
             panic!()
         };
         assert!(e.contains("past the root block"), "{e}");
         // two meanings for one user SGPR
         let both = [row(1, 0, 2, 8, 0), row(0, 0, 4, 8, 1)];
-        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &mut |a| Some((a, 1))) else {
+        let Err(FillError::Layout(e)) =
+            fill(&both, &args, 0, &[0; CODE_SLOTS], &mut |a| Some((a, 1)))
+        else {
             panic!()
         };
         assert!(e.contains("user SGPR 8"), "{e}");

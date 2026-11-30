@@ -3853,7 +3853,7 @@ pub(crate) mod stage {
         // table_base[8] once for the descriptor, view_table once per buffer load
         assert_eq!(aligned_loads(&w, 8), 3);
         // the root block: user_data[32], table_base[32], view_table, table_reach[32]
-        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 5));
+        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 6));
     }
 
     #[test]
@@ -5032,6 +5032,59 @@ pub(crate) mod stage {
         assert_eq!(out[6], 0x3800_3c00, "f16 pair");
         // packed 2_10_10_10_UNORM: 1023, 512, 1023, 0
         assert_eq!(out[8], 0x3ff8_03ff, "packed fields");
+    }
+
+    /// The console's "program's own address" (`s_getpc`): the code buffer's device address plus
+    /// the constant offset, which the backend puts in the root block's `code_base`. With a
+    /// run-time offset the value does not fold, and a scalar load through it reads the code.
+    fn cs_own_address() -> (ParsedShader, Vec<u8>) {
+        let mut lines: Vec<&'static str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "s_getpc_b64 s[0:1]",
+            "s_add_u32 s2, s0, s3",
+            "s_addc_u32 s3, s1, 0",
+            "s_load_dword s4, s[2:3], null",
+            "s_waitcnt lgkmcnt(0)",
+            "v_mov_b32 v3, s4",
+            "buffer_store_dword v3, off, s[12:15], 0",
+        ]);
+        // the code slice the backend imports starts with the 24-byte header (`gfx10::ENTRY`),
+        // which is where the IR's instruction offsets count from
+        let mut bytes = vec![0u8; crate::shader::gfx10::ENTRY];
+        bytes.extend(code(&lines));
+        // the load reads at code + (s_getpc's value) + the user offset in s3: the s_getpc's
+        // instruction offset plus its length (0x18 + 4), then 0x40
+        let magic_at = crate::shader::gfx10::ENTRY + 0x18 + 4 + 0x40;
+        bytes.resize(magic_at + 4, 0);
+        bytes[magic_at..magic_at + 4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        let (mut shader, _) = (cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1])), ());
+        (
+            core::mem::replace(
+                &mut shader,
+                cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1])),
+            ),
+            bytes,
+        )
+    }
+
+    #[test]
+    fn the_programs_own_address_translates() {
+        let (shader, _) = cs_own_address();
+        let t = translate_full(&shader, None);
+        assert!(t.code, "the stage reads its own code");
+    }
+
+    #[test]
+    fn the_programs_own_address_loads_its_code_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (shader, code_bytes) = cs_own_address();
+        let t = translate_full(&shader, None);
+        // s3 (user dword 3) is the run-time offset 0x40
+        let (out, _, _) = g
+            .run_stage_code(&t.words, [1, 1, 1], &[(3, 0x40)], &[], &[], 1, &code_bytes)
+            .unwrap();
+        assert_eq!(out[0], 0xCAFE_BABE, "the word from the program's own code");
     }
 
     /// The 64-bit (`_x2`) buffer atomics: the value is a u64 (two dwords), the old value comes

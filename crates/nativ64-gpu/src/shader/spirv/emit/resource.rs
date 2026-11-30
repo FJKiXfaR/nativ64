@@ -68,7 +68,8 @@ pub(in crate::shader::spirv) struct Analysis {
 /// phis of such): a root descriptor's address, or a flag word of a buffer the code builds.
 fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
     let Src::Val(v) = s else {
-        return matches!(s, Src::Const(_));
+        // a constant, or the code address the backend supplies (`s_getpc`): both safe
+        return matches!(s, Src::Const(_) | Src::CodeLo(_) | Src::CodeHi);
     };
     if depth > 24 {
         return false;
@@ -555,12 +556,15 @@ pub(in crate::shader::spirv) struct Res {
     formats: Option<u32>,
     /// A `Function` variable the guarded loads write their result to.
     tmp: Option<u32>,
+    /// The entry materialized a `Src::CodeLo/CodeHi`: it reads its own code through the code
+    /// buffer's device address in the root block.
+    code: bool,
 }
 
 impl Res {
     /// Whether the entry reads a texture or a sampler of the bindless set, and whether it reads
     /// memory through an address that is not user data.
-    pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool) {
+    pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool, bool) {
         (
             !self.textures.is_empty()
                 || !self.images.is_empty()
@@ -569,6 +573,7 @@ impl Res {
                 || !self.samplers.is_empty(),
             self.analysis.memory_addresses,
             !self.images.is_empty() || !self.atomic_images.is_empty(),
+            self.code,
         )
     }
 
@@ -585,6 +590,7 @@ impl Res {
             samplers: Vec::new(),
             static_vars: Vec::new(),
             tmp: None,
+            code: false,
         }
     }
 }
@@ -609,12 +615,12 @@ impl<'a> Tr<'a> {
         &mut self.st().res
     }
 
-    fn t64(&mut self) -> u32 {
+    pub(super) fn t64(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         self.g.m.global(Op::TypeInt, None, &[64, 0])
     }
 
-    fn k64(&mut self, v: u64) -> u32 {
+    pub(super) fn k64(&mut self, v: u64) -> u32 {
         let t = self.t64();
         self.g
             .m
@@ -626,7 +632,7 @@ impl<'a> Tr<'a> {
         self.g.op(Op::UConvert, t, &[x])
     }
 
-    fn add64(&mut self, a: u32, b: u32) -> u32 {
+    pub(super) fn add64(&mut self, a: u32, b: u32) -> u32 {
         let t = self.t64();
         self.g.op(Op::IAdd, t, &[a, b])
     }
@@ -641,6 +647,20 @@ impl<'a> Tr<'a> {
             .as_ref()
             .and_then(|s| s.res.root)
             .expect("the root block")
+    }
+
+    /// The device address of this stage's code slice (root block `code_base[slot]`), which the
+    /// backend fills with the imported code buffer's address; `Src::CodeLo/CodeHi` materialize
+    /// it into the console's "program's own address".
+    pub(super) fn code_base(&mut self) -> R<u32> {
+        self.res().code = true;
+        let root = self.root();
+        let t64 = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
+        let (member, slot) = (self.g.k(4), self.g.k(self.code_slot));
+        let a = self.g.op(Op::AccessChain, p, &[root, member, slot]);
+        // MemoryAccess Aligned, 8
+        Ok(self.g.op(Op::Load, t64, &[a, 2, 8]))
     }
 
     /// A `u32` at a device address.

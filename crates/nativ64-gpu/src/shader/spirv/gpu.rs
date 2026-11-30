@@ -306,6 +306,43 @@ impl Gpu {
         images: &[StageImage],
         out_words: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        let (out, back, _) =
+            self.run_stage_impl(words, groups, user, tables, images, out_words, None)?;
+        Ok((out, back))
+    }
+
+    /// `run_stage` with the program's code slice behind `s_getpc`: the bytes are imported as host
+    /// memory and their device address is put in the root block's compute `code_base`, which the
+    /// returned value is. The console's "program's own address" then points into the code, so a
+    /// program can load its own data (the test checks the loaded value).
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    pub fn run_stage_code(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        user: &[(usize, u32)],
+        tables: &[(usize, Vec<u32>)],
+        images: &[StageImage],
+        out_words: usize,
+        code: &[u8],
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>, u64), String> {
+        let (out, back, at) =
+            self.run_stage_impl(words, groups, user, tables, images, out_words, Some(code))?;
+        Ok((out, back, at.expect("the code address")))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_stage_impl(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        user: &[(usize, u32)],
+        tables: &[(usize, Vec<u32>)],
+        images: &[StageImage],
+        out_words: usize,
+        code: Option<&[u8]>,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>, Option<u64>), String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         const OUT_AT: u64 = 4096;
@@ -337,6 +374,29 @@ impl Gpu {
             for &(k, v) in user {
                 put32(4 * k as u64, v);
             }
+            // code_base[5] at 520: zero unless the program reads its own code
+            for k in 0..5usize {
+                put64(520 + 8 * k as u64, 0);
+            }
+            let mut code_addr = None;
+            let mut code_keep = None;
+            if let Some(bytes) = code {
+                let len = bytes.len().max(16).next_multiple_of(16);
+                let (cbuf, _cmem, cp) = self.host_buffer(
+                    len as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                )?;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), cp, bytes.len());
+                std::ptr::write_bytes(cp.add(bytes.len()), 0, len - bytes.len());
+                let at = d.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(cbuf),
+                );
+                put64(520 + 8 * 2, at);
+                code_addr = Some(at);
+                code_keep = Some((cbuf, _cmem));
+            }
+            let _ = &code_keep;
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
                 .map_err(e)?;
@@ -640,7 +700,7 @@ impl Gpu {
                         .collect()
                 })
                 .collect();
-            Ok((out, back))
+            Ok((out, back, code_addr))
         }
     }
 }

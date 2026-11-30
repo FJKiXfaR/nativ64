@@ -38,6 +38,7 @@ use super::bindless::{Bindless, Layouts};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
 use super::skip;
+use super::HostBuffer;
 use super::{log_once, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
@@ -70,6 +71,11 @@ pub struct Built {
     pub topology_type: u32,
     /// The list topology of the pipeline's class (dynamic topologies must stay in it).
     pub topology: vk::PrimitiveTopology,
+    /// `rootblock::CODE_SLOTS` code-buffer addresses (0: the stage does not read its code).
+    pub code: [u64; super::rootblock::CODE_SLOTS],
+    /// The stages whose translation reads its own code, with the blob to put behind the
+    /// address; `Pipelines::get` imports them and fills `code`.
+    pub code_needs: Vec<(u8, Vec<u8>)>,
 }
 
 pub enum Outcome {
@@ -82,6 +88,58 @@ pub struct Pipelines<'g> {
     /// By serial, whether the pipeline is the rectangle-list variant (it has a geometry stage),
     /// the replaced target formats and the subgroup size the stages are translated for.
     map: HashMap<(u64, bool, Vec<u32>, u32), Outcome>,
+    /// Host memory the code buffers are imported from; kept for the pipelines' lifetime (the
+    /// driver pins it, and `VK_EXT_external_memory_host` needs it mapped).
+    code: Vec<CodeHost<'g>>,
+}
+
+/// One stage's code slice, mapped and imported (the address `s_getpc` sees).
+struct CodeHost<'g> {
+    /// dropped first: the import must go before its host memory is freed
+    _buffer: HostBuffer<'g>,
+    ptr: *mut u8,
+}
+
+impl Drop for CodeHost<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `posix_memalign` in `import_code`; the buffer is dropped first (field order).
+        unsafe { libc::free(self.ptr.cast()) };
+    }
+}
+
+/// Imports `bytes` for a stage's `s_getpc`: the allocation is page-aligned to the device's
+/// import alignment and padded to a multiple of it. None when the device cannot import it.
+fn import_code<'g>(gpu: &'g Gpu, store: &mut Vec<CodeHost<'g>>, bytes: &[u8]) -> Option<u64> {
+    let align = gpu.import_alignment().max(1);
+    let len = (bytes.len() + align - 1) & !(align - 1);
+    let len = len.max(align);
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    // SAFETY: `posix_memalign` writes `ptr` on success; the size and alignment are valid.
+    let rc = unsafe { libc::posix_memalign((&raw mut ptr).cast(), align, len) };
+    if rc != 0 || ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` names `len` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        std::ptr::write_bytes(ptr.add(bytes.len()), 0, len - bytes.len());
+    }
+    match gpu.import_host(ptr, len) {
+        Ok(buffer) => {
+            let address = buffer.address;
+            store.push(CodeHost {
+                _buffer: buffer,
+                ptr,
+            });
+            Some(address)
+        }
+        Err(e) => {
+            // SAFETY: allocated by `posix_memalign` above.
+            unsafe { libc::free(ptr.cast()) };
+            log_once(format!("pipeline code buffer: {e}"));
+            None
+        }
+    }
 }
 
 impl<'g> Pipelines<'g> {
@@ -94,6 +152,7 @@ impl<'g> Pipelines<'g> {
         Pipelines {
             gpu,
             map: HashMap::new(),
+            code: Vec::new(),
         }
     }
 
@@ -111,6 +170,7 @@ impl<'g> Pipelines<'g> {
         formats: &[u32],
     ) -> &Outcome {
         let gpu = self.gpu;
+        let code_store = &mut self.code;
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
         let fingerprint = skip::fingerprint(pd, rect, formats);
         if let Some(why) = skip::reason(pd, rect, formats, fingerprint) {
@@ -138,7 +198,14 @@ impl<'g> Pipelines<'g> {
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
             match built {
-                Ok(b) => Outcome::Built(b),
+                Ok(mut b) => {
+                    for (slot, bytes) in std::mem::take(&mut b.code_needs) {
+                        if let Some(addr) = import_code(gpu, code_store, &bytes) {
+                            b.code[usize::from(slot)] = addr;
+                        }
+                    }
+                    Outcome::Built(b)
+                }
                 Err(why) => {
                     let kind = if rect { " as a rectangle list" } else { "" };
                     let tag = if pd.stages.iter().any(|s| s.name == "amplification") {
@@ -427,6 +494,22 @@ fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
     parse(bytes).map_err(|e| format!("the {what} blob: {e}"))
 }
 
+/// The most words of SPIR-V one stage may have: the driver's compiler time grows badly past it
+/// (one corpus compute shader translated to 22 MB of SPIR-V and took 13 minutes to build; the
+/// next largest is 2 MB), and refusing the pipeline keeps a scene load from stalling.
+const MAX_SHADER_WORDS: usize = 2_000_000;
+
+/// Refuses a module the driver would take minutes to compile.
+fn check_shader_size(words: &[u32], what: &str) -> Result<(), String> {
+    if words.len() > MAX_SHADER_WORDS {
+        return Err(format!(
+            "the {what} module is {} words of SPIR-V (limit {MAX_SHADER_WORDS})",
+            words.len()
+        ));
+    }
+    Ok(())
+}
+
 /// `NATIV64_SHADER_VALIDATE`: runs the module through `spirv-val` and logs a failure.
 fn validate(words: &[u32], what: &str) {
     if std::env::var_os("NATIV64_SHADER_VALIDATE").is_none() {
@@ -669,6 +752,25 @@ fn build(
         };
         s.check_outputs(&m)?;
     }
+    // the stages that read their own code (`s_getpc`): the backend imports their blobs and
+    // passes the addresses in the root block
+    let mut code_needs: Vec<(u8, Vec<u8>)> = Vec::new();
+    let producer_slot: u8 = if mesh { 3 } else { 0 };
+    if tv.code {
+        code_needs.push((producer_slot, vs_bytes.to_vec()));
+    }
+    if let Some(t) = &tp {
+        if t.code {
+            code_needs.push((1, ps_bytes.expect("the pixel stage was parsed").to_vec()));
+        }
+    }
+    if let Some((_, t)) = &task {
+        if t.code {
+            if let Some(bytes) = stage(pd, "amplification") {
+                code_needs.push((4, bytes.to_vec()));
+            }
+        }
+    }
     for t in std::iter::once(&tv)
         .chain(tp.iter())
         .chain(task.iter().map(|(_, t)| t))
@@ -705,6 +807,13 @@ fn build(
     if let Some(t) = &mut tp {
         gpu.subgroups
             .adapt(&mut t.words, vk::ShaderStageFlags::FRAGMENT)?;
+    }
+    check_shader_size(&tv.words, "producer")?;
+    if let Some(t) = &tp {
+        check_shader_size(&t.words, "pixel")?;
+    }
+    if let Some((_, t)) = &task {
+        check_shader_size(&t.words, "amplification")?;
     }
     // the pair's static samplers: both stages carry the whole list
     let layouts = bindless.layouts(&tv.samplers, samplers)?;
@@ -990,6 +1099,8 @@ fn build(
             strip_cut: fixed.strip_cut != 0,
             topology: topo,
             topology_type: g.topology_type,
+            code: [0; super::rootblock::CODE_SLOTS],
+            code_needs,
         })
     }
 }
@@ -1027,6 +1138,7 @@ fn build_compute(
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
+    let mut code_needs: Vec<(u8, Vec<u8>)> = Vec::new();
     let (mut words, static_samplers, rows) = match injected(pd.serial) {
         Some((words, rows)) => (words, Vec::new(), rows),
         None => {
@@ -1038,12 +1150,16 @@ fn build_compute(
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
             }
+            if t.code {
+                code_needs.push((2, bytes.to_vec()));
+            }
             let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
             (t.words, t.samplers, rows)
         }
     };
     gpu.subgroups
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
+    check_shader_size(&words, "compute")?;
     let layouts = bindless.layouts(&static_samplers, samplers)?;
     validate(&words, "compute");
     trace::driver(pd, &[("compute", &words)]);
@@ -1082,6 +1198,8 @@ fn build_compute(
             strip_cut: false,
             topology_type: 0,
             topology: vk::PrimitiveTopology::POINT_LIST,
+            code: [0; super::rootblock::CODE_SLOTS],
+            code_needs,
         })
     }
 }

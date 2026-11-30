@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::ops::Range;
 
-use super::container::{SigElement, Signature};
+use super::container::{ProgramKind, SigElement, Signature};
 use super::gfx10;
 use super::ir::{self, EntryRegs, IrError, PS_INPUT_DWORDS};
 use super::native::{PsInput, Record, StageData, VsInput, VsOutput};
@@ -826,7 +826,17 @@ pub fn translate_stage(
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
     st.exchange = refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec))
         .map_err(StageError::Spirv)?;
-    spirv::translate_io(&func, &st, &io).map_err(StageError::Spirv)
+    // the root block's `code_base[slot]`: which stage's code buffer `s_getpc` reads
+    let slot = match p.kind {
+        ProgramKind::Vertex => 0,
+        ProgramKind::Pixel => 1,
+        ProgramKind::Compute => 2,
+        ProgramKind::Mesh => 3,
+        ProgramKind::Amplification => 4,
+        ProgramKind::Geometry | ProgramKind::Hull | ProgramKind::Domain => 0,
+        ProgramKind::Other(_) => 0,
+    };
+    spirv::translate_io(&func, &st, &io, slot).map_err(StageError::Spirv)
 }
 
 /// Translates a VS+PS (or mesh+PS) pair with the locations they share. The static samplers are one list

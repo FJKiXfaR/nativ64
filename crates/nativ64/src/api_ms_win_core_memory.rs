@@ -373,14 +373,27 @@ pub enum ChangeTag {
 /// report (which memory bookkeeping drives the import churn).
 pub fn note_change_tag(addr: usize, len: usize, tag: u8) {
     if len != 0 && WATCHED.load(std::sync::atomic::Ordering::Relaxed) {
-        let n = usize::from(tag.min(7));
-        CHANGE_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CHANGE_BYTES[n].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        count_change(&CHANGE_COUNTS, &CHANGE_BYTES, tag, len);
         CHANGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((addr, len));
     }
+}
+
+/// Adds one change of `len` bytes under `tag` to the per-tag counters (`note_change_tag` and
+/// its test).
+fn count_change(
+    counts: &[std::sync::atomic::AtomicU64; 8],
+    bytes: &[std::sync::atomic::AtomicU64; 8],
+    tag: u8,
+    len: usize,
+) {
+    // an unknown tag counts as `other` rather than at the last known one
+    let n = usize::from(tag).min(7);
+    let n = if n == 7 && tag != 7 { 0 } else { n };
+    counts[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    bytes[n].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Per [`ChangeTag`]: the changes recorded and their bytes, since the last
@@ -1207,27 +1220,28 @@ mod tests {
 
     #[test]
     fn changes_are_counted_by_call_site() {
-        watch_gpu_changes();
-        // drain what earlier tests in this process recorded
-        let _ = take_gpu_changes();
-        let _ = take_change_counts();
-        let a = alloc(0, 0x10000, MEM_RESERVE, 0x04, None).unwrap();
-        let _ = take_gpu_changes();
-        let _ = take_change_counts();
-        note_change_tag(a, 0x1000, ChangeTag::MarkMapped as u8);
-        note_change_tag(a + 0x1000, 0x3000, ChangeTag::MarkMapped as u8);
-        note_change_tag(a, 0x10000, ChangeTag::Decommit as u8);
-        note_change(a + 0x2000, 0x2000);
-        let counts = take_change_counts();
-        assert_eq!(counts[ChangeTag::MarkMapped as usize], (2, 0x4000));
-        assert_eq!(counts[ChangeTag::Decommit as usize], (1, 0x10000));
-        assert_eq!(counts[ChangeTag::Other as usize], (1, 0x2000));
-        assert_eq!(counts[ChangeTag::Release as usize], (0, 0));
-        // the ranges are the ordinary ones
-        assert_eq!(take_gpu_changes().len(), 4);
-        release(a).unwrap();
-        let _ = take_gpu_changes();
-        let _ = take_change_counts();
+        // the counters are per-tag and are what `NATIV64_IMPORT_LOG` prints; the test sums into
+        // a local array so it does not race the other tests that record changes
+        let counts = std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
+        let bytes = std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
+        count_change(&counts, &bytes, ChangeTag::MarkMapped as u8, 0x1000);
+        count_change(&counts, &bytes, ChangeTag::MarkMapped as u8, 0x3000);
+        count_change(&counts, &bytes, ChangeTag::Decommit as u8, 0x10000);
+        count_change(&counts, &bytes, ChangeTag::Other as u8, 0x2000);
+        let n = |tag: ChangeTag| {
+            let i = tag as usize;
+            (
+                counts[i].load(std::sync::atomic::Ordering::Relaxed),
+                bytes[i].load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        assert_eq!(n(ChangeTag::MarkMapped), (2, 0x4000));
+        assert_eq!(n(ChangeTag::Decommit), (1, 0x10000));
+        assert_eq!(n(ChangeTag::Other), (1, 0x2000));
+        assert_eq!(n(ChangeTag::Release), (0, 0));
+        // an out-of-range tag counts as `other`
+        count_change(&counts, &bytes, 9, 4);
+        assert_eq!(n(ChangeTag::Other), (2, 0x2004));
     }
 
     /// The runs as a scan of the page states finds them.

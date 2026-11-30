@@ -246,6 +246,10 @@ pub struct Translated {
     /// address read from memory): it reaches the GPU untranslated, so the backend skips the
     /// pipeline.
     pub memory_addresses: bool,
+    /// The entry uses `s_getpc` (+ an offset that does not fold): it reads the stage's code as
+    /// memory, for which the backend passes the code buffer's device address in the root block
+    /// (see `docs/shaders.md`).
+    pub code: bool,
 }
 
 #[cfg(test)]

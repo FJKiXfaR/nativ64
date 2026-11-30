@@ -108,10 +108,16 @@ impl VkBackend<'_> {
             return Err(Skip::State("no view table".into()));
         };
         let mem = &mut self.draw.mem;
-        let block = rootblock::fill(&built.rows, &self.draw.list.croot, view_table, &mut |a| {
-            let m = mem.translate(a, 1)?;
-            Some((m.address, mem.reach(a)))
-        })
+        let block = rootblock::fill(
+            &built.rows,
+            &self.draw.list.croot,
+            view_table,
+            &built.code,
+            &mut |a| {
+                let m = mem.translate(a, 1)?;
+                Some((m.address, mem.reach(a)))
+            },
+        )
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),
             rootblock::FillError::Layout(w) => Skip::State(w),

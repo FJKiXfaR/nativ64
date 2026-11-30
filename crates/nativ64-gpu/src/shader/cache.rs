@@ -23,7 +23,7 @@ use super::ParsedShader;
 
 const MAGIC: &[u8; 8] = b"N64SHDR1";
 /// The entry format. Bump with any field added to the encoding below.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// Bump whenever the translator's output changes for the same input (any change under
 /// `shader/io.rs`, `shader/spirv/`, `shader/structure/` or `shader/gfx10.rs`). A stale entry is
 /// then simply not found.
@@ -123,7 +123,8 @@ fn encode_stage(translated: &Translated, out: &mut Vec<u8>) {
     }
     let flags = u8::from(translated.images)
         | u8::from(translated.storage_images) << 1
-        | u8::from(translated.memory_addresses) << 2;
+        | u8::from(translated.memory_addresses) << 2
+        | u8::from(translated.code) << 3;
     out.push(flags);
 }
 
@@ -183,6 +184,7 @@ fn decode_stage(data: &[u8], at: &mut usize) -> Option<Translated> {
         images: flags & 1 != 0,
         storage_images: flags & 2 != 0,
         memory_addresses: flags & 4 != 0,
+        code: flags & 8 != 0,
     })
 }
 
@@ -330,6 +332,7 @@ mod tests {
             images: true,
             storage_images: false,
             memory_addresses: true,
+            code: true,
         }
     }
 
@@ -349,6 +352,7 @@ mod tests {
             images: false,
             storage_images: true,
             memory_addresses: false,
+            code: false,
         };
         store(&path, &[&a, &b]);
         let entries = load(&path, 2).expect("two entries");
@@ -363,6 +367,7 @@ mod tests {
         assert_eq!((s.lod_bias, s.min_lod, s.max_lod), (-12, 100, 4000));
         assert_eq!((s.border, s.depth), (2, true));
         assert!(entries[0].images && !entries[0].storage_images && entries[0].memory_addresses);
+        assert!(entries[0].code && !entries[1].code);
         assert_eq!(entries[1].words, b.words);
         assert!(entries[1].samplers.is_empty());
         assert!(!entries[1].images && entries[1].storage_images);

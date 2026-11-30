@@ -786,7 +786,7 @@ impl<'g> VkBackend<'g> {
         };
         let mem = &mut self.draw.mem;
         let list = &self.draw.list;
-        let block = rootblock::fill(&built.rows, &list.root, view_table, &mut |a| {
+        let block = rootblock::fill(&built.rows, &list.root, view_table, &built.code, &mut |a| {
             let m = mem.translate(a, 1)?;
             Some((m.address, mem.reach(a)))
         })

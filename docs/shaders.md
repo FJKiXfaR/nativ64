@@ -191,14 +191,27 @@ SSA over 32-bit register dwords, one function per program:
   `CodeHi` (the program's own address: `s_getpc_b64` + offsets; the code is assumed aligned so
   the low add never carries, SCC from it folds to 0) or `Undef` (phi input of a path that never
   defined the register). When the offset is not constant the value escapes folding (a jump
-  table indexed at run time, position-independent data): 12 of the 611 corpus pipelines fail
-  there with "the program's own address". The planned lowering: the backend imports the stage's
-  code slice as a host buffer and passes its **device address** in the root block; `CodeLo/off`
-  becomes that address plus the offset (a `u64` split into its dwords) and `CodeHi` its high
-  dword, so the escape is a plain device address that the existing raw `s_load` path already
-  loads through (`bda_u32`), and `user_derived` accepts it as an address we supply. The corpus
-  is the check: the 12 escapes are all `CodeLo` with constant code offsets, and the raw path
-  plus the import of the same bytes must give the same literals as the folded loads. Folded instructions leave no `Inst`; their SCC folds too. Phis go on
+  table indexed at run time, position-independent data): the console's "program's own address".
+  **As built**: the backend imports the stage's code slice as a host buffer and passes its
+  **device address** in the root block (`code_base[slot]`, member 4 at offset 520; slot: vertex
+  0, pixel 1, compute 2, mesh 3, amplification 4); `CodeLo/off` becomes that address plus the
+  offset (a `u64` split into its dwords, `CodeHi` its high dword), so the escape is a plain
+  device address that the existing raw `s_load` path loads through (`bda_u32`), and
+  `user_derived` accepts it as an address we supply (so the stage is not skipped as reading "an
+  address it loaded"). The pipeline cache keeps the blobs of the stages that use it
+  (`Translated::code`; the translator reports it, the root block's other slots stay 0) and
+  imports them at pipeline build. The code slice starts with the 24-byte `XBCH` header, which
+  is what the IR's instruction offsets count from, so the addresses agree.
+  Tests: a compute program with a *run-time* offset (`s_getpc` + `s_add_u32` with a user SGPR)
+  translates (`Translated::code`), and on a device loads a word placed in its own code slice
+  through that address (`run_stage_code` imports the bytes; `s_load` returns the word).
+  Corpus: "the program's own address" leaves the refusal list (0 of the 611 pipelines), but the
+  same stages then read memory through *other* addresses they loaded (a jump table's entries
+  are pointers), which still needs the generic device-address translation: the built count is
+  unchanged (418 of the 611, one of them refused by the size limit below) until that lands. One such compute shader translated to 22 MB of SPIR-V and
+  took 13 minutes in the driver (the next largest is 2 MB), so a pipeline whose stage exceeds
+  2,000,000 SPIR-V words is refused by name instead of stalling a scene load.
+  Folded instructions leave no `Inst`; their SCC folds too. Phis go on
   the iterated dominance frontier of the registers that are read somewhere, then trivial and
   dead phis are removed. `Func` carries `idom` and `rpo` for chunks 4-5. Encodings the decoder
   does not read, and `s_setpc/swappc/rfe/call`, `s_movrel*`, `v_movrel*`, scalar atomics,
