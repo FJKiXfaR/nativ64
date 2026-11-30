@@ -545,7 +545,7 @@ pub(in crate::shader::spirv) struct Res {
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
     /// The same binding seen as `R32ui` images for the atomics, by image dimension.
-    atomic_images: BTreeMap<u8, (u32, u32)>,
+    atomic_images: BTreeMap<(u8, bool), (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
     /// Static samplers: set 1, binding k = `samplers[k]`.
@@ -701,6 +701,17 @@ impl<'a> Tr<'a> {
             .locals
             .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
         self.res().tmp = Some(v);
+        v
+    }
+
+    /// A function-scope variable of type `ty` (for the 64-bit values the tmp var is too narrow
+    /// for).
+    fn tmp_var_of(&mut self, ty: u32) -> u32 {
+        let pf = self.g.t_ptr(StorageClass::Function, ty);
+        let v = self.g.m.id();
+        self.g
+            .locals
+            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
         v
     }
 
@@ -2259,8 +2270,10 @@ impl<'a> Tr<'a> {
 
     /// The storage-image array of this dimension seen as `R32ui` images (set 0, binding 1,
     /// aliasing `storage_array`'s): atomics need a 32-bit integer format and sampled type.
-    fn atomic_array(&mut self, dim: u8) -> (u32, u32) {
-        if let Some(&t) = self.res().atomic_images.get(&dim) {
+    /// The runtime array of storage images the image atomics index: `R32ui`, or `R64ui` when
+    /// `wide` (a 64-bit image atomic needs a 64-bit sampled type, not a `uvec2`).
+    fn atomic_array(&mut self, dim: u8, wide: bool) -> (u32, u32) {
+        if let Some(&t) = self.res().atomic_images.get(&(dim, wide)) {
             return t;
         }
         let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
@@ -2274,12 +2287,13 @@ impl<'a> Tr<'a> {
         if d == 0 {
             self.g.m.capability(Capability::Image1D);
         }
-        let tu = self.g.t_u32();
-        // sampled 2 (storage), format R32ui (33)
+        let sampled = if wide { self.t64() } else { self.g.t_u32() };
+        // sampled 2 (storage), format R32ui (33) or R64ui (40)
+        let format = if wide { 40 } else { 33 };
         let img = self
             .g
             .m
-            .global(Op::TypeImage, None, &[tu, d, 0, arrayed, 0, 2, 33]);
+            .global(Op::TypeImage, None, &[sampled, d, 0, arrayed, 0, 2, format]);
         let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
         let var = self.global(StorageClass::UniformConstant, arr);
         self.g
@@ -2287,7 +2301,7 @@ impl<'a> Tr<'a> {
             .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
         self.g.m.decorate(var, Decoration::Binding, &[BIND_STORAGE]);
         self.g.m.name(var, &format!("atomic_images_dim{dim}"));
-        self.res().atomic_images.insert(dim, (var, img));
+        self.res().atomic_images.insert((dim, wide), (var, img));
         (var, img)
     }
 
@@ -2316,18 +2330,22 @@ impl<'a> Tr<'a> {
         }
         let ndata = 1 + usize::from(cmp);
         // a dmask of twice the data dwords is a 64-bit atomic (an `R64ui` image)
-        if u32::from(m.dmask) == (1 << (2 * ndata)) - 1 {
-            return refuse(&format!("a 64-bit {name}"));
-        }
-        if u32::from(m.dmask) != (1 << ndata) - 1 {
+        let wide = u32::from(m.dmask) == (1 << (2 * ndata)) - 1;
+        let ddwords = if wide { 2 * ndata } else { ndata };
+        if u32::from(m.dmask) != (1 << ddwords) - 1 {
             return refuse(&format!("{name} with dmask {:#x}", m.dmask));
+        }
+        if wide {
+            // SPV_EXT_shader_image_atomic_int64: 64-bit image atomics
+            self.g.m.extension("SPV_EXT_shader_image_atomic_int64");
+            self.g.m.capability(Capability::Int64ImageEXT);
         }
         let dim = match m.dim {
             0 | 1 | 2 | 5 => m.dim,
             d => return refuse(&format!("{name} on dimension {d}")),
         };
         let (_, _, ncoord) = Self::image_dim(dim).expect("a dimension that was checked");
-        if c.srcs.len() != 3 || c.srcs[2].len() < 8 || c.srcs[0].len() != ndata {
+        if c.srcs.len() != 3 || c.srcs[2].len() < 8 || c.srcs[0].len() != ddwords {
             return bad("an image atomic whose operands do not match its form");
         }
         if c.inst.dsts.len() > 1 {
@@ -2384,21 +2402,42 @@ impl<'a> Tr<'a> {
             let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
             self.g.op(Op::CompositeConstruct, tv, &comps)
         };
-        let data: Vec<u32> = c.srcs[0].iter().map(|&d| self.bits_of(d)).collect();
+        let dwords: Vec<u32> = c.srcs[0].iter().map(|&d| self.bits_of(d)).collect();
+        // a 64-bit value is two dwords, little-endian: bitcast a uvec2 to a u64
+        let typed = self.g.t_u32();
+        let uvec2 = self.g.m.global(Op::TypeVector, None, &[typed, 2]);
+        let t64 = if wide { self.t64() } else { typed };
+        let data: Vec<u32> = if wide {
+            dwords
+                .chunks(2)
+                .map(|dw| {
+                    let pair = self.g.op(Op::CompositeConstruct, uvec2, dw);
+                    self.g.op(Op::Bitcast, t64, &[pair])
+                })
+                .collect()
+        } else {
+            dwords
+        };
         let index = self.bits_of(c.srcs[2][0]);
         self.non_uniform(index);
-        let (var, img) = self.atomic_array(dim);
+        let (var, img) = self.atomic_array(dim, wide);
         let pimg = self.g.t_ptr(StorageClass::UniformConstant, img);
         let pimg = self.g.op(Op::AccessChain, pimg, &[var, index]);
         self.non_uniform(pimg);
         let ret = !c.inst.dsts.is_empty();
-        let tmp = if ret { Some(self.tmp_var()) } else { None };
+        let tmp = if !ret {
+            None
+        } else if wide {
+            Some(self.tmp_var_of(t64))
+        } else {
+            Some(self.tmp_var())
+        };
         if let Some(tmp) = tmp {
-            let zero = self.g.k(0);
+            let zero = if wide { self.k64(0) } else { self.g.k(0) };
             self.g.store(tmp, zero);
         }
         self.guarded(c.active, |t| {
-            let pt = t.g.t_ptr(StorageClass::Image, tu);
+            let pt = t.g.t_ptr(StorageClass::Image, t64);
             let sample = t.g.k(0);
             let texel = t.g.op(Op::ImageTexelPointer, pt, &[pimg, coord, sample]);
             t.non_uniform(texel);
@@ -2406,9 +2445,9 @@ impl<'a> Tr<'a> {
             let (scope, sem) = (t.g.k(1), t.g.k(0));
             let old = if cmp {
                 // the data is {new value, compared value}
-                t.g.op(op, tu, &[texel, scope, sem, sem, data[0], data[1]])
+                t.g.op(op, t64, &[texel, scope, sem, sem, data[0], data[1]])
             } else {
-                t.g.op(op, tu, &[texel, scope, sem, data[0]])
+                t.g.op(op, t64, &[texel, scope, sem, data[0]])
             };
             if let Some(tmp) = tmp {
                 t.g.store(tmp, old);
@@ -2418,8 +2457,21 @@ impl<'a> Tr<'a> {
         let Some(tmp) = tmp else {
             return Ok(Some(Vec::new()));
         };
-        let old = self.g.load(tu, tmp);
-        Ok(Some(vec![self.lane_result(c, 0, old)]))
+        let old = self.g.load(t64, tmp);
+        if !wide {
+            return Ok(Some(vec![self.lane_result(c, 0, old)]));
+        }
+        // the 64-bit old value comes back in the dwords of the destination
+        let t = self.t64();
+        let _ = t;
+        let pair = self.g.op(Op::Bitcast, uvec2, &[old]);
+        let lo = self.g.op(Op::CompositeExtract, typed, &[pair, 0]);
+        let hi = self.g.op(Op::CompositeExtract, typed, &[pair, 1]);
+        let mut out = vec![self.lane_result(c, 0, lo)];
+        if c.inst.dsts.len() > 1 {
+            out.push(self.lane_result(c, 1, hi));
+        }
+        Ok(Some(out))
     }
 
     // -----------------------------------------------------------------------------------

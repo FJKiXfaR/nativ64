@@ -14,7 +14,7 @@ use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
 use ash::{
     ext::conservative_rasterization, ext::external_memory_host, ext::memory_budget,
-    ext::mesh_shader, khr, vk, Device, Entry, Instance,
+    ext::mesh_shader, ext::shader_image_atomic_int64, khr, vk, Device, Entry, Instance,
 };
 use std::sync::Mutex;
 
@@ -87,6 +87,10 @@ struct Features {
     f11: vk::PhysicalDeviceVulkan11Features<'static>,
     f12: vk::PhysicalDeviceVulkan12Features<'static>,
     f13: vk::PhysicalDeviceVulkan13Features<'static>,
+    /// `VK_EXT_shader_image_atomic_int64` (its own pNext struct, not part of Vulkan 1.2).
+    img64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
+    /// `VK_KHR_shader_atomic_int64`.
+    buf64: vk::PhysicalDeviceShaderAtomicInt64Features<'static>,
 }
 
 impl Features {
@@ -95,7 +99,9 @@ impl Features {
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f.f11)
             .push_next(&mut f.f12)
-            .push_next(&mut f.f13);
+            .push_next(&mut f.f13)
+            .push_next(&mut f.img64)
+            .push_next(&mut f.buf64);
         // SAFETY: query on a physical device of this instance.
         unsafe { instance.get_physical_device_features2(phys, &mut f2) };
         f.core = f2.features;
@@ -411,6 +417,25 @@ impl Gpu {
         if swapchain {
             exts.push(khr::swapchain::NAME.as_ptr());
         }
+        // 64-bit atomics: the title's shaders take them on R64ui images (and, later, 64-bit
+        // buffer atomics); both extensions are optional, the shaders that use them only build
+        // on a device that has them.
+        let img64 = have
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(shader_image_atomic_int64::NAME));
+        if img64 {
+            exts.push(shader_image_atomic_int64::NAME.as_ptr());
+        }
+        let mut img64_features = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+            .shader_image_int64_atomics(have_f.img64.shader_image_int64_atomics != 0);
+        let buf64 = have
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(khr::shader_atomic_int64::NAME));
+        if buf64 {
+            exts.push(khr::shader_atomic_int64::NAME.as_ptr());
+        }
+        let mut buf64_features = vk::PhysicalDeviceShaderAtomicInt64Features::default()
+            .shader_buffer_int64_atomics(have_f.buf64.shader_buffer_int64_atomics != 0);
         if have
             .iter()
             .any(|e| e.extension_name_as_c_str() == Ok(ext_shader_stencil_export_name()))
@@ -453,6 +478,12 @@ impl Gpu {
         }
         if device_fault {
             info = info.push_next(&mut df);
+        }
+        if img64 {
+            info = info.push_next(&mut img64_features);
+        }
+        if buf64 {
+            info = info.push_next(&mut buf64_features);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {

@@ -1825,10 +1825,13 @@ it says otherwise.
      view of binding 1 per dim with sampled type u32 and format `R32ui` (Vulkan requires a
      32-bit integer format for image atomics); cmpswap data = {new, compared}; glc returns the
      old value. The slot is a UAV: a used row of another kind is refused, no row (vertex and
-     pixel programs, run-time slots) is taken as one, since only a UAV takes an atomic. Refused:
-     64-bit atomics (dmask twice the data, `R64ui` and `shaderImageInt64Atomics` needed: corpus
-     ps `image_atomic_umax` dmask 0x3), signed min/max (an `R32i` view), inc/dec (wrapping, no
-     SPIR-V op), float, d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
+     pixel programs, run-time slots) is taken as one, since only a UAV takes an atomic. A dmask
+     of twice the data dwords is a **64-bit** atomic on an `R64ui` image: the value is two dwords
+     (`u64`, bitcast of a `uvec2`), the result comes back in the dwords of the destination, and
+     the module declares `SPV_EXT_shader_image_atomic_int64` (`Int64ImageEXT`) while the device
+     enables `shaderImageInt64Atomics` when offered (corpus ps `image_atomic_umax` dmask 0x3).
+     Refused: signed min/max (an `R32i` view), inc/dec (wrapping, no SPIR-V op), float,
+     d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
      (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
      `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:
      `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_get_lod`

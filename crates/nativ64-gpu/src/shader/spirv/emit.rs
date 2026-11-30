@@ -928,11 +928,23 @@ impl Tr<'_> {
             }
             Src::Const(c) => Opd::V(self.g.k(c)),
             Src::Undef => Opd::V(self.g.k(0)),
-            Src::CodeLo(_) | Src::CodeHi => {
+            Src::CodeLo(o) => {
+                if std::env::var_os("NATIV64_CODE_DEBUG").is_some() {
+                    eprintln!("NATIV64_CODE_DEBUG lo code+{o:#x}");
+                }
                 return Err(SpirvError::Unsupported(Unsupported {
                     chunk: 9,
                     op: "the program's own address".to_string(),
-                }))
+                }));
+            }
+            Src::CodeHi => {
+                if std::env::var_os("NATIV64_CODE_DEBUG").is_some() {
+                    eprintln!("NATIV64_CODE_DEBUG hi code.hi");
+                }
+                return Err(SpirvError::Unsupported(Unsupported {
+                    chunk: 9,
+                    op: "the program's own address".to_string(),
+                }));
             }
         })
     }
