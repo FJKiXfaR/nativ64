@@ -134,8 +134,22 @@ impl PipelineData {
 // methods past the PC's last (GetCachedBlob) and a short table made those calls read past the
 // end of our vtable into whatever static data followed it. Give it the console's full span;
 // the slots we do not implement stay the per-interface traps (`SlotTable::new`).
-static TABLE: SlotTable<64> =
+/// The console slots past the PC pipeline state's methods: callers may use them (console
+/// interfaces are longer); a clean `E_NOTIMPL` lets them fall back instead of stopping the
+/// process. They are logged once when first called.
+macro_rules! console_slots {
+    ($base:expr; $($slot:literal),*) => {
+        $base $(.with(
+            $slot,
+            crate::xobj::not_implemented::<{ Iface::PipelineState as usize }, $slot> as *const (),
+        ))*
+    };
+}
+
+static TABLE: SlotTable<64> = console_slots!(
     with_child_methods(SlotTable::new(Iface::PipelineState).with_iunknown::<PipelineData>());
+    9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
+);
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
@@ -523,10 +537,17 @@ mod tests {
             "the pipeline-state vtable covers the console's 64 slots"
         );
         assert!(!TABLE.slot(63).is_null(), "the last console slot is a trap");
+        // Slots past the PC methods answer E_NOTIMPL (a caller can fall back) rather than
+        // stopping the process, and they stay distinct from the implemented methods.
+        assert_ne!(
+            TABLE.slot(11),
+            TABLE.slot(8),
+            "slot 11 is a console extension"
+        );
         assert_ne!(
             TABLE.slot(11),
             TABLE.slot(12),
-            "the slots past the PC methods are distinct per-interface traps"
+            "each console slot has its own answer"
         );
     }
     use crate::d3d12::object::S_FALSE;

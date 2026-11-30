@@ -104,11 +104,17 @@ const _: () = assert!(std::mem::offset_of!(ListData, pipeline_shadow) + 32 + 8 =
 /// The title's layout is the "newer" one of VIctory: every method from the base list's slot 59
 /// on sits two slots later than on PC-derived tables (confirmed by the title's pipeline sync
 /// calls at `+0x418`/`+0x420`). Slots below 59 are as on PC.
-static TABLE: SlotTable<160> = list_record::with_recording(
+/// The console command-list interface is much longer than the PC one (600 slots); the methods
+/// past the last one we implement answer a clean `E_NOTIMPL` instead of reading past the table.
+static TABLE: SlotTable<600> = list_record::with_recording(
     with_child_methods(SlotTable::new(Iface::CommandList).with_iunknown::<ListData>())
         .with(8, get_type as *const ())
         .with(9, close as *const ())
         .with(10, reset as *const ()),
+)
+.with_extension(
+    160,
+    crate::xobj::not_implemented_ext::<{ Iface::CommandList as usize }> as *const (),
 );
 
 unsafe fn data<'a>(this: *mut c_void) -> &'a ListData {

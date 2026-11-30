@@ -92,6 +92,33 @@ pub fn trap_message(iface: Iface, slot: usize) -> String {
     )
 }
 
+/// Like [`not_implemented`], for the slots a console interface extends past our table: one
+/// answer per interface, logged once.
+pub extern "win64" fn not_implemented_ext<const IFACE: usize>() -> i32 {
+    static SEEN: [std::sync::atomic::AtomicBool; 16] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; 16];
+    if !SEEN[IFACE].swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "nativ64: unimplemented {} console-extension slot",
+            IFACES[IFACE].name()
+        );
+    }
+    nativ64::com::E_NOTIMPL
+}
+
+/// Like [`trap`], but answers `E_NOTIMPL` instead of stopping: for console-interface slots a
+/// title may call where the PC interface has none, where a clean failure lets the caller fall
+/// back (a hard stop would turn it into a host crash in whichever caller does not check).
+pub extern "win64" fn not_implemented<const IFACE: usize, const SLOT: usize>() -> i32 {
+    /// One word per (interface, slot), set once when the call is first seen.
+    static SEEN: [std::sync::atomic::AtomicBool; 16 * 256] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; 16 * 256];
+    if !SEEN[IFACE * 256 + SLOT].swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{}", trap_message(IFACES[IFACE], SLOT));
+    }
+    nativ64::com::E_NOTIMPL
+}
+
 /// The body of every trap: say which slot was called, then stop.
 extern "win64" fn trap<const IFACE: usize, const SLOT: usize>() -> ! {
     eprintln!("{}", trap_message(IFACES[IFACE], SLOT));
@@ -99,8 +126,10 @@ extern "win64" fn trap<const IFACE: usize, const SLOT: usize>() -> ! {
     unsafe { libc::abort() }
 }
 
-/// Most slots a table can have (the largest D3D12 interface has well under that).
-pub const MAX_SLOTS: usize = 256;
+/// Most slots a table can have (the console command list's interface is the longest, 600).
+pub const MAX_SLOTS: usize = 1024;
+/// Slots the per-slot trap table covers; beyond it the per-interface extension trap is used.
+const TRAP_SLOTS: usize = 256;
 
 type Row = [*const (); 16];
 
@@ -158,6 +187,23 @@ macro_rules! all_traps {
 #[allow(clippy::large_const_arrays)] // only read in const fns, never copied at run time
 const TRAPS: [[Row; 16]; 16] = all_traps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
 
+/// One trap per interface for slots past the per-slot table (the console command list's 600
+/// slots): it cannot say the index, only that the interface was called out of range.
+extern "win64" fn ext_trap<const IFACE: usize>() -> ! {
+    eprintln!(
+        "nativ64: unimplemented {} slot beyond the method table (+>={:#x})",
+        IFACES[IFACE].name(),
+        TRAP_SLOTS * 8
+    );
+    // SAFETY: abort never returns.
+    unsafe { libc::abort() }
+}
+
+macro_rules! ext_traps {
+    ($($i:literal)*) => { [$(ext_trap::<$i> as *const ()),*] };
+}
+const EXT_TRAPS: [*const (); 16] = ext_traps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+
 /// A vtable: `N` function pointers, every one a trap until overridden.
 #[repr(C)]
 pub struct SlotTable<const N: usize> {
@@ -170,14 +216,30 @@ unsafe impl<const N: usize> Sync for SlotTable<N> {}
 impl<const N: usize> SlotTable<N> {
     /// A table whose every slot traps with `iface` and its own index.
     pub const fn new(iface: Iface) -> Self {
-        assert!(N <= MAX_SLOTS, "SlotTable: at most 256 slots");
+        assert!(N <= MAX_SLOTS, "SlotTable: too many slots");
         let mut slots = [std::ptr::null::<()>(); N];
         let mut i = 0;
         while i < N {
-            slots[i] = TRAPS[iface as usize][i / 16][i % 16];
+            slots[i] = if i < TRAP_SLOTS {
+                TRAPS[iface as usize][i / 16][i % 16]
+            } else {
+                EXT_TRAPS[iface as usize]
+            };
             i += 1;
         }
         SlotTable { slots }
+    }
+
+    /// Makes every slot from `from` on answer `f` (the console interface extends past the
+    /// methods the PC interface has; those extra slots get one shared answer).
+    pub const fn with_extension(mut self, from: usize, f: *const ()) -> Self {
+        assert!(from <= N, "SlotTable::with_extension: from out of range");
+        let mut i = from;
+        while i < N {
+            self.slots[i] = f;
+            i += 1;
+        }
+        self
     }
 
     /// Replaces slot `slot` with `f`. Panics (at compile time in a const) when out of range.
@@ -376,6 +438,20 @@ mod tests {
 
     static TABLE: SlotTable<8> = SlotTable::new(Iface::Fence).with_iunknown::<Fields>();
 
+    #[test]
+    fn an_extension_slot_answers_e_notimpl() {
+        // The console command list has 600 slots; the ones past our methods must answer, not
+        // read past the table.
+        let table: SlotTable<600> = SlotTable::new(Iface::CommandList)
+            .with_extension(160, not_implemented_ext::<1> as *const ());
+        let f: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(table.slot(599)) };
+        assert_eq!(f(), nativ64::com::E_NOTIMPL);
+        let f: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(table.slot(160)) };
+        assert_eq!(f(), nativ64::com::E_NOTIMPL);
+        // below the extension the per-slot traps are still in place
+        assert!(!table.slot(0).is_null());
+    }
+
     fn make() -> *mut c_void {
         XObject::create(
             &TABLE,
@@ -430,7 +506,7 @@ mod tests {
         assert!(
             catch_unwind(|| SlotTable::<3>::new(Iface::Fence).with(3, std::ptr::null())).is_err()
         );
-        assert!(catch_unwind(|| SlotTable::<257>::new(Iface::Fence)).is_err());
+        assert!(catch_unwind(|| SlotTable::<1025>::new(Iface::Fence)).is_err());
     }
 
     #[test]
