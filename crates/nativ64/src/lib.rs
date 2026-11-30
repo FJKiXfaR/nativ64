@@ -62,6 +62,7 @@ pub mod ext_ms_win_rtcore_ntuser_window_ansi;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;
+pub mod crypt32;
 mod filetime;
 pub mod gameinput;
 pub mod handles;
@@ -116,6 +117,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_string::EXPORTS,
     api_ms_win_core_string_obsolete::EXPORTS,
     api_ms_win_core_threadpool::EXPORTS,
+    crypt32::EXPORTS,
     oleaut32::EXPORTS,
     api_ms_win_core_threadpool_legacy::EXPORTS,
     api_ms_win_core_processenvironment::EXPORTS,
