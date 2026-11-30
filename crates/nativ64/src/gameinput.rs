@@ -450,6 +450,11 @@ pub fn note_presented_frame(frame: u64) {
     PRESENTED.store(frame, Ordering::Relaxed);
 }
 
+/// [`note_presented_frame`] under the name the graphics backend calls it by.
+pub fn set_presented_frame(frame: u64) {
+    note_presented_frame(frame);
+}
+
 /// A test's overrides of the gate's frame (u64::MAX: the environment decides).
 static WAIT_FRAME_FORCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -886,7 +891,10 @@ impl State {
                         timestamp,
                         buttons,
                     };
-                    eprintln!("nativ64: gamepad buttons {buttons:#x}");
+                    eprintln!(
+                        "nativ64: gamepad buttons {buttons:#x} at presented frame {}",
+                        PRESENTED.load(Ordering::Relaxed)
+                    );
                     history.push(entry);
                     if history.len() > HISTORY {
                         history.remove(0);
@@ -934,8 +942,10 @@ impl State {
                         buttons,
                     };
                     eprintln!(
-                        "nativ64: gamepad buttons {buttons:#x} at {:.2} s after the first query",
-                        elapsed.as_secs_f64()
+                        "nativ64: gamepad buttons {buttons:#x} at {:.2} s after the first query, \
+                         presented frame {}",
+                        elapsed.as_secs_f64(),
+                        PRESENTED.load(Ordering::Relaxed)
                     );
                     history.push(entry);
                     if history.len() > HISTORY {
