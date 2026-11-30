@@ -149,6 +149,30 @@ fn skip_stage(pd: &PipelineData) -> Option<&'static str> {
         .map(|st| st.name)
 }
 
+/// Whether `NATIV64_SKIP_SHADER` names one of this pipeline's shader blobs (`<hash,...>`, the
+/// 64-bit FNV-1a of the blob, as `nativ64-shader` prints it): the strongest bisection key, since
+/// a serial moves between runs but a shader's bytes do not.
+fn skip_shader(pd: &PipelineData) -> Option<&'static str> {
+    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let wanted = SKIP.get_or_init(|| {
+        std::env::var("NATIV64_SKIP_SHADER")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if wanted.is_empty() {
+        return None;
+    }
+    pd.stages
+        .iter()
+        .find(|st| wanted.contains(&crate::shader::fnv1a64(&st.bytes)))
+        .map(|st| st.name)
+}
+
 impl<'g> Pipelines<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
@@ -180,6 +204,11 @@ impl<'g> Pipelines<'g> {
         }
         if let Some(stage) = skip_stage(pd) {
             let why = format!("skipped (NATIV64_SKIP_STAGE names {stage})");
+            log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
+            return self.map.entry(key).or_insert(Outcome::Failed(why));
+        }
+        if let Some(stage) = skip_shader(pd) {
+            let why = format!("skipped (NATIV64_SKIP_SHADER names a {stage} blob)");
             log_once(format!("pipeline {} is not replayed: {why}", pd.serial));
             return self.map.entry(key).or_insert(Outcome::Failed(why));
         }
