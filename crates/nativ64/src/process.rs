@@ -274,3 +274,46 @@ mod thread_tests {
         assert!(thread_calls_disabled(0xdead_0000));
     }
 }
+
+/// A host thread that is about to run guest code (a runtime callback, a completion routine, a
+/// guest thread's start routine): it gets a TEB and static TLS, and its detach notifications
+/// run when the guard drops. Console runtime threads have a TEB too, so a guest callback that
+/// reads its TLS (GS:0x58) works on them.
+pub struct GuestThread {
+    hooks: Option<ThreadHooks>,
+    guard: *mut std::ffi::c_void,
+}
+
+impl GuestThread {
+    /// Wraps the current thread: TEB, TLS and the DLL thread-attach notifications.
+    pub fn attach() -> Self {
+        let Some(hooks) = thread_hooks() else {
+            return GuestThread {
+                hooks: None,
+                guard: std::ptr::null_mut(),
+            };
+        };
+        // SAFETY: the hooks are the base's thread setup, meant to run on a new thread.
+        let guard = unsafe { (hooks.attach)() };
+        GuestThread {
+            hooks: Some(hooks),
+            guard,
+        }
+    }
+}
+
+impl Drop for GuestThread {
+    fn drop(&mut self) {
+        if let Some(h) = self.hooks {
+            // SAFETY: `guard` came from `attach` on this thread and is released once.
+            unsafe { (h.detach)(self.guard) };
+        }
+    }
+}
+
+/// Runs `f` on the current host thread with a TEB and static TLS installed (see
+/// [`GuestThread`]). `f` may call guest code.
+pub fn on_guest_thread<T>(f: impl FnOnce() -> T) -> T {
+    let _guest = GuestThread::attach();
+    f()
+}

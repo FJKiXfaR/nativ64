@@ -131,13 +131,15 @@ impl Port {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => {
-                std::thread::spawn(move || task.run(false));
+                std::thread::spawn(move || crate::process::on_guest_thread(|| task.run(false)));
             }
             Mode::Serialized => {
                 let port = self.clone();
                 std::thread::spawn(move || {
-                    let _one_at_a_time = lock(&port.serial);
-                    task.run(false);
+                    crate::process::on_guest_thread(|| {
+                        let _one_at_a_time = lock(&port.serial);
+                        task.run(false);
+                    });
                 });
             }
             Mode::Manual => {
@@ -196,8 +198,10 @@ impl Queue {
             port.submit(task);
         } else {
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                port.submit(task);
+                crate::process::on_guest_thread(|| {
+                    std::thread::sleep(Duration::from_millis(delay_ms.into()));
+                    port.submit(task);
+                });
             });
         }
         S_OK
@@ -554,6 +558,37 @@ pub fn finished(
     started
 }
 
+/// Whether `addr` lies in a readable mapping of this process.
+fn readable(addr: usize) -> bool {
+    use std::sync::OnceLock;
+    static MAPS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+    let maps = MAPS.get_or_init(|| mappings(false));
+    maps.iter().any(|&(a, b)| addr >= a && addr < b)
+}
+
+/// `/proc/self/maps` ranges, executable-only or readable, for pointer checks.
+fn mappings(exec: bool) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(range), Some(perms)) = (it.next(), it.next()) else {
+                continue;
+            };
+            if (exec && !perms.contains('x')) || (!exec && !perms.contains('r')) {
+                continue;
+            }
+            if let Some((a, b)) = range.split_once('-') {
+                if let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+                {
+                    v.push((a, b));
+                }
+            }
+        }
+    }
+    v
+}
+
 /// Whether `addr` lies in an executable mapping of this process (`/proc/self/maps`): guest
 /// code lives in mappings loaded from the title's images, not in the registered image table
 /// alone, so this is the check the console's function pointers are validated with.
@@ -597,10 +632,14 @@ thread_local! {
 /// `XAsyncProvider`) to this module's provider protocol.
 extern "win64" fn guest_provider(op: u32, data: *const ProviderData) -> HRESULT {
     let table = GUEST_PROVIDER.with(|c| c.get());
-    if table == 0 {
+    if table == 0 || !readable(table) {
         return E_INVALIDARG;
     }
-    // SAFETY: the table came from the title's `XAsyncBegin`; its slots are its own functions.
+    // SAFETY: the table is in a readable mapping and the slot is within it; the read below is
+    // bounded by the entry count the console provider has.
+    if op > 4 {
+        return E_INVALIDARG;
+    }
     let slot = unsafe { (table as *const usize).add(op as usize).read() };
     if slot == 0 || !executable(slot) {
         return E_INVALIDARG;
@@ -612,45 +651,44 @@ extern "win64" fn guest_provider(op: u32, data: *const ProviderData) -> HRESULT 
     unsafe { f(data) }
 }
 
-/// Queue slot 6: the title's `XAsyncBegin(block, context, identity, name, provider)` - the
-/// arguments show a block in the title's heap, a context, code as the identity, and a provider
-/// table. The call is started with the guest provider adapted to this module's protocol; the
-/// title then schedules it (`XAsyncSchedule`) and takes its result as the GDK documents.
+/// Queue slot 6: the title's runtime calls it as `slot(block, work)` - an `XAsyncBlock` and the
+/// address of the completion dispatcher that reads the block's context and calls the context's
+/// completion callback (the caller at image+0x55ddd30 does `call [vtbl+0x30]` with exactly those
+/// two arguments). The block and the dispatcher are validated; the call is then refused, which
+/// the title's start-up flow tolerates, until the slot's contract is proven further (calling
+/// the dispatcher synchronously from here stalled the next submission's fence).
 pub extern "win64" fn xasync_begin_guest(
+    _this: *mut c_void,
     block: *mut AsyncBlock,
-    context: *mut c_void,
-    identity: *const c_void,
-    name: *const u8,
-    provider: usize,
+    work: usize,
 ) -> HRESULT {
-    if std::env::var_os("NATIV64_XASYNC_DEBUG").is_some() {
+    {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 8 || n.is_power_of_two() {
-            // SAFETY: the provider table is the title's; its first words are function pointers.
+        if n < 4 {
+            // SAFETY: read only when the pointer's page is readable.
             let words = unsafe {
-                if provider == 0 {
-                    [0; 5]
+                if block.is_null() || !readable(block as usize) {
+                    [0; 6]
                 } else {
-                    let p = provider as *const usize;
+                    let p = block.cast::<usize>();
                     [
                         p.read(),
                         p.add(1).read(),
                         p.add(2).read(),
                         p.add(3).read(),
                         p.add(4).read(),
+                        p.add(5).read(),
                     ]
                 }
             };
             eprintln!(
-                "nativ64: XAsyncBegin block {block:p} context {context:p} identity {identity:p} name {name:p} provider {provider:#x} table {words:x?}"
+                "nativ64: async slot6 block {block:p} {words:x?} work {work:#x} (executable {})",
+                executable(work)
             );
         }
     }
-    let previous = GUEST_PROVIDER.with(|c| c.replace(provider));
-    let hr = XAsyncBegin(block, context, identity, name, Some(guest_provider));
-    GUEST_PROVIDER.with(|c| c.set(previous));
-    hr
+    E_INVALIDARG
 }
 
 // Queue functions, as the provider object's methods.

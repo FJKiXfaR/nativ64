@@ -1121,22 +1121,9 @@ mod tests {
             // XAsyncBegin (task queue slot 6) refuses a null block.
             let mut q = std::ptr::null_mut();
             QueryApiImpl(&xasync::PROVIDER, &xasync::PROVIDER, &mut q);
-            let begin: unsafe extern "win64" fn(
-                *mut c_void,
-                *mut c_void,
-                *const c_void,
-                *const u8,
-                usize,
-            ) -> i32 = method(q, 6);
-            assert!(
-                begin(
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                ) < 0
-            );
+            let begin: unsafe extern "win64" fn(*mut c_void, *mut c_void, usize) -> i32 =
+                method(q, 6);
+            assert!(begin(std::ptr::null_mut(), std::ptr::null_mut(), 0) < 0);
             let mut obj = std::ptr::null_mut();
             assert_eq!(
                 QueryApiImpl(&xuser::PROVIDER, &xasync::PROVIDER, &mut obj),

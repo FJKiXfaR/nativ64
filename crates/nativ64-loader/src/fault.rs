@@ -142,6 +142,16 @@ fn say_host_frames(rip: u64, rsp: u64) {
 /// fault in host code, then ends the process.
 fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord) {
     let r = unsafe { &*rec };
+    // `NATIV64_FATAL_BACKTRACE=1`: the host stack of the faulting thread, for a fault that is
+    // not a guest exception (a host callback or a runtime path). Not signal-safe, so it is a
+    // debugging switch only; the capture runs once, right before the process dies.
+    if std::env::var_os("NATIV64_FATAL_BACKTRACE").is_some() {
+        eprintln!(
+            "nativ64: fatal on host thread {:?}:\n{}",
+            std::thread::current().name().unwrap_or("unnamed"),
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
     say(format_args!(
         "nativ64: fatal exception {:#x} at address {:#x}, rip {:#x}",
         r.code, r.info[1], r.address
@@ -332,6 +342,14 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
     }
     say_location(rip);
     say_host_location(rip);
+    if std::env::var_os("NATIV64_FATAL_BACKTRACE").is_some() {
+        // Debugging switch: not signal-safe, but it runs once right before the process dies.
+        eprintln!(
+            "nativ64: fatal on host thread {:?}:\n{}",
+            std::thread::current().name().unwrap_or("unnamed"),
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
     let rsp = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64 };
     say_host_frames(rip, rsp);
     say(format_args!("\n"));
