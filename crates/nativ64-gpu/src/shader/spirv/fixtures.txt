@@ -661,3 +661,15 @@ ff02067e07000000	v_mov_b32 v3, 7
 400070e000020380	buffer_store_dword v2, off, s[12:15], 0 offset:64
 ff02047e0b000000	v_mov_b32 v2, 11
 ff02067e15000000	v_mov_b32 v3, 21
+ff02047e64000000	v_mov_b32 v2, 100
+ff02047e15000000	v_mov_b32 v2, 21
+ff02067e0b000000	v_mov_b32 v3, 11
+ff02067ec8000000	v_mov_b32 v3, 200
+000034d800020000	ds_write_b32 v0, v2
+000080d800030004	ds_add_rtn_u32 v4, v0, v3
+000000d800020000	ds_add_u32 v0, v2
+0000d8d800000005	ds_read_b32 v5, v0
+0000a0d800030006	ds_max_rtn_u32 v6, v0, v3
+000070e000040380	buffer_store_dword v4, off, s[12:15], 0
+040070e000050380	buffer_store_dword v5, off, s[12:15], 0 offset:4
+080070e000060380	buffer_store_dword v6, off, s[12:15], 0 offset:8

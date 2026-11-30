@@ -2407,6 +2407,101 @@ impl<'a> Tr<'a> {
         Ok((var, n))
     }
 
+    /// The 32-bit LDS atomics the emitter translates: the instruction, whether its type is
+    /// signed and the value it adds (for inc/dec). The float, 64-bit, `rsub`, `mskor`,
+    /// `wrxchg`, `cmpst` and `wrap` forms return `None` (the table refuses them by name).
+    fn ds_atomic_kind(name: &str) -> Option<(Op, bool, Option<u32>)> {
+        Some(match name {
+            "ds_add_u32" | "ds_add_rtn_u32" => (Op::AtomicIAdd, false, None),
+            "ds_sub_u32" | "ds_sub_rtn_u32" => (Op::AtomicISub, false, None),
+            "ds_inc_u32" | "ds_inc_rtn_u32" => (Op::AtomicIAdd, false, Some(1)),
+            "ds_dec_u32" | "ds_dec_rtn_u32" => (Op::AtomicISub, false, Some(1)),
+            "ds_min_i32" | "ds_min_rtn_i32" => (Op::AtomicSMin, true, None),
+            "ds_max_i32" | "ds_max_rtn_i32" => (Op::AtomicSMax, true, None),
+            "ds_min_u32" | "ds_min_rtn_u32" => (Op::AtomicUMin, false, None),
+            "ds_max_u32" | "ds_max_rtn_u32" => (Op::AtomicUMax, false, None),
+            "ds_and_b32" | "ds_and_rtn_b32" => (Op::AtomicAnd, false, None),
+            "ds_or_b32" | "ds_or_rtn_b32" => (Op::AtomicOr, false, None),
+            "ds_xor_b32" | "ds_xor_rtn_b32" => (Op::AtomicXor, false, None),
+            _ => return None,
+        })
+    }
+
+    /// `ds_*_u32`/`ds_*_i32`/`ds_*_b32`: a workgroup-memory atomic (scope Workgroup, semantics
+    /// none). The `_rtn_` forms give the old value (the IR gives a destination); a dword past
+    /// the LDS does nothing.
+    fn lds_atomic(
+        &mut self,
+        c: &Ctx<Gen>,
+        kind: (Op, bool, Option<u32>),
+        name: &str,
+    ) -> R<Option<Vec<Opd<Gen>>>> {
+        let (op, signed, add) = kind;
+        let i = &c.inst.instr;
+        if i.mem.gds {
+            return refuse(&format!("{name} on GDS"));
+        }
+        let (var, n) = self.lds()?;
+        let tu = self.g.t_u32();
+        let tb = self.g.t_bool();
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let ty = if signed { ti } else { tu };
+        let Some(&a) = c.srcs.first().and_then(|s| s.first()) else {
+            return bad("a DS atomic without its address");
+        };
+        let addr = self.bits_of(a);
+        let k = self.g.k(i.mem.offset as u32 & 0xffff);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
+        let two = self.g.k(2);
+        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
+        let nn = self.g.k(n);
+        let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
+        let ok = self.and(inside, c.active);
+        let zero = self.g.k(0);
+        let safe = self.g.select(inside, word, zero);
+        let data = match add {
+            Some(v) => Some(v),
+            None => {
+                let Some(&d) = c.srcs.get(1).and_then(|s| s.first()) else {
+                    return bad(&format!("{name} without its data"));
+                };
+                Some(self.bits_of(d))
+            }
+        };
+        let ret = !c.inst.dsts.is_empty();
+        let tmp = if ret { Some(self.tmp_var()) } else { None };
+        if let Some(tmp) = tmp {
+            self.g.store(tmp, zero);
+        }
+        self.guarded(Some(ok), |t| {
+            let p = t.g.t_ptr(StorageClass::Workgroup, ty);
+            let ptr = t.g.op(Op::AccessChain, p, &[var, safe]);
+            // scope Workgroup, semantics none (relaxed)
+            let (scope, sem) = (t.g.k(2), t.g.k(0));
+            let v = data.expect("the value of an LDS atomic");
+            let v = if signed {
+                t.g.op(Op::Bitcast, ti, &[v])
+            } else {
+                v
+            };
+            let old = t.g.op(op, ty, &[ptr, scope, sem, v]);
+            if let Some(tmp) = tmp {
+                let old = if signed {
+                    t.g.op(Op::Bitcast, tu, &[old])
+                } else {
+                    old
+                };
+                t.g.store(tmp, old);
+            }
+            Ok(())
+        })?;
+        let Some(tmp) = tmp else {
+            return Ok(Some(Vec::new()));
+        };
+        let old = self.g.load(tu, tmp);
+        Ok(Some(vec![self.lane_result(c, 0, old)]))
+    }
+
     /// `ds_read*` / `ds_write*` (b32 to b128, the `2` and `2st64` pairs): byte address plus
     /// offset, divided by 4; a dword past the LDS reads 0 and its write is dropped.
     fn ds(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
@@ -2415,6 +2510,9 @@ impl<'a> Tr<'a> {
         let Some(rest) = name.strip_prefix("ds_") else {
             return Ok(None);
         };
+        if let Some(kind) = Self::ds_atomic_kind(name) {
+            return self.lds_atomic(c, kind, name);
+        }
         let (read, rest) = match (rest.strip_prefix("read"), rest.strip_prefix("write")) {
             (Some(r), _) => (true, r),
             (_, Some(r)) => (false, r),

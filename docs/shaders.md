@@ -1870,7 +1870,12 @@ it says otherwise.
    (`images[]` is set 0 binding 1, sampled type f32, format `Unknown`, with the two formatless
    capabilities). `Translated::storage_images` says binding 1 is used (`images` is then set too).
    DS: `ds_read` / `ds_write` b32..b128 and the `2` / `2st64` pairs on a `Workgroup` u32 array of
-   the record's LDS size (out of range: read 0, write dropped); `s_barrier` = `OpControlBarrier`
+   the record's LDS size (out of range: read 0, write dropped); the 32-bit LDS atomics
+   `ds_{add,sub,inc,dec,min,max,and,or,xor}_{u32,i32,b32}` and their `_rtn_` forms as
+   `OpAtomic*` (scope Workgroup, semantics none; a dword past the LDS does nothing; `_rtn_`
+   gives the old value), while `rsub`, `mskor`, `wrxchg`, `cmpst`, `wrap`, the
+   `_f32`/`_u64`/`_b64` forms and `ds_write_b8/b16` stay refused;
+   `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,

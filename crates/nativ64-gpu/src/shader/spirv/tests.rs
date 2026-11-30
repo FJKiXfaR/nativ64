@@ -4998,6 +4998,46 @@ pub(crate) mod stage {
         assert_eq!(out[1], 32, "11 then 21 added to the dword");
     }
 
+    /// LDS atomics: 100 is written to the workgroup dword, an atomic add returns it and a
+    /// second (no-return) add raises it to 132; an atomic max of 200 returns the old 132.
+    fn cs_lds_atomics() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v2, 100",
+            "ds_write_b32 v0, v2",
+            "v_mov_b32 v3, 11",
+            "ds_add_rtn_u32 v4, v0, v3",
+            "buffer_store_dword v4, off, s[12:15], 0",
+            "v_mov_b32 v2, 21",
+            "ds_add_u32 v0, v2",
+            "ds_read_b32 v5, v0",
+            "buffer_store_dword v5, off, s[12:15], 0 offset:4",
+            "v_mov_b32 v3, 200",
+            "ds_max_rtn_u32 v6, v0, v3",
+            "buffer_store_dword v6, off, s[12:15], 0 offset:8",
+        ]);
+        let mut spec = CsSpec::new(4 << 1, [1, 1, 1]);
+        spec.lds = 64;
+        cs_blob(&lines, &spec)
+    }
+
+    #[test]
+    fn lds_atomics_translate() {
+        translate_full(&cs_lds_atomics(), None);
+    }
+
+    #[test]
+    fn lds_atomics_add_and_max_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_lds_atomics(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 8).unwrap();
+        assert_eq!(out[0], 100, "the add returns the old value");
+        assert_eq!(out[1], 132, "the second add raised it");
+        assert_eq!(out[2], 132, "the max returns the value before it");
+    }
+
     #[test]
     fn typed_loads_translate_for_built_and_loaded_buffers() {
         translate_full(&cs_typed_loads(), None);
