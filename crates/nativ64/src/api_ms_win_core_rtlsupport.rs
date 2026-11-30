@@ -64,6 +64,63 @@ pub static ASM_EXPORTS: &[Export] = &[
     },
 ];
 
+/// Reads one machine word at `addr` of our own address space without faulting
+/// (`process_vm_readv` reports EFAULT instead of raising SIGSEGV).
+fn peek(addr: usize) -> Option<usize> {
+    let mut value = 0usize;
+    let local = libc::iovec {
+        iov_base: (&mut value as *mut usize).cast(),
+        iov_len: size_of::<usize>(),
+    };
+    let remote = libc::iovec {
+        iov_base: addr as *mut libc::c_void,
+        iov_len: size_of::<usize>(),
+    };
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    (n == size_of::<usize>() as isize).then_some(value)
+}
+
+/// The frame-pointer walk behind `RtlCaptureStackBackTrace`. `skip` frames are dropped (the first
+/// address handed out is the return address of the caller of this function, as on Windows) and up
+/// to `capture` return addresses are stored.
+///
+/// # Safety
+/// `backtrace` is NULL or writable for `capture` words; `hash` is NULL or writable.
+unsafe fn capture_backtrace(skip: u32, capture: u32, backtrace: *mut usize, hash: *mut u32) -> u16 {
+    let mut frame: usize;
+    // SAFETY: reading the frame pointer register is always valid.
+    unsafe {
+        core::arch::asm!("mov {}, rbp", out(reg) frame, options(nomem, nostack, preserves_flags))
+    };
+    let mut stored = 0u16;
+    let mut skipped = 0u32;
+    let mut value = 0u32;
+    while (stored as u32) < capture && frame != 0 {
+        let (Some(next), Some(ret)) = (peek(frame), peek(frame + size_of::<usize>())) else {
+            break;
+        };
+        if ret != 0 {
+            if skipped < skip {
+                skipped += 1;
+            } else {
+                // SAFETY: the caller promised `capture` writable word slots.
+                unsafe { *backtrace.add(stored as usize) = ret };
+                value = value.rotate_left(5) ^ (ret as u32);
+                stored += 1;
+            }
+        }
+        if next <= frame {
+            break;
+        }
+        frame = next;
+    }
+    if !hash.is_null() {
+        // SAFETY: the caller promised a writable word.
+        unsafe { *hash = value };
+    }
+    stored
+}
+
 win32! {
     module "api-ms-win-core-rtlsupport" => "kernel32";
     // Returns the base of the image holding `pc` (and stores it in `*base` when `base` is not
@@ -83,6 +140,20 @@ win32! {
             *base = b;
         }
         entry
+    }
+    // USHORT RtlCaptureStackBackTrace(ULONG FramesToSkip, ULONG FramesToCapture, PVOID *BackTrace,
+    // PULONG BackTraceHash): the frame-pointer walk; the hash is a rotate-xor fold of the
+    // addresses (it only has to be deterministic: the CRT uses it as a stack-trace key).
+    Native fn RtlCaptureStackBackTrace(
+        skip: u32,
+        capture: u32,
+        backtrace: *mut usize,
+        hash: *mut u32
+    ) -> u16 {
+        if backtrace.is_null() || capture == 0 {
+            return 0;
+        }
+        unsafe { capture_backtrace(skip, capture, backtrace, hash) }
     }
     // Moves `ctx` to the caller's frame; returns the language handler of the frame when it has
     // one of `handler_type` (1 = exception, 2 = unwind). A malformed unwind info returns NULL
@@ -190,5 +261,36 @@ mod tests {
             assert_eq!(RtlPcToFileHeader(b0 + 0x800, std::ptr::null_mut()), b0);
         }
         unregister_image_range(b0);
+    }
+    #[test]
+    fn capture_stack_backtrace_walks_the_frames() {
+        let mut frames = [0usize; 16];
+        let mut hash = 0u32;
+        unsafe {
+            let n =
+                RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), &mut hash);
+            assert!(n > 0, "at least the caller's frame");
+            assert_ne!(frames[0], 0);
+            assert_ne!(hash, 0);
+            // skipping the first frame changes which address comes first
+            let mut skipped = [0usize; 8];
+            let m = RtlCaptureStackBackTrace(
+                1,
+                skipped.len() as u32,
+                skipped.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            assert!(m > 0);
+            assert_ne!(skipped[0], frames[0], "one frame was skipped");
+            // nothing to capture / no buffer is a no-op
+            assert_eq!(
+                RtlCaptureStackBackTrace(0, 0, frames.as_mut_ptr(), std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                RtlCaptureStackBackTrace(0, 4, std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
+        }
     }
 }

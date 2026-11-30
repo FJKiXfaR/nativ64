@@ -37,6 +37,10 @@ const EINVAL: i32 = 22;
 const ERANGE: i32 = 34;
 const EOF: i32 = -1;
 const O_TEXT: i32 = 0x4000;
+/// `WEOF` (the wide `EOF`).
+const WEOF: u16 = 0xFFFF;
+/// The UCRT's `EILSEQ`.
+const EILSEQ: i32 = 42;
 const O_BINARY: i32 = 0x8000;
 /// `_open` access/creation flags, the UCRT's values.
 const FOPEN_WRONLY: i32 = 0x0001;
@@ -734,6 +738,55 @@ win32! {
         f.unget.store(c & 0xff, Ordering::Relaxed);
         f.eof.store(false, Ordering::Relaxed);
         c & 0xff
+    }
+    // The wide character functions: the C++ runtime's `basic_filebuf<wchar_t>` uses them when the
+    // stream has the default codecvt facet, which is the C locale's one-byte-equals-one-wchar
+    // mapping (image offsets 0x180014ae6 / 0x180014551 / 0x1800146a2).
+    Native fn fgetwc(f: *mut File) -> u16 {
+        if f.is_null() {
+            invalid();
+            return WEOF;
+        }
+        let mut b = [0u8; 1];
+        if read_bytes(unsafe { &*f }, &mut b) == 1 {
+            b[0] as u16
+        } else {
+            WEOF
+        }
+    }
+    Native fn fputwc(c: u16, f: *mut File) -> u16 {
+        if f.is_null() {
+            invalid();
+            return WEOF;
+        }
+        if c > 0xFF {
+            // not representable as one byte in the C locale
+            set_errno(EILSEQ);
+            return WEOF;
+        }
+        if write_all(unsafe { (*f).fd() }, &[c as u8]) {
+            c
+        } else {
+            unsafe { (*f).err.store(true, Ordering::Relaxed) };
+            WEOF
+        }
+    }
+    Native fn ungetwc(c: u16, f: *mut File) -> u16 {
+        if f.is_null() {
+            invalid();
+            return WEOF;
+        }
+        let f = unsafe { &*f };
+        if c == WEOF || f.unget.load(Ordering::Relaxed) >= 0 {
+            return WEOF;
+        }
+        if c > 0xFF {
+            set_errno(EILSEQ);
+            return WEOF;
+        }
+        f.unget.store(c as i32, Ordering::Relaxed);
+        f.eof.store(false, Ordering::Relaxed);
+        c
     }
     Native fn fread(buf: *mut u8, size: usize, count: usize, f: *mut File) -> usize {
         if f.is_null() || (buf.is_null() && size != 0 && count != 0) {
@@ -1600,6 +1653,31 @@ mod tests {
             assert_eq!(ferror(f), 1);
             assert_eq!(fclose(f), 0);
             assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    #[test]
+    fn wide_character_streams() {
+        let path = std::env::temp_dir().join(format!("nativ64-wide-{}.bin", std::process::id()));
+        let p = c_path(&path);
+        unsafe {
+            let f = fopen(p.as_ptr(), c"w+".as_ptr().cast());
+            assert!(!f.is_null());
+            assert_eq!(fputwc(b'A' as u16, f), b'A' as u16);
+            assert_eq!(fputwc(b'\n' as u16, f), b'\n' as u16);
+            // a character the C locale cannot represent as one byte is refused with EILSEQ
+            assert_eq!(fputwc(0x20AC, f), WEOF);
+            assert_eq!(errno(), EILSEQ);
+            rewind(f);
+            assert_eq!(fgetwc(f), b'A' as u16);
+            // a pushed-back character comes out first, and only one can be pushed back
+            assert_eq!(ungetwc(b'X' as u16, f), b'X' as u16);
+            assert_eq!(fgetwc(f), b'X' as u16);
+            assert_eq!(ungetwc(WEOF, f), WEOF);
+            assert_eq!(fgetwc(f), b'\n' as u16);
+            assert_eq!(fgetwc(f), WEOF, "end of file");
+            assert_eq!(fgetwc(std::ptr::null_mut()), WEOF);
+            assert_eq!(fclose(f), 0);
         }
         let _ = std::fs::remove_file(&path);
     }

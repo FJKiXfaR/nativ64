@@ -95,6 +95,174 @@ unsafe fn remove_path(path: *const u8) -> i32 {
     }
 }
 
+const EEXIST: i32 = 17;
+const ENOTDIR: i32 = 20;
+
+/// The UTF-8 text of a wide path.
+unsafe fn wide_text(path: *const u16) -> Option<String> {
+    if path.is_null() {
+        return None;
+    }
+    let units = crate::printf::read_units(path, usize::MAX);
+    let bytes: Vec<u8> = crate::printf::convert(&units, true, false)
+        .iter()
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8(bytes).ok()
+}
+
+/// The host path a title path reads as: an absolute host path is taken as is, anything else goes
+/// through the package mapping (the same rule `fopen` uses).
+fn host_read(text: &str) -> std::path::PathBuf {
+    if text.starts_with('/') {
+        std::path::PathBuf::from(text)
+    } else {
+        crate::paths::map_read_path(text)
+    }
+}
+
+/// The host path a title path writes as: under the write directory (or the host path itself when
+/// it is absolute). Parent directories are created, as the other write paths do.
+fn host_write(text: &str) -> Option<std::path::PathBuf> {
+    let path = if text.starts_with('/') {
+        std::path::PathBuf::from(text)
+    } else {
+        crate::paths::map_write_path(text)?
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    Some(path)
+}
+
+fn errno_of(e: &std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(EACCES)
+}
+
+unsafe fn remove_w(path: *const u16) -> i32 {
+    let Some(text) = (unsafe { wide_text(path) }) else {
+        invalid_parameter_err(EINVAL);
+        return -1;
+    };
+    if text.starts_with('/') {
+        // a host path is taken as it is (the same rule `fopen` uses)
+        return match std::fs::remove_file(&text) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_errno(errno_of(&e));
+                -1
+            }
+        };
+    }
+    match delete_file(&text) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_errno(if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND {
+                ENOENT
+            } else {
+                EACCES
+            });
+            -1
+        }
+    }
+}
+
+unsafe fn rename_w(old: *const u16, new: *const u16) -> i32 {
+    let (Some(from), Some(to)) = (unsafe { wide_text(old) }, unsafe { wide_text(new) }) else {
+        invalid_parameter_err(EINVAL);
+        return -1;
+    };
+    // The source is looked up the way reads are (write directory first, then the package); the
+    // destination always lands in the write directory.
+    let source = if from.starts_with('/') {
+        std::path::PathBuf::from(&from)
+    } else {
+        let written = crate::paths::map_write_path(&from);
+        match written {
+            Some(p) if p.exists() => p,
+            _ => crate::paths::map_read_path(&from),
+        }
+    };
+    let Some(destination) = host_write(&to) else {
+        set_errno(EACCES);
+        return -1;
+    };
+    if source == destination {
+        return 0;
+    }
+    if !source.exists() {
+        set_errno(ENOENT);
+        return -1;
+    }
+    if destination.exists() {
+        // rename(2) would replace it; the CRT refuses, like MoveFile
+        set_errno(EEXIST);
+        return -1;
+    }
+    match std::fs::rename(&source, &destination) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_errno(errno_of(&e));
+            -1
+        }
+    }
+}
+
+unsafe fn rmdir_w(path: *const u16) -> i32 {
+    let Some(text) = (unsafe { wide_text(path) }) else {
+        invalid_parameter_err(EINVAL);
+        return -1;
+    };
+    // The package is read-only: a directory that only exists there cannot be removed.
+    let target = if text.starts_with('/') {
+        std::path::PathBuf::from(&text)
+    } else {
+        match crate::paths::map_write_path(&text) {
+            Some(p) if p.exists() => p,
+            _ => {
+                let package = crate::paths::map_read_path(&text);
+                set_errno(if package.exists() { EACCES } else { ENOENT });
+                return -1;
+            }
+        }
+    };
+    if !target.exists() {
+        set_errno(ENOENT);
+        return -1;
+    }
+    if !target.is_dir() {
+        set_errno(ENOTDIR);
+        return -1;
+    }
+    match std::fs::remove_dir(&target) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_errno(errno_of(&e));
+            -1
+        }
+    }
+}
+
+unsafe fn chdir_w(path: *const u16) -> i32 {
+    let Some(text) = (unsafe { wide_text(path) }) else {
+        invalid_parameter_err(EINVAL);
+        return -1;
+    };
+    let host = host_read(&text);
+    if !host.is_dir() {
+        set_errno(if host.exists() { ENOTDIR } else { ENOENT });
+        return -1;
+    }
+    let mut bytes = std::os::unix::ffi::OsStrExt::as_bytes(host.as_os_str()).to_vec();
+    bytes.push(0);
+    let rc = unsafe { libc::chdir(bytes.as_ptr() as *const std::ffi::c_char) };
+    if rc < 0 {
+        set_errno(errno_of(&std::io::Error::last_os_error()));
+        return -1;
+    }
+    0
+}
+
 crate::win32! {
     module "api-ms-win-crt-filesystem" => "ucrtbase";
 
@@ -104,6 +272,18 @@ crate::win32! {
     Native fn remove(path: *const u8) -> i32 {
         remove_path(path)
     }
+    Native fn _wremove(path: *const u16) -> i32 {
+        unsafe { remove_w(path) }
+    }
+    Native fn _wrename(old: *const u16, new: *const u16) -> i32 {
+        unsafe { rename_w(old, new) }
+    }
+    Native fn _wrmdir(path: *const u16) -> i32 {
+        unsafe { rmdir_w(path) }
+    }
+    Native fn _wchdir(path: *const u16) -> i32 {
+        unsafe { chdir_w(path) }
+    }
     Native fn _lock_file(_file: *mut c_void) {}
     Native fn _unlock_file(_file: *mut c_void) {}
 }
@@ -112,6 +292,8 @@ crate::win32! {
 mod tests {
     use super::*;
     use crate::api_ms_win_crt_runtime::{errno, test_support::*};
+
+    const ENOTEMPTY: i32 = 39;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -183,5 +365,74 @@ mod tests {
                 "{n}"
             );
         }
+    }
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn remove_rename_and_rmdir_of_host_paths() {
+        let _serial = serial();
+        let dir = std::env::temp_dir().join(format!("nativ64-crtfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.txt");
+        let two = dir.join("two.txt");
+        std::fs::write(&one, b"x").unwrap();
+        unsafe {
+            // rename: a host path is used as it is
+            assert_eq!(
+                _wrename(
+                    wide(one.to_str().unwrap()).as_ptr(),
+                    wide(two.to_str().unwrap()).as_ptr()
+                ),
+                0
+            );
+            assert!(!one.exists() && two.exists(), "renamed");
+            // the destination exists: rename refuses it (rename(2) would replace)
+            std::fs::write(&one, b"y").unwrap();
+            assert_eq!(
+                _wrename(
+                    wide(one.to_str().unwrap()).as_ptr(),
+                    wide(two.to_str().unwrap()).as_ptr()
+                ),
+                -1
+            );
+            assert_eq!(errno(), EEXIST);
+            // a missing source
+            let missing = dir.join("missing.txt");
+            assert_eq!(errno(), EEXIST);
+            assert_eq!(
+                _wrename(
+                    wide(missing.to_str().unwrap()).as_ptr(),
+                    wide(two.to_str().unwrap()).as_ptr()
+                ),
+                -1
+            );
+            assert_eq!(errno(), ENOENT);
+            // remove
+            assert_eq!(_wremove(wide(one.to_str().unwrap()).as_ptr()), 0);
+            assert!(!one.exists());
+            assert_eq!(_wremove(wide(one.to_str().unwrap()).as_ptr()), -1);
+            assert_eq!(errno(), ENOENT);
+            // a directory does not remove like a file
+            assert_eq!(_wremove(wide(dir.to_str().unwrap()).as_ptr()), -1);
+            // rmdir: non-empty refuses with the host's errno
+            assert_eq!(_wrmdir(wide(dir.to_str().unwrap()).as_ptr()), -1);
+            assert_eq!(errno(), ENOTEMPTY);
+            let empty = dir.join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            assert_eq!(_wrmdir(wide(empty.to_str().unwrap()).as_ptr()), 0);
+            assert!(!empty.exists());
+            assert_eq!(_wrmdir(wide(empty.to_str().unwrap()).as_ptr()), -1);
+            assert_eq!(errno(), ENOENT);
+            // chdir: a missing directory is refused; the happy path would change the process's
+            // working directory for the other tests, so only the error path is exercised here.
+            assert_eq!(_wchdir(wide(empty.to_str().unwrap()).as_ptr()), -1);
+            assert_eq!(errno(), ENOENT);
+            assert_eq!(_wchdir(std::ptr::null()), -1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
