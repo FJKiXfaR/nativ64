@@ -89,6 +89,13 @@ impl Drop for Guard {
     }
 }
 
+/// `NATIV64_API_WATCH=2`: report every few seconds even while presents continue (a title
+/// that keeps presenting but stops loading shows what its other threads are waiting in).
+pub fn periodic() -> bool {
+    static INIT: OnceLock<bool> = OnceLock::new();
+    *INIT.get_or_init(|| std::env::var("NATIV64_API_WATCH").is_ok_and(|v| v == "2"))
+}
+
 /// The watchdog was asked for (`NATIV64_API_WATCH=1`).
 pub fn wanted() -> bool {
     static INIT: OnceLock<bool> = OnceLock::new();

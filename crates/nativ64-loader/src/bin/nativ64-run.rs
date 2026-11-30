@@ -57,9 +57,21 @@ fn install_watchdog() {
         return;
     }
     std::thread::spawn(|| {
+        let periodic = nativ64::apitrace::periodic();
         let mut last_report = 0u64;
+        let mut tick = 0u64;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
+            tick += 1;
+            if periodic && tick.is_multiple_of(10) {
+                let stall = nativ64::apitrace::since_present_ms().unwrap_or(0);
+                eprintln!(
+                    "nativ64-watch: {} presents, {stall} ms since the last, threads: {}",
+                    nativ64::apitrace::presents(),
+                    nativ64::apitrace::report()
+                );
+                continue;
+            }
             let Some(stall) = nativ64::apitrace::since_present_ms() else {
                 continue;
             };
