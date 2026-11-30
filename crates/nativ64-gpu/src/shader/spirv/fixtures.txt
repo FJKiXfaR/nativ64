@@ -685,3 +685,10 @@ ff02067eee000000	v_mov_b32 v3, 0xee
 010078d800030000	ds_write_b8 v0, v3 offset:1
 02007cd800030000	ds_write_b16 v0, v3 offset:2
 0000d8d800000004	ds_read_b32 v4, v0
+ff02047e03020180	v_mov_b32 v2, 0x80010203
+0100e8d800000003	ds_read_u8 v3, v0 offset:1
+0200f0d800000003	ds_read_u16 v3, v0 offset:2
+0200ecd800000003	ds_read_i16 v3, v0 offset:2
+000070e000030380	buffer_store_dword v3, off, s[12:15], 0
+040070e000030380	buffer_store_dword v3, off, s[12:15], 0 offset:4
+080070e000030380	buffer_store_dword v3, off, s[12:15], 0 offset:8

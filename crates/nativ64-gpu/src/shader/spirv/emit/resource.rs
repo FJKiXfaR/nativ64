@@ -2543,6 +2543,65 @@ impl<'a> Tr<'a> {
         Ok(Some(vec![self.lane_result(c, 0, old)]))
     }
 
+    /// `ds_read_u8` / `ds_read_i8` / `ds_read_u16` / `ds_read_i16`: one or two bytes of the
+    /// workgroup dword at a byte address, zero- or sign-extended; a dword past the LDS reads 0.
+    fn ds_read_narrow(
+        &mut self,
+        c: &Ctx<Gen>,
+        bytes: u32,
+        signed: bool,
+        name: &str,
+    ) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        if i.mem.gds {
+            return refuse(&format!("{name} on GDS"));
+        }
+        let (var, n) = self.lds()?;
+        let tu = self.g.t_u32();
+        let tb = self.g.t_bool();
+        let Some(&a) = c.srcs.first().and_then(|s| s.first()) else {
+            return bad("a DS read without its address");
+        };
+        let addr = self.bits_of(a);
+        let k = self.g.k(i.mem.offset as u32 & 0xffff);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
+        let two = self.g.k(2);
+        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
+        let nn = self.g.k(n);
+        let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
+        let ok = self.and(inside, c.active);
+        let zero = self.g.k(0);
+        let safe = self.g.select(inside, word, zero);
+        let three = self.g.k(3);
+        let shift = self.g.op(Op::BitwiseAnd, tu, &[byte, three]);
+        let eight_u = self.g.k(8);
+        let shift = self.g.op(Op::IMul, tu, &[shift, eight_u]);
+        let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
+        let at = self.g.op(Op::AccessChain, ptr, &[var, safe]);
+        let tmp = self.tmp_var();
+        self.g.store(tmp, zero);
+        self.guarded(Some(ok), |t| {
+            let v = t.g.load(tu, at);
+            t.g.store(tmp, v);
+            Ok(())
+        })?;
+        let raw = self.g.load(tu, tmp);
+        let bits = self.g.k(8 * bytes);
+        let ones = {
+            let one = self.g.k(1);
+            let x = self.g.op(Op::ShiftLeftLogical, tu, &[one, bits]);
+            self.g.op(Op::ISub, tu, &[x, one])
+        };
+        let shifted = self.g.op(Op::ShiftRightLogical, tu, &[raw, shift]);
+        let v = self.g.op(Op::BitwiseAnd, tu, &[shifted, ones]);
+        let v = if signed {
+            self.g.op(Op::BitFieldSExtract, tu, &[v, zero, bits])
+        } else {
+            v
+        };
+        Ok(Some(vec![self.lane_result(c, 0, v)]))
+    }
+
     /// `ds_write_b8` / `ds_write_b16`: one or two bytes written into the workgroup dword at a
     /// byte address, the other bytes of the dword kept (read-modify-write); a dword past the
     /// LDS does nothing.
@@ -2613,10 +2672,19 @@ impl<'a> Tr<'a> {
             (_, Some(r)) => (false, r),
             _ => return Ok(None),
         };
-        // the narrow stores write bytes inside a dword, read-modify-written
+        // the narrow stores write bytes inside a dword, read-modify-written; the narrow reads
+        // take one or two bytes out of the dword that holds them
         match rest {
             "b8" | "_b8" => return self.ds_write_narrow(c, 1, name),
             "b16" | "_b16" => return self.ds_write_narrow(c, 2, name),
+            "_u8" | "_u16" => {
+                let bytes = if rest == "_u8" { 1 } else { 2 };
+                return self.ds_read_narrow(c, bytes, false, name);
+            }
+            "_i8" | "_i16" => {
+                let bytes = if rest == "_i8" { 1 } else { 2 };
+                return self.ds_read_narrow(c, bytes, true, name);
+            }
             _ => {}
         }
         // (elements, scale of the paired offsets in bytes, dwords per element)

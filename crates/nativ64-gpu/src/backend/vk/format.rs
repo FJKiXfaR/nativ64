@@ -59,7 +59,16 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         9 | 10 => info(F::R16G16B16A16_SFLOAT, COLOR, 8),
         11 => info(F::R16G16B16A16_UNORM, COLOR, 8),
         13 => info(F::R16G16B16A16_SNORM, COLOR, 8),
+        3 => info(F::R32G32B32A32_UINT, COLOR, 16),
+        4 => info(F::R32G32B32A32_SINT, COLOR, 16),
+        6 => info(F::R32G32B32_SFLOAT, COLOR, 12),
+        7 => info(F::R32G32B32_UINT, COLOR, 12),
+        8 => info(F::R32G32B32_SINT, COLOR, 12),
+        12 => info(F::R16G16B16A16_UINT, COLOR, 8),
+        14 => info(F::R16G16B16A16_SINT, COLOR, 8),
         15 | 16 => info(F::R32G32_SFLOAT, COLOR, 8),
+        17 => info(F::R32G32_UINT, COLOR, 8),
+        18 => info(F::R32G32_SINT, COLOR, 8),
         19 | 20 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         23 | 24 => info(F::A2B10G10R10_UNORM_PACK32, COLOR, 4),
         26 => info(F::B10G11R11_UFLOAT_PACK32, COLOR, 4),
@@ -317,6 +326,16 @@ mod tests {
         );
         assert!(bc1.compressed);
         assert_eq!(lookup(99, 0).unwrap().format, vk::Format::BC7_SRGB_BLOCK);
+        // integer colour formats the title builds render targets in
+        assert_eq!(
+            lookup(17, FLAG_RENDER_TARGET).unwrap().format,
+            vk::Format::R32G32_UINT
+        );
+        assert_eq!(
+            lookup(18, FLAG_RENDER_TARGET).unwrap().format,
+            vk::Format::R32G32_SINT
+        );
+        assert_eq!(lookup(12, 0).unwrap().format, vk::Format::R16G16B16A16_UINT);
     }
 
     #[test]

@@ -1881,8 +1881,9 @@ it says otherwise.
    `ds_{add,sub,inc,dec,min,max,and,or,xor}_{u32,i32,b32}` and their `_rtn_` forms as
    `OpAtomic*` (scope Workgroup, semantics none; a dword past the LDS does nothing; `_rtn_`
    gives the old value); `ds_write_b8` / `ds_write_b16` write their bytes into the dword
-   read-modify-written, while `rsub`, `mskor`, `wrxchg`, `cmpst`, `wrap` and the
-   `_f32`/`_u64`/`_b64` forms stay refused;
+   read-modify-written; `ds_read_u8/i8/u16/i16` take one or two bytes out of their dword,
+   zero- or sign-extended, while `rsub`, `mskor`, `wrxchg`, `cmpst`, `wrap`, the narrow
+   paired forms and the `_f32`/`_u64`/`_b64` forms stay refused;
    `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /

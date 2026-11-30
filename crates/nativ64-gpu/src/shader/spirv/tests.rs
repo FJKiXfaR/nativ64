@@ -5141,6 +5141,42 @@ pub(crate) mod stage {
         assert_eq!(out[0], 0xaabb_ee44, "the byte and half writes");
     }
 
+    /// Narrow LDS reads: the byte at offset 1 and the half at offset 2 of 0x80010203, zero and
+    /// sign extended.
+    fn cs_lds_narrow_reads() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v2, 0x80010203",
+            "ds_write_b32 v0, v2",
+            "ds_read_u8 v3, v0 offset:1",
+            "buffer_store_dword v3, off, s[12:15], 0",
+            "ds_read_u16 v3, v0 offset:2",
+            "buffer_store_dword v3, off, s[12:15], 0 offset:4",
+            "ds_read_i16 v3, v0 offset:2",
+            "buffer_store_dword v3, off, s[12:15], 0 offset:8",
+        ]);
+        let mut spec = CsSpec::new(4 << 1, [1, 1, 1]);
+        spec.lds = 64;
+        cs_blob(&lines, &spec)
+    }
+
+    #[test]
+    fn lds_narrow_reads_translate() {
+        translate_full(&cs_lds_narrow_reads(), None);
+    }
+
+    #[test]
+    fn lds_narrow_reads_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_lds_narrow_reads(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 8).unwrap();
+        assert_eq!(out[0], 2, "the byte at offset 1");
+        assert_eq!(out[1], 0x8001, "the zero-extended half");
+        assert_eq!(out[2], (-32767i32) as u32, "the sign-extended half");
+    }
+
     #[test]
     fn typed_loads_translate_for_built_and_loaded_buffers() {
         translate_full(&cs_typed_loads(), None);
