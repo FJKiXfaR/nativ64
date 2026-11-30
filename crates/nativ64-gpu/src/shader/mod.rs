@@ -493,6 +493,22 @@ mod tests {
         ])
     }
 
+    /// Parses and translates a dumped FSPX container when `NATIV64_FSPX_BLOB` names one: the
+    /// title's upscaler blobs are not versioned (they are game data), so the check is opt-in.
+    #[test]
+    fn a_dumped_fspx_container_translates() {
+        let Some(path) = std::env::var_os("NATIV64_FSPX_BLOB") else {
+            return;
+        };
+        let bytes = std::fs::read(path).expect("the blob path");
+        let p = parse(&bytes).expect("the FSPX container parses");
+        eprintln!("fspx: {}", p.summary());
+        match super::io::translate_stage(&p, &[], None, 32) {
+            Ok(t) => eprintln!("fspx: translated to {} words", t.words.len()),
+            Err(e) => panic!("the FSPX program does not translate: {e}"),
+        }
+    }
+
     #[test]
     fn an_fspx_compute_container_parses_into_a_native_program() {
         let fspx = super::container::fspx_tests::synthetic_fspx();
