@@ -50,8 +50,35 @@ fn install_control() {
     }
 }
 
+/// `NATIV64_API_WATCH=1`: while no present happens, print every thread's current API call, so
+/// a title that stops producing frames shows where it waits.
+fn install_watchdog() {
+    if !nativ64::apitrace::wanted() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut last_report = 0u64;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let Some(stall) = nativ64::apitrace::since_present_ms() else {
+                continue;
+            };
+            if stall < 3_000 || stall < last_report + 3_000 {
+                continue;
+            }
+            last_report = stall;
+            eprintln!(
+                "nativ64-watch: no present for {stall} ms ({} presents) threads: {}",
+                nativ64::apitrace::presents(),
+                nativ64::apitrace::report()
+            );
+        }
+    });
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    install_watchdog();
     let check = args.iter().any(|a| a == "--check");
     let all = args.iter().any(|a| a == "--all");
     let trace_imports = args.iter().any(|a| a == "--trace-imports");

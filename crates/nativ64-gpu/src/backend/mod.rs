@@ -44,6 +44,7 @@ impl Backend for NullBackend {
     }
     fn present(&mut self, _: usize, _: Option<Rect>) {
         self.presents += 1;
+        nativ64::apitrace::note_present();
         trace::present(None);
     }
 }

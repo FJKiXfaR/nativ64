@@ -120,6 +120,7 @@ impl<'g> VkBackend<'g> {
         // the draws of the previous frame are done: this call decides what to show from the
         // targets recorded since the last present
         self.frames += 1;
+        nativ64::apitrace::note_present();
         // the input script may wait for a presented frame (`NATIV64_INPUT_WAIT_FRAME`)
         nativ64::gameinput::note_presented_frame(self.frames);
         let _timer = super::profile::present_timer(self.frames);

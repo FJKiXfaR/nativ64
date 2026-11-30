@@ -1672,6 +1672,28 @@ unsafe extern "win64" fn get_temporal_reading(
         .find(|e| e.timestamp <= time);
     hand(out, found)
 }
+/// Polls the pad on a thread of ours once a reading callback is registered: a title that only
+/// listens for `RegisterReadingCallback` never calls back into the reading API itself, so
+/// without this nothing would report a button change (the pad state is read by `poll`).
+fn start_reading_poller(this: This) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // The poller reads the object's state forever: take a reference that is never released.
+    // SAFETY: `this` is the live object the caller passed in.
+    unsafe { crate::com::add_ref(this) };
+    let addr = this as usize;
+    let _ = std::thread::Builder::new()
+        .name("nativ64-pad-poll".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            // SAFETY: the reference taken above keeps the object alive for the run.
+            let state = unsafe { &(*(addr as *mut Object)).data };
+            state.poll();
+        });
+}
+
 unsafe extern "win64" fn register_reading_callback(
     this: This,
     _dev: *mut c_void,
@@ -1683,6 +1705,7 @@ unsafe extern "win64" fn register_reading_callback(
 ) -> HRESULT {
     (*this).data.register(Kind::Reading, context, callback, out);
     kb_log("reading callback");
+    start_reading_poller(this);
     S_OK
 }
 /// (token, context, device, timestamp, current status, previous status)

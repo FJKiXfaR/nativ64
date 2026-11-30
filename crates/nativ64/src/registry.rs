@@ -49,7 +49,10 @@ macro_rules! win32 {
         $(
             #[allow(non_snake_case, clippy::missing_safety_doc)]
             #[inline(never)]
-            pub unsafe extern "win64" fn $name($($arg: $ty),*) $(-> $ret)? $body
+            pub unsafe extern "win64" fn $name($($arg: $ty),*) $(-> $ret)? {
+                let _call = $crate::apitrace::enter(stringify!($name));
+                $body
+            }
         )*
         pub static EXPORTS: &[$crate::Export] = &[
             $(
