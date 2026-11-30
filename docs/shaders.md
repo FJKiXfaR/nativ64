@@ -190,7 +190,15 @@ SSA over 32-bit register dwords, one function per program:
   with their condition registers as reads. A `Src` is a `Val`, a `Const`, `CodeLo(off)` /
   `CodeHi` (the program's own address: `s_getpc_b64` + offsets; the code is assumed aligned so
   the low add never carries, SCC from it folds to 0) or `Undef` (phi input of a path that never
-  defined the register). Folded instructions leave no `Inst`; their SCC folds too. Phis go on
+  defined the register). When the offset is not constant the value escapes folding (a jump
+  table indexed at run time, position-independent data): 12 of the 611 corpus pipelines fail
+  there with "the program's own address". The planned lowering: the backend imports the stage's
+  code slice as a host buffer and passes its **device address** in the root block; `CodeLo/off`
+  becomes that address plus the offset (a `u64` split into its dwords) and `CodeHi` its high
+  dword, so the escape is a plain device address that the existing raw `s_load` path already
+  loads through (`bda_u32`), and `user_derived` accepts it as an address we supply. The corpus
+  is the check: the 12 escapes are all `CodeLo` with constant code offsets, and the raw path
+  plus the import of the same bytes must give the same literals as the folded loads. Folded instructions leave no `Inst`; their SCC folds too. Phis go on
   the iterated dominance frontier of the registers that are read somewhere, then trivial and
   dead phis are removed. `Func` carries `idom` and `rpo` for chunks 4-5. Encodings the decoder
   does not read, and `s_setpc/swappc/rfe/call`, `s_movrel*`, `v_movrel*`, scalar atomics,
