@@ -128,6 +128,9 @@ impl<'g> Pipelines<'g> {
         self.map.entry(key).or_insert_with(|| {
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = std::time::Instant::now();
+            if let Some(dir) = crate::dump_pipelines_dir() {
+                super::pdump::dump(&dir, pd, rect, formats);
+            }
             trace::begin(pd, rect, formats);
             let built = build(gpu, bindless, samplers, pd, rect, formats);
             trace::end(pd, t0.elapsed());
@@ -617,15 +620,20 @@ fn build(
             }
             // The current translator has no amplification record/I/O. Keep its refusal
             // explicit; never substitute a compute shader for a TaskEXT entry point.
-            let translated = io::translate_stage(&shader, &[], None, gpu.subgroups.size)
-                .map_err(|e| format!("amplification translation: {e}"))?;
+            let translated = crate::shader::cache::translate_stage(
+                bytes,
+                &shader,
+                &[],
+                None,
+                gpu.subgroups.size,
+            )
+            .map_err(|e| format!("amplification translation: {e}"))?;
             Some((shader, translated))
         }
         None => None,
     };
-    let ps = stage(pd, "pixel")
-        .map(|b| parse_stage(b, "pixel"))
-        .transpose()?;
+    let ps_bytes = stage(pd, "pixel");
+    let ps = ps_bytes.map(|b| parse_stage(b, "pixel")).transpose()?;
     if rect && !gpu.caps.geometry {
         return Err("a rectangle list needs geometryShader, which this device lacks".into());
     }
@@ -636,12 +644,20 @@ fn build(
                     s.varying_locations.min(gpu.caps.varying_locations)
                 }))
                 .map_err(|e| e.to_string())?;
-            let (a, b) = io::translate_pair(&vs, ps, &g.target_formats, gpu.subgroups.size)
-                .map_err(|e| e.to_string())?;
+            let (a, b) = crate::shader::cache::translate_pair(
+                vs_bytes,
+                ps_bytes.expect("the pixel stage was parsed"),
+                &vs,
+                ps,
+                &g.target_formats,
+                gpu.subgroups.size,
+            )
+            .map_err(|e| e.to_string())?;
             (a, Some(b))
         }
         None => (
-            io::translate_stage(&vs, &[], None, gpu.subgroups.size).map_err(|e| e.to_string())?,
+            crate::shader::cache::translate_stage(vs_bytes, &vs, &[], None, gpu.subgroups.size)
+                .map_err(|e| e.to_string())?,
             None,
         ),
     };
@@ -940,13 +956,16 @@ fn build(
         if !mesh {
             info = info.vertex_input_state(&vi).input_assembly_state(&ia);
         }
-        let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+        let made = d.create_graphics_pipelines(gpu.pipeline_cache, &[info], None);
         d.destroy_shader_module(vm, None);
         for m in [pm, gm, tm].into_iter().flatten() {
             d.destroy_shader_module(m, None);
         }
         let pipeline = match made {
-            Ok(p) => p[0],
+            Ok(p) => {
+                super::device::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                p[0]
+            }
             Err((_, e)) => return Err(format!("vkCreateGraphicsPipelines: {e}")),
         };
         Ok(Built {
@@ -1003,8 +1022,9 @@ fn build_compute(
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t = io::translate_stage(&cs, &[], None, gpu.subgroups.size)
-                .map_err(|e| e.to_string())?;
+            let t =
+                crate::shader::cache::translate_stage(bytes, &cs, &[], None, gpu.subgroups.size)
+                    .map_err(|e| e.to_string())?;
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
             }
@@ -1031,10 +1051,13 @@ fn build_compute(
                     .name(c"main"),
             )
             .layout(layouts.layout);
-        let made = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+        let made = d.create_compute_pipelines(gpu.pipeline_cache, &[info], None);
         d.destroy_shader_module(module, None);
         let pipeline = match made {
-            Ok(p) => p[0],
+            Ok(p) => {
+                super::device::PIPELINES_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                p[0]
+            }
             Err((_, e)) => return Err(format!("vkCreateComputePipelines: {e}")),
         };
         Ok(Built {

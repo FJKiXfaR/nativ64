@@ -19,6 +19,7 @@ mod memory;
 mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+mod pdump;
 mod pipeline;
 mod present;
 mod profile;
@@ -86,6 +87,15 @@ pub type Result<T> = std::result::Result<T, VkError>;
 /// Attach the name of the failing call to a raw Vulkan result.
 fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
     r.map_err(|e| VkError::Vk(call, e))
+}
+
+/// Opens the GPU and builds every dumped pipeline into its cache (`nativ64-precompile`).
+pub fn precompile_pipelines(dir: &std::path::Path) -> std::result::Result<usize, String> {
+    let gpu = Gpu::open().map_err(|e| format!("no Vulkan device: {e}"))?;
+    let mut backend = VkBackend::new(&gpu);
+    let built = backend.precompile(dir)?;
+    gpu.save_pipeline_cache_now();
+    Ok(built)
 }
 
 /// Print `msg` to stderr unless the same message was already printed.

@@ -43,7 +43,16 @@ pub struct Gpu {
     memory_budget: bool,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
     submit: Mutex<Option<SubmitState>>,
+    /// The driver's pipeline cache, seeded from `NATIV64_PIPELINE_CACHE` and written back.
+    pub(super) pipeline_cache: vk::PipelineCache,
+    /// When the cache was last written (a run writes it at most once a minute).
+    cache_saved: Mutex<Option<std::time::Instant>>,
 }
+
+/// Pipelines built and pipelines already in the saved cache, for `maybe_save_pipeline_cache`.
+pub(super) static PIPELINES_MADE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PIPELINES_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct SubmitState {
     pool: vk::CommandPool,
@@ -242,6 +251,8 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
                 let subgroups = Subgroups::query(&instance, phys);
+                let (pipeline_cache, cache_note) = load_pipeline_cache(&device);
+                log_once(format!("pipeline cache: {cache_note}"));
                 let mesh = super::mesh::Support::query(&instance, phys)
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
                 Ok(Gpu {
@@ -254,6 +265,8 @@ impl Gpu {
                     queue: Mutex::new(queue),
                     queue_family,
                     submit: Mutex::new(None),
+                    pipeline_cache,
+                    cache_saved: Mutex::new(None),
                     mem_props,
                     import_align,
                     phys,
@@ -613,16 +626,116 @@ fn budget_of(value: Option<&str>) -> Option<u64> {
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: objects borrowing the Gpu are gone (lifetimes); device before instance.
+        crate::shader::cache::summary();
+        // SAFETY: objects borrowing the Gpu are gone (lifetimes); device before instance.
         unsafe {
             let _ = self.device.device_wait_idle();
             if let Some(st) = self.submit.get_mut().unwrap().take() {
                 self.device.destroy_fence(st.fence, None);
                 self.device.destroy_command_pool(st.pool, None);
             }
+            self.save_pipeline_cache_now();
+            self.device
+                .destroy_pipeline_cache(self.pipeline_cache, None);
             let _loader = loader_lock();
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+/// Where the pipeline cache lives (`NATIV64_PIPELINE_CACHE`, or
+/// `$XDG_CACHE_HOME/nativ64/pipelines.bin`).
+fn pipeline_cache_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("NATIV64_PIPELINE_CACHE") {
+        return p.into();
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    base.join("nativ64").join("pipelines.bin")
+}
+
+/// The driver's pipeline cache, seeded with the bytes of an earlier run when there are any.
+fn load_pipeline_cache(device: &Device) -> (vk::PipelineCache, String) {
+    let path = pipeline_cache_path();
+    let data = std::fs::read(&path);
+    let (bytes, note) = match &data {
+        Ok(d) if !d.is_empty() => (
+            Some(&d[..]),
+            format!("{} bytes from {}", d.len(), path.display()),
+        ),
+        _ => (None, format!("empty ({})", path.display())),
+    };
+    let info = vk::PipelineCacheCreateInfo::default().initial_data(bytes.unwrap_or(&[]));
+    // SAFETY: the device exists; a driver that rejects the initial data returns an error and the
+    // cache starts empty instead of failing the run.
+    let cache = match unsafe { device.create_pipeline_cache(&info, None) } {
+        Ok(c) => c,
+        Err(e) => {
+            log_once(format!("pipeline cache: cannot create ({e:?})"));
+            vk::PipelineCache::null()
+        }
+    };
+    (cache, note)
+}
+
+impl Gpu {
+    /// Writes the pipeline cache to `pipeline_cache_path()` now.
+    pub fn save_pipeline_cache_now(&self) {
+        save_pipeline_cache(&self.device, self.pipeline_cache);
+    }
+
+    /// Writes the pipeline cache out when new pipelines were made (at most once a minute; a run
+    /// killed by a signal skips `Drop`, so the replay calls this between submissions).
+    pub fn maybe_save_pipeline_cache(&self) {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let made = PIPELINES_MADE.load(Relaxed);
+        if made == PIPELINES_SAVED.load(Relaxed) {
+            return;
+        }
+        let mut last = self.cache_saved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = *last {
+            if t.elapsed() < std::time::Duration::from_secs(60) {
+                return;
+            }
+        }
+        save_pipeline_cache(&self.device, self.pipeline_cache);
+        PIPELINES_SAVED.store(made, Relaxed);
+        *last = Some(std::time::Instant::now());
+    }
+}
+
+/// Writes the pipeline cache out (a later run reuses the compiled pipelines).
+fn save_pipeline_cache(device: &Device, cache: vk::PipelineCache) {
+    if cache == vk::PipelineCache::null() {
+        return;
+    }
+    // SAFETY: the device exists and is idle.
+    let data = unsafe { device.get_pipeline_cache_data(cache) };
+    let Ok(bytes) = data else {
+        log_once(format!("pipeline cache: cannot read ({:?})", data.err()));
+        return;
+    };
+    let made = PIPELINES_MADE.load(std::sync::atomic::Ordering::Relaxed);
+    let path = pipeline_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => {
+            PIPELINES_SAVED.store(made, std::sync::atomic::Ordering::Relaxed);
+            log_once(format!(
+                "pipeline cache: {made} pipelines, {} KiB written to {}",
+                bytes.len() / 1024,
+                path.display()
+            ));
+        }
+        Err(e) => log_once(format!("pipeline cache: cannot save ({e})")),
     }
 }
 

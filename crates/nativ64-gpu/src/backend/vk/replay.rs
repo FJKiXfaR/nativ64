@@ -425,6 +425,11 @@ pub(super) fn stage_bytes(g: &Gpu, data: &[u8], staging: &mut Vec<Staging>) -> R
 }
 
 impl<'g> VkBackend<'g> {
+    /// Builds every pipeline dump in `dir` into the driver's pipeline cache (offline warm-up).
+    pub fn precompile(&mut self, dir: &std::path::Path) -> std::result::Result<usize, String> {
+        super::pdump::build_all(self.gpu, &mut self.draw, dir)
+    }
+
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,

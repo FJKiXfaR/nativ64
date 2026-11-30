@@ -36,6 +36,12 @@ pub fn log_import_addresses() -> bool {
     debug() || std::env::var_os("NATIV64_LOG_IMPORT_ADDR").is_some()
 }
 
+/// Builds every pipeline dump in `dir` (the files a `NATIV64_DUMP_PIPELINES` run records) into
+/// the driver's pipeline cache, without the title: `nativ64-precompile <dir>`.
+pub fn precompile_pipelines(dir: &std::path::Path) -> Result<usize, String> {
+    backend::vk::precompile_pipelines(dir)
+}
+
 pub mod d3d12;
 pub mod d3d12_xs;
 pub mod hostmem;
