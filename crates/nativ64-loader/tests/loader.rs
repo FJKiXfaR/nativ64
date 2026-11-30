@@ -89,7 +89,7 @@ fn build_pe() -> Vec<u8> {
     put32(t, DELAY_DIR + 16, (TEXT_RVA + DELAY_INT) as u32);
     put64(t, DELAY_INT, (TEXT_RVA + DELAY_NAME) as u64);
     t[DELAY_DLL..DELAY_DLL + 12].copy_from_slice(b"KERNEL32.dll");
-    t[DELAY_NAME + 2..DELAY_NAME + 2 + 20].copy_from_slice(b"GetCurrentProcessId");
+    t[DELAY_NAME + 2..DELAY_NAME + 2 + 20].copy_from_slice(b"GetCurrentProcessId\0");
     // one block for page 0x1000: a DIR64 entry for PTR_SLOT, then padding
     put32(t, RELOC, TEXT_RVA as u32);
     put32(t, RELOC + 4, 12);
