@@ -220,6 +220,21 @@ impl<'g> VkBackend<'g> {
             let line = self.memory_line();
             eprintln!("{line}");
         }
+        if self.frames.is_multiple_of(60) && std::env::var_os("NATIV64_DRAW_STATS").is_some() {
+            let s = &self.stats;
+            eprintln!(
+                "nativ64-draw: frame {} draws {} drawn {} skips pipeline {} memory {} target {} state {} dispatches {} dispatched {}",
+                self.frames,
+                s.draws,
+                s.drawn,
+                s.draw_skips.pipeline,
+                s.draw_skips.memory,
+                s.draw_skips.target,
+                s.draw_skips.state,
+                s.dispatches,
+                s.dispatched,
+            );
+        }
         let (source, fallback) = present_source_with(
             resource,
             &self.frame_targets,
