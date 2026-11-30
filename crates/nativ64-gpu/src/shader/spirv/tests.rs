@@ -5861,10 +5861,15 @@ pub(crate) mod stage {
         let vs = vs_with(&["s_barrier"], |_| {});
         let (_, op) = refused_cs(&vs);
         assert!(op.contains("outside a compute or mesh"), "{op}");
+        // A barrier under a per-lane branch runs once per wave on the console: the branch is
+        // entered wave-wide (any lane) so the workgroup barrier is reachable by all.
         let c = CsSpec::new(4 << 1, [64, 1, 1]);
         let lines = ["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 1", "s_barrier"];
-        let (_, op) = refused_cs(&cs_blob(&lines, &c));
-        assert!(op.contains("per-lane branch"), "{op}");
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert!(
+            t.words.iter().any(|&w| (w & 0xffff) == 224),
+            "a workgroup OpControlBarrier is emitted"
+        );
     }
 
     // ---- Typed buffers (chunk 9b) ----

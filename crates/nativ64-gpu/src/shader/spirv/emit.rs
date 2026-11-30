@@ -1545,6 +1545,21 @@ impl Tr<'_> {
         Ok(if set { nz } else { self.g.bnot(nz) })
     }
 
+    /// Whether any instruction of these nodes is an `s_barrier`.
+    fn nodes_have_barrier(&self, ns: &[Node]) -> bool {
+        ns.iter().any(|n| match n {
+            Node::Code(b) => self.f.blocks[*b]
+                .insts
+                .iter()
+                .any(|i| i.instr.name() == "s_barrier"),
+            Node::Block { body, .. } | Node::Loop { body, .. } => self.nodes_have_barrier(body),
+            Node::If { taken, fall, .. } => {
+                self.nodes_have_barrier(taken) || self.nodes_have_barrier(fall)
+            }
+            _ => false,
+        })
+    }
+
     fn nodes(&mut self, ns: &[Node]) -> R<()> {
         for n in ns {
             self.node(n)?;
@@ -1651,10 +1666,24 @@ impl Tr<'_> {
                 let Some(&c) = self.conds.get(head) else {
                     return bad("an If without the condition of its block");
                 };
+                let lane = matches!(self.s.branches.get(*head), Some(Some(BranchKind::Lane(_))));
+                // A console barrier inside a per-lane branch runs once per wave (EXEC does not
+                // gate it), and a valid program lets every wave reach it. Entering such a
+                // branch when any lane of the wave wants it keeps the barrier reachable by all
+                // invocations, which is what a Vulkan workgroup barrier needs; the lanes that
+                // enter without wanting the branch keep the console's masked-off behaviour for
+                // the values they do not write.
+                // Only compute programs: a mesh program's barrier placement is stricter (its
+                // shared memory is written by only some invocations), and the other stages have
+                // no barrier at all.
+                let barrier = lane
+                    && self.is_compute()
+                    && (self.nodes_have_barrier(taken) || self.nodes_have_barrier(fall));
+                let c = if barrier { self.g.any(c) } else { c };
                 let (t, e, merge) = (self.g.m.id(), self.g.m.id(), self.g.m.id());
                 self.g.op0(Op::SelectionMerge, &[merge, 0]);
                 self.g.term(Op::BranchConditional, &[c, t, e]);
-                let lane = matches!(self.s.branches.get(*head), Some(Some(BranchKind::Lane(_))));
+                let lane = lane && !barrier;
                 self.lane_ifs += u32::from(lane);
                 for (l, arm) in [(t, taken), (e, fall)] {
                     self.g.label(l);

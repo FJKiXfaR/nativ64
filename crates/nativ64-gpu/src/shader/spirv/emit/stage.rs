@@ -143,6 +143,13 @@ impl<'a> Tr<'a> {
         self.stage.as_ref().expect("a stage entry").io
     }
 
+    /// Whether this translation has a compute stage entry (probe translations have none).
+    pub(super) fn is_compute(&self) -> bool {
+        self.stage
+            .as_ref()
+            .is_some_and(|s| matches!(s.io, StageIo::Compute(_)))
+    }
+
     pub(super) fn t_i32(&mut self) -> u32 {
         self.g.m.global(Op::TypeInt, None, &[32, 1])
     }
