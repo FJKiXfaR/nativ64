@@ -23,6 +23,11 @@ pub struct LoadOptions {
     pub search_dirs: Vec<PathBuf>,
     /// Modules nativ64 provides even when the package ships a file of that name.
     pub native_modules: Vec<String>,
+    /// Package DLLs to map at load time even when the image does not import them. A title may
+    /// load a plug-in DLL with `LoadLibrary` after start (an upscaler backend, for example);
+    /// mapping and registering it here makes that `LoadLibrary` find it (the runtime's
+    /// `LoadLibrary` only hands out modules the loader has already mapped).
+    pub preload: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +70,12 @@ impl Image {
     pub fn load(data: &[u8], opts: &LoadOptions) -> Result<Image, LoadError> {
         let mut ctx = Ctx::new(opts);
         let mut img = Image::load_one(data, &mut ctx, opts.base_hint, None)?;
+        // Map the requested plug-in DLLs now so a later `LoadLibrary` finds them registered.
+        for name in &opts.preload {
+            if let Err(e) = ctx.ensure(name) {
+                eprintln!("nativ64-loader: preload {name}: {e}");
+            }
+        }
         img.dlls = std::mem::take(&mut ctx.dlls);
         Ok(img)
     }

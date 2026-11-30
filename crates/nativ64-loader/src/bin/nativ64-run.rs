@@ -50,6 +50,39 @@ fn install_control() {
     }
 }
 
+/// `NATIV64_POKE=0x<address>=<value>[@<delay_ms>][,...]`: a debug write of one 32-bit
+/// machine word into the title's image after an optional delay (milliseconds). It makes a
+/// suspected uninitialised field testable without rebuilding: the image base is the fixed
+/// load address the loader maps the title at, so absolute addresses are stable per build.
+fn install_pokes() {
+    let Ok(spec) = std::env::var("NATIV64_POKE") else {
+        return;
+    };
+    for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let Some((address, rest)) = entry.split_once('=') else {
+            eprintln!("nativ64: NATIV64_POKE: bad entry {entry:?}");
+            continue;
+        };
+        let (value, delay) = match rest.split_once('@') {
+            Some((v, d)) => (v, d.parse::<u64>().unwrap_or(0)),
+            None => (rest, 0),
+        };
+        let (Ok(address), Ok(value)) = (
+            u64::from_str_radix(address.trim_start_matches("0x"), 16),
+            value.trim().parse::<u32>(),
+        ) else {
+            eprintln!("nativ64: NATIV64_POKE: bad entry {entry:?}");
+            continue;
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            eprintln!("nativ64: NATIV64_POKE {address:#x} <- {value:#x} after {delay} ms");
+            // SAFETY: the caller names an address of the title image in the loader's mapping.
+            unsafe { (address as *mut u32).write_unaligned(value) };
+        });
+    }
+}
+
 /// `NATIV64_API_WATCH=1`: while no present happens, print every thread's current API call, so
 /// a title that stops producing frames shows where it waits.
 fn install_watchdog() {
@@ -91,6 +124,7 @@ fn install_watchdog() {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     install_watchdog();
+    install_pokes();
     let check = args.iter().any(|a| a == "--check");
     let all = args.iter().any(|a| a == "--all");
     let trace_imports = args.iter().any(|a| a == "--trace-imports");
@@ -155,6 +189,14 @@ fn main() -> ExitCode {
             trace_imports,
             search_dirs,
             native_modules,
+            preload: std::env::var("NATIV64_PRELOAD_DLLS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|m| m.trim().to_string())
+                        .filter(|m| !m.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
             ..LoadOptions::default()
         },
     ) {

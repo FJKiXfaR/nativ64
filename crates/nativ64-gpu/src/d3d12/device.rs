@@ -191,6 +191,14 @@ static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
         127,
         crate::d3d12::resource::create_committed_resource3 as *const (),
     )
+    // Slot 76 is the console's `CreateCommittedResource`: the same arguments and return as
+    // slot 27, with the console resource description (PC-sized, plus console layout/flags
+    // fields). A plug-in backend (an upscaler, for instance) creates its own resources
+    // through it, so it must not be an unimplemented trap.
+    .with(
+        76,
+        crate::d3d12::resource::create_committed_resource as *const (),
+    )
     .with(74, crate::d3d12::resource::register_page_pool as *const ())
     .with(
         75,
