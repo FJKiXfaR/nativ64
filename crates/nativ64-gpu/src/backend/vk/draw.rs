@@ -946,6 +946,7 @@ impl<'g> VkBackend<'g> {
             if !has {
                 self.frame_targets.push((t.resource, extent.0, extent.1));
             }
+            *self.frame_draws.entry(t.resource).or_insert(0) += 1;
         }
         if self.skipped_by_filter() {
             return Ok(());

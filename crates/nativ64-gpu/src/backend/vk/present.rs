@@ -104,11 +104,13 @@ pub fn present_source_with(
     presented: usize,
     drawn: &[(usize, u32, u32)],
     created: &std::collections::HashMap<usize, u64>,
+    draws: &std::collections::HashMap<usize, u32>,
 ) -> (usize, bool) {
     if drawn.iter().any(|&(r, _, _)| r == presented) || drawn.is_empty() {
         return (presented, false);
     }
     let order = |r: usize| created.get(&r).copied().unwrap_or(0);
+    let count = |r: usize| draws.get(&r).copied().unwrap_or(0);
     match pick_mode() {
         "last" => (drawn.last().map(|&(r, _, _)| r).unwrap_or(presented), true),
         "largest" => (
@@ -122,7 +124,7 @@ pub fn present_source_with(
         _ => (
             drawn
                 .iter()
-                .max_by_key(|&&(r, w, h)| (order(r), u64::from(w) * u64::from(h)))
+                .max_by_key(|&&(r, w, h)| (count(r), order(r), u64::from(w) * u64::from(h)))
                 .map(|&(r, _, _)| r)
                 .unwrap_or(presented),
             true,
@@ -164,13 +166,18 @@ impl<'g> VkBackend<'g> {
             let line = self.memory_line();
             eprintln!("{line}");
         }
-        let (source, fallback) =
-            present_source_with(resource, &self.frame_targets, &self.created_seq);
+        let (source, fallback) = present_source_with(
+            resource,
+            &self.frame_targets,
+            &self.created_seq,
+            &self.frame_draws,
+        );
         let rect = if fallback { None } else { rect };
         let (image, w, h) = match self.colour_image(source) {
             Some(v) => v,
             None => {
                 self.frame_targets.clear();
+                self.frame_draws.clear();
                 log_once("PresentX of a resource nothing rendered to: nothing shown".into());
                 return;
             }
@@ -346,34 +353,40 @@ mod tests {
     #[test]
     fn the_presented_resource_is_shown_when_the_draws_wrote_it() {
         use super::present_source_with;
-        let none = std::collections::HashMap::new();
+        let none: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let no_draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         assert_eq!(
-            present_source_with(5, &[(5, 1920, 1080)], &none),
+            present_source_with(5, &[(5, 1920, 1080)], &none, &no_draws),
             (5, false)
         );
         assert_eq!(
-            present_source_with(7, &[(6, 3840, 2160), (7, 1920, 1080)], &none),
+            present_source_with(7, &[(6, 3840, 2160), (7, 1920, 1080)], &none, &no_draws),
             (7, false)
         );
-        assert_eq!(present_source_with(5, &[], &none), (5, false));
+        assert_eq!(present_source_with(5, &[], &none, &no_draws), (5, false));
     }
 
     #[test]
     fn an_empty_presented_resource_falls_back_to_a_drawn_target() {
         use super::present_source_with;
-        let none = std::collections::HashMap::new();
+        let none: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let no_draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         // no UI target exists yet: the largest drawn target is the best answer
         assert_eq!(
-            present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &none),
+            present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &none, &no_draws),
             (4, true)
         );
-        assert_eq!(present_source_with(9, &[(8, 800, 600)], &none), (8, true));
+        assert_eq!(
+            present_source_with(9, &[(8, 800, 600)], &none, &no_draws),
+            (8, true)
+        );
         // with a creation order the newest resource wins even when it is smaller
-        let mut created = std::collections::HashMap::new();
+        let no_draws: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        let mut created: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
         created.insert(4, 1);
         created.insert(8, 2);
         assert_eq!(
-            present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &created),
+            present_source_with(9, &[(4, 3840, 2160), (8, 1920, 1080)], &created, &no_draws),
             (8, true)
         );
     }

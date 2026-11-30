@@ -286,6 +286,9 @@ pub struct VkBackend<'g> {
     /// Creation order of the colour targets (the newest one is usually the current screen:
     /// a UI opened later is a newer resource than the video/logo target behind it).
     pub(super) created_seq: std::collections::HashMap<usize, u64>,
+    /// Draw calls per colour target in the frame being recorded: a UI/composite target is
+    /// drawn many times (a text/sprite pass), a full-screen video target once or twice.
+    pub(super) frame_draws: std::collections::HashMap<usize, u32>,
     pub(super) next_seq: u64,
     /// The addresses of evicted images not made again since (upload counters): at most one
     /// per address a texture was made at.
@@ -455,6 +458,7 @@ impl<'g> VkBackend<'g> {
             evicted_at: HashSet::new(),
             frame_targets: Vec::new(),
             created_seq: std::collections::HashMap::new(),
+            frame_draws: std::collections::HashMap::new(),
             next_seq: 0,
             mem_report: None,
             image_live: 0,
