@@ -177,7 +177,12 @@ fn dynamic_addresses(
             }
             let words: Option<&[Src]> = match i.instr.enc {
                 Enc::Smem if name.starts_with("s_load_dword") => {
-                    if table_loads.contains_key(&(b, k)) {
+                    if table_loads.contains_key(&(b, k))
+                        || matches!(
+                            i.srcs.first().map(Vec::as_slice),
+                            Some([Src::CodeLo(_), Src::CodeHi])
+                        )
+                    {
                         None
                     } else {
                         i.srcs.first().map(Vec::as_slice)
@@ -527,41 +532,47 @@ pub(in crate::shader::spirv) fn analyze(
         Some(&LaneUse::SlotWrite { vgpr, lane }) => spilled(&a, &(vgpr, lane)),
         _ => false,
     };
-    let used_as_number = || refuse("the words of a loaded descriptor used as numbers");
-    let debug_refusal = std::env::var_os("NATIV64_REFUSAL_DEBUG").is_some();
+    let used_as_number = |s: Src, site: String| {
+        let origin = match s {
+            Src::Val(v) => a.origin.get(&v).copied(),
+            _ => None,
+        };
+        let slot = match origin {
+            Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
+            None => "a dynamic or merged table slot".into(),
+        };
+        refuse(&format!("the words of a loaded descriptor used as numbers: {site}, {slot}; the requested dword is not reconstructed"))
+    };
     // a loaded word that only a descriptor operand may hold
     let is_loaded =
         |s: &Src| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v));
     for blk in &f.blocks {
         for p in &blk.phis {
-            if !a.loaded.contains(&p.dst) && p.args.iter().any(|(_, s)| is_loaded(s)) {
-                if debug_refusal {
-                    eprintln!("refusal: loaded descriptor word in phi {:?}", p.dst);
+            if !a.loaded.contains(&p.dst) {
+                if let Some((_, s)) = p.args.iter().find(|(_, s)| is_loaded(s)) {
+                    return used_as_number(
+                        *s,
+                        format!("phi for {} at block +{:#x}", p.reg, blk.at),
+                    );
                 }
-                return used_as_number();
             }
         }
         for i in blk.insts.iter().filter(|i| !is_copy(i) && !spill_copy(i)) {
             let n = i.srcs.len();
             for (j, s) in i.srcs.iter().enumerate() {
-                if s.iter().any(is_loaded) && !descriptor_operand(i, j, n) {
-                    if debug_refusal {
-                        eprintln!(
-                            "refusal: loaded descriptor word: {} at +{:#x} operand {j}/{n}",
-                            i.instr.name(),
-                            i.instr.at
+                if !descriptor_operand(i, j, n) {
+                    if let Some(&s) = s.iter().find(|s| is_loaded(s)) {
+                        return used_as_number(
+                            s,
+                            format!("{} operand {j} at +{:#x}", i.instr.name(), i.instr.at),
                         );
                     }
-                    return used_as_number();
                 }
             }
         }
-        if let Term::Branch { cond, .. } = &blk.term {
-            if cond.iter().any(|(_, s)| is_loaded(s)) {
-                if debug_refusal {
-                    eprintln!("refusal: loaded descriptor word in a branch condition");
-                }
-                return used_as_number();
+        if let Term::Branch { op, cond, .. } = &blk.term {
+            if let Some((_, s)) = cond.iter().find(|(_, s)| is_loaded(s)) {
+                return used_as_number(*s, format!("{op} at the end of block +{:#x}", blk.at));
             }
         }
     }
@@ -773,6 +784,13 @@ impl<'a> Tr<'a> {
     /// backend fills with the imported code buffer's address; `Src::CodeLo/CodeHi` materialize
     /// it into the console's "program's own address".
     pub(super) fn code_base(&mut self) -> R<u32> {
+        if self.stage.is_none() {
+            // the probe has no root block to name the code buffer in
+            return Err(SpirvError::Unsupported(Unsupported {
+                chunk: 9,
+                op: "the program's own address outside a proven PC-relative constant load (a probe has no root block)".to_string(),
+            }));
+        }
         self.res().code = true;
         let root = self.root();
         let t64 = self.t64();
@@ -2799,7 +2817,11 @@ impl<'a> Tr<'a> {
             }
         };
         let Some(kind) = kind else {
-            return refuse("an image whose table slot no used-resource row names");
+            let slot = match origin {
+                Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
+                None => "a dynamic or merged table slot".into(),
+            };
+            return refuse(&format!("an image whose table slot no used-resource row names: {name} at +{:#x}, {slot}; SRV/UAV kind is unproved", c.inst.instr.at));
         };
         if (store && kind != 3) || !matches!(kind, 0 | 3) {
             return refuse(&format!("{name} on a resource of kind {kind}"));

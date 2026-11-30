@@ -571,6 +571,156 @@ fn module_of(f: &Func) -> Result<Vec<u32>, SpirvError> {
     Ok(p.words)
 }
 
+/// Synthetic appended constants at byte 0x104, addressed from s_getpc at byte 0.
+fn pc_func(offset: &[&str], loads: &[&str], count: usize) -> Func {
+    let mut lines = vec![
+        "[w64] s_getpc_b64 s[0:1]",
+        "[w64] s_add_u32 s0, s0, 0x100",
+        "[w64] s_addc_u32 s1, s1, 0",
+    ];
+    lines.extend_from_slice(offset);
+    lines.extend_from_slice(loads);
+    let mut c = code(&lines);
+    assert!(c.len() <= 0x104);
+    c.resize(0x104, 0);
+    for k in 0..count {
+        c.extend((0x80000000 | k as u32).to_le_bytes());
+    }
+    build(&c, 0, false, &EntryRegs::new().with_sgprs(8..12)).unwrap()
+}
+
+#[test]
+fn pc_relative_loads_use_bounded_constant_arrays() {
+    let bounded = ["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"];
+    for (load, n, first) in [
+        ("[w64] s_load_dword s4, s[0:1], s6", 1, 4),
+        ("[w64] s_load_dwordx2 s[4:5], s[0:1], s6", 2, 4),
+        ("[w64] s_load_dwordx4 s[16:19], s[0:1], s6", 4, 16),
+        ("[w64] s_load_dwordx8 s[16:23], s[0:1], s6", 8, 16),
+        ("[w64] s_load_dwordx16 s[16:31], s[0:1], s6", 16, 16),
+    ] {
+        let f = pc_func(&bounded, &[load, load], 31 + n);
+        let st = structure(&f).unwrap();
+        let p = translate(&f, &st).unwrap();
+        validate(&p.words);
+        // The two loads share one initializer, containing exactly the reachable native
+        // constants. Code, padding and spare constant words are not materialized.
+        let mut at = 5;
+        let mut arrays = 0;
+        let mut constants = HashMap::new();
+        while at < p.words.len() {
+            let len = (p.words[at] >> 16) as usize;
+            if p.words[at] & 0xffff == spirv::Op::Constant as u32 && len == 4 {
+                constants.insert(p.words[at + 2], p.words[at + 3]);
+            }
+            if p.words[at] & 0xffff == spirv::Op::ConstantComposite as u32 {
+                arrays += 1;
+                assert_eq!(len - 3, 31 + n);
+                let values: Vec<_> = p.words[at + 3..at + len]
+                    .iter()
+                    .map(|id| constants[id])
+                    .collect();
+                assert_eq!(
+                    values,
+                    (0..31 + n)
+                        .map(|k| 0x80000000 | k as u32)
+                        .collect::<Vec<_>>()
+                );
+            }
+            at += len;
+        }
+        assert_eq!(arrays, 1);
+        let run = runner(&p);
+        for input in [0, 1, 31, 63, u32::MAX] {
+            let want = (0..n)
+                .map(|j| {
+                    (
+                        (Reg::S((first + j) as u16), false),
+                        0x80000000 | ((input & 31) + j as u32),
+                    )
+                })
+                .collect();
+            on_gpu(&run, &p, &[load], &[(Reg::S(8), input)], &want);
+        }
+        // A real stage must also avoid the backend's arbitrary-memory-address refusal.
+        let io = crate::shader::io::StageIo::Compute(crate::shader::io::CsIo {
+            user: 8..12,
+            tables: Default::default(),
+            group: [64, 1, 1],
+            group_ids: Vec::new(),
+            thread_ids: 0,
+            used: Vec::new(),
+            lds_bytes: 0,
+        });
+        let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
+        validate(&t.words);
+        assert!(!t.memory_addresses);
+    }
+    // An unaligned SGPR offset loses its low bits independently of the immediate.
+    let f = pc_func(
+        &["[w64] s_and_b32 s6, s8, 31"],
+        &["[w64] s_load_dword s4, s[0:1], s6 offset:0x4"],
+        9,
+    );
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let run = runner(&p);
+    for input in [0, 3, 7, 31] {
+        let want = [((Reg::S(4), false), 0x80000000 | ((input & 31) / 4 + 1))].into();
+        on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
+    }
+}
+
+#[test]
+fn pc_relative_loads_refuse_unproved_or_external_addresses() {
+    let load = "[w64] s_load_dword s4, s[0:1], s6";
+    for (offset, loads, size, reason) in [
+        (
+            vec!["[w64] s_mov_b32 s6, s8"],
+            vec![load],
+            32,
+            "complete load range",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 12"],
+            vec![load],
+            31 * 1024 + 1,
+            "exceeds 16384 dwords",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"],
+            vec![load],
+            31,
+            "complete load range",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"],
+            vec![load],
+            32,
+            "no proven unsigned bounds",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31"],
+            vec!["[w64] s_load_dword s4, s[0:1], s6 offset:-0x4"],
+            32,
+            "may be negative",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"],
+            vec![load],
+            32,
+            "outside a proven PC-relative",
+        ),
+    ] {
+        let f = pc_func(&offset, &loads, size);
+        let err = module_of(&f).unwrap_err();
+        assert!(
+            matches!(err, SpirvError::Unsupported(ref u) if u.op.contains(reason)),
+            "{err}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Optional: the same vectors on a Vulkan device (`NATIV64_SPIRV_RUN=1`), compared with the
 // evaluator register by register
@@ -3377,6 +3527,71 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn integer_target_exports_store_raw_u32_channels() {
+        use spirv::{Decoration, Op, StorageClass};
+        let mut lines = VREGS.to_vec();
+        lines.extend(["exp mrt0, v2, v3, v4, v5", "exp mrt1, v2, v3, v4, v5 done"]);
+        let ps = ps_blob(0, &lines);
+        // Both UINT formats, alone and beside a float target. Locate the actual output
+        // pointer/vector/scalar chain so an accidentally float-typed export fails here.
+        for formats in [&[3, 42][..], &[42, 3], &[3, 28], &[28, 42]] {
+            let (_, p) = io::translate_pair(&vs_blob(), &ps, formats, 64).unwrap();
+            validate(&p.words);
+            let all = insts(&p.words);
+            for (loc, &format) in formats.iter().enumerate() {
+                let var = decorations(&p.words)
+                    .iter()
+                    .find(|d| d.1 == Decoration::Location as u32 && d.2 == [loc as u32])
+                    .unwrap()
+                    .0;
+                let pointer = all
+                    .iter()
+                    .find(|(op, o)| *op == Op::Variable as u32 && o[1] == var)
+                    .unwrap()
+                    .1[0];
+                let vector = all
+                    .iter()
+                    .find(|(op, o)| *op == Op::TypePointer as u32 && o[0] == pointer)
+                    .unwrap();
+                assert_eq!(vector.1[1], StorageClass::Output as u32);
+                let scalar = all
+                    .iter()
+                    .find(|(op, o)| *op == Op::TypeVector as u32 && o[0] == vector.1[2])
+                    .unwrap()
+                    .1[1];
+                let ty = all
+                    .iter()
+                    .find(|(_, o)| o.first() == Some(&scalar))
+                    .unwrap();
+                if format == 28 {
+                    assert_eq!(ty.0, Op::TypeFloat as u32);
+                } else {
+                    assert_eq!((ty.0, &ty.1[1..]), (Op::TypeInt as u32, &[32, 0][..]));
+                }
+                // Every store uses a value of the scalar's exact type, with no numerical
+                // float-to-integer conversion (registers already contain integer bits).
+                for (_, chain) in all
+                    .iter()
+                    .filter(|(op, o)| *op == Op::AccessChain as u32 && o[2] == var)
+                {
+                    let store = all
+                        .iter()
+                        .find(|(op, o)| *op == Op::Store as u32 && o[0] == chain[1])
+                        .unwrap();
+                    // the defining instruction of the store's value: its result type is the
+                    // target's scalar (a type id can collide with a width operand otherwise)
+                    let value = all
+                        .iter()
+                        .find(|(_, o)| o.first() == Some(&scalar) && o.get(1) == Some(&store.1[1]))
+                        .unwrap();
+                    assert_eq!(value.1[0], scalar);
+                }
+            }
+            assert!(!all.iter().any(|(op, _)| matches!(*op, x if x == Op::ConvertFToU as u32 || x == Op::ConvertFToS as u32)));
+        }
+    }
+
+    #[test]
     fn dual_source_exports_share_location_zero_with_distinct_indices() {
         use spirv::Decoration::{Index, Location};
         let mut lines = VREGS.to_vec();
@@ -4890,6 +5105,9 @@ pub(crate) mod stage {
         let (chunk, op) = refused(&vs_with(&lines, one_table));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+        assert!(op.contains("s_and_b32 operand 0 at +0x24"), "{op}");
+        assert!(op.contains("table s8+0x0"), "{op}");
+        assert!(op.contains("requested dword is not reconstructed"), "{op}");
     }
 
     #[test]
@@ -5293,6 +5511,11 @@ pub(crate) mod stage {
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("no used-resource row"), "{op}");
+        assert!(
+            op.contains("image_load at +") && op.contains("dynamic or merged table slot"),
+            "{op}"
+        );
+        assert!(op.contains("SRV/UAV kind is unproved"), "{op}");
     }
 
     #[test]
@@ -5393,6 +5616,13 @@ pub(crate) mod stage {
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let (_, op) = refused_cs(&cs_blob(&mixed, &c));
         assert!(op.contains("no used-resource row"), "{op}");
+        // the slot is reconstructed when its origin is provable; a run-time table offset in
+        // this translator stays "dynamic or merged" (the kind is still unproved)
+        assert!(
+            (op.contains("table s5+0x0") || op.contains("dynamic or merged"))
+                && op.contains("image_load at +"),
+            "{op}"
+        );
     }
 
     const OP_IMAGE_TEXEL_POINTER: u32 = 60;

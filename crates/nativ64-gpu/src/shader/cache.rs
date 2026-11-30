@@ -28,7 +28,7 @@ const FORMAT: u32 = 2;
 /// Bump whenever the translator's output changes for the same input (any change under
 /// `shader/io.rs`, `shader/spirv/`, `shader/structure/` or `shader/gfx10.rs`). A stale entry is
 /// then simply not found.
-const TRANSLATOR_REVISION: u32 = 4;
+const TRANSLATOR_REVISION: u32 = 5;
 
 /// `NATIV64_SHADER_CACHE_LOG=1`: print each lookup's hit/miss and the time it took.
 fn log_lookups() -> bool {

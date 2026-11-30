@@ -1,8 +1,8 @@
 //! DXGI formats to Vulkan formats, for the images the replay creates. Typeless formats take
 //! the usual typed reading (UNORM, or float for 32-bit channels); a depth-stencil resource
 //! takes the depth format of its size. Block-compressed formats (BC1 to BC7) are mapped (the
-//! device must have `textureCompressionBC`); integer formats are not yet: a resource in one has
-//! no image and its commands are skipped.
+//! device must have `textureCompressionBC`). R32G32B32A32_UINT and R32_UINT support colour
+//! attachments; sampled and storage views still need integer shader image types.
 
 use ash::vk;
 
@@ -62,6 +62,7 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
     let ds = flags & FLAG_DEPTH_STENCIL != 0;
     match dxgi {
         1 | 2 => info(F::R32G32B32A32_SFLOAT, COLOR, 16),
+        3 => info(F::R32G32B32A32_UINT, COLOR, 16),
         9 | 10 => info(F::R16G16B16A16_SFLOAT, COLOR, 8),
         11 => info(F::R16G16B16A16_UNORM, COLOR, 8),
         13 => info(F::R16G16B16A16_SNORM, COLOR, 8),
@@ -126,6 +127,17 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         97 | 98 => block(F::BC7_UNORM_BLOCK, 16),
         99 => block(F::BC7_SRGB_BLOCK, 16),
         _ => None,
+    }
+}
+
+/// ClearRenderTargetView accepts numeric floats, even for integer targets. Vulkan requires
+/// the matching member of its clear union (not the floats' bit patterns).
+pub fn clear_color(format: vk::Format, color: [f32; 4]) -> vk::ClearColorValue {
+    match format {
+        vk::Format::R32G32B32A32_UINT | vk::Format::R32_UINT => vk::ClearColorValue {
+            uint32: color.map(|c| c as u32),
+        },
+        _ => vk::ClearColorValue { float32: color },
     }
 }
 
@@ -244,16 +256,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integer_32_bit_color_targets_map() {
-        // DXGI 42/43: R32_UINT / R32_SINT render targets (visibility and cluster buffers)
-        for (dxgi, format) in [(42, vk::Format::R32_UINT), (43, vk::Format::R32_SINT)] {
+    fn unsigned_targets_keep_their_storage_and_numeric_clears() {
+        for (dxgi, format, bytes) in [
+            (3, vk::Format::R32G32B32A32_UINT, 16),
+            (42, vk::Format::R32_UINT, 4),
+        ] {
             let f = lookup(dxgi, FLAG_RENDER_TARGET).unwrap();
-            assert_eq!((f.format, f.bytes, f.aspect), (format, 4, COLOR));
-            // the typeless (39) and float (41) forms of R32 stay color float formats
-            for t in [39, 41] {
-                assert_eq!(lookup(t, 0).unwrap().format, vk::Format::R32_SFLOAT);
-            }
+            assert_eq!((f.format, f.aspect, f.bytes), (format, COLOR, bytes));
+            let clear = clear_color(f.format, [1.0, 17.0, 65536.0, 16777216.0]);
+            // SAFETY: clear_color selects uint32 for these formats.
+            assert_eq!(unsafe { clear.uint32 }, [1, 17, 65536, 16777216]);
         }
+        // the signed twin and the float forms of R32 stay as they were
+        assert_eq!(
+            lookup(43, FLAG_RENDER_TARGET).unwrap().format,
+            vk::Format::R32_SINT
+        );
+        for t in [39, 41] {
+            assert_eq!(lookup(t, 0).unwrap().format, vk::Format::R32_SFLOAT);
+        }
+        let clear = clear_color(vk::Format::R8G8B8A8_UNORM, [0.25, 0.5, 0.75, 1.0]);
+        // SAFETY: clear_color selects float32 for a normalized format.
+        assert_eq!(unsafe { clear.float32 }, [0.25, 0.5, 0.75, 1.0]);
     }
 
     #[test]
