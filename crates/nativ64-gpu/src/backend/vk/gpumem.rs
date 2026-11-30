@@ -326,6 +326,9 @@ impl<'g> GpuMemory<'g> {
     /// of what is imported.
     pub fn translate(&mut self, va: u64, len: u64) -> Option<Mapped> {
         let (at, end) = bounds(va, len)?;
+        if profile::enabled() {
+            crate::xmem::note_gpu_access(at, end - at);
+        }
         if let Some(m) = self.hit(at, end) {
             return Some(m);
         }
@@ -441,6 +444,12 @@ impl<'g> GpuMemory<'g> {
         drop(step);
         profile::stop(profile::Phase::Import, ti);
         profile::count(profile::Count::Imports, 1);
+        if crate::xmem::is_pool_backed(start) {
+            profile::count(profile::Count::ImportsPool, 1);
+            profile::count(profile::Count::ImportsPoolBytes, (end - start) as u64);
+        } else {
+            profile::count(profile::Count::ImportsAnonBytes, (end - start) as u64);
+        }
         profile::exec_since(profile::Exec::ImportNs, t0);
         profile::exec_add(profile::Exec::Imports, 1);
         let buffer = match imported {
