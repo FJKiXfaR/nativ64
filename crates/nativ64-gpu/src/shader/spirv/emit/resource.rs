@@ -2502,6 +2502,60 @@ impl<'a> Tr<'a> {
         Ok(Some(vec![self.lane_result(c, 0, old)]))
     }
 
+    /// `ds_write_b8` / `ds_write_b16`: one or two bytes written into the workgroup dword at a
+    /// byte address, the other bytes of the dword kept (read-modify-write); a dword past the
+    /// LDS does nothing.
+    fn ds_write_narrow(
+        &mut self,
+        c: &Ctx<Gen>,
+        bytes: u32,
+        name: &str,
+    ) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        if i.mem.gds {
+            return refuse(&format!("{name} on GDS"));
+        }
+        let (var, n) = self.lds()?;
+        let tu = self.g.t_u32();
+        let tb = self.g.t_bool();
+        let Some(&a) = c.srcs.first().and_then(|s| s.first()) else {
+            return bad("a DS store without its address");
+        };
+        let Some(&d) = c.srcs.get(1).and_then(|s| s.first()) else {
+            return bad(&format!("{name} without its data"));
+        };
+        let addr = self.bits_of(a);
+        let data = self.bits_of(d);
+        let k = self.g.k(i.mem.offset as u32 & 0xffff);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
+        let two = self.g.k(2);
+        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
+        let nn = self.g.k(n);
+        let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
+        let ok = self.and(inside, c.active);
+        let zero = self.g.k(0);
+        let safe = self.g.select(inside, word, zero);
+        let three = self.g.k(3);
+        let shift = self.g.op(Op::BitwiseAnd, tu, &[byte, three]);
+        let eight = self.g.k(8);
+        let shift = self.g.op(Op::IMul, tu, &[shift, eight]);
+        let field_mask = self.g.k((1u32 << (8 * bytes)) - 1);
+        let mask = self.g.op(Op::ShiftLeftLogical, tu, &[field_mask, shift]);
+        let field = self.g.op(Op::BitwiseAnd, tu, &[data, field_mask]);
+        let field = self.g.op(Op::ShiftLeftLogical, tu, &[field, shift]);
+        self.guarded(Some(ok), |t| {
+            let ptr = t.g.t_ptr(StorageClass::Workgroup, tu);
+            let at = t.g.op(Op::AccessChain, ptr, &[var, safe]);
+            let old = t.g.load(tu, at);
+            let not_mask = t.g.op(Op::Not, tu, &[mask]);
+            let cleared = t.g.op(Op::BitwiseAnd, tu, &[old, not_mask]);
+            let new = t.g.op(Op::BitwiseOr, tu, &[cleared, field]);
+            t.g.store(at, new);
+            Ok(())
+        })?;
+        Ok(Some(Vec::new()))
+    }
+
     /// `ds_read*` / `ds_write*` (b32 to b128, the `2` and `2st64` pairs): byte address plus
     /// offset, divided by 4; a dword past the LDS reads 0 and its write is dropped.
     fn ds(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
@@ -2518,6 +2572,12 @@ impl<'a> Tr<'a> {
             (_, Some(r)) => (false, r),
             _ => return Ok(None),
         };
+        // the narrow stores write bytes inside a dword, read-modify-written
+        match rest {
+            "b8" | "_b8" => return self.ds_write_narrow(c, 1, name),
+            "b16" | "_b16" => return self.ds_write_narrow(c, 2, name),
+            _ => {}
+        }
         // (elements, scale of the paired offsets in bytes, dwords per element)
         let (elems, scale, w) = match rest {
             "_b32" => (1, 0, 1),

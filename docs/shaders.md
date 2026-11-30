@@ -1005,7 +1005,8 @@ it says otherwise.
      `v_pack_b32_f16`, `v_fma_mix*`, `v_cube*`, `v_cmp_class_f32`, `v_perm_b32`, `v_bfe/bfi`,
      `v_alignbit/byte`, carries, 24-bit multiplies. f16 arithmetic is covered by computing in
      f32 and rounding back to f16 (RTE): `v_add/sub/mul/min/max/fma_f16` (the low or `op_sel`
-     half of each source, result in the low half) and `v_pk_add/mul/min/max/fma_f16` (two f16
+     half of each source, result in the low half), `v_fmac_f16` (the destination is the
+     addend), the unary `v_exp/log/sqrt/rsq/rcp_f16`, and `v_pk_add/mul/min/max/fma_f16` (two f16
      lanes per dword, the `op_sel` / `op_sel_hi` half pick and the per-half negate; the
      `op_sel_hi` field names the other half, so its zero keeps the natural pairing). The other
      `v_pk_*` (integer packed and the rest), f64 and `v_swap_b32` are `Unsupported { chunk: 6 }`
@@ -1873,8 +1874,9 @@ it says otherwise.
    the record's LDS size (out of range: read 0, write dropped); the 32-bit LDS atomics
    `ds_{add,sub,inc,dec,min,max,and,or,xor}_{u32,i32,b32}` and their `_rtn_` forms as
    `OpAtomic*` (scope Workgroup, semantics none; a dword past the LDS does nothing; `_rtn_`
-   gives the old value), while `rsub`, `mskor`, `wrxchg`, `cmpst`, `wrap`, the
-   `_f32`/`_u64`/`_b64` forms and `ds_write_b8/b16` stay refused;
+   gives the old value); `ds_write_b8` / `ds_write_b16` write their bytes into the dword
+   read-modify-written, while `rsub`, `mskor`, `wrxchg`, `cmpst`, `wrap` and the
+   `_f32`/`_u64`/`_b64` forms stay refused;
    `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /

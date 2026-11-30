@@ -1036,6 +1036,32 @@ impl<K: Backend> X<'_, K> {
         Ok(Res::v(self.b.pack_half(r)))
     }
 
+    /// `v_fmac_f16`: `src0 * src1 + dst` on the low halves (the destination keeps its old
+    /// value as an implicit read).
+    fn fmac_f16(&mut self) -> R<Res<K>> {
+        let a = self.packed_f16_src(0, false)?;
+        let b = self.packed_f16_src(1, false)?;
+        let old = self.old_dst()?;
+        let c = self.and_k(old, 0xffff);
+        let c = self.b.unpack_half(c);
+        let r = self.b.fma(a, b, c);
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
+    /// The unary f16 ops (`v_exp_f16` is 2^x): the low half in, the low half out.
+    fn unary_f16(&mut self, name: &str) -> R<Res<K>> {
+        let a = self.packed_f16_src(0, false)?;
+        let op = match name {
+            "v_exp_f16" => FUn::Exp2,
+            "v_log_f16" => FUn::Log2,
+            "v_sqrt_f16" => FUn::Sqrt,
+            "v_rsq_f16" => FUn::Rsq,
+            _ => FUn::Rcp,
+        };
+        let r = self.b.fun(op, a);
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
     /// `v_pk_add/mul/min/max/fma_f16`: two f16 lanes in one dword, each computed as f32 and
     /// rounded back to f16 (the modifier fields pick the source half and its sign).
     fn packed_f16(&mut self, name: &str) -> R<Res<K>> {
@@ -2605,6 +2631,10 @@ impl<K: Backend> X<'_, K> {
             }
             "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" | "v_fma_f16" => {
                 self.scalar_f16(name)
+            }
+            "v_fmac_f16" => self.fmac_f16(),
+            "v_exp_f16" | "v_log_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_rcp_f16" => {
+                self.unary_f16(name)
             }
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 let (a, b, c) = (self.mix_src(0)?, self.mix_src(1)?, self.mix_src(2)?);

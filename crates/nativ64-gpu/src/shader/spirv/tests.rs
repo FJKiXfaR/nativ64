@@ -1072,6 +1072,30 @@ fn scalar_half_ops() {
 }
 
 #[test]
+fn half_arithmetic_extras() {
+    let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
+    // v_fmac_f16: 1.0 * 2.0 + 0.5, the destination keeping its old value
+    check(
+        &["v_fmac_f16 v3, v0, v1"],
+        &[(
+            Box::leak(Box::new([(V0, 0x3c00), (V1, 0x4000), (V3, 0x3800)])),
+            one(0x4100),
+        )],
+    );
+    // 2^x, log2 x, sqrt x, 1/sqrt x and 1/x on the low half
+    let val = |a: u32| -> Io { Box::leak(Box::new([(V0, a), (V3, 0)])) };
+    for (op, a, want) in [
+        ("v_exp_f16 v3, v0", 0x4000, 0x4400),
+        ("v_log_f16 v3, v0", 0x4800, 0x4200),
+        ("v_sqrt_f16 v3, v0", 0x4400, 0x4000),
+        ("v_rsq_f16 v3, v0", 0x4400, 0x3800),
+        ("v_rcp_f16 v3, v0", 0x4000, 0x3800),
+    ] {
+        check(&[op], &[(val(a), one(want))]);
+    }
+}
+
+#[test]
 fn cube_map_ops() {
     let xyz = |x: f32, y: f32, z: f32| -> Io {
         Box::leak(Box::new([(V0, f(x)), (V1, f(y)), (V2, f(z))]))
@@ -5036,6 +5060,40 @@ pub(crate) mod stage {
         assert_eq!(out[0], 100, "the add returns the old value");
         assert_eq!(out[1], 132, "the second add raised it");
         assert_eq!(out[2], 132, "the max returns the value before it");
+    }
+
+    /// Narrow LDS stores: a byte at offset 1 and a half at offset 2 inside the dword
+    /// 0x11223344 give 0xaabbee44.
+    fn cs_lds_narrow_stores() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v2, 0x11223344",
+            "ds_write_b32 v0, v2",
+            "v_mov_b32 v3, 0xaabb",
+            "ds_write_b16 v0, v3 offset:2",
+            "v_mov_b32 v3, 0xee",
+            "ds_write_b8 v0, v3 offset:1",
+            "ds_read_b32 v4, v0",
+            "buffer_store_dword v4, off, s[12:15], 0",
+        ]);
+        let mut spec = CsSpec::new(4 << 1, [1, 1, 1]);
+        spec.lds = 64;
+        cs_blob(&lines, &spec)
+    }
+
+    #[test]
+    fn lds_narrow_stores_translate() {
+        translate_full(&cs_lds_narrow_stores(), None);
+    }
+
+    #[test]
+    fn lds_narrow_stores_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_lds_narrow_stores(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 4).unwrap();
+        assert_eq!(out[0], 0xaabb_ee44, "the byte and half writes");
     }
 
     #[test]
