@@ -627,3 +627,16 @@ ff038fbe00200301	s_mov_b32 s15, 0x1032000
 000074e000040380	buffer_store_dwordx2 v[4:5], off, s[12:15], 0
 ff020c7e003c0038	v_mov_b32 v6, 0x38003c00
 100014e200060380	buffer_store_format_d16_xy v6, off, s[12:15], 0 offset:16
+03000fcc00030200	v_pk_add_f16 v3, v0, v1
+030010cc00030200	v_pk_mul_f16 v3, v0, v1
+030012cc00030200	v_pk_max_f16 v3, v0, v1
+03000ecc00030a04	v_pk_fma_f16 v3, v0, v1, v2
+03080fcc00030200	v_pk_add_f16 v3, v0, v1 op_sel:[1,0]
+03000fcc00030208	v_pk_add_f16 v3, v0, v1 op_sel_hi:[1,0]
+030032d500030200	v_add_f16 v3, v0, v1
+030033d500030200	v_sub_f16 v3, v0, v1
+030035d500030200	v_mul_f16 v3, v0, v1
+030039d500030200	v_max_f16 v3, v0, v1
+03003ad500030200	v_min_f16 v3, v0, v1
+03004bd700030a04	v_fma_f16 v3, v0, v1, v2
+030832d500030200	v_add_f16 v3, v0, v1 op_sel:[1,0]

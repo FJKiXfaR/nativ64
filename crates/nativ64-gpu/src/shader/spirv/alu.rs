@@ -982,6 +982,94 @@ impl<K: Backend> X<'_, K> {
         Ok(a)
     }
 
+    /// The f32 value of one operand half of a VOP3P instruction: the half the `op_sel` field
+    /// picks, negated by the half's `neg` field.
+    fn packed_f16_src(&mut self, i: usize, hi: bool) -> R<K::V> {
+        let m = self.mods;
+        let raw = self.v(i)?;
+        let pick = if hi {
+            m.opsel_hi >> i & 1
+        } else {
+            m.opsel >> i & 1
+        };
+        // op_sel names the *other* half: 0 keeps the half the result half uses, so op_sel_hi 0
+        // feeds the high source half to the high result half
+        let other = pick != 0;
+        let high = if hi { !other } else { other };
+        let h = if high {
+            self.shr_k(raw, 16)
+        } else {
+            self.and_k(raw, 0xffff)
+        };
+        let f = self.b.unpack_half(h);
+        let neg = if hi { m.abs >> i & 1 } else { m.neg >> i & 1 };
+        Ok(if neg != 0 {
+            self.ibk(IBin::Xor, f, SIGN)
+        } else {
+            f
+        })
+    }
+
+    /// `v_add/sub/mul/min/max/fma_f16`: one f16 in the low half of each source, computed as f32
+    /// and rounded back to f16 in the low half of the result (the `op_sel` field picks the
+    /// source half and `neg` / `abs` apply to it).
+    fn scalar_f16(&mut self, name: &str) -> R<Res<K>> {
+        let nsrc = if name == "v_fma_f16" { 3 } else { 2 };
+        let mut vals = Vec::new();
+        for i in 0..nsrc {
+            vals.push(self.packed_f16_src(i, false)?);
+        }
+        let r = match name {
+            "v_add_f16" => self.b.fbin(FBin::Add, vals[0], vals[1]),
+            "v_sub_f16" => self.b.fbin(FBin::Sub, vals[0], vals[1]),
+            "v_mul_f16" => self.b.fbin(FBin::Mul, vals[0], vals[1]),
+            "v_min_f16" => {
+                let lt = self.fc(FCmp::OLt, vals[0], vals[1]);
+                self.sel(lt, vals[0], vals[1])
+            }
+            "v_max_f16" => {
+                let gt = self.fc(FCmp::OGt, vals[0], vals[1]);
+                self.sel(gt, vals[0], vals[1])
+            }
+            _ => self.b.fma(vals[0], vals[1], vals[2]),
+        };
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
+    /// `v_pk_add/mul/min/max/fma_f16`: two f16 lanes in one dword, each computed as f32 and
+    /// rounded back to f16 (the modifier fields pick the source half and its sign).
+    fn packed_f16(&mut self, name: &str) -> R<Res<K>> {
+        let nsrc = if name == "v_pk_fma_f16" { 3 } else { 2 };
+        let mut word = self.k(0);
+        for hi in [false, true] {
+            let mut vals = Vec::new();
+            for i in 0..nsrc {
+                vals.push(self.packed_f16_src(i, hi)?);
+            }
+            let r = match name {
+                "v_pk_add_f16" => self.b.fbin(FBin::Add, vals[0], vals[1]),
+                "v_pk_mul_f16" => self.b.fbin(FBin::Mul, vals[0], vals[1]),
+                "v_pk_min_f16" => {
+                    let lt = self.fc(FCmp::OLt, vals[0], vals[1]);
+                    self.sel(lt, vals[0], vals[1])
+                }
+                "v_pk_max_f16" => {
+                    let gt = self.fc(FCmp::OGt, vals[0], vals[1]);
+                    self.sel(gt, vals[0], vals[1])
+                }
+                _ => self.b.fma(vals[0], vals[1], vals[2]),
+            };
+            let h = self.b.pack_half(r);
+            word = if hi {
+                let h = self.shl_k(h, 16);
+                self.ib(IBin::Or, word, h)
+            } else {
+                self.ib(IBin::Or, word, h)
+            };
+        }
+        Ok(Res::v(word))
+    }
+
     /// `v_cvt_pkrtz_f16_f32`: one f32 to f16, rounding toward zero (integer code).
     fn f16_rtz(&mut self, a: K::V) -> K::V {
         let sign = self.shr_k(a, 16);
@@ -2511,6 +2599,12 @@ impl<K: Backend> X<'_, K> {
                 let (a, b, c) = (self.mix_src(0)?, self.mix_src(1)?, self.mix_src(2)?);
                 let r = self.b.fma(a, b, c);
                 self.fout(r)
+            }
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16" => {
+                self.packed_f16(name)
+            }
+            "v_add_f16" | "v_sub_f16" | "v_mul_f16" | "v_min_f16" | "v_max_f16" | "v_fma_f16" => {
+                self.scalar_f16(name)
             }
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 let (a, b, c) = (self.mix_src(0)?, self.mix_src(1)?, self.mix_src(2)?);

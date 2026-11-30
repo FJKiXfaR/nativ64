@@ -1003,8 +1003,13 @@ it says otherwise.
      add), SDWA (select, sext, abs, neg, `dst_sel`, `dst_unused`), `v_cvt_pkrtz_f16_f32`
      (integer round-toward-zero code), `v_cvt_f16_f32` / `v_cvt_f32_f16` (`PackHalf2x16`),
      `v_pack_b32_f16`, `v_fma_mix*`, `v_cube*`, `v_cmp_class_f32`, `v_perm_b32`, `v_bfe/bfi`,
-     `v_alignbit/byte`, carries, 24-bit multiplies. f16 arithmetic, `v_pk_*`, f64 and
-     `v_swap_b32` are `Unsupported { chunk: 6 }` (plan item 11).
+     `v_alignbit/byte`, carries, 24-bit multiplies. f16 arithmetic is covered by computing in
+     f32 and rounding back to f16 (RTE): `v_add/sub/mul/min/max/fma_f16` (the low or `op_sel`
+     half of each source, result in the low half) and `v_pk_add/mul/min/max/fma_f16` (two f16
+     lanes per dword, the `op_sel` / `op_sel_hi` half pick and the per-half negate; the
+     `op_sel_hi` field names the other half, so its zero keeps the natural pairing). The other
+     `v_pk_*` (integer packed and the rest), f64 and `v_swap_b32` are `Unsupported { chunk: 6 }`
+     (plan item 11).
    * Tests (23 in `spirv/tests.rs`): `fixtures.txt` holds the `llvm-mc` hex of every
      instruction used (`[w64] ` prefix for wavefrontsize64); each case gives vectors, runs
      them on the evaluator, translates and validates with `spirv-val --target-env vulkan1.2`

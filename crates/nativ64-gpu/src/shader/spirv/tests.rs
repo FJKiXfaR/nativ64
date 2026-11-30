@@ -1011,6 +1011,67 @@ fn half_precision_conversions() {
 }
 
 #[test]
+fn packed_half_ops() {
+    let two = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
+    let three = |a: u32, b: u32, c: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b), (V2, c)])) };
+    let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
+    // v0 holds f16 1.0 and 2.0, v1 holds 1.5 and 3.0, v2 holds 0.5 and 1.0
+    let a = 0x4000_3c00;
+    let b = 0x4200_3e00;
+    let c = 0x3c00_3800;
+    check(
+        &["v_pk_add_f16 v3, v0, v1"],
+        &[(two(a, b), one(0x4500_4100))],
+    );
+    check(
+        &["v_pk_mul_f16 v3, v0, v1"],
+        &[(two(a, b), one(0x4600_3e00))],
+    );
+    check(
+        &["v_pk_max_f16 v3, v0, v1"],
+        &[(two(a, b), one(0x4200_3e00))],
+    );
+    check(
+        &["v_pk_fma_f16 v3, v0, v1, v2"],
+        &[(three(a, b, c), one(0x4700_4000))],
+    );
+    // the op_sel field sends the high half of v0 to the low result
+    check(
+        &["v_pk_add_f16 v3, v0, v1 op_sel:[1,0]"],
+        &[(two(a, b), one(0x4500_4300))],
+    );
+    // op_sel_hi sends the low half of v0 to the high result
+    check(
+        &["v_pk_add_f16 v3, v0, v1 op_sel_hi:[1,0]"],
+        &[(two(a, b), one(0x4400_4100))],
+    );
+}
+
+#[test]
+fn scalar_half_ops() {
+    let two = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
+    let three = |a: u32, b: u32, c: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b), (V2, c)])) };
+    let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
+    // 1.0, 1.5 and 0.5 in the low halves; the result is the low half
+    let (a, b, c) = (0x3c00, 0x3e00, 0x3800);
+    check(&["v_add_f16 v3, v0, v1"], &[(two(a, b), one(0x4100))]);
+    check(&["v_sub_f16 v3, v0, v1"], &[(two(a, b), one(0xb800))]);
+    check(&["v_mul_f16 v3, v0, v1"], &[(two(a, b), one(0x3e00))]);
+    check(&["v_max_f16 v3, v0, v1"], &[(two(a, b), one(0x3e00))]);
+    check(&["v_min_f16 v3, v0, v1"], &[(two(a, b), one(0x3c00))]);
+    check(
+        &["v_fma_f16 v3, v0, v1, v2"],
+        &[(three(a, b, c), one(0x4000))],
+    );
+    // op_sel picks the high half of v0 (2.0 in the packed test above is not here: this value
+    // has 0x3c00 in both halves, so add 1.0 to 1.5)
+    check(
+        &["v_add_f16 v3, v0, v1 op_sel:[1,0]"],
+        &[(two(0x3c00_3c00, b), one(0x4100))],
+    );
+}
+
+#[test]
 fn cube_map_ops() {
     let xyz = |x: f32, y: f32, z: f32| -> Io {
         Box::leak(Box::new([(V0, f(x)), (V1, f(y)), (V2, f(z))]))
