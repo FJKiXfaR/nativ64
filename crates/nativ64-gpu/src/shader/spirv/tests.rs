@@ -4678,10 +4678,43 @@ pub(crate) mod stage {
         let t = translate_full(&cs_blob(&lines, &c), None);
         assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 0);
-        // a UAV row: which slot is which is not known
+        // every row of the table names a UAV: the run-time slot is a UAV too
+        c.used = vec![(3, 8, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 0);
+        // rows of both kinds: which slot is which is not known
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("no used-resource row"), "{op}");
+    }
+
+    #[test]
+    fn a_run_time_slot_is_a_uav_when_its_table_names_only_uavs() {
+        // the same table, but the image is stored: only a UAV offers an image store
+        let lines = [
+            "s_lshl_b32 s10, s4, 5",
+            "s_add_u32 s2, s5, s10",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "s_waitcnt lgkmcnt(0)",
+            "v_mov_b32 v6, 0",
+            "v_mov_b32 v8, 0",
+            "v_mov_b32 v9, 0",
+            "v_mov_b32 v10, 0",
+            "v_mov_b32 v11, 0",
+            "image_store v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(3, 8, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1);
+        // a store's descriptor is a UAV even when the table has rows of both kinds: the
+        // instruction itself says it writes
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1);
     }
 
     #[test]
@@ -4737,10 +4770,22 @@ pub(crate) mod stage {
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("image_store") && op.contains("kind 0"), "{op}");
-        // a slot no used row names
+        // a whole table of UAVs: the load reads the UAV even without a row at its offset
         c.used = vec![(3, 8, 5)];
         lines[9] = "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
-        let (_, op) = refused_cs(&cs_blob(&lines, &c));
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        // a run-time offset through a table of both kinds names no slot
+        lines[3] = "s_lshl_b32 s10, s4, 5";
+        lines[4] = "s_add_u32 s2, s5, s10";
+        lines[5] = "s_mov_b32 s3, 0";
+        lines[6] = "s_load_dwordx8 s[24:31], s[2:3], null";
+        lines[7] = "s_waitcnt lgkmcnt(0)";
+        let mut mixed = lines.clone();
+        mixed.truncate(9);
+        mixed.push("image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm");
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        let (_, op) = refused_cs(&cs_blob(&mixed, &c));
         assert!(op.contains("no used-resource row"), "{op}");
     }
 

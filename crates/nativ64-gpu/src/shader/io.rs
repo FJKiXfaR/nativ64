@@ -272,6 +272,20 @@ impl StageIo {
             .map(|u| u.kind)
     }
 
+    /// The kind of every descriptor of the table in user SGPR `sgpr`, when every row that names
+    /// the table names the same one: an image whose descriptor is loaded at a run-time offset
+    /// (no row names that offset) can still tell its SRV from a UAV.
+    pub fn descriptor_kind_only(&self, sgpr: u16) -> Option<u8> {
+        let used = match self {
+            Self::Compute(c) => &c.used,
+            Self::Mesh(m) => &m.used,
+            _ => return None,
+        };
+        let mut kinds = used.iter().filter(|u| u.sgpr == sgpr).map(|u| u.kind);
+        let first = kinds.next()?;
+        kinds.all(|k| k == first).then_some(first)
+    }
+
     /// Whether a used-resource row calls some descriptor a UAV (compute and mesh programs;
     /// the other stages carry no rows and have none).
     pub fn has_uav_rows(&self) -> bool {

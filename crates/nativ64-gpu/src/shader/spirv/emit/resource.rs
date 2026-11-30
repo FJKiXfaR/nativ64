@@ -50,6 +50,10 @@ pub(in crate::shader::spirv) struct Analysis {
     /// The table loads whose numeric words the program computes with: they are read from the
     /// view table.
     numeric_loads: HashSet<(usize, usize)>,
+    /// By the dword of a descriptor loaded from a used table: that table's user SGPR, so that an
+    /// image whose descriptor is loaded at a run-time offset still finds its slot's kind when
+    /// every row of the table names the same one.
+    table_of_load: HashMap<Val, u16>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
     /// address the program read from memory or computed from it, which the backend cannot
     /// translate (`Translated::memory_addresses`).
@@ -289,6 +293,7 @@ pub(in crate::shader::spirv) fn analyze(
         loaded: HashSet::new(),
         numeric: HashSet::new(),
         numeric_loads: HashSet::new(),
+        table_of_load: HashMap::new(),
         memory_addresses: false,
         image_writes: f.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| {
@@ -314,6 +319,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
             a.table_loads.insert((b, k), n);
             a.loaded.extend(i.dsts.iter().map(|d| d.1));
+            a.table_of_load.extend(i.dsts.iter().map(|d| (d.1, n)));
             if name == "s_load_dwordx8" {
                 a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
             } else if name == "s_load_dwordx4" {
@@ -389,6 +395,15 @@ pub(in crate::shader::spirv) fn analyze(
                             a.origin.insert(p.dst, o);
                         }
                     }
+                    let mut tables = p.args.iter().filter_map(|(_, s)| match s {
+                        Src::Val(v) if *v != p.dst => a.table_of_load.get(v).copied(),
+                        _ => None,
+                    });
+                    if let Some(t) = tables.next() {
+                        if tables.all(|x| x == t) {
+                            a.table_of_load.insert(p.dst, t);
+                        }
+                    }
                 }
             }
             for i in blk.insts.iter().filter(|i| is_copy(i)) {
@@ -403,6 +418,9 @@ pub(in crate::shader::spirv) fn analyze(
                             }
                             if let Some(&o) = a.origin.get(v) {
                                 a.origin.insert(*val, o);
+                            }
+                            if let Some(&t) = a.table_of_load.get(v) {
+                                a.table_of_load.insert(*val, t);
                             }
                         }
                     }
@@ -2118,14 +2136,28 @@ impl<'a> Tr<'a> {
         if origin.is_none() && !loaded {
             return refuse("an image that is not loaded from a table slot at a constant offset");
         }
+        // A descriptor loaded at a run-time offset has no row naming that offset: the table's
+        // own rows still give its kind when they all name the same one.
+        let table_kind = first
+            .and_then(|v| self.res().analysis.table_of_load.get(&v).copied())
+            .and_then(|sgpr| self.io().descriptor_kind_only(sgpr));
         // Only compute and mesh programs carry used-resource rows. A load in a vertex or pixel
         // program is taken as a read of an SRV (a typed texture fetch) [unverified: a UAV
         // load in a graphics stage would be read through the wrong binding].
+        // An image store's resource is a UAV by the instruction's own semantics (the hardware
+        // writes through it; an SRV would fault on the console), so a missing row does not
+        // stop it when the descriptor came from a table the program uses.
+        let store_kind = (store && loaded).then_some(3u8);
         let kind = match origin {
-            Some((sgpr, offset)) => self.io().descriptor_kind(sgpr, offset).or_else(|| {
-                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
-                (!store && graphics).then_some(0)
-            }),
+            Some((sgpr, offset)) => self
+                .io()
+                .descriptor_kind(sgpr, offset)
+                .or(table_kind)
+                .or(store_kind)
+                .or_else(|| {
+                    let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+                    (!store && graphics).then_some(0)
+                }),
             // a slot the program indexes at run time: a read is an SRV's when no row of the
             // program is a UAV (the rows do not say which slot is which)
             None => {
@@ -2138,7 +2170,9 @@ impl<'a> Tr<'a> {
                          pixel program that writes images",
                     );
                 }
-                (!store && !self.io().has_uav_rows()).then_some(0)
+                table_kind
+                    .or(store_kind)
+                    .or_else(|| (!store && !self.io().has_uav_rows()).then_some(0))
             }
         };
         let Some(kind) = kind else {
@@ -2319,7 +2353,14 @@ impl<'a> Tr<'a> {
         if origin.is_none() && !loaded {
             return refuse("an image that is not loaded from a table slot at a constant offset");
         }
-        if let Some(kind) = origin.and_then(|(sgpr, off)| self.io().descriptor_kind(sgpr, off)) {
+        let kind = origin
+            .and_then(|(sgpr, off)| self.io().descriptor_kind(sgpr, off))
+            .or_else(|| {
+                first
+                    .and_then(|v| self.res().analysis.table_of_load.get(&v).copied())
+                    .and_then(|sgpr| self.io().descriptor_kind_only(sgpr))
+            });
+        if let Some(kind) = kind {
             if kind != 3 {
                 return refuse(&format!("{name} on a resource of kind {kind}"));
             }

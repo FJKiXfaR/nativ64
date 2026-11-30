@@ -1218,6 +1218,12 @@ it says otherwise.
      answers for every stage, which is what an `image_load`/`image_store` needs to tell an SRV
      from a UAV. Before that only a compute program knew its descriptor kinds, so a pixel shader
      that loaded an image from a table slot stopped on chunk 9.
+     A descriptor loaded at a run-time offset has no row naming that offset; when every row of
+     its table names the same kind (`StageIo::descriptor_kind_only`), that kind is used, and an
+     `image_store` needs no row at all: the store's instruction says its resource is written
+     through, i.e. a UAV (the console would fault through an SRV). Tests: a dynamic-slot load
+     through a UAV-only table reads, the mixed table still refuses, and a dynamic-slot store
+     writes through either table.
    * Tests (synthetic VS/PS from `fixtures.txt`, each validated with `spirv-val`): loaded
      CBV + `s_buffer_load`, dynamic table and buffer offsets, Built V# from a root descriptor
      with offen / idxen loads and a store, raw `s_load`, loaded T# + constant S# (and
