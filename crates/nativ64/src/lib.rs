@@ -60,6 +60,7 @@ pub mod format_message;
 pub mod gameinput;
 pub mod gdi32;
 pub mod handles;
+pub mod imm32;
 mod log;
 pub mod mmdevapi;
 pub mod msvcp140;
@@ -145,6 +146,7 @@ pub static TABLES: &[&[Export]] = &[
     gameinput::EXPORTS,
     gdi32::EXPORTS,
     gdi32::opengl32::EXPORTS,
+    imm32::EXPORTS,
     secur32::EXPORTS,
     shell32::EXPORTS,
     format_message::EXPORTS,
