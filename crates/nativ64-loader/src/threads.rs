@@ -14,6 +14,7 @@ const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;
 
 /// A loaded image that gets thread notifications: a package DLL, or the main image last.
+#[derive(Clone)]
 pub(crate) struct Module {
     pub base: u64,
     /// `DllMain` of a DLL; `None` for the exe and for a DLL without entry point.
@@ -33,6 +34,28 @@ static IMAGES: Mutex<Option<Arc<ThreadImages>>> = Mutex::new(None);
 pub(crate) fn install(images: ThreadImages) {
     *IMAGES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(images));
     nativ64::process::set_thread_hooks(attach, detach);
+}
+
+/// Adds a package DLL mapped at run time to what new threads attach to (its `DllMain` and TLS),
+/// and its TLS to the images a new thread's `ThreadLocalStoragePointer` covers.
+pub(crate) fn add_runtime_dll(module: Module, tls: Option<(usize, TlsInfo)>) {
+    let mut g = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(images) = g.as_mut() else { return };
+    let mut new = Arc::new(ThreadImages {
+        tls_images: images.tls_images.clone(),
+        modules: images.modules.clone(),
+    });
+    if let Some((index, info)) = tls {
+        Arc::get_mut(&mut new)
+            .expect("a fresh arc")
+            .tls_images
+            .push((index, info));
+    }
+    Arc::get_mut(&mut new)
+        .expect("a fresh arc")
+        .modules
+        .push(module);
+    *images = new;
 }
 
 struct Guard {
@@ -74,6 +97,8 @@ pub(crate) fn attach() -> *mut c_void {
         (!images.tls_images.is_empty()).then(|| unsafe { ThreadTls::new(&images.tls_images) });
     if let Some(b) = block.as_mut() {
         teb.set_tls_pointer(b.array());
+        // a package DLL loaded at run time fills its TLS slot in every live thread
+        unsafe { tls::register_thread(b as *mut ThreadTls) };
     }
     for m in &images.modules {
         notify(m, DLL_THREAD_ATTACH);
@@ -93,7 +118,11 @@ pub(crate) fn detach(guard: *mut c_void) {
         return;
     }
     // SAFETY: `guard` comes from `attach` on this thread and is released once.
-    let g = unsafe { Box::from_raw(guard.cast::<Guard>()) };
+    let mut g = unsafe { Box::from_raw(guard.cast::<Guard>()) };
+    if let Some(b) = g._tls.as_mut() {
+        // SAFETY: registered in `attach` on this thread, dropped just below.
+        unsafe { tls::unregister_thread(b as *mut ThreadTls) };
+    }
     for m in g.images.modules.iter().rev() {
         notify(m, DLL_THREAD_DETACH);
     }

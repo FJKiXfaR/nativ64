@@ -90,6 +90,55 @@ pub fn clear_modules() {
     MODULES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// The base's runtime module loader: maps and registers a package DLL the guest names at
+/// `LoadLibrary` time, returning its base (None: not found, or the base could not load it).
+pub type ModuleLoader = fn(&str) -> Option<usize>;
+
+static MODULE_LOADER: Mutex<Option<ModuleLoader>> = Mutex::new(None);
+
+/// Installs the runtime module loader (by the base, when it can map package DLLs after start).
+pub fn set_module_loader(loader: ModuleLoader) {
+    *MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner()) = Some(loader);
+}
+
+/// Removes the runtime module loader (tests).
+pub fn clear_module_loader() {
+    *MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Asks the base to map and register the package DLL `name` now. `None` when the base has no
+/// loader or the load failed; a failure never unwinds into the guest (the loader reports it and
+/// the caller answers a `LoadLibrary` error).
+pub fn load_module(name: &str) -> Option<usize> {
+    let loader = {
+        let g = MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner());
+        *g
+    }?;
+    // A load started from inside another load (a DllMain calling LoadLibrary) would re-enter the
+    // loader's own lock: refuse it like a failed load instead of deadlocking the thread.
+    std::thread_local! {
+        static LOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if LOADING.with(|l| l.get()) {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        WARNED.get_or_init(|| {
+            eprintln!("nativ64: a LoadLibrary inside a module load was refused");
+        });
+        return None;
+    }
+    LOADING.with(|l| l.set(true));
+    // A bug in the loader must fail the call, not take the title down with it.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(name)));
+    LOADING.with(|l| l.set(false));
+    match r {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("nativ64: the module loader failed on {name}");
+            None
+        }
+    }
+}
+
 /// A registered module by file name (case-insensitive; `.dll` optional).
 pub fn registered_module(name: &str) -> Option<RegisteredModule> {
     let want = name.to_ascii_lowercase();
@@ -315,5 +364,30 @@ mod thread_tests {
         disable_thread_calls(0xdead_0000);
         disable_thread_calls(0xdead_0000);
         assert!(thread_calls_disabled(0xdead_0000));
+    }
+
+    #[test]
+    fn a_module_loader_failure_or_panic_is_a_load_failure() {
+        fn missing(_: &str) -> Option<usize> {
+            None
+        }
+        fn panics(_: &str) -> Option<usize> {
+            panic!("the test loader fails");
+        }
+        clear_module_loader();
+        assert_eq!(load_module("x.dll"), None);
+        set_module_loader(missing);
+        assert_eq!(load_module("x.dll"), None);
+        // A bug in the loader must not unwind into the guest: the call answers None.
+        set_module_loader(panics);
+        assert_eq!(load_module("x.dll"), None);
+        // A loader that is re-entered from its own load (a DllMain calling LoadLibrary) fails
+        // instead of deadlocking.
+        fn reentrant(name: &str) -> Option<usize> {
+            load_module(name)
+        }
+        set_module_loader(reentrant);
+        assert_eq!(load_module("x.dll"), None);
+        clear_module_loader();
     }
 }

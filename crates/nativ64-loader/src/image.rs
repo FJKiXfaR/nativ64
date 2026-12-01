@@ -64,6 +64,14 @@ pub struct Image {
     exports: Arc<Exports>,
     /// TLS index (slot in `ThreadLocalStoragePointer`) and directory.
     tls: Option<(usize, TlsInfo)>,
+    /// The options the image was loaded with; the runtime loader maps later package DLLs with
+    /// the same search directories and native-module overrides.
+    opts: LoadOptions,
+    /// The first free static TLS index (what a runtime-loaded DLL takes next).
+    next_tls: usize,
+    /// The package DLLs mapped for this image (lowercase name to base), for a runtime load's
+    /// import binding: they are live, an import of one must not map a second copy.
+    mapped: HashMap<String, u64>,
     _stubs: Option<StubPage>,
     _trace: Option<TracePage>,
 }
@@ -90,11 +98,18 @@ impl Image {
             }
         }
         img.dlls = std::mem::take(&mut ctx.dlls);
+        img.mapped = img
+            .dlls
+            .iter()
+            .map(|d| (d.name().to_string(), d.base()))
+            .collect();
+        img.next_tls = ctx.next_tls;
+        img.opts = opts.clone();
         Ok(img)
     }
 
     /// Maps one image (the main one, or a DLL given as `(name, path)`).
-    fn load_one(
+    pub(crate) fn load_one(
         data: &[u8],
         ctx: &mut Ctx,
         base_hint: Option<u64>,
@@ -120,6 +135,9 @@ impl Image {
             dlls: Vec::new(),
             exports: Arc::new(Exports::default()),
             tls: None,
+            opts: LoadOptions::default(),
+            next_tls: 1,
+            mapped: HashMap::new(),
             _stubs: None,
             _trace: None,
         };
@@ -160,6 +178,11 @@ impl Image {
     /// Size in bytes of the mapping.
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// The image's static TLS index and directory, if it has a TLS directory (runtime loads).
+    pub(crate) fn tls_info(&self) -> Option<&(usize, TlsInfo)> {
+        self.tls.as_ref()
     }
 
     pub fn entry_point(&self) -> u64 {
@@ -291,23 +314,7 @@ impl Image {
                     } else {
                         self.cstr((thunk as u32).wrapping_add(2))?
                     };
-                    let from_dll = dll.and_then(|d| {
-                        let r = if by_ordinal {
-                            ExportRef::Ordinal((thunk & 0xffff) as u16)
-                        } else {
-                            ExportRef::Name(&name)
-                        };
-                        ctx.dlls[d].exports.get(r)
-                    });
-                    let found = from_dll.or_else(|| {
-                        if by_ordinal {
-                            nativ64::lookup_ordinal(&module, (thunk & 0xffff) as u16)
-                        } else {
-                            nativ64::lookup(&module, &name)
-                                .or_else(|| nativ64_gpu::lookup(&module, &name))
-                        }
-                        .map(|e| e.addr as u64)
-                    });
+                    let found = resolve_import(ctx, &module, by_ordinal, thunk, &name, dll);
                     let idx = self.imports.len();
                     let shown = format!("{module}!{name}");
                     self.imports.push(ImportEntry {
@@ -374,23 +381,7 @@ impl Image {
                     } else {
                         self.cstr((thunk as u32).wrapping_add(2))?
                     };
-                    let from_dll = dll.and_then(|d| {
-                        let r = if by_ordinal {
-                            ExportRef::Ordinal((thunk & 0xffff) as u16)
-                        } else {
-                            ExportRef::Name(&name)
-                        };
-                        ctx.dlls[d].exports.get(r)
-                    });
-                    let found = from_dll.or_else(|| {
-                        if by_ordinal {
-                            nativ64::lookup_ordinal(&module, (thunk & 0xffff) as u16)
-                        } else {
-                            nativ64::lookup(&module, &name)
-                                .or_else(|| nativ64_gpu::lookup(&module, &name))
-                        }
-                        .map(|e| e.addr as u64)
-                    });
+                    let found = resolve_import(ctx, &module, by_ordinal, thunk, &name, dll);
                     let idx = self.imports.len();
                     let shown = format!("{module}!{name}");
                     self.imports.push(ImportEntry {
@@ -513,6 +504,32 @@ impl Image {
         }
     }
 
+    /// Enables loading the package DLLs of the search directories on demand: the guest's
+    /// `LoadLibrary` of a name nothing mapped at start asks the runtime loader
+    /// (`crate::runtime`). Called by [`run_main`](Self::run_main); a test or an embedder that
+    /// runs the entry itself calls it once after loading.
+    pub fn enable_runtime_loading(&self) {
+        crate::runtime::install(&self.opts, self.next_tls, &self.mapped);
+    }
+
+    /// Registers this image with nativ64 (`GetModuleHandle`, `GetProcAddress`, fault reports).
+    pub(crate) fn register_self(&self) {
+        nativ64::process::register_image_range(self.base as usize, self.size);
+        let ex = self.exports.clone();
+        nativ64::process::register_module(
+            &self.name,
+            &self.path,
+            self.base as usize,
+            Arc::new(move |r| ex.get(r).map(|a| a as usize)),
+        );
+    }
+
+    /// Forgets this image's registration (a rollback of a failed runtime load).
+    pub(crate) fn unregister_self(&self) {
+        nativ64::process::unregister_module(&self.name);
+        nativ64::process::unregister_image_range(self.base as usize);
+    }
+
     /// Runs the package DLLs' initialisation and the entry point as an EXE
     /// `extern "win64" fn() -> u32` on a new thread with a 64 MiB stack, a TEB/PEB and static
     /// TLS; returns its result. Before the entry, each DLL in dependency order gets its TLS
@@ -547,6 +564,8 @@ impl Image {
         let tls = self.tls.clone();
         images.extend(tls.clone());
         nativ64::process::set_default_stack_reserve(self.stack_reserve as usize);
+        // Package DLLs the guest names at run time are mapped on demand from here on.
+        self.enable_runtime_loading();
         crate::threads::install(crate::threads::ThreadImages {
             tls_images: images.clone(),
             modules: self
@@ -676,7 +695,41 @@ pub(crate) fn current_stack() -> Result<(usize, usize), LoadError> {
 }
 
 /// Module file name as a map key: lowercase, `.dll` added when there is no extension.
-fn module_key(name: &str) -> String {
+/// Where an import of `module`'s `name`/ordinal binds: the package DLL mapped in this load
+/// (`dll`), a module the runtime load knows is live (its registered exports), then nativ64's own
+/// modules. `None`: a trap stub.
+fn resolve_import(
+    ctx: &Ctx<'_>,
+    module: &str,
+    by_ordinal: bool,
+    thunk: u64,
+    name: &str,
+    dll: Option<usize>,
+) -> Option<u64> {
+    let r = if by_ordinal {
+        ExportRef::Ordinal((thunk & 0xffff) as u16)
+    } else {
+        ExportRef::Name(name)
+    };
+    let from_dll = dll.and_then(|d| ctx.dlls[d].exports.get(r));
+    let from_registered = if ctx.mapped.contains_key(&module_key(module)) {
+        nativ64::process::registered_module(module)
+            .and_then(|m| m.export(r))
+            .map(|a| a as u64)
+    } else {
+        None
+    };
+    from_dll.or(from_registered).or_else(|| {
+        if by_ordinal {
+            nativ64::lookup_ordinal(module, (thunk & 0xffff) as u16)
+        } else {
+            nativ64::lookup(module, name).or_else(|| nativ64_gpu::lookup(module, name))
+        }
+        .map(|e| e.addr as u64)
+    })
+}
+
+pub(crate) fn module_key(name: &str) -> String {
     let n = name.to_ascii_lowercase();
     if n.contains('.') {
         n
@@ -710,37 +763,65 @@ fn named_dlls(data: &[u8]) -> Vec<String> {
 }
 
 /// State shared while mapping an image and the package DLLs it needs.
-struct Ctx<'a> {
+pub(crate) struct Ctx<'a> {
     opts: &'a LoadOptions,
     /// Files of the search directories by lowercase name (earlier directories win).
     files: HashMap<String, PathBuf>,
     /// Module key to its index in `dlls`; `None` while it is being loaded (cycle guard).
     state: HashMap<String, Option<usize>>,
     /// Loaded DLLs, dependencies first.
-    dlls: Vec<Image>,
-    next_tls: usize,
+    pub(crate) dlls: Vec<Image>,
+    pub(crate) next_tls: usize,
+    /// Modules already mapped and live elsewhere in the process, by lowercase file name: an
+    /// import of one binds to its registered exports instead of mapping a second copy.
+    mapped: HashMap<String, u64>,
+}
+
+/// The `.dll` files of the search directories by lowercase name (earlier directories win).
+pub(crate) fn scan_dll_files(opts: &LoadOptions) -> HashMap<String, PathBuf> {
+    let mut files = HashMap::new();
+    for d in &opts.search_dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.ends_with(".dll") && e.path().is_file() {
+                files.entry(n).or_insert_with(|| e.path());
+            }
+        }
+    }
+    files
 }
 
 impl<'a> Ctx<'a> {
     fn new(opts: &'a LoadOptions) -> Ctx<'a> {
-        let mut files = HashMap::new();
-        for d in &opts.search_dirs {
-            let Ok(rd) = std::fs::read_dir(d) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                if n.ends_with(".dll") && e.path().is_file() {
-                    files.entry(n).or_insert_with(|| e.path());
-                }
-            }
+        Ctx {
+            opts,
+            files: scan_dll_files(opts),
+            state: HashMap::new(),
+            dlls: Vec::new(),
+            next_tls: 1,
+            mapped: HashMap::new(),
         }
+    }
+
+    /// A context for mapping one DLL at run time: the same directories, the static TLS index
+    /// the process is at (`next_tls`), and the modules already live in the process (`mapped`,
+    /// lowercase file name to base).
+    pub(crate) fn for_runtime(
+        opts: &'a LoadOptions,
+        files: HashMap<String, PathBuf>,
+        next_tls: usize,
+        mapped: HashMap<String, u64>,
+    ) -> Ctx<'a> {
         Ctx {
             opts,
             files,
             state: HashMap::new(),
             dlls: Vec::new(),
-            next_tls: 1,
+            next_tls,
+            mapped,
         }
     }
 
@@ -758,6 +839,11 @@ impl<'a> Ctx<'a> {
         }
         if let Some(st) = self.state.get(&key) {
             return Ok(*st);
+        }
+        // A module mapped elsewhere in the process (at start, or by an earlier runtime load) is
+        // bound to, not mapped again (see `bind_imports`).
+        if self.mapped.contains_key(&key) {
+            return Ok(None);
         }
         let Some(path) = self.files.get(&key).cloned() else {
             return Ok(None);

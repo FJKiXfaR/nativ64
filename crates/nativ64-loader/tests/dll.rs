@@ -24,6 +24,14 @@ const EXPORT_DIR: usize = 0x400;
 const COUNTER: usize = 0x700;
 const REASON: usize = 0x704;
 const RELOC: usize = 0x900;
+const FUNC_IMPORTED: usize = 0x160;
+const IMPORT_DESC: usize = 0x580;
+const IMPORT_OFT: usize = 0x5c0;
+const IMPORT_THUNK: usize = 0x5c8;
+const IMPORT_IAT: usize = 0x5e0;
+const IMPORT_MODULE: usize = 0x600;
+const IMPORT_FUNC: usize = 0x620;
+const IMPORTED_NAME: usize = 0x540;
 
 const TLS_VALUE: u32 = 0x0BAD_CAFE;
 const ORDINAL_BASE: u32 = 5;
@@ -90,6 +98,9 @@ struct DllSpec {
     /// DllMain return value.
     main_returns: u32,
     tls: bool,
+    /// An import `(module, function)` this DLL binds and exports as `imported` (a function
+    /// returning what the imported function returns).
+    import: Option<(&'static str, &'static str)>,
 }
 
 impl Default for DllSpec {
@@ -98,6 +109,7 @@ impl Default for DllSpec {
             first: "answer",
             main_returns: 1,
             tls: false,
+            import: None,
         }
     }
 }
@@ -135,13 +147,30 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
             vec![0xB8, 9, 0, 0, 0, 0xC3]
         };
         t[FUNC_ORD..FUNC_ORD + ord_code.len()].copy_from_slice(&ord_code);
+        if let Some((module, function)) = spec.import {
+            // imported: sub rsp,0x28 ; call [rip+IAT] ; add rsp,0x28 ; ret
+            let mut c = vec![0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15];
+            c.extend(rip(IMPORT_IAT, FUNC_IMPORTED + 10));
+            c.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
+            t[FUNC_IMPORTED..FUNC_IMPORTED + c.len()].copy_from_slice(&c);
+            put32(t, IMPORT_DESC + 12, r(IMPORT_MODULE));
+            put32(t, IMPORT_DESC + 16, r(IMPORT_IAT));
+            put32(t, IMPORT_OFT, r(IMPORT_THUNK));
+            put64(t, IMPORT_THUNK, r(IMPORT_FUNC) as u64);
+            put64(t, IMPORT_IAT, r(IMPORT_FUNC) as u64);
+            // the import thunk points two bytes before the name (one pad byte, then the name)
+            t[IMPORT_FUNC + 2..IMPORT_FUNC + 2 + function.len()]
+                .copy_from_slice(function.as_bytes());
+            t[IMPORT_MODULE..IMPORT_MODULE + module.len()].copy_from_slice(module.as_bytes());
+        }
 
         // export directory: Base 5, 4 functions, 3 names
         let d = EXPORT_DIR;
         put32(t, d + 12, r(0x520));
         put32(t, d + 16, ORDINAL_BASE);
-        put32(t, d + 20, 4);
-        put32(t, d + 24, 3);
+        let extra = u32::from(spec.import.is_some());
+        put32(t, d + 20, 4 + extra);
+        put32(t, d + 24, 3 + extra);
         put32(t, d + 28, r(0x440));
         put32(t, d + 32, r(0x460));
         put32(t, d + 36, r(0x480));
@@ -149,6 +178,12 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
         put32(t, 0x444, r(FUNC_ORD));
         put32(t, 0x448, r(0x4e0)); // forwarder strings lie inside the directory range
         put32(t, 0x44c, r(0x500));
+        if spec.import.is_some() {
+            put32(t, 0x450, r(FUNC_IMPORTED));
+            put32(t, 0x46c, r(IMPORTED_NAME));
+            put16(t, 0x486, 4);
+            t[IMPORTED_NAME..IMPORTED_NAME + 8].copy_from_slice(b"imported");
+        }
         // names in lexical order: <first>, badfwd, fwd (the first one must sort before)
         put32(t, 0x460, r(0x4a0));
         put32(t, 0x464, r(0x4c0));
@@ -175,6 +210,9 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
         }
     }
     dir_entry(&mut f, 0, TEXT_RVA + EXPORT_DIR, 0x200);
+    if spec.import.is_some() {
+        dir_entry(&mut f, 1, TEXT_RVA + IMPORT_DESC, 40);
+    }
     if spec.tls {
         dir_entry(&mut f, 9, TEXT_RVA + TLS_DIR, 40);
     }
@@ -465,5 +503,120 @@ fn a_dll_named_by_a_package_dll_is_mapped_too() {
     let img = Image::load(&exe, &opts(&dir)).unwrap();
     // The importer's DLL and the one it names; not the broken, absent or unnamed ones.
     assert_eq!(img.dlls().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A shipped DLL whose name nothing maps at start, as a plug-in loader asks for it with
+/// `GetModuleHandleA` then `LoadLibraryA`: it is mapped, registered and initialised on demand,
+/// and its exports are reachable; a failed load answers None (the caller sees a load failure).
+#[test]
+fn an_unknown_package_dll_is_mapped_on_demand() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("ondemand");
+    std::fs::write(dir.join("lazy.dll"), build_dll(&DllSpec::default())).unwrap();
+    std::fs::write(
+        dir.join("lazytls.dll"),
+        build_dll(&DllSpec {
+            tls: true,
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    assert!(img.dlls().is_empty(), "nothing is mapped at start");
+    img.enable_runtime_loading();
+    assert!(registered_module("lazy").is_none());
+
+    let base = nativ64::process::load_module("lazy.dll").expect("mapped on demand");
+    let m = registered_module("lazy").expect("registered");
+    assert_eq!(m.base, base);
+    let answer = m.export(ExportRef::Name("answer")).expect("export");
+    // `answer` returns the DllMain call count: the module was initialised exactly once.
+    let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(answer) };
+    assert_eq!(f(), 1);
+    // A second request for the same module is the same handle.
+    assert_eq!(nativ64::process::load_module("lazy.dll"), Some(base));
+
+    // A DLL with static TLS gets a slot and loads too (its TLS data is per thread; this host
+    // thread is not a guest thread, so only the mapping and initialisation are checked).
+    let tls = nativ64::process::load_module("lazytls.dll").expect("mapped on demand");
+    assert!(nativ64::process::image_base_of(tls).is_some());
+
+    assert!(nativ64::process::load_module("absent.dll").is_none());
+    nativ64::process::unregister_image_range(base);
+    nativ64::process::unregister_image_range(tls);
+    nativ64::process::clear_module_loader();
+    nativ64::process::clear_modules();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Mapping failures and a `DllMain` that answers FALSE are load failures: the registration is
+/// rolled back, and the call is retried from scratch next time instead of being remembered.
+#[test]
+fn a_failed_on_demand_load_answers_none_and_rolls_back() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("ondemand-fail");
+    std::fs::write(dir.join("broken.dll"), b"not an image").unwrap();
+    std::fs::write(
+        dir.join("refuse.dll"),
+        build_dll(&DllSpec {
+            main_returns: 0,
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    img.enable_runtime_loading();
+
+    assert!(nativ64::process::load_module("absent.dll").is_none());
+    assert!(nativ64::process::load_module("broken.dll").is_none());
+    assert!(nativ64::process::load_module("refuse.dll").is_none());
+    assert!(
+        registered_module("refuse").is_none(),
+        "a refused DllMain is unregistered on rollback"
+    );
+    // A failure is not cached: a later call tries again and fails again, without a stale entry.
+    assert!(nativ64::process::load_module("refuse.dll").is_none());
+    assert!(nativ64::process::load_module("broken.dll").is_none());
+    nativ64::process::clear_module_loader();
+    nativ64::process::clear_modules();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A DLL loaded on demand that imports a DLL mapped at start binds to the live module's exports:
+/// no second copy is mapped and the import resolves to the already-loaded export.
+#[test]
+fn a_runtime_loaded_dll_binds_to_a_startup_dll() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("ondemand-import");
+    std::fs::write(dir.join("startup.dll"), build_dll(&DllSpec::default())).unwrap();
+    std::fs::write(
+        dir.join("lazy.dll"),
+        build_dll(&DllSpec {
+            import: Some(("startup.dll", "answer")),
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    let exe = build_exe("startup.dll", Imp::Name("answer"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    assert_eq!(img.dlls().len(), 1, "the startup DLL");
+    // The entry point registers the startup DLL and enables the runtime loader.
+    img.run_main().expect("the entry point");
+    let base = nativ64::process::load_module("lazy.dll").expect("mapped on demand");
+    let m = registered_module("lazy").expect("registered");
+    assert_eq!(m.base, base);
+    // `imported` calls the import: the startup DLL's DllMain-count reader.
+    let imported = m
+        .export(ExportRef::Name("imported"))
+        .expect("the imported-call export");
+    let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(imported) };
+    assert_eq!(f(), 1, "the import bound to the live startup DLL");
+    assert_eq!(img.dlls().len(), 1, "the startup DLL was not mapped twice");
+    nativ64::process::unregister_image_range(base);
+    nativ64::process::clear_module_loader();
+    nativ64::process::clear_modules();
     std::fs::remove_dir_all(&dir).unwrap();
 }
