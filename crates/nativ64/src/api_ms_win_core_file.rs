@@ -124,6 +124,18 @@ unsafe fn transfer(
             if r < 0 && errno() == libc::EINTR {
                 continue;
             }
+            // A pipe, terminal or socket (the standard handles) has no offset.
+            if r < 0 && errno() == libc::ESPIPE {
+                let r = if write {
+                    libc::write(fd, buf as *const c_void, n as usize)
+                } else {
+                    libc::read(fd, buf as *mut c_void, n as usize)
+                };
+                if r < 0 && errno() == libc::EINTR {
+                    continue;
+                }
+                break r;
+            }
             break r;
         };
         if got >= 0 && ov.is_null() {
@@ -549,6 +561,13 @@ crate::win32! {
                 INVALID_HANDLE_VALUE
             }
         }
+    }
+    // FILE_TYPE_UNKNOWN (with ERROR_INVALID_HANDLE) for a bad handle, else DISK, CHAR or PIPE.
+    Native fn GetFileType(h: usize) -> u32 {
+        if crate::handles::with_file(h, |_| ()).is_none() {
+            return crate::api_ms_win_core_console::FILE_TYPE_UNKNOWN;
+        }
+        crate::api_ms_win_core_console::file_type(h)
     }
     Native fn ReadFile(h: usize, buf: *mut u8, n: u32, read: *mut u32, overlapped: *const c_void) -> i32 {
         transfer(h, buf, n, read, overlapped, false)
