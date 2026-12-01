@@ -104,7 +104,8 @@ printed and tracing continues live. Shows what led up to a flag flip without log
 `--trace-imports` (`LoadOptions::trace_imports`) routes every resolved import through a
 trampoline that logs `nativ64: call module!name(rcx, rdx, r8, r9)` on entry, followed by the
 string at rcx when it reads as ASCII or UTF-16 (argument registers, xmm0-3 and stack arguments are
-preserved; the return value is not logged). `NATIV64_TRACE_FILTER=sub1,sub2` keeps only the imports
+preserved; the return value is not logged). `NATIV64_TRAP_CONTINUE=1`: a call to an unresolved import prints `unimplemented import X (returning 0)` once, then returns 0
+instead of aborting; lists the imports a run reaches (the title then runs on wrong results). `NATIV64_TRACE_FILTER=sub1,sub2` keeps only the imports
 whose `module!name` contains one of the substrings. Off by default. Imports by ordinal
 resolve through `nativ64::lookup_ordinal` (only `ws2_32` has a table).
 

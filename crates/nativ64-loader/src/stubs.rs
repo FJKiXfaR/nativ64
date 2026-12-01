@@ -8,12 +8,40 @@ const STUB_SIZE: usize = 32;
 /// Names of every trapped import in the process, indexed by the number the stub passes.
 static TRAPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-extern "win64" fn trap_handler(index: u32) -> ! {
+/// Imports already reported under `NATIV64_TRAP_CONTINUE`.
+static REPORTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether a call to an unresolved import returns 0 (after reporting it once) instead of
+/// aborting: `NATIV64_TRAP_CONTINUE` set and not `0`. A discovery aid, to list the imports a run
+/// reaches without stopping at the first; the title then runs on wrong results.
+fn continue_after_trap() -> bool {
+    std::env::var_os("NATIV64_TRAP_CONTINUE").is_some_and(|v| v != "0")
+}
+
+/// The stub's target. It is jumped to with the import's number in `ecx`, so it returns to the
+/// import's caller when it returns.
+extern "win64" fn trap_handler(index: u32) -> u64 {
     let name = match TRAPPED.try_lock() {
         Ok(g) => g.get(index as usize).cloned(),
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().get(index as usize).cloned(),
         Err(_) => None,
     };
+    if continue_after_trap() {
+        let first = match REPORTED.try_lock() {
+            Ok(mut r) if !r.contains(&index) => {
+                r.push(index);
+                true
+            }
+            _ => false,
+        };
+        if first {
+            eprintln!(
+                "nativ64: unimplemented import {} (returning 0)",
+                name.as_deref().unwrap_or("<unknown>")
+            );
+        }
+        return 0;
+    }
     eprintln!(
         "nativ64: unimplemented import {}",
         name.as_deref().unwrap_or("<unknown>")
@@ -348,5 +376,17 @@ mod tests {
             unsafe { std::mem::transmute(page.addr(1) as usize) };
         assert_eq!(g(1.0, 2.0, 3.0, 4.0), 1.0 + 4.0 + 9.0 + 16.0);
         assert!(trace_calls() >= before + 2);
+    }
+
+    #[test]
+    fn trap_continue_returns_zero_to_the_caller() {
+        // SAFETY: only `trap_handler` reads this variable, and no test expects an abort.
+        unsafe { std::env::set_var("NATIV64_TRAP_CONTINUE", "1") };
+        let page = StubPage::new(&["t!missing".into()]).unwrap();
+        let f: extern "win64" fn(u64, u64) -> u64 =
+            unsafe { std::mem::transmute(page.addr(0) as usize) };
+        assert_eq!(f(7, 8), 0);
+        assert_eq!(f(7, 8), 0, "a second call is silent and still returns");
+        assert!(REPORTED.lock().unwrap().len() == 1);
     }
 }
