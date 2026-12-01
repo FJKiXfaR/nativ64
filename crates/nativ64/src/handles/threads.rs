@@ -8,15 +8,15 @@
 //!   first time it asks for its pseudo handle (`-2`); a thread-local guard signals it on exit.
 //!   Such threads can only be opened by id from themselves.
 //! * `CREATE_SUSPENDED`: the new thread parks before the start routine until its suspend count
-//!   is 0. `SuspendThread` only works on a thread that has not started its routine yet: stopping
-//!   a running thread would need signals, which is deliberately not done, so it fails with
-//!   `ERROR_NOT_SUPPORTED`.
+//!   is 0. `SuspendThread` of a thread that is running stops it with a signal (`suspend.rs`).
 //! * Priorities are validated and stored, not applied to the Linux scheduler.
 
 use super::*;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Condvar;
+
+use super::suspend::{self, Parked};
 
 /// `GetCurrentThread()`: the pseudo handle (-2).
 pub const CURRENT_THREAD: Handle = usize::MAX - 1;
@@ -45,6 +45,9 @@ pub struct ThreadObj {
     pub(super) state: Mutex<ThreadState>,
     pub(super) waiters: Waiters,
     resume: Condvar,
+    /// Serializes the suspension and resumption of a running thread.
+    transition: Mutex<()>,
+    park: Parked,
 }
 
 fn new_thread(tid: u32, suspend: u32, started: bool) -> Arc<Object> {
@@ -59,6 +62,8 @@ fn new_thread(tid: u32, suspend: u32, started: bool) -> Arc<Object> {
         }),
         waiters: Waiters::default(),
         resume: Condvar::new(),
+        transition: Mutex::new(()),
+        park: Parked::new(),
     }))
 }
 
@@ -195,6 +200,7 @@ pub(super) fn current_thread() -> Arc<Object> {
     let o = new_thread(me, 0, true);
     k.threads.insert(me, Arc::downgrade(&o));
     drop(k);
+    suspend::register_current(&as_thread(&o).park);
     GUARD.with(|c| *c.borrow_mut() = Some(ExitGuard(o.clone())));
     o
 }
@@ -234,6 +240,7 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
         k.threads.insert(me, Arc::downgrade(&obj));
         lock(&as_thread(&obj).state).tid = me;
     }
+    suspend::register_current(&as_thread(&obj).park);
     let _ = tx.send(me);
     drop(tx);
     {
@@ -254,6 +261,7 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
         (h.detach)(guard);
     }
     abandon_owned();
+    suspend::register_current(std::ptr::null());
     finish(&obj, code);
     std::ptr::null_mut()
 }
@@ -403,18 +411,30 @@ pub fn open_thread(id: u32) -> Handle {
     }
 }
 
-/// Increments the suspend count; only possible before the start routine runs.
+/// `SuspendThread`: increments the suspend count. A thread that has not entered its start routine
+/// only gets the count; a running one is also stopped by signal (see [`suspend`]) when the count
+/// leaves 0. A thread cannot suspend itself, and a finished thread cannot be suspended.
 pub fn suspend_thread(h: Handle) -> u32 {
     let Some(o) = thread_arg(h) else {
         return SUSPEND_ERROR;
     };
-    let mut s = lock(&as_thread(&o).state);
-    if s.started || s.exited {
+    let t = as_thread(&o);
+    let _tr = lock(&t.transition);
+    let (prev, started, target) = {
+        let mut s = lock(&t.state);
+        if s.exited || s.tid == tid() && s.started {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            return SUSPEND_ERROR;
+        }
+        s.suspend += 1;
+        (s.suspend - 1, s.started, s.tid)
+    };
+    if prev == 0 && started && !suspend::stop(&t.park, target) {
+        lock(&t.state).suspend -= 1;
         set_last_error(ERROR_NOT_SUPPORTED);
         return SUSPEND_ERROR;
     }
-    s.suspend += 1;
-    s.suspend - 1
+    prev
 }
 
 pub fn resume_thread(h: Handle) -> u32 {
@@ -422,15 +442,46 @@ pub fn resume_thread(h: Handle) -> u32 {
         return SUSPEND_ERROR;
     };
     let t = as_thread(&o);
+    let _tr = lock(&t.transition);
     let mut s = lock(&t.state);
     let prev = s.suspend;
     if prev > 0 {
         s.suspend -= 1;
         if s.suspend == 0 {
-            t.resume.notify_all();
+            if s.started {
+                suspend::go(&t.park);
+            } else {
+                t.resume.notify_all();
+            }
         }
     }
     prev
+}
+
+/// `GetThreadContext` on a thread this process suspended: fills `ctx` (a `CONTEXT`).
+///
+/// # Safety
+/// `ctx` must be writable for a whole `CONTEXT`.
+pub unsafe fn get_thread_context(h: Handle, ctx: *mut u8) -> bool {
+    let Some(o) = thread_arg(h) else { return false };
+    if ctx.is_null() || !suspend::get_context(&as_thread(&o).park, ctx) {
+        set_last_error(ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    true
+}
+
+/// `SetThreadContext` on a suspended thread; the thread continues from `ctx` once resumed.
+///
+/// # Safety
+/// `ctx` must be readable for a whole `CONTEXT`.
+pub unsafe fn set_thread_context(h: Handle, ctx: *const u8) -> bool {
+    let Some(o) = thread_arg(h) else { return false };
+    if ctx.is_null() || !suspend::set_context(&as_thread(&o).park, ctx) {
+        set_last_error(ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    true
 }
 
 fn valid_priority(p: i32) -> bool {
@@ -690,6 +741,77 @@ mod tests {
             SetLastError(0);
             assert_eq!(SuspendThread(0x1234), u32::MAX);
             assert_eq!(GetLastError(), 6);
+        }
+    }
+
+    static SPIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SPIN_STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    unsafe extern "win64" fn spinner(_: *mut c_void) -> u32 {
+        while SPIN_STOP.load(SeqCst) == 0 {
+            SPIN.fetch_add(1, SeqCst);
+        }
+        3
+    }
+
+    #[test]
+    fn running_thread_is_stopped_read_and_resumed() {
+        use crate::seh::{CONTEXT_FLAGS_OFF, CONTEXT_RIP_OFF, CONTEXT_RSP_OFF, CONTEXT_SIZE};
+        #[repr(align(16))]
+        struct C([u8; CONTEXT_SIZE]);
+        unsafe {
+            let (h, _) = spawn(spinner, 0, 0);
+            while SPIN.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(SuspendThread(h), 0);
+            let mut c = C([0; CONTEXT_SIZE]);
+            c.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                .copy_from_slice(&0x10_0003u32.to_le_bytes());
+            assert!(get_thread_context(h, c.0.as_mut_ptr()));
+            let rip = u64::from_le_bytes(
+                c.0[CONTEXT_RIP_OFF..CONTEXT_RIP_OFF + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let rsp = u64::from_le_bytes(
+                c.0[CONTEXT_RSP_OFF..CONTEXT_RSP_OFF + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!(rip != 0 && rsp != 0);
+            let stopped = SPIN.load(SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(
+                SPIN.load(SeqCst),
+                stopped,
+                "a suspended thread does not run"
+            );
+            // A second suspension nests; the thread runs again only at count 0.
+            assert_eq!(SuspendThread(h), 1);
+            assert_eq!(ResumeThread(h), 2);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(SPIN.load(SeqCst), stopped);
+            assert_eq!(ResumeThread(h), 1);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while SPIN.load(SeqCst) == stopped && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(SPIN.load(SeqCst) > stopped, "a resumed thread runs again");
+            // Stop and resume again, with an unchanged context written back.
+            assert_eq!(SuspendThread(h), 0);
+            assert!(get_thread_context(h, c.0.as_mut_ptr()));
+            assert!(set_thread_context(h, c.0.as_ptr()));
+            assert_eq!(ResumeThread(h), 1);
+            SPIN_STOP.store(1, SeqCst);
+            assert_eq!(wait(&[h], false, 5000), WAIT_OBJECT_0);
+            let mut code = 0;
+            GetExitCodeThread(h, &mut code);
+            assert_eq!(code, 3);
+            // Not suspended: no context.
+            SetLastError(0);
+            assert!(!get_thread_context(h, c.0.as_mut_ptr()));
+            CloseHandle(h);
         }
     }
 

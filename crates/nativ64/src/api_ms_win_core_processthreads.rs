@@ -214,8 +214,11 @@ win32! {
     }
     Native fn OpenThread(_access: u32, _inherit: i32, id: u32) -> usize { handles::open_thread(id) }
     Native fn ResumeThread(h: usize) -> u32 { handles::resume_thread(h) }
-    // Only threads that have not entered their start routine can be suspended.
+    // A running thread is stopped by signal; see `handles/suspend.rs`.
     Native fn SuspendThread(h: usize) -> u32 { handles::suspend_thread(h) }
+    // Only on a thread SuspendThread stopped.
+    Native fn GetThreadContext(h: usize, ctx: *mut u8) -> i32 { handles::get_thread_context(h, ctx) as i32 }
+    Native fn SetThreadContext(h: usize, ctx: *const u8) -> i32 { handles::set_thread_context(h, ctx) as i32 }
     Native fn SetThreadPriority(h: usize, p: i32) -> i32 { handles::set_priority(h, p) }
     // Returns an HRESULT; the description only becomes the Linux thread name (15 ASCII chars).
     Native fn SetThreadDescription(h: usize, desc: *const u16) -> i32 {
