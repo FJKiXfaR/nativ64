@@ -46,8 +46,11 @@ fn tid() -> u32 {
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// A guard of a host lock: its thread cannot be stopped by `SuspendThread` while it is held.
+type Guard<'a, T> = suspend::Held<MutexGuard<'a, T>>;
+
+fn lock<T>(m: &Mutex<T>) -> Guard<'_, T> {
+    suspend::Held::new(|| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 // ---------------------------------------------------------------- objects
@@ -275,7 +278,7 @@ static KERNEL: LazyLock<Mutex<Kernel>> = LazyLock::new(|| {
     })
 });
 
-fn kernel() -> MutexGuard<'static, Kernel> {
+fn kernel() -> Guard<'static, Kernel> {
     lock(&KERNEL)
 }
 

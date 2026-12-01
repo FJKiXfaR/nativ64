@@ -9,10 +9,14 @@
 //! put it. The suspender returns once the target is parked, so a following `GetThreadContext`
 //! sees the registers at the stop.
 //!
-//! Limits: a thread stopped while it holds a host lock (the handle table, `malloc`) keeps it,
-//! so the suspender must not take the same lock before resuming it (a collector that
-//! allocates through the libc heap while the world is stopped can deadlock); a thread inside a
-//! system call is interrupted by the signal (the call restarts, or fails with `EINTR` as for any
+//! Host locks: a thread must not be stopped while it holds the kernel lock or a per-object lock
+//! (the suspender needs them to resume it). Those locks are taken through [`Held`], which counts
+//! the thread as "in a host section"; the handler then only records a pending request, and the
+//! section's end re-raises the signal to the thread itself, which stops outside any lock.
+//! A lock of the libc heap is not covered: a collector that allocates through it while the
+//! world is stopped can still deadlock.
+//!
+//! Limits: a thread inside a system call is interrupted by the signal (the call restarts, or fails with `EINTR` as for any
 //! signal); only the integer, control and floating-point (`fxsave` area) parts of the `CONTEXT`
 //! are kept.
 
@@ -21,6 +25,7 @@ use crate::seh::{
     CONTEXT_SEGCS_OFF, CONTEXT_SIZE,
 };
 use std::cell::{Cell, UnsafeCell};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::Once;
 
@@ -31,9 +36,13 @@ const RUNNING: u32 = 0;
 const REQUESTED: u32 = 1;
 const PARKED: u32 = 2;
 const GO: u32 = 3;
+/// The thread left the registry (it is ending): nothing will ever park it.
+const GONE: u32 = 4;
 
 /// `CONTEXT_AMD64 | CONTROL | INTEGER | FLOATING_POINT`, what a stop records.
 const CONTEXT_STOP_FLAGS: u32 = 0x10_000b;
+/// `CONTEXT_XSTATE`: never filled, so never reported.
+const CONTEXT_XSTATE: u32 = 0x20;
 const CONTEXT_FP_OFF: usize = 0x100;
 const FXSAVE_SIZE: usize = 512;
 
@@ -66,11 +75,84 @@ impl Parked {
 thread_local! {
     /// The record of the calling thread's own object, for the signal handler.
     static MY_PARK: Cell<*const Parked> = const { Cell::new(std::ptr::null()) };
+    /// Nesting depth of the host sections (locks) the thread is in.
+    static IN_HOST: Cell<u32> = const { Cell::new(0) };
+    /// A stop request arrived inside a host section.
+    static PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Makes `p` the record the signal handler of this thread fills in (null: none).
+/// Makes `p` the record the signal handler of this thread fills in. Null: the thread is
+/// ending, so its previous record is published as gone.
 pub fn register_current(p: *const Parked) {
-    MY_PARK.with(|c| c.set(p));
+    let old = MY_PARK.with(|c| c.replace(p));
+    if p.is_null() && !old.is_null() {
+        // SAFETY: the record lives as long as the thread's object, which the caller holds.
+        let park = unsafe { &*old };
+        park.state.store(GONE, Release);
+        futex(
+            &park.state,
+            libc::FUTEX_WAKE,
+            i32::MAX as u32,
+            std::ptr::null(),
+        );
+    }
+}
+
+/// Marks the thread as inside a host section until dropped; see the module comment.
+pub struct Section;
+
+impl Section {
+    pub fn enter() -> Section {
+        IN_HOST.with(|c| c.set(c.get() + 1));
+        Section
+    }
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        let left = IN_HOST.with(|c| {
+            c.set(c.get() - 1);
+            c.get() == 0
+        });
+        if left && PENDING.with(|c| c.replace(false)) {
+            // SAFETY: tgkill of this very thread.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_tgkill,
+                    libc::getpid(),
+                    libc::syscall(libc::SYS_gettid),
+                    libc::SIGRTMIN() + SIGNAL_OFFSET,
+                )
+            };
+        }
+    }
+}
+
+/// A lock guard that keeps its thread from being stopped while held.
+pub struct Held<G> {
+    guard: G, // dropped before `_s`: the lock is free when a pending stop is taken
+    _s: Section,
+}
+
+impl<G> Held<G> {
+    /// Opens the section, then takes the lock with `f`, so no stop lands while it is held.
+    pub fn new(f: impl FnOnce() -> G) -> Held<G> {
+        let s = Section::enter();
+        Held { guard: f(), _s: s }
+    }
+}
+
+impl<G: Deref> Deref for Held<G> {
+    type Target = G::Target;
+    fn deref(&self) -> &G::Target {
+        &self.guard
+    }
+}
+
+impl<G: DerefMut> DerefMut for Held<G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.guard
+    }
 }
 
 /// x86 encoding order of the general registers in a `CONTEXT`, as `ucontext` indexes.
@@ -106,18 +188,9 @@ fn futex(addr: &AtomicU32, op: i32, val: u32, ts: *const libc::timespec) {
     };
 }
 
-unsafe extern "C" fn on_signal(_sig: i32, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
-    let p = MY_PARK.with(|c| c.get());
-    if p.is_null() {
-        return;
-    }
-    let park = &*p;
-    if park.state.load(Acquire) != REQUESTED {
-        return;
-    }
-    let uc = uc as *mut libc::ucontext_t;
-    let g = &mut (*uc).uc_mcontext.gregs;
-    let c = (*park.ctx.get()).0.as_mut_ptr();
+/// Writes the registers of the machine context `uc` into the `CONTEXT` at `c`.
+unsafe fn save(c: *mut u8, uc: *mut libc::ucontext_t) {
+    let g = &(*uc).uc_mcontext.gregs;
     std::ptr::write_bytes(c, 0, CONTEXT_SIZE);
     (c.add(CONTEXT_FLAGS_OFF) as *mut u32).write(CONTEXT_STOP_FLAGS);
     let fp = (*uc).uc_mcontext.fpregs;
@@ -131,6 +204,77 @@ unsafe extern "C" fn on_signal(_sig: i32, _info: *mut libc::siginfo_t, uc: *mut 
         (c.add(CONTEXT_RAX_OFF + 8 * i) as *mut u64).write(g[*r as usize] as u64);
     }
     (c.add(CONTEXT_RIP_OFF) as *mut u64).write(g[libc::REG_RIP as usize] as u64);
+}
+
+extern "C" {
+    fn getcontext(ucp: *mut libc::ucontext_t) -> i32;
+}
+
+/// `SetThreadContext` of a thread that has not run yet: `rip` (control) replaces its start
+/// routine and `rcx` (integer) its parameter.
+///
+/// # Safety
+/// `src` must be readable for `CONTEXT_SIZE` bytes.
+pub unsafe fn edit_initial(src: *const u8, entry: &mut usize, arg: &mut usize) {
+    let flags = (src.add(CONTEXT_FLAGS_OFF) as *const u32).read_unaligned();
+    if flags & 0x1 != 0 {
+        *entry = (src.add(CONTEXT_RIP_OFF) as *const u64).read_unaligned() as usize;
+    }
+    if flags & 0x2 != 0 {
+        *arg = (src.add(CONTEXT_RAX_OFF + 8) as *const u64).read_unaligned() as usize;
+    }
+}
+
+/// `GetThreadContext` of the calling thread: its registers as of this call.
+///
+/// # Safety
+/// `out` must be writable for `CONTEXT_SIZE` bytes.
+pub unsafe fn get_context_self(out: *mut u8) -> bool {
+    let flags = (out.add(CONTEXT_FLAGS_OFF) as *const u32).read_unaligned();
+    let mut uc: libc::ucontext_t = std::mem::zeroed();
+    if getcontext(&mut uc) != 0 {
+        return false;
+    }
+    save(out, &mut uc);
+    (out.add(CONTEXT_FLAGS_OFF) as *mut u32).write_unaligned(flags & !CONTEXT_XSTATE);
+    true
+}
+
+/// The `CONTEXT` of a thread that was created suspended and has not run: it starts at
+/// `entry` with `arg` in `rcx`.
+///
+/// # Safety
+/// `out` must be writable for `CONTEXT_SIZE` bytes.
+pub unsafe fn initial_context(out: *mut u8, entry: usize, arg: usize) {
+    let flags = (out.add(CONTEXT_FLAGS_OFF) as *const u32).read_unaligned();
+    std::ptr::write_bytes(out, 0, CONTEXT_SIZE);
+    (out.add(CONTEXT_FLAGS_OFF) as *mut u32).write_unaligned(flags & !CONTEXT_XSTATE);
+    (out.add(CONTEXT_SEGCS_OFF) as *mut u16).write_unaligned(0x33);
+    (out.add(CONTEXT_EFLAGS_OFF) as *mut u32).write_unaligned(0x200);
+    (out.add(CONTEXT_MXCSR_OFF) as *mut u32).write_unaligned(0x1f80);
+    (out.add(CONTEXT_RIP_OFF) as *mut u64).write_unaligned(entry as u64);
+    (out.add(CONTEXT_RAX_OFF + 8) as *mut u64).write_unaligned(arg as u64);
+}
+
+unsafe extern "C" fn on_signal(_sig: i32, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    let p = MY_PARK.with(|c| c.get());
+    if p.is_null() {
+        return;
+    }
+    let park = &*p;
+    if park.state.load(Acquire) != REQUESTED {
+        return;
+    }
+    if IN_HOST.with(|c| c.get()) > 0 {
+        // Holding a host lock: stop when the section ends.
+        PENDING.with(|c| c.set(true));
+        return;
+    }
+    let uc = uc as *mut libc::ucontext_t;
+    let g = &mut (*uc).uc_mcontext.gregs;
+    let c = (*park.ctx.get()).0.as_mut_ptr();
+    let fp = (*uc).uc_mcontext.fpregs;
+    save(c, uc);
     park.state.store(PARKED, Release);
     futex(
         &park.state,
@@ -168,7 +312,16 @@ fn install() {
 /// Stops the thread `tid`, whose record is `park`; true once it is parked.
 pub fn stop(park: &Parked, tid: u32) -> bool {
     install();
-    park.state.store(REQUESTED, Release);
+    let mut cur = park.state.load(Acquire);
+    loop {
+        if cur == GONE {
+            return false;
+        }
+        match park.state.compare_exchange(cur, REQUESTED, AcqRel, Acquire) {
+            Ok(_) => break,
+            Err(c) => cur = c,
+        }
+    }
     // SAFETY: tgkill on a thread of this process.
     let r = unsafe {
         libc::syscall(
@@ -179,7 +332,9 @@ pub fn stop(park: &Parked, tid: u32) -> bool {
         )
     };
     if r != 0 {
-        park.state.store(RUNNING, Release);
+        let _ = park
+            .state
+            .compare_exchange(REQUESTED, RUNNING, AcqRel, Acquire);
         return false;
     }
     let ts = libc::timespec {
@@ -187,15 +342,21 @@ pub fn stop(park: &Parked, tid: u32) -> bool {
         tv_nsec: 50_000_000,
     };
     for _ in 0..200 {
-        if park.state.load(Acquire) == PARKED {
-            return true;
+        match park.state.load(Acquire) {
+            PARKED => return true,
+            GONE => return false,
+            _ => {}
         }
         futex(&park.state, libc::FUTEX_WAIT, REQUESTED, &ts);
     }
     // The thread never answered (blocked signal, exiting): withdraw, unless it just parked.
-    park.state
+    match park
+        .state
         .compare_exchange(REQUESTED, RUNNING, AcqRel, Acquire)
-        .is_err()
+    {
+        Ok(_) => false,
+        Err(s) => s == PARKED,
+    }
 }
 
 /// Lets a parked thread go on; false when it was not parked.
@@ -227,7 +388,7 @@ pub unsafe fn get_context(park: &Parked, out: *mut u8) -> bool {
     }
     let flags = (out.add(CONTEXT_FLAGS_OFF) as *const u32).read_unaligned();
     std::ptr::copy_nonoverlapping((*park.ctx.get()).0.as_ptr(), out, CONTEXT_SIZE);
-    (out.add(CONTEXT_FLAGS_OFF) as *mut u32).write_unaligned(flags);
+    (out.add(CONTEXT_FLAGS_OFF) as *mut u32).write_unaligned(flags & !CONTEXT_XSTATE);
     true
 }
 
@@ -261,4 +422,52 @@ pub unsafe fn set_context(park: &Parked, src: *const u8) -> bool {
         copy(CONTEXT_FP_OFF, FXSAVE_SIZE);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn gettid() -> u32 {
+        unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+    }
+
+    #[test]
+    fn a_gone_thread_is_not_waited_for() {
+        let p = Parked::new();
+        register_current(&p);
+        register_current(std::ptr::null());
+        let t = Instant::now();
+        assert!(!stop(&p, gettid()));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_stop_inside_a_host_section_waits_for_its_end() {
+        let park = Arc::new(Parked::new());
+        let tid = Arc::new(AtomicUsize::new(0));
+        let (p2, t2) = (park.clone(), tid.clone());
+        let th = std::thread::spawn(move || {
+            register_current(&*p2);
+            let s = Section::enter();
+            t2.store(gettid() as usize, SeqCst);
+            // Wait for the request, which must not park the thread yet.
+            while p2.state.load(Acquire) != REQUESTED {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!p2.is_parked(), "stopped inside a host section");
+            drop(s);
+            register_current(std::ptr::null());
+        });
+        while tid.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        assert!(stop(&park, tid.load(SeqCst) as u32));
+        assert!(go(&park));
+        th.join().unwrap();
+    }
 }
