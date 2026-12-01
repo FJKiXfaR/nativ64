@@ -30,6 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::com::Guid;
+use crate::handles::spawn_guest;
 use crate::xgameruntime::{new_object, slot_trap, table, Table, AREA_QUEUE, S_OK};
 
 pub type HRESULT = i32;
@@ -131,11 +132,11 @@ impl Port {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => {
-                spawn_named("n64-xtask", move || task.run(false));
+                spawn_guest("n64-xtask", move || task.run(false));
             }
             Mode::Serialized => {
                 let port = self.clone();
-                spawn_named("n64-xserial", move || {
+                spawn_guest("n64-xserial", move || {
                     let _one_at_a_time = lock(&port.serial);
                     task.run(false);
                 });
@@ -195,7 +196,7 @@ impl Queue {
         if delay_ms == 0 {
             port.submit(task);
         } else {
-            spawn_named("n64-xdelay", move || {
+            spawn_guest("n64-xdelay", move || {
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
                 port.submit(task);
             });
@@ -246,6 +247,8 @@ struct Call {
     context: usize,
     identity: usize,
     done: Mutex<bool>,
+    /// Set once the status of the done call is in the block; waiters wait for this.
+    published: Mutex<bool>,
     finished: Condvar,
 }
 
@@ -325,6 +328,7 @@ pub extern "win64" fn XAsyncBegin(
         context: context as usize,
         identity: identity as usize,
         done: Mutex::new(false),
+        published: Mutex::new(false),
         finished: Condvar::new(),
     });
     lock(&CALLS)
@@ -426,11 +430,23 @@ pub extern "win64" fn XAsyncComplete(
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
+    let over = result < 0 || required_size == 0;
+    if over {
+        call.provide(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
-    size.store(required_size, Ordering::Release);
-    status.store(result as u32 as usize, Ordering::Release);
+    {
+        // Published and removed under one lock: a waiter either finds the call and waits, or
+        // finds none and reads the final status.
+        let mut calls = lock(&CALLS);
+        size.store(required_size, Ordering::Release);
+        status.store(result as u32 as usize, Ordering::Release);
+        if over {
+            if let Some(calls) = calls.as_mut() {
+                calls.remove(&(block as usize));
+            }
+        }
+    }
+    *lock(&call.published) = true;
     call.finished.notify_all();
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
@@ -446,8 +462,8 @@ pub extern "win64" fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRE
     }
     if wait {
         if let Some(call) = call(block) {
-            let done = lock(&call.done);
-            drop(call.finished.wait_while(done, |d| !*d));
+            let published = lock(&call.published);
+            drop(call.finished.wait_while(published, |p| !*p));
         }
     }
     status(block)
@@ -822,14 +838,6 @@ pub fn query(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     (*api == PROVIDER && *iid == PROVIDER).then(|| new_object(&VTBL, &IIDS))
 }
 
-/// A detached thread with a Linux name (`top -H`); falls back to a panic like `thread::spawn`.
-fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(f)
-        .expect("failed to spawn thread");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,6 +863,82 @@ mod tests {
     }
     extern "win64" fn count(context: *mut c_void, canceled: bool) {
         RAN.set(RAN.get() + if canceled { 1000 } else { context as u32 });
+    }
+
+    #[test]
+    fn port_threads_run_between_the_thread_hooks() {
+        use std::cell::Cell;
+        // The hooks are global, so these only mark the thread they run on.
+        thread_local!(static ATTACHED: Cell<bool> = const { Cell::new(false) });
+        fn attach() -> *mut c_void {
+            ATTACHED.set(true);
+            std::ptr::null_mut()
+        }
+        fn detach(_: *mut c_void) {
+            ATTACHED.set(false);
+        }
+        extern "win64" fn report(context: *mut c_void, _canceled: bool) {
+            // SAFETY: a boxed sender, taken once.
+            let tx = unsafe { Box::from_raw(context.cast::<std::sync::mpsc::Sender<bool>>()) };
+            tx.send(ATTACHED.get()).unwrap();
+        }
+        crate::process::set_thread_hooks(attach, detach);
+        // Thread pool, serialized and a delayed task on an immediate port.
+        for (mode, delay) in [(1, 0), (2, 0), (3, 1)] {
+            let mut q = std::ptr::null();
+            assert_eq!(XTaskQueueCreate(mode, mode, &mut q), S_OK);
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let context = Box::into_raw(Box::new(tx)).cast();
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, delay, context, Some(report)),
+                S_OK
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "{mode}");
+            XTaskQueueCloseHandle(q);
+        }
+        crate::process::clear_thread_hooks();
+    }
+
+    #[test]
+    fn a_waiter_sees_the_result_while_the_call_is_completing() {
+        // `XAsyncGetStatus(wait)` from another thread during the provider's cleanup, which
+        // runs after the call is marked done and before its status is published.
+        static SEEN: Mutex<Option<std::sync::mpsc::Receiver<HRESULT>>> = Mutex::new(None);
+        static EARLY: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: valid provider data.
+                let block = unsafe { (*data).block } as usize;
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    tx.send(XAsyncGetStatus(block as *mut AsyncBlock, true))
+                });
+                // The waiter must still be waiting.
+                if rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                    EARLY.store(1, Ordering::SeqCst);
+                }
+                *lock(&SEEN) = Some(rx);
+            }
+            S_OK
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut b = block(q);
+        assert_eq!(
+            XAsyncBegin(
+                &mut b,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        XAsyncComplete(&mut b, S_OK, 0);
+        assert_eq!(EARLY.load(Ordering::SeqCst), 0);
+        let rx = lock(&SEEN).take().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(S_OK));
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]

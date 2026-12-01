@@ -1842,7 +1842,7 @@ unsafe extern "win64" fn register_device_callback(
         };
         match enumeration {
             ASYNC_ENUMERATION => {
-                std::thread::spawn(deliver);
+                crate::handles::spawn_guest("n64-xinput-cb", deliver);
             }
             _ => deliver(),
         }

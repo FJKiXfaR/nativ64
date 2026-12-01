@@ -15,7 +15,7 @@ pub mod resource;
 pub mod spirv;
 pub mod structure;
 
-use std::collections::HashSet;
+use crate::fx::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::sync::Mutex;
@@ -86,9 +86,23 @@ impl ParsedShader {
 /// Parses a blob: container, signatures, `DXIL` header, native program. A vertex blob may carry
 /// two native programs (with and without a geometry stage): the first with a record for the
 /// blob's stage is taken. Stages other than vertex, pixel, compute and mesh parse as far as the
-/// container and list their slots, with no record.
+/// container and list their slots, with no record. A container with an `ACCC` part and no
+/// `DXIL` part is a compute program another compiler made ([`NativeProgram::from_fspx`]); it has
+/// no program header, so its versions read 0.
 pub fn parse(bytes: &[u8]) -> Result<ParsedShader, ShaderError> {
     let c = Container::parse(bytes)?;
+    if let (None, Some(accc)) = (c.part(b"DXIL"), c.part(b"ACCC")) {
+        return Ok(ParsedShader {
+            kind: ProgramKind::Compute,
+            program_version: (0, 0),
+            dxil_version: 0,
+            parts: c.parts.iter().map(|p| (p.fourcc, p.size)).collect(),
+            input_signature: c.signature(b"ISG1")?,
+            output_signature: c.signature(b"OSG1")?,
+            native: NativeProgram::from_fspx(accc)?,
+            native_programs: 1,
+        });
+    }
     let dxil: Dxil = c.dxil()?;
     let mut programs = Vec::new();
     for e in dxil.xdat.iter().filter(|e| e.kind == XDAT_NATIVE) {
@@ -295,7 +309,7 @@ static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 fn first_time(hash: u64) -> bool {
     SEEN.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashSet::new)
+        .get_or_insert_with(HashSet::default)
         .insert(hash)
 }
 
@@ -348,7 +362,7 @@ struct PipelineEntry {
 #[derive(Default)]
 struct PipelineLog {
     entries: Vec<PipelineEntry>,
-    by_object: std::collections::HashMap<usize, usize>,
+    by_object: crate::fx::HashMap<usize, usize>,
     dirty: bool,
 }
 
@@ -532,6 +546,58 @@ mod tests {
         // A compute blob whose native program lacks the compute record is refused.
         let wrong = blob(5, &[xbch(&payload(true, false))]);
         assert!(matches!(parse(&wrong), Err(ShaderError::Missing(_))));
+    }
+
+    #[test]
+    fn an_accc_part_is_a_compute_program() {
+        use super::native::tests::{fspx, fspx_resource, ENDPGM};
+        // As on the real programs: three VOP3 `v_nop` marker words, then the instructions.
+        let mut code = [[0x00, 0x00, 0x80, 0xd5], [0; 4], [0; 4]]
+            .concat()
+            .repeat(3);
+        code.extend_from_slice(&ENDPGM);
+        let part = fspx(
+            &code,
+            [32, 1, 1],
+            true,
+            (0x402c_0341, 0x9c),
+            &[fspx_resource(3, 3, 88, 11, 4, 0)],
+        );
+        let b = container(&[
+            (b"SFI0", vec![0; 8]),
+            (b"ISG1", sig(&[])),
+            (b"OSG1", sig(&[])),
+            (b"PSV0", vec![0; 20]),
+            (b"RTS0", vec![0; 24]),
+            (b"HASH", vec![0; 20]),
+            (b"ACCC", part),
+        ]);
+        let p = parse(&b).unwrap();
+        assert_eq!(p.kind, ProgramKind::Compute);
+        assert_eq!(p.native_programs, 1);
+        let s = p.summary();
+        assert!(s.contains("ACCC:") && s.contains("wave32"), "{s}");
+        assert!(s.contains("group 32x1x1"), "{s}");
+        // It translates like any compute program.
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        assert_eq!(t.words[0], 0x0723_0203);
+        // A DXIL part wins over an ACCC part.
+        let both = container(&[
+            (b"ACCC", vec![0; 4]),
+            (
+                b"DXIL",
+                dxil(
+                    5,
+                    &[(XDAT_NATIVE, xbch(&payload_all(false, false, true, false)))],
+                ),
+            ),
+        ]);
+        assert_eq!(parse(&both).unwrap().native_programs, 1);
+        assert!(parse(&both)
+            .unwrap()
+            .native
+            .present
+            .contains(&("cs", 0x1500)));
     }
 
     #[test]

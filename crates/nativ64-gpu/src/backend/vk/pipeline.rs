@@ -43,13 +43,13 @@ use super::sampler::SamplerCache;
 use super::{log_once, parallel, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
+use crate::fx::{HashMap, HashSet};
 use crate::shader::io::{self, StageIo};
 use crate::shader::native::RootLayout;
 use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
-use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -98,7 +98,7 @@ impl<'g> Pipelines<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
             gpu,
-            map: HashMap::new(),
+            map: HashMap::default(),
         }
     }
 
@@ -118,6 +118,8 @@ impl<'g> Pipelines<'g> {
         let gpu = self.gpu;
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
         self.map.entry(key).or_insert_with(|| {
+            // the title waits for this compile (`nativ64::stall`)
+            let _busy = nativ64::stall::busy();
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = Instant::now();
             let shared = Mutex::new((bindless, samplers));
@@ -145,7 +147,7 @@ impl<'g> Pipelines<'g> {
     ) {
         let gpu = self.gpu;
         let key = |pd: &PipelineData, rect| (pd.serial, rect, Vec::new(), gpu.subgroups.size);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let jobs: Vec<Job> = wanted
             .iter()
             .filter(|&&(pd, rect)| {
@@ -160,6 +162,8 @@ impl<'g> Pipelines<'g> {
         if jobs.is_empty() {
             return;
         }
+        // a cold cache holds the title up for tens of seconds here (`nativ64::stall`)
+        let _busy = nativ64::stall::busy();
         let _step = profile::step(profile::Step::Pipeline);
         let t0 = Instant::now();
         // the trace names the one pipeline being built
@@ -336,6 +340,24 @@ mod trace {
                 took.as_millis()
             );
         }
+    }
+}
+
+/// The largest SPIR-V module handed to the driver, in words (4 MiB). The NVIDIA compiler
+/// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
+/// minutes, holding its execute (and the title) the whole time; the largest modules a scene
+/// builds otherwise are under 1 MB.
+const MAX_MODULE_WORDS: usize = 1 << 20;
+
+/// Refuses a pipeline whose modules the driver would take too long to compile.
+fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
+    match modules.iter().find(|(_, w)| w.len() > MAX_MODULE_WORDS) {
+        Some((what, w)) => Err(format!(
+            "the {what} module is {:.1} MiB of SPIR-V, above the {} MiB the driver is given",
+            (w.len() * 4) as f64 / f64::from(1 << 20),
+            (MAX_MODULE_WORDS * 4) >> 20
+        )),
+        None => Ok(()),
     }
 }
 
@@ -608,7 +630,7 @@ fn vertex_input(g: &GraphicsState, io: &StageIo) -> Result<Input, String> {
         return Err("the vertex stage has no vertex I/O".into());
     };
     // append offsets (D3D12_APPEND_ALIGNED_ELEMENT) follow the previous element of the slot
-    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut next: HashMap<u32, u32> = HashMap::default();
     let mut offsets = Vec::new();
     for e in &g.input_layout {
         let size = format::vertex(e.format).map_or(0, |f| f.1);
@@ -917,6 +939,7 @@ fn build(
         if let Some((_, t)) = &task {
             modules.push(("amplification", &t.words));
         }
+        fits_the_driver(&modules)?;
         trace::driver(pd, &modules);
     }
     // SAFETY: every object made here is destroyed before returning (modules) or owned by the
@@ -1166,6 +1189,7 @@ fn build_compute(
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
     let layouts = layouts_of(&static_samplers)?;
     validate(&words, "compute");
+    fits_the_driver(&[("compute", &words)])?;
     trace::driver(pd, &[("compute", &words)]);
     let d = &gpu.device;
     // SAFETY: the module is destroyed before returning; the pipeline is owned by the `Built`.
@@ -1359,5 +1383,26 @@ mod a8_tests {
         assert_eq!((x.src, x.dst, x.src_alpha, x.dst_alpha), (2, 1, 1, 2));
         assert_eq!(srgb_twin(88), Some(93));
         assert_eq!(srgb_twin(93), Some(88));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn a_module_above_the_cap_is_refused_by_name() {
+        let small = vec![0u32; 1000];
+        let big = vec![0u32; 2 * MAX_MODULE_WORDS];
+        assert_eq!(fits_the_driver(&[("compute", &small)]), Ok(()));
+        let at_cap = vec![0u32; MAX_MODULE_WORDS];
+        assert_eq!(fits_the_driver(&[("vertex", &at_cap)]), Ok(()));
+        let over = vec![0u32; MAX_MODULE_WORDS + 1];
+        assert!(fits_the_driver(&[("compute", &over)]).is_err());
+        let e = fits_the_driver(&[("vertex", &small), ("pixel", &big)]).unwrap_err();
+        assert_eq!(
+            e,
+            "the pixel module is 8.0 MiB of SPIR-V, above the 4 MiB the driver is given"
+        );
     }
 }

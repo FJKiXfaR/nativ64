@@ -31,9 +31,10 @@ use crate::d3d12::command::{Command, IndexView, Rect, VertexView};
 use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
 use crate::d3d12::info::get_descriptor_increment_size;
 use crate::d3d12::pipeline::PipelineData;
+use crate::fx::{HashMap, HashSet};
 use crate::xobj::{Iface, XObject};
 use ash::{vk, Device};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 /// Why a draw was not recorded.
@@ -199,12 +200,12 @@ impl<'g> DrawState<'g> {
             views: None,
             views_ready: false,
             pipelines: Pipelines::new(gpu),
-            image_views: HashMap::new(),
+            image_views: HashMap::default(),
             open: None,
             arena: None,
             arena_size: 0,
             samplers: SamplerCache::new(gpu),
-            quad_indices: HashMap::new(),
+            quad_indices: HashMap::default(),
             scratch: Vec::new(),
         }
     }
@@ -277,7 +278,7 @@ impl<'g> DrawState<'g> {
     /// of one after the other.
     pub(super) fn prefetch_pipelines(&mut self, lists: &[Vec<Command>]) {
         let mut wanted: Vec<(&PipelineData, bool)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for list in lists {
             let mut state = ListState::default();
             for c in list {
@@ -630,6 +631,7 @@ impl<'g> VkBackend<'g> {
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
                 };
                 *n += 1;
+                super::skiptally::note("draw", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("draw skipped: {why}"));
                 if crate::backend::trace::enabled() {
                     // Under NATIV64_TRACE_DRAWS: each (pipeline, reason) once, with the
@@ -663,6 +665,7 @@ impl<'g> VkBackend<'g> {
                 };
                 *n += 1;
                 count(counter, 1);
+                super::skiptally::note("mesh", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("mesh dispatch skipped: {why}"));
             }
         }

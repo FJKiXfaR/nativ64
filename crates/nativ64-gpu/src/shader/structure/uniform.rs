@@ -3,7 +3,7 @@
 //! and the console lane index. Every use this module vets leaves the cross-lane list and gets a
 //! `LaneUse` the emitter reads.
 
-use std::collections::{HashMap, HashSet};
+use crate::fx::{HashMap, HashSet};
 
 use super::wave::{Scan, WaveOp};
 use super::{classify_branch, is_exec, post_idoms, takes_lane_mask, BranchKind, Masks};
@@ -51,6 +51,10 @@ pub enum LaneUse {
     MaskFirst,
     /// `v_readlane` of the lane a `FirstSet` found: that invocation's value, in every one.
     ReadHostLane,
+    /// `v_readlane` of a value the lanes may disagree on, at a constant console lane: that
+    /// invocation's value, in every one. The console reads the lane whatever EXEC holds; the
+    /// host reads it among the invocations that run the instruction (0 when it is not one).
+    ReadLane { lane: u8 },
     /// `v_mbcnt_lo(mask, x)` is `x` plus the number of invocations before this one whose bit
     /// is set; `v_mbcnt_hi(mask, x)` right after it adds nothing (the count already covers the
     /// whole wave).
@@ -186,15 +190,22 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
 
 /// Every mask dword still denotes its original console half; zero dwords are allowed.
 fn canonical_mask(f: &Func, m: &Masks, inst: &Inst) -> bool {
-    mask_operand(m, inst, 0)
-        && inst.srcs[0].iter().enumerate().all(|(k, src)| match src {
-            Src::Const(0) => true,
-            Src::Val(v) => {
-                m.uniform.get(v) == Some(&None)
-                    || mask_half(f, m, *v, &mut HashSet::new()) == Some(k as u8)
-            }
-            _ => false,
-        })
+    canonical_mask_at(f, m, inst, 0)
+}
+
+pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize) -> bool {
+    mask_operand(m, inst, operand)
+        && inst.srcs[operand]
+            .iter()
+            .enumerate()
+            .all(|(k, src)| match src {
+                Src::Const(0) => true,
+                Src::Val(v) => {
+                    m.uniform.get(v) == Some(&None)
+                        || mask_half(f, m, *v, &mut HashSet::default()) == Some(k as u8)
+                }
+                _ => false,
+            })
 }
 
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.
@@ -215,7 +226,7 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
         if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
             "masked move modifiers are not supported"
         } else if matches!(i.srcs[0][0], Src::Val(v)
-            if mask_half(f, m, v, &mut HashSet::new()).is_none())
+            if mask_half(f, m, v, &mut HashSet::default()).is_none())
         {
             "mask dword provenance is not proved"
         } else {
@@ -298,7 +309,7 @@ pub(super) fn narrows(m: &Masks, mut a: Val, b: Val) -> bool {
 /// instructions may hold different values per lane when read after the region (`.1`: the
 /// region of a branch inside a loop, whose lanes leave at different iterations).
 fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>) {
-    let (mut phis, mut all) = (HashSet::new(), HashSet::new());
+    let (mut phis, mut all) = (HashSet::default(), HashSet::default());
     let pdom = post_idoms(f);
     for (d, blk) in f.blocks.iter().enumerate() {
         let Term::Branch { op, cond, .. } = &blk.term else {
@@ -315,7 +326,7 @@ fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>)
             continue;
         }
         let join = pdom[d].filter(|&j| j < f.blocks.len());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut stack = blk.succs();
         while let Some(b) = stack.pop() {
             if Some(b) == join || !seen.insert(b) {
@@ -435,7 +446,11 @@ fn mask_uniform_over(f: &Func, m: &Masks, e: Dom, s: &Src) -> bool {
 /// Where each VGPR value is the same in every lane (by `Val`; `None`: not uniform): the
 /// optimistic fixpoint of the rules of design item 1. A value that is not a VGPR is uniform
 /// (scalar code is, once speculation is in) unless it is a mask.
-pub(super) fn uniform_vals(f: &Func, m: &Masks) -> Vec<Option<Dom>> {
+pub(super) fn uniform_vals(
+    f: &Func,
+    m: &Masks,
+    sections: &HashMap<usize, LaneUse>,
+) -> Vec<Option<Dom>> {
     let (div_phis, div_all) = divergent_blocks(f, m);
     let mut uni: Vec<Option<Dom>> = f
         .vals
@@ -446,7 +461,7 @@ pub(super) fn uniform_vals(f: &Func, m: &Masks) -> Vec<Option<Dom>> {
         })
         .collect();
     // stores before each load, per block
-    let mut store_before: HashSet<(BlockId, usize)> = HashSet::new();
+    let mut store_before: HashSet<(BlockId, usize)> = HashSet::default();
     for (b, blk) in f.blocks.iter().enumerate() {
         let mut stored = false;
         for (k, inst) in blk.insts.iter().enumerate() {
@@ -483,6 +498,14 @@ pub(super) fn uniform_vals(f: &Func, m: &Masks) -> Vec<Option<Dom>> {
                 }
                 ValDef::Inst { block, index } => {
                     let inst = &f.blocks[block].insts[index];
+                    // a reduction ran on every lane: they all keep the value they start with,
+                    // its result
+                    if let Some(LaneUse::WaveOut {
+                        scan: Scan::Reduce, ..
+                    }) = sections.get(&inst.instr.at)
+                    {
+                        continue;
+                    }
                     inst_uniform(
                         f,
                         m,
@@ -561,7 +584,7 @@ fn inst_uniform(
 /// value `from`: (a lane mask, a plain dword).
 fn slot_kinds(f: &Func, m: &Masks, from: Val, lane: u8) -> (bool, bool) {
     let (mut mask, mut dword) = (false, false);
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut work = vec![from];
     while let Some(v) = work.pop() {
         if !seen.insert(v) {
@@ -581,6 +604,10 @@ fn slot_kinds(f: &Func, m: &Masks, from: Val, lane: u8) -> (bool, bool) {
             }
             ValDef::Inst { block, index } => {
                 let inst = &f.blocks[block].insts[index];
+                if inst.instr.name() != "v_writelane_b32" {
+                    // a whole-wave section's temporary: what the read sees is no spilled scalar
+                    return (true, true);
+                }
                 let written = inst.srcs.get(1).and_then(|s| s.first());
                 if matches!(written, Some(Src::Const(c)) if lane_index(f, *c) == lane) {
                     let src = inst.srcs[0].first();
@@ -613,8 +640,12 @@ fn lane_index(f: &Func, c: u32) -> u8 {
 /// every read is `v_readlane` at a constant lane (and nothing else names them). Also the
 /// results of the `v_readlane`s that give a lane mask back (spilled EXEC and VCC dwords): a
 /// read that may see a mask or a plain dword depending on the path refuses the VGPR.
-pub(super) fn slot_vgprs(f: &Func, m: &Masks) -> (HashSet<u16>, HashSet<Val>) {
-    let (mut good, mut bad) = (HashSet::new(), HashSet::new());
+pub(super) fn slot_vgprs(
+    f: &Func,
+    m: &Masks,
+    spans: &[(BlockId, usize, usize)],
+) -> (HashSet<u16>, HashSet<Val>) {
+    let (mut good, mut bad) = (HashSet::default(), HashSet::default());
     // (vgpr, lane, the value read, the result) of each `v_readlane` of a candidate
     let mut reads: Vec<(u16, u8, Val, Val)> = Vec::new();
     let vgpr = |r: Reg| match r {
@@ -629,9 +660,17 @@ pub(super) fn slot_vgprs(f: &Func, m: &Masks) -> (HashSet<u16>, HashSet<Val>) {
     for &(r, _) in &f.args {
         bad.extend(vgpr(r));
     }
-    for blk in &f.blocks {
-        for inst in &blk.insts {
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, inst) in blk.insts.iter().enumerate() {
             let n = inst.instr.name();
+            // the temporaries of a whole-wave section: `slot_kinds` refuses a slot read that
+            // can see one
+            if spans
+                .iter()
+                .any(|&(sb, a, end)| sb == b && k > a && k < end)
+            {
+                continue;
+            }
             if n == "v_writelane_b32" && lane_of(inst, 1).is_some() && inst.dsts.len() == 1 {
                 // the scalar spilled is a plain dword or a lane mask, not a VGPR
                 let src = inst.srcs[0].first();
@@ -747,7 +786,7 @@ pub(super) fn lane_use(
     if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {
         if let Some(Src::Val(v)) = src(0) {
             if m.masks.contains(&v) {
-                return mask_half(f, m, v, &mut HashSet::new())
+                return mask_half(f, m, v, &mut HashSet::default())
                     .map(|half| LaneUse::MaskWord { half });
             }
         }
@@ -786,8 +825,10 @@ pub(super) fn lane_use(
         if uniform(src(0)) {
             return Some(LaneUse::Copy);
         }
-        return matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v))
-            .then_some(LaneUse::ReadHostLane);
+        if matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v)) {
+            return Some(LaneUse::ReadHostLane);
+        }
+        return lane_of(src(1)).map(|lane| LaneUse::ReadLane { lane });
     }
     if matches!(
         n,
@@ -878,7 +919,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     let eq = eq_compares(f);
     // `s_ff1` of a mask whose result is only ever the lane of a `v_readlane`
     let reads = count_reads(f);
-    let mut first_set = HashSet::new();
+    let mut first_set = HashSet::default();
     for blk in &f.blocks {
         for inst in &blk.insts {
             if inst.instr.name().starts_with("s_ff1_i32_b") && mask_operand(m, inst, 0) {
@@ -891,7 +932,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut regions = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
@@ -953,7 +994,7 @@ fn join(a: Option<ExecClass>, b: Option<ExecClass>) -> Option<ExecClass> {
 /// under one. Optimistic fixpoint: a value starts unknown to the pass and only moves up.
 pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
     use ExecClass::*;
-    let mut out: HashMap<Val, ExecClass> = HashMap::new();
+    let mut out: HashMap<Val, ExecClass> = HashMap::default();
     for &(r, v) in &f.args {
         out.insert(v, if is_exec(r) { Exact } else { Unknown });
     }

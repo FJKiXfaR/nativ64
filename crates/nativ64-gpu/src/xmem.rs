@@ -9,8 +9,8 @@
 //! recorded by no one: all pages are the same ordinary host memory.
 
 use nativ64::api_ms_win_core_memory::Placement;
-// Keep memory queries consistent with the Series S device type, not a Series X budget.
-use nativ64::output::{GPU_OPTIMAL_MEMORY, TITLE_MEMORY};
+// Keep memory queries consistent with the console profile the title is told about.
+use nativ64::output::console;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -120,16 +120,16 @@ struct PhysicalPool {
     free: Vec<usize>,
     in_use: usize,
     /// Slots handed out and not freed.
-    live: std::collections::HashSet<usize>,
+    live: crate::fx::HashSet<usize>,
     /// Reverse table: host address of each 64 KiB page that views a pool slot (filled by the map
     /// calls and `alias_pages`, cleared on remap, unmap and free).
-    views: std::collections::HashMap<usize, usize>,
+    views: crate::fx::HashMap<usize, usize>,
     /// The addresses viewing each slot now (entries only when not empty: one address per
     /// entry of `views`).
-    mapped: std::collections::HashMap<usize, Vec<usize>>,
+    mapped: crate::fx::HashMap<usize, Vec<usize>>,
     /// Held slots no address views any more: how the last view went, the `GPU_SYNCS` count
     /// then, and whether `release_unviewed` has punched their zero pages since.
-    unviewed: std::collections::HashMap<usize, Unviewed>,
+    unviewed: crate::fx::HashMap<usize, Unviewed>,
 }
 
 /// How a held slot lost its last view.
@@ -221,7 +221,7 @@ pub struct RangeStats {
 #[derive(Default)]
 struct Accesses {
     stats: AccessStats,
-    seen: std::collections::HashSet<(usize, usize)>,
+    seen: crate::fx::HashSet<(usize, usize)>,
 }
 
 fn accesses() -> &'static Mutex<Accesses> {
@@ -232,7 +232,7 @@ fn accesses() -> &'static Mutex<Accesses> {
 /// Whether the pool pages of `at..end` view consecutive slots of one chunk; None when one of
 /// them does not view the pool.
 fn slot_contiguous(
-    views: &std::collections::HashMap<usize, usize>,
+    views: &crate::fx::HashMap<usize, usize>,
     at: usize,
     end: usize,
 ) -> Option<bool> {
@@ -1178,9 +1178,9 @@ nativ64::win32! {
             .unwrap_or(0)
             * PAGE_SIZE;
         out.write(WorkingSet {
-            title_limit: TITLE_MEMORY - TRANSFERRED.load(Ordering::Relaxed),
+            title_limit: console().title_memory - TRANSFERRED.load(Ordering::Relaxed),
             title_used: resident,
-            gpu_optimal_limit: GPU_OPTIMAL_MEMORY,
+            gpu_optimal_limit: console().gpu_optimal_memory,
             ..Default::default()
         });
         1
@@ -1195,7 +1195,7 @@ nativ64::win32! {
         let Some(size) = size.checked_next_multiple_of(2 * MIB) else {
             return 0;
         };
-        let standard = TITLE_MEMORY - GPU_OPTIMAL_MEMORY;
+        let standard = console().title_memory - console().gpu_optimal_memory;
         (kind == 0
             && TRANSFERRED
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
@@ -1582,7 +1582,7 @@ mod tests {
     #[test]
     fn slot_contiguity_needs_consecutive_slots_of_one_chunk() {
         let page = PHYSICAL_PAGE;
-        let views: std::collections::HashMap<usize, usize> = [
+        let views: crate::fx::HashMap<usize, usize> = [
             (0, 7),
             (1, 8),
             (2, 3),
@@ -1590,7 +1590,8 @@ mod tests {
             (4, CHUNK_SLOTS),
         ]
         .map(|(i, s)| (i * page, s))
-        .into();
+        .into_iter()
+        .collect();
         assert_eq!(slot_contiguous(&views, 4, 2 * page), Some(true));
         assert_eq!(slot_contiguous(&views, 0, 2 * page + 1), Some(false));
         // consecutive slots, but in two chunks

@@ -12,6 +12,7 @@ mod draw;
 mod fault;
 mod format;
 mod gpumem;
+mod gputime;
 mod image;
 mod imgheap;
 mod inspect;
@@ -33,14 +34,15 @@ mod replay;
 mod residency;
 mod rootblock;
 mod sampler;
+pub(crate) mod skiptally;
 mod staging;
 pub(crate) mod subgroup;
 mod swapchain;
 mod textures;
 mod watch;
 
+use crate::fx::HashSet;
 use ash::vk;
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 

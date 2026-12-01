@@ -188,28 +188,29 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
 ### Virtual console and output
 
 `nativ64::output` owns the virtual display size (`NATIV64_OUTPUT=WxH`, default `1920x1080`)
-and the Series S identity. The lower tier stays within the GFX10 console generation; reporting
+and the console profile (`NATIV64_CONSOLE=x|s`, default `s`; the table of what each reports is
+in [library.md](library.md)). Both profiles stay within the GFX10 console generation; reporting
 Xbox One would select a different hardware/asset family. The
 [public GDK device-type enum](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xsystem/enums/xsystemdevicetype)
-defines Lockhart as `6`. Device type can select assets/settings, as described in
+defines Lockhart as `6` and Anaconda as `7`. Device type can select assets/settings, as described in
 [Intelligent Delivery](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/packaging/intelligentdelivery-device).
 
 Audit of the library, graphics device and loader (including `stubs.rs`):
 
 | Path | Behaviour |
 |---|---|
-| Linked GDK `XSystemGetDeviceType` | Reads OEM `ConsoleMode` through registry imports. Previously the key was absent (PC according to the references); now returns REG_DWORD `0x60`, Series S. |
-| Direct `xgameruntime!XSystemGetDeviceType` | Returns `6`, independently of initialization and output size. System provider slots 5-12 remain traps; console/sandbox IDs are not model selectors. |
+| Linked GDK `XSystemGetDeviceType` | Reads OEM `ConsoleMode` through registry imports. Previously the key was absent (PC according to the references); now returns REG_DWORD `0x60` (Series S) or `0x64` (Series X). |
+| Direct `xgameruntime!XSystemGetDeviceType` | Returns `6` or `7` by profile, independently of initialization and output size. System provider slots 5-12 remain traps; console/sandbox IDs are not model selectors. |
 | Runtime feature probe | `XGameRuntimeFeature::XDisplay` (4) remains true in the existing generic feature list. This advertises a runtime feature, not a display mode, GPU tier or HDR capability; its provider is still refused by `QueryApiImpl`. |
 | D3D12 QI -> `IDXGIDevice` / 1 / 2 -> `GetAdapter` -> `EnumOutputs(0)` | One virtual adapter/output; other output indices return `DXGI_ERROR_NOT_FOUND`. Previously DXGI QI was refused. Objects are refcounted; the DXGI device retains its D3D12 device. |
 | `IDXGIOutput::GetDisplayModeList` (8), `GetDisplayModeListX` (21) | One mode at the configured size, 60/1 Hz, progressive, unspecified scaling; X flags 0 (no VRR). SDR RGBA8/BGRA8 UNORM formats 28/87 only; unsupported formats have no modes. NULL descriptions query the count; short arrays return `DXGI_ERROR_MORE_DATA`. |
 | `IDXGIOutput::GetDesc` | Desktop rectangle `(0, 0, W, H)` from the same configuration, attached, identity rotation. |
-| `IDXGIAdapter::GetDesc`, `XMemGetWorkingSetStatistics` | Series S's single standard-memory pool: 7776 MiB, no separate GPU-optimal pool (previous XMem limits were 13.5 GiB / 10 GiB). XMem reports process RSS as usage and subtracts transferred memory from its title limit. DXGI reports this as shared memory, with no dedicated video/system memory. |
-| Host system information | `GlobalMemoryStatusEx` caps physical/available RAM to 7776 MiB and host capacity; swap and virtual address space retain their host meaning. `GetSystemInfo` / `GetNativeSystemInfo` and processor-topology queries expose host CPU/affinity/page sizes, not a console model or screen size. |
+| `IDXGIAdapter::GetDesc`, `XMemGetWorkingSetStatistics` | The profile's memory split. Series S: one standard pool of 7776 MiB, no GPU-optimal pool. Series X: 10240 MiB GPU-optimal plus 3584 MiB standard. XMem reports process RSS as usage and subtracts transferred memory from its title limit. DXGI reports the GPU-optimal pool as dedicated video memory and the standard pool as shared memory. |
+| Host system information | `GlobalMemoryStatusEx` caps physical/available RAM to the profile's title memory and host capacity; swap and virtual address space retain their host meaning. `GetSystemInfo` / `GetNativeSystemInfo` and processor-topology queries expose host CPU/affinity/page sizes, not a console model or screen size. |
 | GPU capabilities | No successful `CheckFeatureSupport` / GPU-CU / shader-tier query exists: device slot 13 remains a trap. Heap properties report coherent unified L0 memory; descriptor sizes and frame pacing do not select a resolution. Vulkan capabilities describe the host internally and are not forwarded as a console tier. |
 | Other display/system APIs | No `XDisplay*`, video-output enumeration, `QueryDisplayConfig`, `EnumDisplaySettings*`, `GetSystemMetrics` or DXGI factory/swapchain exports exist. Unresolved imports still abort in the loader, never silently claim 4K. |
 | `PresentX` / Vulkan swapchain | Present planes and resource descriptions are inputs chosen by the title. The logged size is the source resource's real size; no resource, viewport or source rectangle is resized by this policy. Vulkan blits it to the compositor's client size, constrained by surface capabilities. Downscaling here alone would not reduce internal target allocations. |
-| Texture addressing | XOR modes use Series S's existing 8-pipe / 4-packer equations, consistent with the reported device type, independently of output size. |
+| Texture addressing | XOR modes use the profile's equations (Series S: 8 pipes, 4 packers; Series X: 32 and 8), consistent with the reported device type, independently of output size. |
 
 Resolution choices therefore start with the console identity and, for titles that query the
 display, the output modes. The title retains control of its resources and internal scaling;
@@ -222,7 +223,8 @@ to identify the linked-thunk path; trace output is local only and must be saniti
 Facts only, no reference code copied: VIctory `victory-hle/src/modules/xsystem.rs` documents
 the linked registry thunk (`0x60` Series S, `0x64` Series X, absent PC);
 `victory-gpu/src/dxgi.rs` supplies the console mode layout/slot and advertises fixed 4K60;
-`victory-gpu/src/console.rs` supplies the conservative 7776 MiB Series S allowance.
+`victory-gpu/src/console.rs` supplies the Series X 10 GiB + 3.5 GiB split and the conservative
+7776 MiB Series S allowance.
 XCL `hle/kernelx.rs` and `hle/xgameruntime/mod.rs` agree on the model mapping and offer
 Series S/X; its `d3d12x/dxgi_device.rs` exposes the host adapter. X2W's
 `startup_stubs/console_mode.h` supports the same registry mapping when overridden, while
@@ -610,10 +612,16 @@ for that submission: compiling its misses one after the other can hold it for te
 - **Hang detector** (`nativ64/src/stall.rs`): even so, a cold cache holds the title up for 30 s
   across a few submissions, and our title then stops itself on purpose (a write to address 0):
   its watchdog thread counts 30 `Sleep(1000)` calls without a heartbeat, and restarts the count
-  when one of them took more than 2 s (the process was held up as a whole). Each `execute` is
-  marked busy; a `Sleep(1000)` overlapping one that lasts 500 ms or more returns after 2.1 s.
-  Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns the stretching off. Not
-  covered: executes each under 500 ms that add up to 30 s without a heartbeat (not seen).
+  when one of them took more than 2 s (the process was held up as a whole). Pipeline compiles
+  (`Pipelines::get`, `prefetch`) and memory imports (`GpuMemory::import`) are marked busy,
+  and nothing else; a `Sleep(1000)` overlapping marked work that lasts 500 ms or more returns
+  after 2.1 s. So does one during which shorter pieces of it took 500 ms in all (their time
+  inside the sleep, calls that overlap counted once; the first 5 and then every 30th such
+  stretch are logged as `stall shim`). The wait for the GPU is not marked: a title bound by
+  it would have every such sleep doubled, and a real stall of a watched thread forgiven for
+  as long as it renders. Frames that hold the title up by other means therefore still count
+  towards its detector. Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns
+  the stretching off.
 
 ### Validation
 
@@ -632,6 +640,10 @@ for that submission: compiling its misses one after the other can hold it for te
   It reads every image back, so a run is slow (use `--timeout` of 60 or more); pipeline serials
   are not stable from one run to the next (threads), read them within one run.
 - `NATIV64_DUMP_EVERY=<n>` also keeps every `n`th frame (dense dumps around a moment of interest).
+- `NATIV64_DUMP_EVERY_S=<s>` (seconds, fractions allowed) replaces the 1, 2, 4, ... and every 60th
+  schedule by one presented frame every `s` seconds of wall time (the first present included), so
+  unattended runs on a hidden workspace, where a screen capture fails, still leave pictures. It
+  combines with `NATIV64_DUMP_FROM` and `NATIV64_DUMP_EVERY`; files keep the `frame_NNNNN.png` names.
 - `NATIV64_DUMP_FROM=<n>` skips the kept frames before `n` (to reach a late frame with
   `NATIV64_DUMP_TARGETS` in reasonable time); `NATIV64_DRAW_ONLY=<a>-<b>` records only draws `a`
   to `b` of each described frame (bisect which draw produces or breaks a pixel).
@@ -641,6 +653,10 @@ for that submission: compiling its misses one after the other can hold it for te
   (a draw the replay skipped prints `not drawn`). The copies stay in host buffers until the
   frame's submission ends (at most 96 and 2 GiB), then are written and freed. Combine with
   `NATIV64_DUMP_FROM` to reach the frame sooner.
+- `NATIV64_SKIP_TALLY=<frames>` counts the draws, mesh dispatches and dispatches the replay
+  skipped, per (kind, pipeline serial and stage hashes, reason with its numbers folded), and every
+  `<frames>` presented frames prints the 25 biggest (`skip tally` lines), then starts over: which
+  refused pipeline costs a scene most (`backend/vk/skiptally.rs`).
 - `NATIV64_DUMP_AFTER_SLOW=<ms>` (with `NATIV64_DUMP_FROM`): once a present comes more than `<ms>`
   after the previous one (a scene load stalls the replay), every later frame is dumped, and
   `NATIV64_DUMP_DRAWS=slow+<n>` names the `n`th frame after that stall. Frame numbers drift by
@@ -658,6 +674,10 @@ for that submission: compiling its misses one after the other can hold it for te
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
+- `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch (at most
+  4096 per submission) and at each end of the replay's command buffer, and prints every 60
+  presented frames, per frame: the time of the submissions, of all dispatches, and of the `n`
+  programs with the most (pipeline serial, blob hash, size, group counts of the longest).
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size
   of the view registry (`descriptor.rs`), the records and new entries per second, and the time
   spent recording views (lock wait and whole call, total and max over the period), then the

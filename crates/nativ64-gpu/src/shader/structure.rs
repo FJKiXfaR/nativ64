@@ -18,7 +18,8 @@
 //!    `Br` out of several `Block` / `Loop` levels is data (`depth`, and `forwards` on each
 //!    construct it leaves): the emitter sets the `target` variable and each merge re-tests it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::fx::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 mod dependence;
@@ -284,7 +285,7 @@ impl Masks {
 pub fn type_masks(f: &Func) -> Masks {
     // what a mask slot gives back is a mask: typing it can type the operations on it, which
     // can type more spills, so the typing runs again with the new seeds until nothing moves
-    let mut seeds = HashSet::new();
+    let mut seeds = HashSet::default();
     for _ in 0..4 {
         let m = type_masks_with(f, &seeds);
         let more = m.slot_masks.clone();
@@ -293,7 +294,7 @@ pub fn type_masks(f: &Func) -> Masks {
         }
         seeds = more;
     }
-    type_masks_with(f, &HashSet::new())
+    type_masks_with(f, &HashSet::default())
 }
 
 fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
@@ -381,12 +382,15 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
         .flat_map(|b| &b.insts)
         .any(|i| i.instr.name().starts_with("s_wqm_"));
     m.exec_class = uniform::exec_classes(f, &m);
-    m.uniform_vals = uniform::uniform_vals(f, &m);
-    (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m);
+    // a whole-wave section's temporaries may become spill slots afterwards (`slot_vgprs`);
+    // the sections' reductions are uniform values (`uniform_vals`)
+    let spans = wave::spans(f);
+    (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m, &spans);
+    let sections = wave::sections(f, &spans, &m.slots);
+    m.uniform_vals = uniform::uniform_vals(f, &m, &sections);
     m.lanes = uniform::lane_uses(f, &m, &m.slots);
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
-    let sections = wave::sections(f);
     m.lanes.extend(sections);
     for blk in &f.blocks {
         for inst in &blk.insts {
@@ -410,7 +414,7 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
         }
     }
     // scalar copies of an EXEC value: restoring one gives back the same lanes
-    let mut copy_of: HashMap<Val, (Reg, Val)> = HashMap::new();
+    let mut copy_of: HashMap<Val, (Reg, Val)> = HashMap::default();
     for &b in &f.rpo {
         for inst in &f.blocks[b].insts {
             let execs: Vec<Src> = inst
@@ -699,7 +703,7 @@ fn divergent_scalar(
 /// True when the scalar instructions between the branch of block `d` and its join `j` can run
 /// in invocations that did not enter the region: no scalar store, atomic or message.
 fn region_is_speculable(f: &Func, d: BlockId, j: BlockId) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut stack = f.blocks[d].succs();
     while let Some(b) = stack.pop() {
         if b == j || b == d || !seen.insert(b) {
@@ -844,7 +848,7 @@ fn edge_facts(
 
 fn guards(f: &Func, m: &Masks, branches: &[Option<BranchKind>]) -> Vec<Vec<Guard>> {
     let n = f.blocks.len();
-    let mut start = Facts::new();
+    let mut start = Facts::default();
     for &(r, v) in &f.args {
         if is_exec(r) {
             start.insert(v, true);
@@ -1296,7 +1300,7 @@ fn build_tree(f: &Func) -> Result<Vec<Node>, StructError> {
         header,
         ctx: Vec::new(),
         next_id: 0,
-        forwards: HashMap::new(),
+        forwards: HashMap::default(),
     };
     t.do_tree(f.entry)
 }
@@ -1317,6 +1321,8 @@ pub struct Structured {
     /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
     /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
+    /// Execute one console wave at a time with the entire workgroup cooperating.
+    pub cooperative: bool,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -1352,9 +1358,48 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         guards,
         demotes,
         tree,
-        exchange: HashSet::new(),
+        exchange: HashSet::default(),
+        cooperative: false,
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Restore the ISA's wave-wide scalar control flow. Every invocation participates in
+/// exchanges, including the dormant console waves. The stage gate proves that running
+/// console waves successively cannot reorder inter-wave communication.
+pub fn cooperate_waves(f: &Func, s: &mut Structured) {
+    for branch in &mut s.branches {
+        if let Some(BranchKind::Lane(t)) = branch {
+            *branch = Some(BranchKind::Wave(t.clone()));
+        }
+    }
+    s.guards = guards(f, &s.masks, &s.branches);
+    s.cooperative = true;
+}
+
+/// Whole-mask scalar consumers must retain the console's low/high dword provenance.
+/// A half-word vote or a relocated mask is not interchangeable with a wave-wide vote.
+pub fn cooperative_masks_proved(f: &Func, s: &Structured) -> bool {
+    f.blocks.iter().flat_map(|b| &b.insts).all(|i| {
+        if i.dsts.iter().any(|(r, v)| {
+            *r == Reg::Scc && s.masks.scc_of.get(v).is_some_and(|words| words.len() != 2)
+        }) {
+            return false;
+        }
+        match s.masks.lanes.get(&i.instr.at) {
+            Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
+                i.srcs[0].len() == 2 && uniform::canonical_mask_at(f, &s.masks, i, 0)
+            }
+            Some(LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. }) => {
+                i.srcs.iter().enumerate().all(|(k, words)| {
+                    words.len() == 2
+                        && (words.iter().all(|x| *x == Src::Const(0))
+                            || uniform::canonical_mask_at(f, &s.masks, i, k))
+                })
+            }
+            _ => true,
+        }
+    })
+}

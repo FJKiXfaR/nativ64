@@ -946,3 +946,89 @@ fn dead_phi_chains_and_cycles_go_in_one_round() {
     let left: Vec<u32> = f.blocks[1].phis.iter().map(|p| p.dst.0).collect();
     assert_eq!(left, [N + 4, N + 5]);
 }
+
+#[test]
+fn sgpr_range_continues_into_vcc() {
+    // s_load_dwordx4 [s104,s105,vcc_lo,vcc_hi], s[8:9], null ; s_endpgm (LLVM prints the range so)
+    let f = ir(&[0xf4081a04, 0xfa000000, 0xbf810000]);
+    let t = f.to_string();
+    for r in [":s104", ":s105", ":vcc_lo", ":vcc_hi"] {
+        assert!(t.contains(r), "{r} missing:\n{t}");
+    }
+    // a buffer descriptor too: buffer_load_dword v1, v2, [s104,s105,vcc_lo,vcc_hi], 0 offen
+    // (s104, s105 and VCC are entry values here, so the read must name vcc, not s106)
+    let entry = EntryRegs::new().with_sgprs(104..106).with_vgprs(0..4);
+    match build(
+        &code(&[0xe0301000, 0x801a0102, 0xbf810000]),
+        0,
+        false,
+        &entry,
+    ) {
+        Ok(f) => assert!(!f.to_string().contains("s106"), "{f}"),
+        Err(e) => assert!(!e.to_string().contains("s106"), "{e}"),
+    }
+    // past vcc_hi the range is still refused: s_load_dwordx4 from s105 would reach s108
+    let f = build(
+        &code(&[0xf4081a44, 0xfa000000, 0xbf810000]),
+        0,
+        false,
+        &regs(),
+    );
+    assert!(f.is_err());
+}
+
+// s_cmp_eq_u32 s8, 0 ; s_cbranch_scc1 LY ; LX: s9 += 1 ; if s9 < 5 goto LY ; s_endpgm ;
+// LY: s10 += 1 ; if s10 < 5 goto LX ; s_endpgm
+const TWO_ENTRIES: [u32; 10] = [
+    0xbf068008, 0xbf850004, 0x80098109, 0xbf0a8509, 0xbf850001, 0xbf810000, 0x800a810a, 0xbf0a850a,
+    0xbf85fff9, 0xbf810000,
+];
+
+#[test]
+fn a_loop_with_two_entries_becomes_reducible() {
+    let f = ir(&TWO_ENTRIES);
+    assert_eq!(reducible::multi_entry_cycle(&f), None, "{f}");
+    // the entries' phis (s9 and s10 around the loop) moved to the dispatch block, which has
+    // the flag of the first entry too; every edge into an entry comes from it
+    let d0 = f
+        .blocks
+        .iter()
+        .position(|b| b.insts.is_empty() && matches!(b.term, Term::Branch { .. }))
+        .expect("a dispatch block");
+    let regs: Vec<Reg> = f.blocks[d0].phis.iter().map(|p| p.reg).collect();
+    assert!(
+        regs.contains(&Reg::S(9)) && regs.contains(&Reg::S(10)),
+        "{f}"
+    );
+    assert!(regs.contains(&Reg::S(105)), "{f}");
+    let Term::Branch { taken, fall, .. } = f.blocks[d0].term else {
+        unreachable!()
+    };
+    for e in [taken, fall] {
+        assert_eq!(f.blocks[e].preds, vec![d0], "{f}");
+        assert!(f.blocks[e].phis.is_empty(), "{f}");
+    }
+}
+
+#[test]
+fn a_reducible_loop_is_left_alone() {
+    // s0 = 0 ; LH: s0 += 1 ; if s0 < 8 goto LH ; s_endpgm
+    let f = ir(&[0xbe800380, 0x80008100, 0xbf0a8800, 0xbf85fffd, 0xbf810000]);
+    assert_eq!(f.blocks.len(), 3, "{f}");
+}
+
+#[test]
+fn a_two_entry_loop_nested_in_a_reducible_one_is_found_alone() {
+    // s0 = 0 ; OH: s0 += 1 ; TWO_ENTRIES's loop leaving to LOUT ; LOUT: if s0 < 3 goto OH
+    let f = ir(&[
+        0xbe800380, 0x80008100, 0xbf068008, 0xbf850004, 0x80098109, 0xbf0a8509, 0xbf850001,
+        0xbf820003, 0x800a810a, 0xbf0a850a, 0xbf85fff9, 0xbf0a8300, 0xbf85fff4, 0xbf810000,
+    ]);
+    assert_eq!(reducible::multi_entry_cycle(&f), None, "{f}");
+    assert!(
+        f.blocks
+            .iter()
+            .any(|b| b.phis.iter().any(|p| p.reg == Reg::S(105))),
+        "{f}"
+    );
+}

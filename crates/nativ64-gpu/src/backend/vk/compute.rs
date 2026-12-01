@@ -21,6 +21,7 @@ use super::pipeline::Outcome;
 use super::replay::{global_barrier, VkBackend};
 use super::rootblock::{self, RootArgs};
 use crate::d3d12::command::Command;
+use crate::d3d12::pipeline::PipelineData;
 use ash::{vk, Device};
 
 /// Dispatches skipped, by reason.
@@ -48,6 +49,23 @@ pub(super) fn new_args() -> RootArgs {
     RootArgs::compute()
 }
 
+/// The compute stage as the shader dump names it (its blob's hash), its size, and whether it
+/// is one of the `ACCC` programs.
+fn program_name(pd: &PipelineData) -> String {
+    pd.stages.first().map_or_else(String::new, |s| {
+        let kind = if s.bytes.windows(4).any(|w| w == b"ACCC") {
+            " ACCC"
+        } else {
+            ""
+        };
+        format!(
+            "cs {:016x} ({} bytes{kind})",
+            crate::shader::fnv1a64(&s.bytes),
+            s.bytes.len()
+        )
+    })
+}
+
 impl VkBackend<'_> {
     /// Records a `Dispatch`.
     pub(super) fn dispatch_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
@@ -63,6 +81,7 @@ impl VkBackend<'_> {
                     Skip::Target(w) | Skip::State(w) => (&mut self.stats.dispatch_skips.state, w),
                 };
                 *n += 1;
+                super::skiptally::note("dispatch", || self.describe_bound_pipeline(), &why);
                 log_once(format!("dispatch skipped: {why}"));
             }
         }
@@ -151,7 +170,14 @@ impl VkBackend<'_> {
                     super::fault::block_note(&block)
                 )
             });
+            let timed = self
+                .times
+                .as_mut()
+                .is_some_and(|t| t.before(d, cb, pd.serial, groups, || program_name(pd)));
             d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+            if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                t.after(d, cb);
+            }
         }
         global_barrier(d, cb);
         Ok(())
