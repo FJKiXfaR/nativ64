@@ -378,9 +378,17 @@ fn find_class(class: *const u8) -> Option<(usize, usize)> {
 }
 
 /// Calls the window procedure stored at `proc_addr`.
-fn call_proc(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
+pub(crate) fn call_proc(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
     // SAFETY: the address was supplied through RegisterClassExA as a win64 window procedure.
     unsafe { std::mem::transmute::<usize, WndProc>(proc_addr)(hwnd, msg, w, l) }
+}
+
+/// `CallWindowProc`: forwards to `proc_addr` (a NULL procedure does nothing and returns 0).
+pub fn call_window_proc(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
+    if proc_addr == 0 {
+        return 0;
+    }
+    call_proc(proc_addr, hwnd, msg, w, l)
 }
 
 /// Sends a message synchronously to a window (0 if the window does not exist).

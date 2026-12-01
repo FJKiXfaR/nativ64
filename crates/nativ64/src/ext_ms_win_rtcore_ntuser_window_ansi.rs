@@ -16,6 +16,9 @@ win32! {
     Native fn DefWindowProcA(hwnd: usize, msg: u32, wparam: usize, lparam: isize) -> isize {
         windowing::def_window_proc(hwnd, msg, wparam, lparam)
     }
+    Native fn CallWindowProcA(proc_addr: usize, hwnd: usize, msg: u32, wparam: usize, lparam: isize) -> isize {
+        windowing::call_window_proc(proc_addr, hwnd, msg, wparam, lparam)
+    }
 }
 
 #[cfg(test)]
@@ -26,7 +29,12 @@ mod tests {
             "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
             "USER32.dll",
         ] {
-            for n in ["RegisterClassExA", "CreateWindowExA", "DefWindowProcA"] {
+            for n in [
+                "RegisterClassExA",
+                "CreateWindowExA",
+                "DefWindowProcA",
+                "CallWindowProcA",
+            ] {
                 assert!(crate::lookup(m, n).is_some(), "{m}!{n}");
             }
         }

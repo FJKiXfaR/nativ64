@@ -362,6 +362,9 @@ win32! {
     Native fn DefWindowProcW(hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
         windowing::def_window_proc(hwnd, msg, w, l)
     }
+    Native fn CallWindowProcW(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
+        windowing::call_window_proc(proc_addr, hwnd, msg, w, l)
+    }
     Native fn DestroyWindow(hwnd: usize) -> i32 { windowing::destroy_window(hwnd) as i32 }
     Native fn PeekMessageW(msg: *mut Msg, hwnd: usize, min: u32, max: u32, flags: u32) -> i32 {
         windowing::peek_message(msg, hwnd, min, max, flags) as i32
@@ -884,6 +887,9 @@ mod tests {
             // GWLP_WNDPROC is the real procedure; setting it subclasses the window.
             let def = DefWindowProcW as *const () as usize as isize;
             assert_eq!(GetWindowLongPtrW(h, -4), def);
+            // A subclass forwards to the old procedure; NULL answers 0.
+            assert_eq!(CallWindowProcW(def as usize, h, 0x0081, 0, 0), 1);
+            assert_eq!(CallWindowProcW(0, h, 0x0081, 0, 0), 0);
             unsafe extern "win64" fn sub(_h: usize, _m: u32, _w: usize, _l: isize) -> isize {
                 77
             }
