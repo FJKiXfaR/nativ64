@@ -232,6 +232,19 @@ pub fn window_info(hwnd: usize) -> Option<(bool, usize, u32, bool)> {
     })
 }
 
+/// The current window procedure of `hwnd` (what `GWLP_WNDPROC` reads).
+pub fn window_proc(hwnd: usize) -> Option<usize> {
+    windows(|t| t.get(&hwnd).map(|w| w.wnd_proc))
+}
+
+/// Subclasses `hwnd`: its messages go to `proc_addr` from now on; returns the old procedure.
+pub fn set_window_proc(hwnd: usize, proc_addr: usize) -> Option<usize> {
+    windows(|t| {
+        t.get_mut(&hwnd)
+            .map(|w| std::mem::replace(&mut w.wnd_proc, proc_addr))
+    })
+}
+
 /// The top-level windows, oldest first.
 pub fn top_level_windows() -> Vec<usize> {
     windows(|t| {

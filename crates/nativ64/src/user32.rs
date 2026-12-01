@@ -275,6 +275,9 @@ unsafe fn monitor_info(info: *mut u8, wide: bool) -> i32 {
     1
 }
 
+/// `GWLP_WNDPROC`: the window procedure, read and replaced (subclassing) for real.
+const GWLP_WNDPROC: i32 = -4;
+
 fn long_key(hwnd: usize, index: i32) -> (usize, i32) {
     (hwnd, index)
 }
@@ -283,6 +286,9 @@ fn get_long(hwnd: usize, index: i32) -> isize {
     if windowing::window_info(hwnd).is_none() {
         set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
+    }
+    if index == GWLP_WNDPROC {
+        return windowing::window_proc(hwnd).unwrap_or(0) as isize;
     }
     LONGS
         .lock()
@@ -296,6 +302,9 @@ fn set_long(hwnd: usize, index: i32, value: isize) -> isize {
     if windowing::window_info(hwnd).is_none() {
         set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
+    }
+    if index == GWLP_WNDPROC {
+        return windowing::set_window_proc(hwnd, value as usize).unwrap_or(0) as isize;
     }
     LONGS
         .lock()
@@ -872,6 +881,18 @@ mod tests {
             assert_eq!(SetWindowLongPtrW(h, -21, 1234), 0);
             assert_eq!(GetWindowLongPtrW(h, -21), 1234);
             assert_eq!(GetWindowLongPtrW(0xdead, -21), 0);
+            // GWLP_WNDPROC is the real procedure; setting it subclasses the window.
+            let def = DefWindowProcW as *const () as usize as isize;
+            assert_eq!(GetWindowLongPtrW(h, -4), def);
+            unsafe extern "win64" fn sub(_h: usize, _m: u32, _w: usize, _l: isize) -> isize {
+                77
+            }
+            assert_eq!(
+                SetWindowLongPtrW(h, -4, sub as *const () as usize as isize),
+                def
+            );
+            assert_eq!(GetWindowLongPtrW(h, -4), sub as *const () as usize as isize);
+            assert_eq!(SendMessageW(h, 0x400, 0, 0), 77);
             // Messages: a posted quit ends GetMessageW.
             PostQuitMessage(7);
             let mut m = Msg::default();
