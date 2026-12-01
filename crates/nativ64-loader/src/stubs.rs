@@ -6,7 +6,8 @@ use std::sync::Mutex;
 const STUB_SIZE: usize = 32;
 
 /// Names of every trapped import in the process, indexed by the number the stub passes.
-static TRAPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Each carries whether its page was built to continue after the trap (see [`continue_after_trap`]).
+static TRAPPED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 /// Imports already reported under `NATIV64_TRAP_CONTINUE`.
 static REPORTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -21,12 +22,13 @@ fn continue_after_trap() -> bool {
 /// The stub's target. It is jumped to with the import's number in `ecx`, so it returns to the
 /// import's caller when it returns.
 extern "win64" fn trap_handler(index: u32) -> u64 {
-    let name = match TRAPPED.try_lock() {
+    let (name, cont) = match TRAPPED.try_lock() {
         Ok(g) => g.get(index as usize).cloned(),
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().get(index as usize).cloned(),
         Err(_) => None,
-    };
-    if continue_after_trap() {
+    }
+    .map_or((None, false), |(n, c)| (Some(n), c));
+    if cont {
         let first = match REPORTED.try_lock() {
             Ok(mut r) if !r.contains(&index) => {
                 r.push(index);
@@ -61,14 +63,21 @@ unsafe impl Send for StubPage {}
 unsafe impl Sync for StubPage {}
 
 impl StubPage {
-    /// Builds one stub per name; `addr(i)` gives the address of stub `i`.
+    /// Builds one stub per name; `addr(i)` gives the address of stub `i`. A call to a stub
+    /// returns 0 instead of aborting when [`continue_after_trap`] says so.
     pub fn new(names: &[String]) -> Result<Self, LoadError> {
+        Self::with_continue(names, continue_after_trap())
+    }
+
+    /// [`StubPage::new`] with the continue-after-trap choice given instead of read from the
+    /// environment.
+    pub fn with_continue(names: &[String], cont: bool) -> Result<Self, LoadError> {
         let count = names.len();
         let len = (count.max(1) * STUB_SIZE).div_ceil(4096) * 4096;
         let first = {
             let mut t = TRAPPED.lock().unwrap_or_else(|p| p.into_inner());
             let first = t.len();
-            t.extend(names.iter().cloned());
+            t.extend(names.iter().map(|n| (n.clone(), cont)));
             first
         };
         let base = unsafe {
@@ -380,9 +389,7 @@ mod tests {
 
     #[test]
     fn trap_continue_returns_zero_to_the_caller() {
-        // SAFETY: only `trap_handler` reads this variable, and no test expects an abort.
-        unsafe { std::env::set_var("NATIV64_TRAP_CONTINUE", "1") };
-        let page = StubPage::new(&["t!missing".into()]).unwrap();
+        let page = StubPage::with_continue(&["t!missing".into()], true).unwrap();
         let f: extern "win64" fn(u64, u64) -> u64 =
             unsafe { std::mem::transmute(page.addr(0) as usize) };
         assert_eq!(f(7, 8), 0);
