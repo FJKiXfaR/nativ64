@@ -138,6 +138,21 @@ python -I tools/import_map.py game/*.exe game/*.dll \
 Labels mirror the Linux view (`native`, `stub`, `todo`, shipped); only `native` counts for the
 percentage. Functions the library registers but the game does not import are ignored.
 
+## Other titles (PC builds, Unity players)
+
+The map is not tied to one title. For a PC build, pass the executable, the DLLs next to it and the
+plugin DLLs (a Unity player keeps its native plugins under `<name>_Data/Plugins/x86_64/`; the map
+reads PE headers only and never loads them), and use the library tab as the status file:
+
+```bash
+python3 -I tools/import_map.py game/*.exe game/*.dll game/*_Data/Plugins/x86_64/*.dll \
+    --status reports/status-nativ64.json --out reports/import-map.html --json reports/import-map.json
+```
+
+Areas follow the module name: besides the console ones, `d3d11`, `opengl32` (Graphics), `winmm`,
+`dsound` (Audio & video), `hid`, `setupapi`, `dinput*` (Input), `wininet`, `iphlpapi`, `secur32`
+(Network & crypto) and `user32`, `gdi32`, `imm32`, `dwmapi` (Windowing). Keep the report private like any other (`reports/` is not versioned).
+
 ## Limits
 
 - Only static imports are seen. Functions the game looks up at runtime with
