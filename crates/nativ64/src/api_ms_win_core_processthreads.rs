@@ -103,6 +103,18 @@ fn processor_features() -> u64 {
     })
 }
 
+/// Ends the process at once with `code`, without host exit handlers or atexit callbacks (guest
+/// threads may still run): what buffered output nativ64 holds is flushed first.
+pub(crate) fn terminate(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    // SAFETY: flushes every open C stream, then ends the process.
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        libc::_exit(code)
+    }
+}
+
 win32! {
     module "api-ms-win-core-processthreads" => "kernel32";
     // Unknown numbers, SLAT and virtualization firmware answer false.
@@ -151,15 +163,16 @@ win32! {
             0
         }
     }
-    // Ends the process: stdio is flushed (the host C library's exit), no CRT handler runs.
+    // Ends the process like `TerminateProcess` does (other threads may still be running guest
+    // code, which host exit handlers must not race with); stdio is flushed first.
     Native fn ExitProcess(code: u32) -> ! {
-        libc::exit(code as i32)
+        terminate(code as i32)
     }
     Native fn ExitThread(code: u32) -> ! { crate::handles::end_current_thread(code) }
     // Ends the process at once, without the CRT's exit handlers, as the real call does.
     Native fn TerminateProcess(h: usize, code: u32) -> i32 {
         if h == usize::MAX {
-            libc::_exit(code as i32)
+            terminate(code as i32)
         }
         set_last_error(ERROR_INVALID_HANDLE);
         0
@@ -420,5 +433,31 @@ mod tests {
         .unwrap();
         let b = crate::lookup("kernel32", "SetThreadAffinityMask").unwrap();
         assert_eq!(a.addr, b.addr);
+    }
+
+    #[test]
+    fn exit_process_flushes_and_ends_without_exit_handlers() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the child only redirects stdout, prints and ends.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                libc::dup2(fds[1], 1);
+                libc::printf(c"flushed".as_ptr());
+            }
+            terminate(7);
+        }
+        let mut status = 0;
+        unsafe {
+            libc::waitpid(pid, &mut status, 0);
+            libc::close(fds[1]);
+        }
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 7);
+        let mut buf = [0u8; 16];
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), 16) };
+        assert_eq!(&buf[..n.max(0) as usize], b"flushed");
+        unsafe { libc::close(fds[0]) };
     }
 }
