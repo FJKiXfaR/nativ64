@@ -1049,6 +1049,35 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// Makes the host-owned images over `written` (title memory the GPU wrote, which the write
+    /// watch does not report) look at their memory again at the next upload: the watch cursor
+    /// is reset, so the next look says written and hashes the bytes. Within the submission
+    /// that wrote them, uploads that came first in the stream keep the old bytes.
+    pub(super) fn invalidate_over(&mut self, written: &[(usize, usize)]) {
+        if written.is_empty() {
+            return;
+        }
+        let over = |t: &TitleImage| {
+            let a = t.address as usize;
+            let size = t.layout.as_ref().map_or(1, |l| l.size as usize);
+            let b = a.saturating_add(size);
+            !t.gpu_owned
+                && written
+                    .iter()
+                    .any(|&(c, n)| c < b && a < c.saturating_add(n))
+        };
+        for t in self
+            .images
+            .values_mut()
+            .chain(self.placed.values_mut())
+            .flatten()
+        {
+            if over(t) {
+                t.watched = Default::default();
+            }
+        }
+    }
+
     /// The 1x1 zero RGBA8 view every index that is not a texture holds (`storage`: the one of
     /// binding 1, a storage image of its own, since shaders may write to it).
     fn hole(&mut self, d: &Device, cb: vk::CommandBuffer, storage: bool) -> Option<vk::ImageView> {
@@ -2030,6 +2059,57 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_is_uploaded_again_after_a_gpu_copy_into_its_memory() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let d = desc(16, 8, 1, 28, 0, 0);
+        let size = Layout::new(&d).unwrap().size as usize;
+        let addr = tiled_memory(&d, |_, _, x, y| vec![x as u8, y as u8, 7, 255]);
+        let tex = resource_at(addr, d);
+        let target = texture(16, 8, 28, TARGET);
+        let list = vec![Command::CopyTextureRegion {
+            dst: CopyLocation::Subresource {
+                resource: target,
+                index: 0,
+            },
+            x: 0,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Subresource {
+                resource: tex,
+                index: 0,
+            },
+            source_box: None,
+            flags: 0,
+        }];
+        b.execute(std::slice::from_ref(&list));
+        b.execute(std::slice::from_ref(&list));
+        assert_eq!(uploads_of(&b, tex), 1, "unchanged memory is not uploaded");
+        // The GPU (a buffer copy) overwrites the memory: no CPU write, so no watch event. The
+        // first copy imports the memory (which the kernel counts as a write); the second finds
+        // it imported and the watch armed again, which is the case that was missed.
+        let copy = |byte: u8| {
+            let src = super::super::draw::tests::title_memory(&vec![byte; size]);
+            vec![Command::CopyMemory {
+                dst: addr,
+                src,
+                len: size as u64,
+                flags: 0,
+            }]
+        };
+        b.execute(&[copy(0x11)]);
+        b.execute(std::slice::from_ref(&list));
+        b.execute(std::slice::from_ref(&list));
+        let before = uploads_of(&b, tex);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0x11; 4]));
+        b.execute(&[copy(0xee)]);
+        b.execute(&[list]);
+        assert_eq!(uploads_of(&b, tex), before + 1, "{:?}", b.stats);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0xee; 4]));
+    }
+
+    #[test]
     fn textures_are_uploaded_in_passes_when_the_staging_cap_is_reached() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -2059,6 +2139,46 @@ mod tests {
         assert_eq!((uploads_of(&b, a), uploads_of(&b, c)), (1, 1));
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
         assert!(!b.tex.capped && !b.tex.more);
+    }
+
+    #[test]
+    fn a_submission_of_indirect_draws_alone_syncs_the_textures_they_sample() {
+        use super::super::indirect::tests::{arguments, signature};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let d = desc(8, 8, 1, 28, 0, 0);
+        let (red, blue) = (vec![255, 0, 0, 255], vec![0, 0, 255, 255]);
+        let a = resource_at(tiled_memory(&d, |_, _, _, _| red.clone()), d);
+        let c = resource_at(tiled_memory(&d, |_, _, _, _| blue.clone()), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let (t1, t2) = (table(), table());
+        srv(a, None, t1 + 0x20);
+        srv(c, None, t2 + 0x20);
+        // one record of three vertices, one instance
+        let indirect = || Command::ExecuteIndirect {
+            signature: signature(&[[0, 0, 0, 0]], 16),
+            max: 1,
+            arguments: arguments(&[3, 1, 0, 0]),
+            offset: 0,
+            count: 0,
+            count_offset: 0,
+        };
+        let as_indirect = |mut l: Vec<Command>| {
+            assert!(matches!(l.pop(), Some(Command::Draw { .. })));
+            l.push(indirect());
+            l
+        };
+        // no direct draw in the submission: the blue texture, then the red one on top
+        b.execute(&[clear(handle, [0.0, 1.0, 0.0, 1.0])]);
+        let mut list = as_indirect(textured_draw(pipe, handle, t2));
+        list.extend(as_indirect(textured_draw(pipe, handle, t1)));
+        b.execute(&[list]);
+        assert_eq!((b.stats.draws, b.stats.drawn), (2, 2), "{:?}", b.stats);
+        assert_eq!((uploads_of(&b, a), uploads_of(&b, c)), (1, 1));
+        assert!(all_pixels(&b.read_back(target).unwrap(), [255, 0, 0, 255]));
     }
 
     #[test]
@@ -2246,6 +2366,9 @@ mod tests {
         let depth = texture(16, 8, 40, 2);
         let mut list = vec![Command::ClearDepthStencil {
             handle: super::super::replay::tests::dsv(depth),
+            view: crate::d3d12::descriptor::depth_stencil_view(super::super::replay::tests::dsv(
+                depth,
+            )),
             flags: 1,
             depth: 0.5,
             stencil: 0,

@@ -26,7 +26,7 @@ use super::present::write_png;
 use super::replay::{committed, global_barrier, mip_size, uav_range, view_range, VkBackend};
 use super::textures::{placed_desc, PlacedKey};
 use crate::d3d12::command::{Command, Rect};
-use crate::d3d12::descriptor::{depth_stencil_view, render_target_view, view, View};
+use crate::d3d12::descriptor::{view, View};
 use crate::d3d12::pipeline::PipelineData;
 use crate::d3d12::resource::info_of_checked;
 use crate::d3d12::rootsig::Binding;
@@ -519,8 +519,8 @@ impl VkBackend<'_> {
     /// The attachments bound for draws.
     fn attachments(&self) -> Vec<Operand> {
         let mut v = Vec::new();
-        for (i, &h) in self.draw.list.targets().iter().enumerate() {
-            if let Some(t) = render_target_view(h) {
+        for (i, t) in self.draw.list.targets().iter().enumerate() {
+            if let Some(t) = *t {
                 let desc = (t.described != 0).then_some(t.desc);
                 let (mip, layer) = match self.images.get(&t.resource).and_then(Option::as_ref) {
                     Some(im) => {
@@ -540,7 +540,7 @@ impl VkBackend<'_> {
                 });
             }
         }
-        if let Some(t) = self.draw.list.depth().and_then(depth_stencil_view) {
+        if let Some(t) = self.draw.list.depth() {
             v.push(Operand {
                 out: true,
                 slot: "depth".into(),
@@ -584,14 +584,9 @@ impl VkBackend<'_> {
         };
         let mut pairs: Vec<(bool, Option<Place>)> = Vec::new();
         match c {
-            Command::ClearRenderTarget { handle, .. } => pairs.push((
-                true,
-                render_target_view(*handle).and_then(|t| whole(t.resource, 0)),
-            )),
-            Command::ClearDepthStencil { handle, .. } => pairs.push((
-                true,
-                depth_stencil_view(*handle).and_then(|t| whole(t.resource, 0)),
-            )),
+            Command::ClearRenderTarget { view, .. } | Command::ClearDepthStencil { view, .. } => {
+                pairs.push((true, view.and_then(|t| whole(t.resource, 0))))
+            }
             Command::ClearUav {
                 cpu_handle,
                 gpu_handle,
@@ -922,7 +917,8 @@ impl VkBackend<'_> {
                 .targets()
                 .iter()
                 .copied()
-                .chain(self.draw.list.depth())
+                .chain([self.draw.list.depth()])
+                .map(|t| t.map_or(0, |t| t.resource as u64))
                 .collect();
             if self.pm.group.as_ref().is_none_or(|g| g.key != key) {
                 self.pass_map_flush(d, cb);
@@ -1031,6 +1027,8 @@ impl VkBackend<'_> {
         if !self.pm.active {
             return;
         }
+        // host work on the GPU thread: a stall only while a title thread waits for it
+        let _busy = nativ64::stall::busy();
         let d = self.gpu.device.clone();
         let pm = &mut self.pm;
         for line in &mut pm.lines {
@@ -1101,6 +1099,8 @@ impl VkBackend<'_> {
     pub(super) fn pass_map_present(&mut self, planes: &[(usize, Option<Rect>)]) {
         let Some(dir) = dir() else { return };
         if self.pm.active {
+            // the sample submission and the map file: a stall only while a title waits
+            let _busy = nativ64::stall::busy();
             let shown: Vec<Operand> = planes
                 .iter()
                 .enumerate()
@@ -1245,6 +1245,7 @@ mod tests {
         b.pass_map_arm();
         let clear = |color| Command::ClearRenderTarget {
             handle,
+            view: crate::d3d12::descriptor::render_target_view(handle),
             color,
             rects: Vec::new(),
         };

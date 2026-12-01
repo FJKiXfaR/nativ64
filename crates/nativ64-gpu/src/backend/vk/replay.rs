@@ -1,12 +1,15 @@
 //! Replay of the title's recorded command streams (G3): render targets and textures as
 //! device-local images made on first use, clears, copies and barriers executed, draws replayed
 //! when they can be (`draw.rs`, chunk 10a), compute dispatches likewise (`compute.rs`, chunk
-//! 10c), mesh dispatches likewise (`draw.rs`); indirect draws counted and skipped.
+//! 10c), mesh dispatches likewise (`draw.rs`); `ExecuteIndirect` through both (`indirect.rs`).
 //! Images are always in `GENERAL` layout, so a title barrier is one conservative global memory barrier, never a layout change.
 //!
-//! Buffers are the title's own memory, so buffer copies are plain CPU copies at record time,
-//! in order with the staging of uploads (an upload reads its source bytes while recording).
-//! Every submission waits for the GPU to be idle.
+//! Buffers are the title's own memory. Buffer copies and fills run on the GPU, in stream order
+//! between global barriers, through the title memory imports, so they see what earlier
+//! dispatches and bottom-of-pipe writes of the same submission wrote and are seen by later
+//! ones; a range that cannot be imported falls back to a CPU copy at record time.
+//! Every submission waits for the GPU to be idle, after a barrier that makes the GPU's writes
+//! to title memory visible to the host.
 //!
 //! Chunk 10b: an image is owned by the host (its content is the title's memory, uploaded by
 //! `textures.rs` when it is sampled or copied from) until it has been a render or depth target,
@@ -20,7 +23,7 @@ use super::rgb9e5;
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
-use crate::d3d12::descriptor::{depth_stencil_view, render_target_view, view, View};
+use crate::d3d12::descriptor::{view, View};
 use crate::d3d12::resource::{info_of, ResourceDesc};
 use crate::fx::{HashMap, HashSet};
 use crate::texture::Layout;
@@ -275,6 +278,12 @@ pub struct VkBackend<'g> {
     /// Images of placed views (memory with a description, no resource), by address and
     /// description words.
     pub(super) placed: HashMap<super::textures::PlacedKey, Option<TitleImage>>,
+    /// The title memory the GPU wrote in the submission (copies, fills, value writes): the
+    /// write watch does not see it, so the textures over it are looked at again afterwards.
+    pub(super) gpu_written: Vec<(usize, usize)>,
+    /// Tests: every staging buffer request fails.
+    #[cfg(test)]
+    no_staging: bool,
     /// The device memory of `images` and `placed`.
     heap: ImageHeap,
     pub(super) tex: TexState,
@@ -351,6 +360,26 @@ pub(super) fn global_barrier(d: &Device, cb: vk::CommandBuffer) {
             cb,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &b,
+            &[],
+            &[],
+        )
+    };
+}
+
+/// Makes every earlier write visible to the host (before the submission's fence, which the
+/// CPU waits for before it reads title memory).
+pub(super) fn host_barrier(d: &Device, cb: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE)];
+    // SAFETY: `cb` is recording.
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::HOST,
             vk::DependencyFlags::empty(),
             &b,
             &[],
@@ -489,6 +518,9 @@ impl<'g> VkBackend<'g> {
             readbacks: Vec::new(),
             images: HashMap::default(),
             placed: HashMap::default(),
+            gpu_written: Vec::new(),
+            #[cfg(test)]
+            no_staging: false,
             tex: TexState::default(),
             draw: super::draw::DrawState::new(gpu),
             stats: ReplayStats::default(),
@@ -538,6 +570,7 @@ impl<'g> VkBackend<'g> {
                         | Command::Dispatch { .. }
                         | Command::DispatchMesh { .. }
                         | Command::DispatchMeshX { .. }
+                        | Command::ExecuteIndirect { .. }
                 )
             })
             .count();
@@ -547,6 +580,8 @@ impl<'g> VkBackend<'g> {
         let t = super::profile::exec_timer(super::profile::Exec::PlacedNs);
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
+        let written = std::mem::take(&mut self.gpu_written);
+        self.invalidate_over(&written);
         drop(t);
         self.tex.submission += 1;
         #[cfg(test)]
@@ -641,6 +676,7 @@ impl<'g> VkBackend<'g> {
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
             }
+            host_barrier(d, cb);
             if let Some(t) = self.times.as_ref() {
                 t.end(d, cb);
             }
@@ -1136,6 +1172,10 @@ impl<'g> VkBackend<'g> {
     }
 
     fn staging(&self, data: &[u8], staging: &mut Vec<Staging>) -> Result<vk::Buffer> {
+        #[cfg(test)]
+        if self.no_staging {
+            return Err(super::VkError::NoMemoryType);
+        }
         stage_bytes(self.gpu, data, staging)
     }
 
@@ -1173,7 +1213,10 @@ impl<'g> VkBackend<'g> {
                 | C::RootTable { .. }
                 | C::RootConstants { .. }
                 | C::RootView { .. }
-        ) {
+        ) && !matches!(c, C::ExecuteIndirect { signature, .. }
+            if super::indirect::signature_kind(*signature)
+                .is_some_and(|k| k != super::indirect::Kind::Dispatch))
+        {
             self.end_rendering(d, cb);
         }
         match c {
@@ -1190,25 +1233,12 @@ impl<'g> VkBackend<'g> {
                 self.stats.mesh_dispatches += 1;
                 self.mesh_command(d, cb, c);
             }
-            C::ExecuteIndirect {
-                signature, count, ..
-            } => {
-                self.stats.draws += 1;
-                self.stats.draw_skips.state += 1;
-                self.pm.note_skip("ExecuteIndirect is not replayed");
-                super::skiptally::note(
-                    "indirect",
-                    || indirect_shape(*signature, *count),
-                    "ExecuteIndirect is not replayed",
-                );
-            }
+            C::ExecuteIndirect { .. } => self.indirect_command(d, cb, c),
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {
-                handle,
-                color,
-                rects,
+                view, color, rects, ..
             } => {
-                let Some(v) = render_target_view(*handle) else {
+                let Some(v) = *view else {
                     return self.skip(c, "no render target view at the handle");
                 };
                 let Some(img) = self.image(d, cb, v.resource) else {
@@ -1268,13 +1298,14 @@ impl<'g> VkBackend<'g> {
                 self.clear_uav(d, cb, c, res, desc, (*float, *values), rects);
             }
             C::ClearDepthStencil {
-                handle,
+                view,
                 flags,
                 depth,
                 stencil,
                 rects,
+                ..
             } => {
-                let Some(v) = depth_stencil_view(*handle) else {
+                let Some(v) = *view else {
                     return self.skip(c, "no depth view at the handle");
                 };
                 let Some(img) = self.image(d, cb, v.resource) else {
@@ -1349,15 +1380,7 @@ impl<'g> VkBackend<'g> {
                 if !fits(&da, *dst_offset) || !fits(&db, *src_offset) {
                     return self.skip(c, "outside the buffers");
                 }
-                // SAFETY: both ranges are inside buffers backed by title memory.
-                unsafe {
-                    std::ptr::copy(
-                        (pb + src_offset) as *const u8,
-                        (pa + dst_offset) as *mut u8,
-                        *len as usize,
-                    )
-                };
-                self.stats.copies += 1;
+                self.copy_memory(d, cb, (pa + dst_offset, pb + src_offset, *len), staging);
             }
             C::CopyResource { dst, src, .. } => self.copy_resource(d, cb, c, *dst, *src),
             C::CopyTextureRegion {
@@ -1390,19 +1413,17 @@ impl<'g> VkBackend<'g> {
             | C::RootConstants { .. }
             | C::RootView { .. } => {}
             C::CopyMemory { dst, src, len, .. } => {
-                let (Ok(d), Ok(s), Ok(n)) = (
+                let (Ok(da), Ok(sa), Ok(n)) = (
                     usize::try_from(*dst),
                     usize::try_from(*src),
                     usize::try_from(*len),
                 ) else {
                     return self.skip(c, "an address out of range");
                 };
-                if !committed(d, n) || !committed(s, n) {
+                if !committed(da, n) || !committed(sa, n) {
                     return self.skip(c, "memory that is not committed");
                 }
-                // SAFETY: both ranges lie in committed title memory (checked above).
-                unsafe { std::ptr::copy(s as *const u8, d as *mut u8, n) };
-                self.stats.copies += 1;
+                self.copy_memory(d, cb, (*dst, *src, *len), staging);
             }
             C::FillMemory {
                 address,
@@ -1417,21 +1438,198 @@ impl<'g> VkBackend<'g> {
                 if !committed(a, n) {
                     return self.skip(c, "memory that is not committed");
                 }
-                // SAFETY: the range lies in committed title memory (checked above).
-                let dst = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, n) };
-                for chunk in dst.chunks_mut(w) {
-                    let k = chunk.len();
-                    chunk.copy_from_slice(&pattern[..k]);
-                }
-                self.stats.copies += 1;
+                self.fill_memory(d, cb, (*address, n), &pattern[..w], staging);
             }
+            C::WriteBottom {
+                address,
+                value,
+                wide,
+                flags,
+                ..
+            } => self.write_bottom(d, cb, c, *address, *value, *wide, *flags),
             C::ResolveSubresource { .. }
-            | C::WriteBottom { .. }
             | C::WaitValue { .. }
             | C::BeginQuery { .. }
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),
         }
+    }
+
+    /// Copies `len` bytes of title memory from `src` to `dst` (memmove semantics) on the GPU,
+    /// in stream order: after everything before, before everything after. Overlapping ranges
+    /// go through a staging buffer. Ranges that cannot be imported are copied by the CPU now,
+    /// at record time (out of GPU order, logged once).
+    pub(super) fn copy_memory(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        (dst, src, len): (u64, u64, u64),
+        staging: &mut Vec<Staging>,
+    ) {
+        if len == 0 {
+            self.stats.copies += 1;
+            return;
+        }
+        // the second import may retire the first's buffer: translate the source again (a hit)
+        let m = self.draw.mem.translate(src, len).and_then(|_| {
+            let t = self.draw.mem.translate(dst, len)?;
+            Some((self.draw.mem.translate(src, len)?, t))
+        });
+        let Some((s, t)) = m else {
+            log_once("a buffer copy outside importable memory runs on the CPU".into());
+            // SAFETY: the caller checked both ranges lie in committed title memory.
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+            self.gpu_written.push((dst as usize, len as usize));
+            self.stats.copies += 1;
+            return;
+        };
+        if self.readbacks.iter().any(|p| p.overlaps(src, len)) {
+            // the CPU finishes that texture copy after the submission: this one reads old bytes
+            log_once(
+                "a buffer copy reads bytes a CPU-finished texture copy has yet to write".into(),
+            );
+        }
+        let overlap = src < dst + len && dst < src + len;
+        let via = match overlap {
+            false => None,
+            true => match self.staging(&vec![0; len as usize], staging) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    // the CPU does the memmove now (out of GPU order, like the other
+                    // fallback): dropping the copy would leave the destination stale
+                    log_once(format!(
+                        "no staging for an overlapping copy, on the CPU: {e}"
+                    ));
+                    // SAFETY: the caller checked both ranges lie in committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+                    self.gpu_written.push((dst as usize, len as usize));
+                    self.stats.copies += 1;
+                    return;
+                }
+            },
+        };
+        self.gpu_written.push((dst as usize, len as usize));
+        global_barrier(d, cb);
+        let region = |from: u64, to: u64| {
+            [vk::BufferCopy::default()
+                .src_offset(from)
+                .dst_offset(to)
+                .size(len)]
+        };
+        // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); the
+        // ranges lie in live imports (and the staging buffer of `len` bytes).
+        unsafe {
+            match via {
+                None => d.cmd_copy_buffer(cb, s.buffer, t.buffer, &region(s.offset, t.offset)),
+                Some(v) => {
+                    d.cmd_copy_buffer(cb, s.buffer, v, &region(s.offset, 0));
+                    global_barrier(d, cb);
+                    d.cmd_copy_buffer(cb, v, t.buffer, &region(0, t.offset));
+                }
+            }
+        }
+        global_barrier(d, cb);
+        self.stats.copies += 1;
+    }
+
+    /// Fills `n` bytes of title memory at `address` with `pattern` repeated, on the GPU in
+    /// stream order (`vkCmdFillBuffer` for a dword pattern over whole dwords, else a staged
+    /// copy); the CPU fills ranges that cannot be imported, at record time.
+    fn fill_memory(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        (address, n): (u64, usize),
+        pattern: &[u8],
+        staging: &mut Vec<Staging>,
+    ) {
+        let bytes = || -> Vec<u8> { pattern.iter().copied().cycle().take(n).collect() };
+        if n == 0 {
+            self.stats.copies += 1;
+            return;
+        }
+        let Some(m) = self.draw.mem.translate(address, n as u64) else {
+            log_once("a memory fill outside importable memory runs on the CPU".into());
+            // SAFETY: the caller checked the range lies in committed title memory.
+            let dst = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, n) };
+            dst.copy_from_slice(&bytes());
+            self.stats.copies += 1;
+            return;
+        };
+        let dword = match pattern.len() {
+            1 => Some([pattern[0]; 4]),
+            2 => Some([pattern[0], pattern[1], pattern[0], pattern[1]]),
+            4 => Some([pattern[0], pattern[1], pattern[2], pattern[3]]),
+            _ => None,
+        };
+        let whole = m.offset.is_multiple_of(4) && n.is_multiple_of(4);
+        let staged = match (dword, whole) {
+            (Some(_), true) => None,
+            _ => match self.staging(&bytes(), staging) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log_once(format!("no staging for a memory fill: {e}"));
+                    self.stats.skipped += 1;
+                    return;
+                }
+            },
+        };
+        self.gpu_written.push((address as usize, n));
+        global_barrier(d, cb);
+        // SAFETY: `cb` is recording outside a rendering instance; the range lies in the
+        // import `translate` returned (and the staging buffer holds `n` bytes).
+        unsafe {
+            match (staged, dword) {
+                (Some(v), _) => d.cmd_copy_buffer(
+                    cb,
+                    v,
+                    m.buffer,
+                    &[vk::BufferCopy::default()
+                        .dst_offset(m.offset)
+                        .size(n as u64)],
+                ),
+                (None, Some(w)) => {
+                    d.cmd_fill_buffer(cb, m.buffer, m.offset, n as u64, u32::from_le_bytes(w))
+                }
+                (None, None) => {}
+            }
+        }
+        global_barrier(d, cb);
+        self.stats.copies += 1;
+    }
+
+    /// `Write{32,64}BitValueBottomOfPipeX`: the value lands in title memory once every earlier
+    /// command of the stream has completed (a global barrier, then a buffer update), as the
+    /// title's cross-queue barriers and progress markers expect; the CPU reads them back.
+    /// Timestamp writes (flags 1 and 2) are skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn write_bottom(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        c: &Command,
+        address: u64,
+        value: u64,
+        wide: bool,
+        flags: u32,
+    ) {
+        if flags & 3 != 0 {
+            return self.skip(c, "a timestamp write");
+        }
+        let len = if wide { 8 } else { 4 };
+        if !address.is_multiple_of(4) {
+            return self.skip(c, "an address not aligned to a dword");
+        }
+        let Some(m) = self.draw.mem.translate(address, len) else {
+            return self.skip(c, "memory we cannot import");
+        };
+        let bytes = value.to_le_bytes();
+        self.gpu_written.push((address as usize, len as usize));
+        global_barrier(d, cb);
+        // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); the
+        // dword-aligned range lies in the import `translate` returned.
+        unsafe { d.cmd_update_buffer(cb, m.buffer, m.offset, &bytes[..len as usize]) };
+        self.stats.copies += 1;
     }
 
     /// `ClearUnorderedAccessView{Uint,Float}`: a buffer view's range is filled with one dword
@@ -1917,32 +2115,6 @@ impl Drop for VkBackend<'_> {
     }
 }
 
-/// What an `ExecuteIndirect` runs, for the skip tally: its signature's argument types
-/// (`D3D12_INDIRECT_ARGUMENT_TYPE`), record stride and whether a count buffer gives the count.
-fn indirect_shape(signature: usize, count: usize) -> String {
-    use crate::d3d12::signature::CommandSignatureData;
-    use crate::xobj::{Iface, XObject};
-    let ptr = signature as *mut std::ffi::c_void;
-    // SAFETY: the pointer was recorded from the title's live signature object (checked by its
-    // interface before its data is read).
-    let sig = (signature != 0
-        && unsafe { XObject::<CommandSignatureData>::prefix(ptr).iface() }
-            == Iface::CommandSignature)
-        .then(|| unsafe { XObject::<CommandSignatureData>::data(ptr) });
-    match sig {
-        Some(s) => {
-            let types: Vec<String> = s.arguments.iter().map(|a| a[0].to_string()).collect();
-            format!(
-                "[types {} stride {}{}]",
-                types.join(","),
-                s.stride,
-                if count != 0 { " counted" } else { "" }
-            )
-        }
-        None => format!("[signature {signature:#x}]"),
-    }
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::tests::gpu_or_skip;
@@ -2043,6 +2215,7 @@ pub(super) mod tests {
         let handle = rtv(res);
         let clear = |color| Command::ClearRenderTarget {
             handle,
+            view: crate::d3d12::descriptor::render_target_view(handle),
             color,
             rects: vec![],
         };
@@ -2242,6 +2415,125 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_overlapping_copy_without_staging_runs_on_the_cpu() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        b.no_staging = true;
+        let a = super::super::draw::tests::title_memory(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        b.execute(&[vec![Command::CopyMemory {
+            dst: a + 4,
+            src: a,
+            len: 8,
+            flags: 0,
+        }]]);
+        // SAFETY: the page is committed.
+        let page = unsafe { std::slice::from_raw_parts(a as *const u8, 12) };
+        assert_eq!(page, &[1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!((b.stats.copies, b.stats.skipped), (1, 0));
+    }
+
+    #[test]
+    fn bottom_of_pipe_writes_land_in_title_memory() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let a = super::super::draw::tests::title_memory(&[0u8; 64]);
+        let write = |at: u64, value: u64, wide: bool, flags: u32| Command::WriteBottom {
+            address: a + at,
+            value,
+            wide,
+            flush: 0,
+            flags,
+        };
+        b.execute(&[vec![
+            write(4, 0x1122_3344_5566_7788, false, 0),
+            write(16, 0x1122_3344_5566_7788, true, 0),
+            // a timestamp: skipped, the bytes stay as they were
+            write(32, 7, false, 1),
+        ]]);
+        // SAFETY: `title_memory` committed at least 64 bytes at `a`.
+        let page = unsafe { std::slice::from_raw_parts(a as *const u8, 64) };
+        assert_eq!(
+            &page[0..12],
+            &[0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0, 0, 0, 0]
+        );
+        assert_eq!(&page[16..24], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&page[32..36], &[0; 4]);
+        assert_eq!((b.stats.copies, b.stats.skipped), (2, 1));
+    }
+
+    #[test]
+    fn buffer_copies_and_fills_run_in_gpu_order() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut init = [0u8; 256];
+        for (k, v) in init[128..140].iter_mut().enumerate() {
+            *v = k as u8 + 1;
+        }
+        let a = super::super::draw::tests::title_memory(&init);
+        // SAFETY: `title_memory` committed at least 256 bytes at `a`.
+        let res = buffer(unsafe { std::slice::from_raw_parts_mut(a as *mut u8, 256) });
+        let value = 0x1122_3344_5566_7788u64;
+        let write = |at: u64, value: u64| Command::WriteBottom {
+            address: a + at,
+            value,
+            wide: true,
+            flush: 0,
+            flags: 0,
+        };
+        b.execute(&[vec![
+            // a GPU write, then copies of it: they read the written value, not the old bytes
+            write(0, value),
+            Command::CopyMemory {
+                dst: a + 64,
+                src: a,
+                len: 8,
+                flags: 0,
+            },
+            Command::CopyBufferRegion {
+                dst: res,
+                dst_offset: 96,
+                src: res,
+                src_offset: 64,
+                len: 8,
+            },
+            // overlapping ranges: memmove
+            Command::CopyMemory {
+                dst: a + 132,
+                src: a + 128,
+                len: 8,
+                flags: 0,
+            },
+            // a fill after a GPU write to the same bytes wins, a copy before one loses
+            write(200, value),
+            Command::FillMemory {
+                address: a + 200,
+                size: 8,
+                pattern: [0xab; 16],
+                width: 1,
+            },
+            Command::CopyMemory {
+                dst: a + 224,
+                src: a + 128,
+                len: 4,
+                flags: 0,
+            },
+            write(224, value),
+        ]]);
+        // SAFETY: as above.
+        let page = unsafe { std::slice::from_raw_parts(a as *const u8, 256) };
+        let v = value.to_le_bytes();
+        assert_eq!(&page[64..72], &v);
+        assert_eq!(&page[96..104], &v);
+        assert_eq!(&page[128..140], &[1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&page[200..208], &[0xab; 8]);
+        assert_eq!(&page[224..232], &v);
+        assert_eq!((b.stats.copies, b.stats.skipped), (8, 0), "{:?}", b.stats);
+    }
+
+    #[test]
     fn partial_rectangles_clear_only_inside() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -2250,11 +2542,13 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(res),
+                view: crate::d3d12::descriptor::render_target_view(rtv(res)),
                 color: [0.0; 4],
                 rects: vec![],
             },
             Command::ClearRenderTarget {
                 handle: rtv(res),
+                view: crate::d3d12::descriptor::render_target_view(rtv(res)),
                 color: [1.0; 4],
                 rects: vec![[0, 0, 4, 4], [8, 6, 100, 100]],
             },
@@ -2277,11 +2571,13 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(wide),
+                view: crate::d3d12::descriptor::render_target_view(rtv(wide)),
                 color: [3.0, 7.0, 0.0, 0.0],
                 rects: vec![],
             },
             Command::ClearDepthStencil {
                 handle: dsv(depth),
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv(depth)),
                 flags: 3,
                 depth: 0.5,
                 stencil: 1,
@@ -2289,11 +2585,13 @@ pub(super) mod tests {
             },
             Command::ClearRenderTarget {
                 handle: rtv(bytes),
+                view: crate::d3d12::descriptor::render_target_view(rtv(bytes)),
                 color: [1.0, 2.0, 200.0, 255.0],
                 rects: vec![],
             },
             Command::ClearRenderTarget {
                 handle: rtv(shorts),
+                view: crate::d3d12::descriptor::render_target_view(rtv(shorts)),
                 color: [300.0, 65535.0, 0.0, 0.0],
                 rects: vec![],
             },
@@ -2322,6 +2620,7 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(target),
+                view: crate::d3d12::descriptor::render_target_view(rtv(target)),
                 color: [4.0, 0.25, 8.0, 1.0],
                 rects: vec![],
             },
@@ -2411,6 +2710,7 @@ pub(super) mod tests {
             };
         let clear = |res, color| Command::ClearRenderTarget {
             handle: rtv(res),
+            view: crate::d3d12::descriptor::render_target_view(rtv(res)),
             color,
             rects: vec![],
         };
@@ -2419,6 +2719,7 @@ pub(super) mod tests {
             clear(shared, [1.0, 2.0, 0.5, 1.0]),
             Command::ClearDepthStencil {
                 handle: dsv(depth),
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv(depth)),
                 flags: 1,
                 depth: 0.25,
                 stencil: 0,
@@ -2472,6 +2773,82 @@ pub(super) mod tests {
         assert_eq!(b.stats.skipped, 1);
     }
 
+    /// A texture copy into title memory, then a `CopyBufferRegion` of the same range: the GPU
+    /// copies read the new bytes (stream order). A texture copy the CPU finishes (plain memory)
+    /// does not overwrite a later buffer copy to the same range.
+    #[test]
+    fn texture_copies_and_buffer_copies_keep_stream_order() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let colour = texture(8, 4, 28, 1);
+        let size = 3 * 1024;
+        let title = crate::backend::vk::draw::tests::title_memory(&vec![0xcd; size]);
+        let desc = ResourceDesc {
+            dimension: BUFFER,
+            width: size as u64,
+            height: 1,
+            format: 0,
+            flags: 0,
+            alignment: 0,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+        };
+        let imported = resource_at(title, desc);
+        let mut plain = vec![0xcdu8; size];
+        let host = buffer(&mut plain);
+        let copy = |dst| Command::CopyTextureRegion {
+            dst: CopyLocation::Footprint {
+                resource: dst,
+                offset: 0,
+                format: 28,
+                width: 8,
+                height: 4,
+                depth: 1,
+                row_pitch: 256,
+            },
+            x: 0,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Subresource {
+                resource: colour,
+                index: 0,
+            },
+            source_box: Some([0, 0, 0, 8, 1, 1]),
+            flags: 0,
+        };
+        let buffers = |dst, dst_offset, src, src_offset| Command::CopyBufferRegion {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            len: 32,
+        };
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(colour),
+                view: crate::d3d12::descriptor::render_target_view(rtv(colour)),
+                color: [1.0, 0.0, 1.0, 0.0],
+                rects: vec![],
+            },
+            // GPU to title memory, then read by a buffer copy of the same submission
+            copy(imported),
+            buffers(imported, 1024, imported, 0),
+            // finished by the CPU, then overwritten by a later buffer copy
+            copy(host),
+            buffers(host, 0, imported, 2048),
+        ]]);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        // SAFETY: the committed title memory made above.
+        let out = unsafe { std::slice::from_raw_parts(title as *const u8, size) };
+        assert_eq!(out[..32], [255, 0, 255, 0].repeat(8));
+        assert_eq!(out[1024..1056], [255, 0, 255, 0].repeat(8));
+        assert!(plain[..32].iter().all(|&v| v == 0xcd), "{:?}", &plain[..32]);
+    }
+
     #[test]
     fn depth_clear_and_unknown_view() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
@@ -2481,6 +2858,7 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearDepthStencil {
                 handle: dsv(res),
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv(res)),
                 flags: 1,
                 depth: 0.5,
                 stencil: 0,
@@ -2488,6 +2866,7 @@ pub(super) mod tests {
             },
             Command::ClearRenderTarget {
                 handle: Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64,
+                view: None,
                 color: [0.0; 4],
                 rects: vec![],
             },
@@ -2549,6 +2928,7 @@ pub(super) mod tests {
         let res = texture(6, 4, 28, 1);
         b.execute(&[vec![Command::ClearRenderTarget {
             handle: rtv(res),
+            view: crate::d3d12::descriptor::render_target_view(rtv(res)),
             color: [0.0, 0.0, 1.0, 1.0],
             rects: vec![],
         }]]);
@@ -2590,6 +2970,7 @@ pub(super) mod tests {
         let mut frame = |i: usize| {
             b.execute(&[vec![Command::ClearRenderTarget {
                 handle: views[i % 2],
+                view: crate::d3d12::descriptor::render_target_view(views[i % 2]),
                 color: [0.0; 4],
                 rects: vec![],
             }]]);

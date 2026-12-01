@@ -1,10 +1,11 @@
 //! Command queues (`ID3D12CommandQueue`).
 //!
 //! Model: a queue records its description, counts what is submitted and hands the recorded
-//! streams to the backend (`backend::with`), which completes them before returning, so GPU work
-//! is done when the call returns: `Signal` moves its fence immediately. The slot layout is the "newer" one
-//! (every slot from 14 on is two later than the older SDK's, see docs/gpu.md). `PresentX` (32) is
-//! in `present.rs`; the page mapping batch (31) is not filled: it traps.
+//! streams to the GPU thread (`backend::worker`), which replays them in submission order;
+//! `Signal` moves its fence when that thread reaches it, after the earlier work completed. The
+//! slot layout is the "newer" one (every slot from 14 on is two later than the older SDK's,
+//! see docs/gpu.md). `PresentX` (32) is in `present.rs`; the page mapping batch (31) drains
+//! the GPU thread, then maps.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use crate::backend;
 use crate::d3d12::command::Command;
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
-use crate::d3d12::{fence, list, present, resource};
+use crate::d3d12::{list, present, resource};
 use crate::xobj::{Guid, Iface, SlotTable, XObject, HRESULT, S_OK};
 
 /// `D3D12_COMMAND_QUEUE_DESC` (PC form).
@@ -75,7 +76,7 @@ unsafe fn data<'a>(this: *mut c_void) -> &'a QueueData {
 }
 
 /// Slot 10, `ExecuteCommandLists(count, lists)`: counts the lists and their recorded commands
-/// and hands them to the backend, which has finished them on return.
+/// and hands them to the GPU thread (`backend::worker`), which replays them in order.
 unsafe extern "win64" fn execute_command_lists(
     this: *mut c_void,
     count: u32,
@@ -86,22 +87,19 @@ unsafe extern "win64" fn execute_command_lists(
     }
     let q = data(this);
     let mut streams: Vec<Vec<Command>> = Vec::new();
+    let mut keep = Vec::new();
     for &l in std::slice::from_raw_parts(lists, count as usize) {
         if l.is_null() {
             continue;
         }
+        keep.extend(list::upload_blocks(l));
         let commands: Vec<Command> = list::recorded(l);
         q.submitted_lists.fetch_add(1, Ordering::Relaxed);
         q.submitted_commands
             .fetch_add(commands.len() as u64, Ordering::Relaxed);
         streams.push(commands);
     }
-    backend::with(|b| {
-        // Under the backend's lock, before it replays (its queue idle), on any backend: the
-        // null one too, or the registry grows unbounded on headless runs.
-        crate::d3d12::descriptor::sweep();
-        b.execute(&streams)
-    });
+    backend::worker::execute(streams, keep);
 }
 
 /// Slot 35, `ExecuteCommandListsX(count, lists, frame token, flags)`: frames are not paced, so
@@ -119,12 +117,12 @@ unsafe extern "win64" fn execute_command_lists_x(
 /// Slots 11 to 13: `SetMarker`, `BeginEvent`, `EndEvent` only matter to profilers.
 unsafe extern "win64" fn marker(_this: *mut c_void) {}
 
-/// Slot 16, `Signal(fence, value)`: earlier work is complete, so the fence moves now.
+/// Slot 16, `Signal(fence, value)`: the fence moves once the earlier work is complete.
 unsafe extern "win64" fn signal(_this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    fence::set(fence, value);
+    backend::worker::signal(fence, value);
     S_OK
 }
 
@@ -166,7 +164,10 @@ fn page_failure(slot: usize, what: std::fmt::Arguments) {
 ///
 /// `pool` is a `RegisterPagePoolX` handle or the pool's address (the first call logs it raw).
 ///
-/// shortcut: done at once, not after the queue's earlier work (nothing is in flight).
+/// Queue-ordered: the work submitted before it is replayed first (the GPU thread is drained),
+/// then the pages are mapped on the calling thread.
+///
+/// shortcut: work other threads submit meanwhile may replay before the remap, not after it.
 unsafe extern "win64" fn copy_page_mappings_batch_x(
     _this: *mut c_void,
     count: u32,
@@ -188,6 +189,8 @@ unsafe extern "win64" fn copy_page_mappings_batch_x(
     if batches.is_null() {
         return E_INVALIDARG;
     }
+    // queue-ordered: the earlier submissions see the old mappings
+    backend::worker::drain();
     let base = resource::page_pool_address(pool).unwrap_or(pool);
     for b in std::slice::from_raw_parts(batches, count as usize) {
         if b.count == 0 {
@@ -263,9 +266,11 @@ unsafe extern "win64" fn present_x(
     present::present_x(plane_count, planes, params, lists, commands)
 }
 
-/// Slot 17, `Wait(fence, value)`: all signals have already run, so nothing can be pending.
+/// Slot 17, `Wait(fence, value)`: one FIFO serves every queue, in submission order, so a signal
+/// submitted before the wait has completed (with the work before it) before the work after it
+/// runs: the wait is already satisfied by that order.
 ///
-/// shortcut: a fence value no signal reached yet does not block the queue.
+/// shortcut: a fence value no signal has been submitted for yet does not block the queue.
 unsafe extern "win64" fn wait(_this: *mut c_void, fence: *mut c_void, _value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;

@@ -297,8 +297,9 @@ distinguishes the generic XDisplay availability flag from output modes.
   `ViewKey`s (address, format, dimensions, swizzle) and cached as `VkImageView`/samplers in a
   bindless array (`VK_EXT_descriptor_indexing`, core in 1.2). Translated shaders look
   descriptors up by index in that array (see Shaders).
-- **Synchronisation:** first, every `ExecuteCommandLists` waits for idle (CPU and GPU never
-  overlap, as in VIctory). Then D3D12 fences map to Vulkan timeline semaphores (core 1.2), one
+- **Synchronisation:** first, every `ExecuteCommandLists` waited for idle (CPU and GPU never
+  overlapped, as in VIctory); now the replay runs on one GPU thread (see "Asynchronous queue"),
+  each item still waiting for idle there. Later D3D12 fences map to Vulkan timeline semaphores (core 1.2), one
   per fence, and queue `Wait`/`Signal` become semaphore waits/signals. One mutex per `VkQueue`.
 - **Shaders: GFX10 ISA → our IR → SPIR-V.** Steps: unpack the container (DXBC parts, `XDAT`,
   zlib) → decode GFX10 (from the AMD RDNA2 ISA reference) → SSA IR → structurise (EXEC masks
@@ -381,7 +382,10 @@ block-compressed and depth or stencil planes, whose footprint texel size must ma
 image holds (the 2-byte console depth held in 32-bit float is refused). Packed R9G9B9E5 from
 a half float image, and ranges that cannot be imported at Vulkan's alignment, go through a
 staging buffer the CPU writes out after the submission: later commands of that submission
-still read the old bytes.
+still read the old bytes (a `CopyBufferRegion` reading that range logs it once), but a later
+GPU or CPU write to the same bytes (buffer copy, fill, value write) wins: the rows it covers
+are not written out. The GPU writes go to `gpu_written`, so textures over them are looked at
+again. The pass map, which runs on the GPU thread, counts as a stall only while a title waits.
 
 UAV image creation checks `ALLOW_UNORDERED_ACCESS` (`0x4`) independently of render-target
 (`0x1`), depth-stencil (`0x2`) and higher resource flags. It queries the device's optimal
@@ -602,7 +606,37 @@ The translator already emits linked mesh/pixel modules and depth-only mesh modul
 no amplification record or task entry point yet: those PSOs fail with an amplification
 translation reason. Task stage plumbing does not make those programs executable. X flags,
 indirect argument addresses and payload addresses are explicitly refused until their
-semantics are covered; `ExecuteIndirect` remains outside this replay path.
+semantics are covered.
+
+### Indirect execution
+
+`backend/vk/indirect.rs` replays `ExecuteIndirect` whose command signature holds one
+argument: draw (type 0, records of at least 16 bytes), indexed draw (1, 20), dispatch (2, 12),
+mesh dispatch (10, 12) and the console's `DispatchX` (105, 12 bytes: three group counts, run
+as a plain dispatch). The title's signatures are exactly these five, none with a count buffer.
+The argument buffer (and the count buffer, if any) is translated (`GpuMemory::translate`) over
+the span the records reach; the arguments are never read on the CPU, so what earlier
+dispatches wrote is what runs. Draws and mesh dispatches take the ordinary draw path and end
+with `vkCmdDraw(Indexed)Indirect(Count)` or `vkCmdDrawMeshTasksIndirect(Count)EXT`, one call
+for all records with `multiDrawIndirect` (else one per record); dispatches take the dispatch
+path with one `vkCmdDispatchIndirect` per record, no barrier between records (D3D12 puts
+none), the global barrier after. Rendering stays open across indirect draws. The residency
+scan reads an indirect execution as a draw or dispatch by its signature. Buffers of title
+memory carry `INDIRECT_BUFFER` usage; `drawIndirectFirstInstance`, `multiDrawIndirect` and
+`drawIndirectCount` are enabled when present.
+
+Refused (tally `indirect`): signatures with several arguments (root constants or views,
+vertex or index buffer changes), counted dispatches (Vulkan has no counted indirect
+dispatch), counted draws without `drawIndirectCount`, indirect quad lists (the quad index
+buffer is built from the count), argument spans outside their buffer. Group counts are on the
+GPU, so they are not checked against device limits as direct ones are.
+`NATIV64_INDIRECT_SKIP=<kinds>` (comma-separated `Draw`, `DrawIndexed`, `Dispatch`, `Mesh`)
+skips those kinds, to tell which one a behaviour depends on. `NATIV64_INDIRECT_PIPES=<hashes>`
+logs each indirect dispatch pipeline with its first record's group counts as the CPU sees them
+(at its 1st, 2nd, 4th... execution) and skips the pipelines whose stage hashes contain one of the
+comma-separated `hashes` (`log` skips none). The title's stop on its own `int3` at scene entry (a
+fixed pool of map entities, 22500 of 0xe0 bytes, runs full while the load before the scene
+instantiates map data) also happens with indirect dispatches skipped: it does not come from them.
 
 `ReplayStats` keeps `mesh_dispatches`, `mesh_replayed` and `mesh_skips` (pipeline, memory,
 target, state). `NATIV64_PROFILE` prints interval counts and mesh recording time; the memory
@@ -645,6 +679,55 @@ for that submission: compiling its misses one after the other can hold it for te
   as long as it renders. Frames that hold the title up by other means therefore still count
   towards its detector. Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns
   the stretching off.
+  Compiles and imports now run on the GPU thread (see below): they are marked there, and count
+  as a stall only while a title thread is blocked on that thread (a full queue, the frame
+  limit, a drain), since the title otherwise runs on and keeps its sleeps.
+
+### Asynchronous queue
+
+Problem: `ExecuteCommandLists` replayed on the title's thread and returned once the GPU was idle,
+so the title's render thread waited for our pipeline compiles (up to tens of seconds on a cold
+cache), its main loop waited for that thread, and its streaming, which runs on real time,
+filled the scene's entity pool (22 500 places) before the once-per-frame release ran. Skipping
+the draws whose pipeline is still compiling drops work (an init dispatch, a culling compute
+that fills indirect arguments) while the fences report it done: rejected.
+
+Design (`backend/worker.rs`): one GPU thread owns the backend and runs, in submission order, a
+FIFO of work items handed over by the title's threads, which return at once:
+
+- `Execute(lists)`: the recorded commands (copied at submission, as before), replayed exactly
+  as before (descriptor sweep, texture sync, pipeline compiles, record, submit, wait for idle).
+  Nothing is skipped or reordered: the GPU thread is the only one that records and submits.
+- `Signal(fence, value)` (queue `Signal`/`SignalX`): the fence moves (and its events fire) when
+  the GPU thread reaches it, i.e. after every earlier item has completed on the GPU. The fence
+  object is referenced while queued.
+- `Present(planes)`: shown after the earlier submissions, as before.
+- Bottom-of-pipe writes land in title memory from the GPU (they are part of `Execute`), after a
+  host barrier at the end of each submission.
+
+Why it is sound: the title may only read what the GPU wrote, or reuse or release what the GPU
+reads (memory, descriptors, objects), once a fence or a bottom-of-pipe marker says the GPU is
+done, as on its console, where the GPU runs behind the CPU; fences are now signalled only when
+the work before them is complete, so every such observation stays correct. The CPU reads we do
+at replay time (shader descriptors, root arguments, texture contents) happen when the GPU would
+read them. Render target and depth views are the exception: D3D12 consumes them at
+`OMSetRenderTargets` / `Clear*View`, and a title may overwrite those descriptors right after, so
+the recorder reads them then and stores the records in the command (`views`, `depth_view`,
+`view`). What the title cannot observe through a fence is ordered by draining the queue first:
+`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
+have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
+empty queue starved the title in its first run), then maps. Queue
+`Wait` keeps its shortcut (one FIFO serves every queue).
+
+Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are
+already queued, and any item blocks while 256 are queued, so the CPU never runs unboundedly
+ahead (a swap chain's depth). `NATIV64_GPU_SYNC=1` replays on the calling thread as before
+(diagnosis; unit tests do too).
+
+What it changes for compiles: the title's threads no longer wait inside `ExecuteCommandLists`;
+they wait only where they wait for the GPU on the console (a frame fence). Whether that frees
+the main loop from a long compile depends on how far ahead the title lets its CPU run: measured
+in the title run (pool peak, frame time).
 
 ### Validation
 
@@ -751,7 +834,7 @@ descriptor tracing, pipelines; draws, mesh draws and dispatches start replaying 
 mesh are half the title's programs). First target: the title's first splash/loading screen.
 Design and chunk plan: [`docs/shaders.md`](shaders.md).
 
-Later: indirect execution, queries, tiled resources (page pools), compressed
+Later: queries, tiled resources (page pools), compressed
 DirectStorage, the BVH builder, async overlap of CPU and GPU.
 
 ## The program's own address (`s_getpc` / `s_setpc`)

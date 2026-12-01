@@ -22,14 +22,14 @@
 use super::bindless::{Bindless, HostBuf, ViewTable};
 use super::format::{self, FLAG_RENDER_TARGET};
 use super::gpumem::GpuMemory;
+use super::indirect::{Indirect, Kind};
 use super::pipeline::{dynamic_topology, is_strip, Outcome, Pipelines};
 use super::replay::{global_barrier, mip_size, view_range, Img, VkBackend};
 use super::rootblock::{self, RootArgs};
 use super::sampler::SamplerCache;
 use super::{log_once, log_once_pattern, Gpu};
 use crate::d3d12::command::{Command, IndexView, Rect, VertexView};
-use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
-use crate::d3d12::info::get_descriptor_increment_size;
+use crate::d3d12::descriptor::TargetRecord;
 use crate::d3d12::pipeline::PipelineData;
 use crate::fx::{HashMap, HashSet};
 use crate::xobj::{Iface, XObject};
@@ -74,8 +74,9 @@ pub(super) struct ListState {
     stencil_ref: u32,
     index: Option<IndexView>,
     pub(super) vertex: BTreeMap<u32, VertexView>,
-    targets: Vec<u64>,
-    depth: Option<u64>,
+    /// The views `OMSetRenderTargets` bound, read when it was recorded.
+    targets: Vec<Option<TargetRecord>>,
+    depth: Option<TargetRecord>,
     pub(super) root: RootArgs,
     /// The arguments of the compute root signature (dispatches).
     pub(super) croot: RootArgs,
@@ -101,13 +102,13 @@ impl Default for ListState {
 }
 
 impl ListState {
-    /// The render target view handles bound.
-    pub(super) fn targets(&self) -> &[u64] {
+    /// The render target views bound, as recorded.
+    pub(super) fn targets(&self) -> &[Option<TargetRecord>] {
         &self.targets
     }
 
-    /// The depth view handle bound.
-    pub(super) fn depth(&self) -> Option<u64> {
+    /// The depth view bound, as recorded.
+    pub(super) fn depth(&self) -> Option<TargetRecord> {
         self.depth
     }
 
@@ -141,22 +142,10 @@ impl ListState {
                 }
             }
             Command::RenderTargets {
-                count,
-                handles,
-                single_range,
-                depth,
+                views, depth_view, ..
             } => {
-                // SAFETY: the function reads nothing (its object is ignored).
-                let step =
-                    u64::from(unsafe { get_descriptor_increment_size(std::ptr::null_mut(), 2) });
-                self.targets = match (single_range, handles.first()) {
-                    (true, Some(&first)) => {
-                        (0..u64::from(*count)).map(|i| first + i * step).collect()
-                    }
-                    (true, None) => Vec::new(),
-                    (false, _) => handles.clone(),
-                };
-                self.depth = *depth;
+                self.targets.clone_from(views);
+                self.depth = *depth_view;
             }
             _ => {
                 self.root.apply(c);
@@ -302,6 +291,14 @@ impl<'g> DrawState<'g> {
                     Command::Draw { .. } | Command::DrawIndexed { .. } => (false, false),
                     Command::DispatchMesh { .. } | Command::DispatchMeshX { .. } => (false, true),
                     Command::Dispatch { .. } => (true, false),
+                    Command::ExecuteIndirect { signature, .. } => {
+                        match super::indirect::signature_kind(*signature) {
+                            Some(super::indirect::Kind::Dispatch) => (true, false),
+                            Some(super::indirect::Kind::Mesh) => (false, true),
+                            Some(_) => (false, false),
+                            None => continue,
+                        }
+                    }
                     _ => continue,
                 };
                 let ptr = state.pipeline;
@@ -637,7 +634,18 @@ impl<'g> VkBackend<'g> {
 
     /// Records a `Draw` or `DrawIndexed`.
     pub(super) fn draw_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
-        match self.try_draw(d, cb, c, &[]) {
+        self.draw_with(d, cb, c, None);
+    }
+
+    /// Records a draw, `indirect` giving its arguments for an `ExecuteIndirect` (`c`).
+    pub(super) fn draw_with(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        c: &Command,
+        indirect: Option<Indirect>,
+    ) {
+        match self.try_draw(d, cb, c, indirect, &[]) {
             Ok(()) => self.stats.drawn += 1,
             Err(s) => {
                 let (n, why) = match s {
@@ -664,9 +672,20 @@ impl<'g> VkBackend<'g> {
 
     /// Mesh dispatches share the graphics roots, attachments and dynamic rendering path.
     pub(super) fn mesh_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
+        self.mesh_with(d, cb, c, None);
+    }
+
+    /// Records a mesh dispatch, `indirect` giving its group counts for an `ExecuteIndirect`.
+    pub(super) fn mesh_with(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        c: &Command,
+        indirect: Option<Indirect>,
+    ) {
         use super::profile::{count, Count};
         count(Count::MeshSeen, 1);
-        match self.try_draw(d, cb, c, &[]) {
+        match self.try_draw(d, cb, c, indirect, &[]) {
             Ok(()) => {
                 self.stats.mesh_replayed += 1;
                 count(Count::MeshReplayed, 1);
@@ -726,13 +745,15 @@ impl<'g> VkBackend<'g> {
         d: &Device,
         cb: vk::CommandBuffer,
         c: &Command,
+        indirect: Option<Indirect>,
         over: &[u32],
     ) -> Result<(), Skip> {
+        let ikind = indirect.map(|i| i.kind);
         let mesh = matches!(
             c,
             Command::DispatchMesh { .. } | Command::DispatchMeshX { .. }
-        );
-        let groups = if mesh {
+        ) || ikind == Some(Kind::Mesh);
+        let groups = if mesh && indirect.is_none() {
             Some(super::mesh::groups(c)?)
         } else {
             None
@@ -786,23 +807,23 @@ impl<'g> VkBackend<'g> {
         // Targets: the images of the bound views, in the formats the pipeline was made for.
         // Making an image records a barrier, which cannot happen inside a rendering instance.
         let list = &self.draw.list;
-        let colors: Vec<(usize, u64)> = built
+        let colors: Vec<(usize, Option<TargetRecord>)> = built
             .color
             .iter()
             .enumerate()
             .filter(|(_, (f, _))| *f != 0)
-            .map(|(i, _)| (i, list.targets.get(i).copied().unwrap_or(0)))
+            .map(|(i, _)| (i, list.targets.get(i).copied().flatten()))
             .collect();
-        let depth_handle = built.depth.map(|_| list.depth.unwrap_or(0));
+        let depth_bound = built.depth.map(|_| list.depth);
         let mut resources = Vec::new();
-        for &(_, h) in &colors {
-            match render_target_view(h) {
+        for &(_, v) in &colors {
+            match v {
                 Some(v) => resources.push(v),
                 None => return skip(Skip::Target("a render target slot has no view".into())),
             }
         }
-        let depth_view = match depth_handle {
-            Some(h) => match depth_stencil_view(h) {
+        let depth_view = match depth_bound {
+            Some(v) => match v {
                 Some(v) => Some(v),
                 None => return skip(Skip::Target("the depth target has no view".into())),
             },
@@ -833,7 +854,7 @@ impl<'g> VkBackend<'g> {
                     let mut v = over.to_vec();
                     v.resize(built.color.len(), 0);
                     v[i] = t;
-                    return self.try_draw(d, cb, c, &v);
+                    return self.try_draw(d, cb, c, indirect, &v);
                 }
                 return skip(Skip::Target(format!(
                     "render target {i} is {:?}, the pipeline was made for {:?}",
@@ -909,22 +930,22 @@ impl<'g> VkBackend<'g> {
             };
             vbufs.push((slot, m, v));
         }
-        let index = match c {
-            Command::DrawIndexed { .. } => {
-                let Some(iv) = list.index else {
-                    return skip(Skip::State("no index buffer".into()));
-                };
-                let ty = match iv.format {
-                    57 => vk::IndexType::UINT16,
-                    42 => vk::IndexType::UINT32,
-                    f => return skip(Skip::State(format!("index format {f}"))),
-                };
-                let Some(m) = mem.translate(iv.address, u64::from(iv.size).max(1)) else {
-                    return skip(Skip::Memory(format!("index buffer {:#x}", iv.address)));
-                };
-                Some((m, ty))
-            }
-            _ => None,
+        let indexed = matches!(c, Command::DrawIndexed { .. }) || ikind == Some(Kind::DrawIndexed);
+        let index = if indexed {
+            let Some(iv) = list.index else {
+                return skip(Skip::State("no index buffer".into()));
+            };
+            let ty = match iv.format {
+                57 => vk::IndexType::UINT16,
+                42 => vk::IndexType::UINT32,
+                f => return skip(Skip::State(format!("index format {f}"))),
+            };
+            let Some(m) = mem.translate(iv.address, u64::from(iv.size).max(1)) else {
+                return skip(Skip::Memory(format!("index buffer {:#x}", iv.address)));
+            };
+            Some((m, ty))
+        } else {
+            None
         };
         if !mesh && (built.topology_type >= CONSOLE_TOPOLOGY || list.topology >= CONSOLE_TOPOLOGY) {
             log_once(format!(
@@ -933,6 +954,10 @@ impl<'g> VkBackend<'g> {
             ));
         }
         let quads = !mesh && list.topology == QUADS;
+        if quads && indirect.is_some() {
+            // The quad index buffer is made from the vertex or index count, here on the GPU.
+            return skip(Skip::State("an indirect quad draw".into()));
+        }
         let topo = if mesh {
             built.topology
         } else {
@@ -1174,6 +1199,10 @@ impl<'g> VkBackend<'g> {
                 )
             });
             match (c, index) {
+                (_, _) if indirect.is_some() => {
+                    let i = indirect.expect("checked");
+                    self.draw_indirect(d, cb, i, index.map(|(m, ty)| (m.buffer, m.offset, ty)));
+                }
                 (_, _) if groups.is_some() => {
                     let g = groups.expect("mesh groups checked above");
                     self.gpu
@@ -1375,12 +1404,7 @@ pub(super) mod tests {
     pub(in crate::backend::vk) fn state(pipe: usize, target: u64) -> Vec<Command> {
         vec![
             Command::SetPipeline { pipeline: pipe },
-            Command::RenderTargets {
-                count: 1,
-                handles: vec![target],
-                single_range: false,
-                depth: None,
-            },
+            crate::d3d12::list_state::render_targets_command(1, vec![target], false, None),
             Command::Topology(4),
         ]
     }
@@ -1389,6 +1413,7 @@ pub(super) mod tests {
         vec![
             Command::ClearRenderTarget {
                 handle,
+                view: crate::d3d12::descriptor::render_target_view(handle),
                 color,
                 rects: vec![],
             },
@@ -1556,6 +1581,61 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_indexed_indirect_draw_reads_its_arguments_from_the_buffer() {
+        use super::super::indirect::tests::{arguments, signature};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        // a decoy vertex first: only base vertex 1 (from the argument record) makes it right
+        let mut v = vec![0.0, 0.0, 0.0, 1.0];
+        v.extend(TRIANGLE);
+        let verts = title_memory(&floats(&v));
+        let indices = title_memory(&[0, 0, 1, 0, 2, 0]);
+        let pipe = pipeline(
+            stage::draw_vs_with_a_position_input(),
+            stage::draw_ps_writing_root_constants(),
+            Some(2),
+        );
+        // two records of stride 24: three indices from base vertex 1, then an empty one
+        let args = arguments(&[3, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+        let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        list.extend(state(pipe, handle));
+        list.extend([
+            Command::VertexBuffers {
+                start: 0,
+                count: 1,
+                views: vec![VertexView {
+                    address: verts,
+                    size: 64,
+                    stride: 16,
+                }],
+            },
+            Command::IndexBuffer(Some(IndexView {
+                address: indices,
+                size: 6,
+                format: 57,
+            })),
+            constants(1, [0.0, 1.0, 0.0, 1.0]),
+            Command::ExecuteIndirect {
+                signature: signature(&[[1, 0, 0, 0]], 24),
+                max: 2,
+                arguments: args,
+                offset: 0,
+                count: 0,
+                count_offset: 0,
+            },
+        ]);
+        b.execute(&[list]);
+        assert_eq!((b.stats.draws, b.stats.drawn), (1, 1), "{:?}", b.stats);
+        let r = b.read_back(target).unwrap();
+        for (x, y) in [(0, 0), (15, 0), (0, 7), (15, 7), (8, 4)] {
+            assert_eq!(pixel(&r, x, y), [0, 255, 0, 255], "({x}, {y})");
+        }
+    }
+
+    #[test]
     fn draws_that_cannot_be_replayed_are_skipped_and_counted_by_reason() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
@@ -1584,12 +1664,7 @@ pub(super) mod tests {
         list.extend([root(not_memory.as_ptr() as u64), draw(3)]);
         // no render target bound
         list.extend([
-            Command::RenderTargets {
-                count: 0,
-                handles: vec![],
-                single_range: false,
-                depth: None,
-            },
+            crate::d3d12::list_state::render_targets_command(0, vec![], false, None),
             root(verts),
             draw(3),
         ]);
@@ -1644,6 +1719,7 @@ pub(super) mod tests {
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
         list.push(Command::ClearDepthStencil {
             handle: dhandle,
+            view: crate::d3d12::descriptor::depth_stencil_view(dhandle),
             flags: 1,
             depth: 1.0,
             stencil: 0,
@@ -1651,12 +1727,7 @@ pub(super) mod tests {
         });
         list.push(Command::SetPipeline { pipeline: pipe });
         list.extend([
-            Command::RenderTargets {
-                count: 1,
-                handles: vec![handle],
-                single_range: false,
-                depth: Some(dhandle),
-            },
+            crate::d3d12::list_state::render_targets_command(1, vec![handle], false, Some(dhandle)),
             Command::Topology(4),
             // the near triangle is red, then the far one (drawn second) is green
             root(near),
