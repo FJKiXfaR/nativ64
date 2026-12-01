@@ -27,7 +27,7 @@ use ash::{vk, Device};
 use std::mem::Discriminant;
 
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
-fn committed(at: usize, size: usize) -> bool {
+pub(super) fn committed(at: usize, size: usize) -> bool {
     size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size)
 }
 
@@ -114,7 +114,7 @@ pub(super) fn mip_count(desc: &ResourceDesc) -> u32 {
 }
 
 impl TitleImage {
-    fn img(&self) -> Img {
+    pub(super) fn img(&self) -> Img {
         let n = u32::from(self.desc.depth_or_array_size).max(1);
         let volume = self.desc.dimension == TEXTURE3D;
         Img {
@@ -285,6 +285,8 @@ pub struct VkBackend<'g> {
     pub(super) times: Option<super::gputime::GpuTimes>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
+    /// `NATIV64_PASS_MAP`: the map of the frame being recorded.
+    pub(super) pm: super::passmap::PassMap,
     /// The addresses of evicted images not made again since (upload counters): at most one
     /// per address a texture was made at.
     pub(super) evicted_at: HashSet<u64>,
@@ -492,6 +494,7 @@ impl<'g> VkBackend<'g> {
             frames: 0,
             times: super::gputime::GpuTimes::from_env(gpu),
             dd: Default::default(),
+            pm: Default::default(),
             evicted_at: HashSet::default(),
             mem_report: None,
             image_live: 0,
@@ -607,9 +610,11 @@ impl<'g> VkBackend<'g> {
                         self.inspect_command(c);
                     }
                     let tc = super::profile::start();
+                    self.pass_map_before(d, cb, c);
                     self.record(d, cb, c, &mut staging);
                     super::profile::stop(super::profile::Phase::Cmds, tc);
                     self.snap_after(d, cb, c);
+                    self.pass_map_after(d, cb, c);
                     if matches!(c, Command::Dispatch { .. }) {
                         super::profile::stop(super::profile::Phase::Disp, tc);
                     }
@@ -629,6 +634,7 @@ impl<'g> VkBackend<'g> {
                         global_barrier(d, cb);
                     }
                 }
+                self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
             }
             if let Some(t) = self.times.as_ref() {
@@ -644,6 +650,7 @@ impl<'g> VkBackend<'g> {
             }
         }
         self.finish_draw_dump();
+        self.pass_map_resolve();
         self.draw.end();
         free_staging(gpu, staging);
         self.tex.ring.end_submission(gpu);
@@ -1114,6 +1121,7 @@ impl<'g> VkBackend<'g> {
     /// Log (once per kind of command) that a command is not replayed, and count it.
     fn skip(&mut self, c: &Command, why: &str) {
         self.stats.skipped += 1;
+        self.pm.note_skip(why);
         if self.logged.insert(std::mem::discriminant(c)) {
             let text = format!("{c:?}");
             let name = text.split([' ', '(', '{']).next().unwrap_or("?");
@@ -1181,6 +1189,7 @@ impl<'g> VkBackend<'g> {
             } => {
                 self.stats.draws += 1;
                 self.stats.draw_skips.state += 1;
+                self.pm.note_skip("ExecuteIndirect is not replayed");
                 super::skiptally::note(
                     "indirect",
                     || indirect_shape(*signature, *count),
@@ -2210,6 +2219,32 @@ pub(super) mod tests {
         let at = |x: usize, y: usize| px[(y * 16 + x) * 4];
         assert_eq!((at(0, 0), at(3, 3), at(4, 0), at(0, 4)), (255, 255, 0, 0));
         assert_eq!((at(8, 6), at(15, 7), at(7, 6), at(8, 5)), (255, 255, 0, 0));
+    }
+
+    #[test]
+    fn integer_targets_and_16_bit_depth_with_stencil_get_images() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let wide = texture(8, 4, 17, 1);
+        let depth = texture(8, 4, 118, 2);
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(wide),
+                color: [3.0, 7.0, 0.0, 0.0],
+                rects: vec![],
+            },
+            Command::ClearDepthStencil {
+                handle: dsv(depth),
+                flags: 3,
+                depth: 0.5,
+                stencil: 1,
+                rects: vec![],
+            },
+        ]]);
+        assert_eq!((b.stats.clears, b.stats.skipped), (2, 0));
+        let r = b.read_back(wide).unwrap();
+        assert!(r.bytes.chunks(8).all(|p| p == [3, 0, 0, 0, 7, 0, 0, 0]));
     }
 
     #[test]
