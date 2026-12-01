@@ -123,6 +123,35 @@ fn module_handle(name: Option<String>) -> usize {
     })
 }
 
+unsafe fn module_handle_ex(flags: u32, name: usize, out: *mut usize, wide: bool) -> i32 {
+    const FROM_ADDRESS: u32 = 4;
+    // Pin and "unchanged refcount" are mutually exclusive.
+    if out.is_null() || flags & !7 != 0 || flags & 3 == 3 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *out = 0;
+    let found = if flags & FROM_ADDRESS != 0 {
+        crate::process::image_base_of(name)
+    } else if name == 0 {
+        main_module().map(|m| m.base)
+    } else if wide {
+        find_module(&wide_to_string(name as *const u16))
+    } else {
+        find_module(&ansi_to_string(name as *const c_char))
+    };
+    match found {
+        Some(h) => {
+            *out = h;
+            1
+        }
+        None => {
+            set_last_error(ERROR_MOD_NOT_FOUND);
+            0
+        }
+    }
+}
+
 /// Copies `s` as UTF-16 into `buf` (capacity `size`), truncating like `GetModuleFileNameW`.
 unsafe fn store_w(s: &str, buf: *mut u16, size: u32) -> u32 {
     let w: Vec<u16> = s.encode_utf16().collect();
@@ -237,6 +266,14 @@ win32! {
     }
     Native fn GetModuleHandleA(name: *const c_char) -> usize {
         module_handle((!name.is_null()).then(|| ansi_to_string(name)))
+    }
+    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4): `name` is an address inside the module.
+    // PIN (1) and UNCHANGED_REFCOUNT (2) need no work: modules are never unloaded.
+    Native fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut usize) -> i32 {
+        module_handle_ex(flags, name as usize, out, true)
+    }
+    Native fn GetModuleHandleExA(flags: u32, name: *const c_char, out: *mut usize) -> i32 {
+        module_handle_ex(flags, name as usize, out, false)
     }
     Native fn GetModuleFileNameW(h: usize, buf: *mut u16, size: u32) -> u32 {
         module_file_name(h, buf as *mut c_void, size, true)
@@ -404,6 +441,40 @@ mod tests {
             assert_eq!(GetModuleFileNameW(0x1234, buf.as_mut_ptr(), 128), 0);
             assert_eq!(GetLastError(), ERROR_INVALID_HANDLE);
             assert_eq!(GetModuleFileNameW(k, std::ptr::null_mut(), 128), 0);
+        }
+    }
+
+    #[test]
+    fn module_handle_ex() {
+        let _g = crate::paths::MAIN_MODULE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::process::set_main_module(0x1_4000_0000, "/games/prog.exe");
+        crate::process::register_image_range(0x1_4000_0000, 0x1000);
+        unsafe {
+            let mut h = 1usize;
+            assert_eq!(GetModuleHandleExW(0, std::ptr::null(), &mut h), 1);
+            assert_eq!(h, 0x1_4000_0000);
+            assert_eq!(
+                GetModuleHandleExW(4, 0x1_4000_0800 as *const u16, &mut h),
+                1
+            );
+            assert_eq!(h, 0x1_4000_0000);
+            assert_eq!(GetModuleHandleExW(2, w("prog.exe").as_ptr(), &mut h), 1);
+            assert_eq!(GetModuleHandleExA(0, c"nosuchmodule".as_ptr(), &mut h), 0);
+            assert_eq!(h, 0);
+            assert_eq!(
+                crate::api_ms_win_core_errorhandling::GetLastError(),
+                ERROR_MOD_NOT_FOUND
+            );
+            assert_eq!(GetModuleHandleExW(4, 0x10 as *const u16, &mut h), 0);
+            // Pin and unchanged refcount together, and unknown bits, are refused.
+            assert_eq!(GetModuleHandleExW(3, std::ptr::null(), &mut h), 0);
+            assert_eq!(GetModuleHandleExW(8, std::ptr::null(), &mut h), 0);
+            assert_eq!(
+                GetModuleHandleExW(0, std::ptr::null(), std::ptr::null_mut()),
+                0
+            );
         }
     }
 

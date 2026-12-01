@@ -151,6 +151,11 @@ win32! {
             0
         }
     }
+    // Ends the process: stdio is flushed (the host C library's exit), no CRT handler runs.
+    Native fn ExitProcess(code: u32) -> ! {
+        libc::exit(code as i32)
+    }
+    Native fn ExitThread(code: u32) -> ! { crate::handles::end_current_thread(code) }
     // Ends the process at once, without the CRT's exit handlers, as the real call does.
     Native fn TerminateProcess(h: usize, code: u32) -> i32 {
         if h == usize::MAX {
