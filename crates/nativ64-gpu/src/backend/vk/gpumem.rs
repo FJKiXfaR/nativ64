@@ -31,6 +31,10 @@ use nativ64::api_ms_win_core_memory as table;
 use std::collections::BTreeMap;
 
 /// Device addresses must stay below this (a built V# keeps 48 bits of base).
+/// The window table's records (title range, device address) and their count.
+const WINDOW_CAP: usize = 8192;
+const WINDOW_RECORD: usize = 24;
+
 const ADDRESS_LIMIT: u64 = 1 << 48;
 
 /// The most a miss imports around the address (more when the access itself is longer): the
@@ -196,6 +200,23 @@ fn import_cap() -> usize {
     })
 }
 
+/// The zero-copy import of the window table the shaders read by device address.
+struct WindowsTable<'g> {
+    buffer: HostBuffer<'g>,
+    ptr: *mut u8,
+    /// Records written by the last fill.
+    used: usize,
+    /// The import generation the table was filled at.
+    generation: u64,
+}
+
+impl Drop for WindowsTable<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` is the aligned allocation `import_host` was given, freed once.
+        unsafe { libc::free(self.ptr.cast()) }
+    }
+}
+
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
@@ -212,6 +233,11 @@ pub struct GpuMemory<'g> {
     /// The `epoch` the previous frame began at: imports used since are protected from the cap
     /// (None before two frames ended).
     last_frame_start: Option<u64>,
+    /// The window table of the shaders' dynamically loaded addresses, filled on demand.
+    windows: Option<WindowsTable<'g>>,
+    /// Bumped whenever the import set changes: a window table filled at an older generation
+    /// is refilled before its next reader.
+    generation: u64,
 }
 
 impl<'g> GpuMemory<'g> {
@@ -227,6 +253,8 @@ impl<'g> GpuMemory<'g> {
             dropped: Vec::new(),
             frame_start: 0,
             last_frame_start: None,
+            windows: None,
+            generation: 0,
         }
     }
 
@@ -288,6 +316,7 @@ impl<'g> GpuMemory<'g> {
                 if bytes <= cap {
                     break;
                 }
+                self.generation += 1;
                 if let Some(i) = self.imports.remove(&s) {
                     bytes -= i.buffer.len;
                     self.dropped.push((s, i.end));
@@ -304,6 +333,7 @@ impl<'g> GpuMemory<'g> {
                 if all <= hard {
                     break;
                 }
+                self.generation += 1;
                 if let Some(i) = self.imports.remove(&s) {
                     all -= i.buffer.len;
                     self.dropped.push((s, i.end));
@@ -523,6 +553,94 @@ impl<'g> GpuMemory<'g> {
         union((start, end), &olds, run, UNION_CAP)
     }
 
+    /// The window table and its fill count: each record is `(title start, title end, device
+    /// address)` so a shader load of a dynamically computed address can be resolved on the GPU
+    /// without a CPU round trip. Filled only when the import set changed (a generation).
+    pub fn windows(&mut self) -> (u64, u32) {
+        if let Some(t) = &self.windows {
+            if t.generation == self.generation {
+                return (t.buffer.address, t.used as u32);
+            }
+        }
+        if self.windows.is_none() {
+            let Some(t) = Self::new_windows(self.gpu) else {
+                return (0, 0);
+            };
+            self.windows = Some(t);
+        }
+        // the sentinel: a record that can never match (start = u64::MAX, end = 0)
+        let mut table = self.windows.take().expect("created above");
+        let (ptr, was) = (table.ptr, table.used);
+        let mut used = 0usize;
+        for (&start, i) in &self.imports {
+            if used == WINDOW_CAP {
+                break;
+            }
+            let at = ptr as usize + used * WINDOW_RECORD;
+            // SAFETY: `used < WINDOW_CAP` and the allocation is `WINDOW_CAP * WINDOW_RECORD`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(start.to_le_bytes().as_ptr(), at as *mut u8, 8);
+                std::ptr::copy_nonoverlapping(
+                    (i.end as u64).to_le_bytes().as_ptr(),
+                    (at + 8) as *mut u8,
+                    8,
+                );
+                std::ptr::copy_nonoverlapping(
+                    i.buffer.address.to_le_bytes().as_ptr(),
+                    (at + 16) as *mut u8,
+                    8,
+                );
+            }
+            used += 1;
+        }
+        // the slots past `used` never match: clear the ones a longer earlier table wrote
+        for k in used..was {
+            let at = ptr as usize + k * WINDOW_RECORD;
+            // SAFETY: as above (k < WINDOW_CAP).
+            unsafe {
+                std::ptr::write_bytes(at as *mut u8, 0, 8);
+                std::ptr::write_bytes((at + 8) as *mut u8, 0, 8);
+                std::ptr::write_bytes((at + 16) as *mut u8, 0, 8);
+            }
+        }
+        table.used = used;
+        table.generation = self.generation;
+        let address = table.buffer.address;
+        self.windows = Some(table);
+        (address, used as u32)
+    }
+
+    /// A host allocation holding the window table, imported zero-copy so the shaders read it
+    /// by device address.
+    fn new_windows(gpu: &'g Gpu) -> Option<WindowsTable<'g>> {
+        let align = gpu.import_alignment().max(8);
+        let len = WINDOW_CAP * WINDOW_RECORD;
+        let len = (len + align - 1) & !(align - 1);
+        let mut raw: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: a page-aligned allocation of `len` bytes.
+        let rc = unsafe { libc::posix_memalign(&mut raw, align, len) };
+        let ptr: *mut u8 = raw.cast();
+        if rc != 0 || ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` names `len` writable bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        match gpu.import_host(ptr, len) {
+            Ok(buffer) => Some(WindowsTable {
+                buffer,
+                ptr,
+                used: 0,
+                generation: u64::MAX,
+            }),
+            Err(e) => {
+                eprintln!("GPU memory: cannot import the window table: {e}");
+                // SAFETY: `ptr` came from `posix_memalign` and is not imported.
+                unsafe { libc::free(ptr.cast()) };
+                None
+            }
+        }
+    }
+
     /// Imports `start..end`, together with the imports overlapping it (see `union`), which it
     /// replaces.
     fn import(&mut self, start: usize, end: usize) -> Option<()> {
@@ -574,6 +692,7 @@ impl<'g> GpuMemory<'g> {
                 self.retired.push((s, i));
             }
         }
+        self.generation += 1;
         self.imports.insert(
             start,
             Import {

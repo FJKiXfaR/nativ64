@@ -40,6 +40,7 @@
 use super::bindless::{Bindless, Layouts};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
+use super::HostBuffer;
 use super::{log_once, parallel, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
@@ -75,6 +76,12 @@ pub struct Built {
     pub topology_type: u32,
     /// The list topology of the pipeline's class (dynamic topologies must stay in it).
     pub topology: vk::PrimitiveTopology,
+    /// `rootblock::CODE_SLOTS` code-buffer addresses (0: the stage does not read its code): the
+    /// code-buffer address `s_getpc` sees in the program's own address space.
+    pub code: [u64; crate::backend::vk::rootblock::CODE_SLOTS],
+    /// The stages whose translation reads its own code, with the blob behind the address; the
+    /// pipeline's owner imports them and fills `code`.
+    pub code_needs: Vec<(u8, Vec<u8>)>,
 }
 
 pub enum Outcome {
@@ -82,8 +89,59 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// One stage's code slice, mapped and imported (the address `s_getpc` sees).
+struct CodeHost<'g> {
+    /// dropped first: the import must go before its host memory is freed
+    _buffer: HostBuffer<'g>,
+    ptr: *mut u8,
+}
+
+impl Drop for CodeHost<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `posix_memalign` in `import_code`; the buffer is dropped first (field order).
+        unsafe { libc::free(self.ptr.cast()) };
+    }
+}
+
+/// Imports `bytes` for a stage's `s_getpc`: page aligned to the device's import alignment and
+/// padded to a multiple of it. None when the device cannot import it.
+fn import_code<'g>(gpu: &'g Gpu, store: &mut Vec<CodeHost<'g>>, bytes: &[u8]) -> Option<u64> {
+    let align = gpu.import_alignment().max(1);
+    let len = (bytes.len() + align - 1) & !(align - 1);
+    let len = len.max(align);
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    // SAFETY: `posix_memalign` writes `ptr` on success; the size and alignment are valid.
+    let rc = unsafe { libc::posix_memalign((&raw mut ptr).cast(), align, len) };
+    if rc != 0 || ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` names `len` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        std::ptr::write_bytes(ptr.add(bytes.len()), 0, len - bytes.len());
+    }
+    match gpu.import_host(ptr, len) {
+        Ok(buffer) => {
+            let address = buffer.address;
+            store.push(CodeHost {
+                _buffer: buffer,
+                ptr,
+            });
+            Some(address)
+        }
+        Err(_) => {
+            // SAFETY: allocated above, not imported.
+            unsafe { libc::free(ptr.cast()) };
+            None
+        }
+    }
+}
+
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
+    /// Host memory the stages' code buffers are imported from; kept for the pipelines'
+    /// lifetime (the driver pins it and the import's external memory host needs it mapped).
+    code: Vec<CodeHost<'g>>,
     /// By serial, whether the pipeline is the rectangle-list variant (it has a geometry stage),
     /// the replaced target formats and the subgroup size the stages are translated for.
     map: HashMap<(u64, bool, Vec<u32>, u32), Outcome>,
@@ -98,6 +156,7 @@ impl<'g> Pipelines<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
             gpu,
+            code: Vec::new(),
             map: HashMap::default(),
         }
     }
@@ -117,7 +176,7 @@ impl<'g> Pipelines<'g> {
     ) -> &Outcome {
         let gpu = self.gpu;
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
-        self.map.entry(key).or_insert_with(|| {
+        if !self.map.contains_key(&key) {
             // the title waits for this compile (`nativ64::stall`)
             let _busy = nativ64::stall::busy();
             let _step = profile::step(profile::Step::Pipeline);
@@ -131,8 +190,17 @@ impl<'g> Pipelines<'g> {
             let built = compile(gpu, &layouts_of(&shared), &job, formats);
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
-            outcome(pd, rect, built)
-        })
+            let built = built.map(|mut b| {
+                for (slot, bytes) in std::mem::take(&mut b.code_needs) {
+                    if let Some(addr) = import_code(gpu, &mut self.code, &bytes) {
+                        b.code[usize::from(slot)] = addr;
+                    }
+                }
+                b
+            });
+            self.map.insert(key.clone(), outcome(pd, rect, built));
+        }
+        self.map.get(&key).expect("just inserted")
     }
 
     /// Builds together, on several threads, those of `wanted` (pipeline, rectangle variant;
@@ -185,6 +253,14 @@ impl<'g> Pipelines<'g> {
             );
         }
         for (job, built) in jobs.iter().zip(built) {
+            let built = built.map(|mut b| {
+                for (slot, bytes) in std::mem::take(&mut b.code_needs) {
+                    if let Some(addr) = import_code(gpu, &mut self.code, &bytes) {
+                        b.code[usize::from(slot)] = addr;
+                    }
+                }
+                b
+            });
             self.map
                 .insert(key(job.pd, job.rect), outcome(job.pd, job.rect, built));
         }
@@ -856,6 +932,26 @@ fn build(
             return Err("a stage that reads memory through an address it loaded".into());
         }
     }
+    // the stages that read their own code (`s_getpc`): the root block names the imported blob
+    let mut code_needs: Vec<(u8, Vec<u8>)> = Vec::new();
+    let producer_slot: u8 = if mesh { 3 } else { 0 };
+    if tv.code {
+        code_needs.push((producer_slot, vs_bytes.to_vec()));
+    }
+    if let Some(t) = &tp {
+        if t.code {
+            if let Some(bytes) = stage(pd, "pixel") {
+                code_needs.push((1, bytes.to_vec()));
+            }
+        }
+    }
+    if let Some((_, t)) = &task {
+        if t.code {
+            if let Some(bytes) = stage(pd, "amplification") {
+                code_needs.push((4, bytes.to_vec()));
+            }
+        }
+    }
     gpu.subgroups.adapt(
         &mut tv.words,
         if mesh {
@@ -1148,6 +1244,8 @@ fn build(
             strip_cut: fixed.strip_cut != 0,
             topology: topo,
             topology_type: g.topology_type,
+            code: [0; crate::backend::vk::rootblock::CODE_SLOTS],
+            code_needs,
         })
     }
 }
@@ -1184,6 +1282,7 @@ fn build_compute(
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
+    let mut code_needs: Vec<(u8, Vec<u8>)> = Vec::new();
     let (mut words, static_samplers, rows) = match injected {
         Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
         None => {
@@ -1193,6 +1292,9 @@ fn build_compute(
                 .map_err(|e| e.to_string())?;
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
+            }
+            if t.code {
+                code_needs.push((2, bytes.to_vec()));
             }
             let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
             (t.words, t.samplers, rows)
@@ -1237,6 +1339,8 @@ fn build_compute(
             strip_cut: false,
             topology_type: 0,
             topology: vk::PrimitiveTopology::POINT_LIST,
+            code: [0; crate::backend::vk::rootblock::CODE_SLOTS],
+            code_needs,
         })
     }
 }

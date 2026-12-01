@@ -854,6 +854,9 @@ pub(in crate::shader::spirv) struct Res {
     atomic64_images: BTreeMap<u8, (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
+    /// The entry reads its own code through an `s_getpc` address (the backend puts the stage's
+    /// code buffer address in the root block).
+    code: bool,
     /// The entry point needs linear groups of four for implicit compute derivatives.
     pub(super) compute_derivatives: bool,
     /// Static samplers: set 1, binding k = `samplers[k]`.
@@ -872,7 +875,7 @@ pub(in crate::shader::spirv) struct Res {
 impl Res {
     /// Whether the entry reads a texture or a sampler of the bindless set, and whether it reads
     /// memory through an address that is not user data.
-    pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool) {
+    pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool, bool) {
         (
             !self.textures.is_empty()
                 || !self.images.is_empty()
@@ -885,12 +888,14 @@ impl Res {
             !self.images.is_empty()
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty(),
+            self.code,
         )
     }
 
     pub(super) fn new(analysis: Analysis) -> Self {
         Self {
             analysis,
+            code: false,
             root: None,
             textures: BTreeMap::new(),
             sampler_array: None,
@@ -934,12 +939,12 @@ impl<'a> Tr<'a> {
         &mut self.st().res
     }
 
-    fn t64(&mut self) -> u32 {
+    pub(super) fn t64(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         self.g.m.global(Op::TypeInt, None, &[64, 0])
     }
 
-    fn k64(&mut self, v: u64) -> u32 {
+    pub(super) fn k64(&mut self, v: u64) -> u32 {
         let t = self.t64();
         self.g
             .m
@@ -951,7 +956,7 @@ impl<'a> Tr<'a> {
         self.g.op(Op::UConvert, t, &[x])
     }
 
-    fn add64(&mut self, a: u32, b: u32) -> u32 {
+    pub(super) fn add64(&mut self, a: u32, b: u32) -> u32 {
         let t = self.t64();
         self.g.op(Op::IAdd, t, &[a, b])
     }
@@ -966,6 +971,26 @@ impl<'a> Tr<'a> {
             .as_ref()
             .and_then(|s| s.res.root)
             .expect("the root block")
+    }
+
+    /// `code_base[code_slot]` (root block member 4, the stage's slot): the device address of
+    /// the stage's own code buffer, which is what `s_getpc` means on the console.
+    pub(super) fn code_base(&mut self) -> R<u32> {
+        if self.stage.is_none() {
+            // the probe has no root block to name the code buffer in
+            return Err(SpirvError::Unsupported(Unsupported {
+                chunk: 9,
+                op: "the program's own address outside a proven PC-relative constant load (a probe has no root block)".to_string(),
+            }));
+        }
+        self.res().code = true;
+        let root = self.root();
+        let t64 = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
+        let (member, slot) = (self.g.k(4), self.g.k(self.code_slot));
+        let a = self.g.op(Op::AccessChain, p, &[root, member, slot]);
+        // MemoryAccess Aligned, 8
+        Ok(self.g.op(Op::Load, t64, &[a, 2, 8]))
     }
 
     /// A `u32` at a device address.

@@ -614,6 +614,13 @@ struct Tr<'a> {
     host: Host,
     /// The stage entry (`translate_io`); `None` for the probe.
     stage: Option<stage::Stage<'a>>,
+    /// Which `code_base` dword of the root block `s_getpc` reads (the stage's slot).
+    code_slot: u32,
+    /// `Src::CodeLo/CodeHi` values materialized so far; a program that computes hundreds of
+    /// addresses into its own code makes a huge module (one corpus compute shader translated to
+    /// 22 MB of SPIR-V and the driver spent minutes compiling it), so past a limit the stage is
+    /// refused rather than risking the pipeline build.
+    code_reads: u32,
     /// The `If` arms being emitted whose branch is a per-lane test (a barrier must not be in
     /// one).
     lane_ifs: u32,
@@ -662,6 +669,9 @@ impl ComputeDerivatives {
 /// What the host running the module offers, as far as the translator must know: a capability it
 /// lacks makes the instructions that need it refused by name, not emitted. The default is a
 /// host with everything, for the tools that only translate.
+/// Most program-address values (`s_getpc` escapes) one stage may materialize.
+const MAX_CODE_READS: u32 = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Host {
     /// `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`): 64-bit image atomics.
@@ -696,7 +706,7 @@ pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Pro
 }
 
 fn probe(f: &Func, s: &Structured, lanes: Option<u32>) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, Host::default())?;
+    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, Host::default(), 0)?;
     Ok(Probe {
         words,
         inputs,
@@ -711,14 +721,16 @@ pub fn translate_io(
     s: &Structured,
     io: &StageIo,
     host: Host,
+    code_slot: u32,
 ) -> Result<Translated, SpirvError> {
-    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, host)?;
+    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, host, code_slot)?;
     Ok(Translated {
         words,
         samplers,
         images: flags.0,
         storage_images: flags.2,
         memory_addresses: flags.1,
+        code: flags.3,
     })
 }
 
@@ -727,7 +739,7 @@ type Built = (
     Vec<Reg>,
     Vec<(Reg, bool)>,
     Vec<SamplerDesc>,
-    (bool, bool, bool),
+    (bool, bool, bool, bool),
 );
 
 fn build<'a>(
@@ -736,6 +748,7 @@ fn build<'a>(
     io: Option<&'a StageIo>,
     lanes: Option<u32>,
     host: Host,
+    code_slot: u32,
 ) -> Result<Built, SpirvError> {
     let mut g = Gen::new();
     let (tu, tb) = (g.t_u32(), g.t_bool());
@@ -849,6 +862,8 @@ fn build<'a>(
         cooperative_wave,
         extra_iface: Vec::new(),
         code_arrays: HashMap::default(),
+        code_slot,
+        code_reads: 0,
     };
     let entry = t.g.m.id();
     t.g.label(entry);
@@ -900,7 +915,7 @@ fn build<'a>(
         t.g.m.add_function(&words);
     }
     let mut samplers = Vec::new();
-    let mut flags = (false, false, false);
+    let mut flags = (false, false, false, false);
     iface.extend(std::mem::take(&mut t.extra_iface));
     if t.g.wave {
         // the host's active set at a subgroup operation is the set of invocations whose
@@ -1012,12 +1027,24 @@ impl Tr<'_> {
             }
             Src::Const(c) => Opd::V(self.g.k(c)),
             Src::Undef => Opd::V(self.g.k(0)),
-            Src::CodeLo(_) | Src::CodeHi => {
-                return Err(SpirvError::Unsupported(Unsupported {
-                    chunk: 9,
-                    op: "the program's own address outside a proven PC-relative constant load"
-                        .to_string(),
-                }))
+            Src::CodeLo(o) => {
+                self.code_read()?;
+                // the backend puts the device address of this stage's code buffer in the root
+                // block; the console value is the address of the code after this instruction
+                let base = self.code_base()?;
+                let k = self.k64(u64::from(o));
+                let at = self.add64(base, k);
+                let tu = self.g.t_u32();
+                Opd::V(self.g.op(Op::UConvert, tu, &[at]))
+            }
+            Src::CodeHi => {
+                self.code_read()?;
+                let base = self.code_base()?;
+                let t64 = self.t64();
+                let shift = self.g.k(32);
+                let hi = self.g.op(Op::ShiftRightLogical, t64, &[base, shift]);
+                let tu = self.g.t_u32();
+                Opd::V(self.g.op(Op::UConvert, tu, &[hi]))
             }
         })
     }
@@ -1059,6 +1086,18 @@ impl Tr<'_> {
         Ok(())
     }
 
+    /// Counts a materialized program-address value, refusing past [`MAX_CODE_READS`].
+    fn code_read(&mut self) -> R<()> {
+        self.code_reads += 1;
+        if self.code_reads > MAX_CODE_READS {
+            return Err(SpirvError::Unsupported(Unsupported {
+                chunk: 9,
+                op: "more program-address accesses than the translator accepts".to_string(),
+            }));
+        }
+        Ok(())
+    }
+
     fn code(&mut self, b: usize) -> R<()> {
         let f = self.f;
         let blk = &f.blocks[b];
@@ -1090,16 +1129,6 @@ impl Tr<'_> {
                     self.write(*reg, *val, Opd::V(value))?;
                 }
                 continue;
-            }
-            if i.srcs
-                .iter()
-                .flatten()
-                .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi))
-            {
-                return Err(SpirvError::Unsupported(Unsupported {
-                    chunk: 9,
-                    op: format!("the program's own address outside a proven PC-relative constant load: {} at +{:#x}", i.instr.name(), i.instr.at),
-                }));
             }
             let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
             if self.s.cooperative

@@ -813,7 +813,7 @@ fn pc_relative_loads_use_bounded_constant_arrays() {
             used: Vec::new(),
             lds_bytes: 0,
         });
-        let t = super::emit::translate_io(&f, &st, &io, Default::default()).unwrap();
+        let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
         validate(&t.words);
         assert!(!t.memory_addresses);
     }
@@ -10073,7 +10073,7 @@ fn console_exchange_arrays_do_not_inherit_the_root_layout() {
         });
         // Both exchanges need 32 uints, like the explicitly laid out root data.
         // Probes lack that root block, so validate a real compute entry point.
-        let t = super::emit::translate_io(&f, &st, &io, Default::default()).unwrap();
+        let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
         validate(&t.words);
     }
 }

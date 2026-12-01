@@ -753,3 +753,25 @@ Design and chunk plan: [`docs/shaders.md`](shaders.md).
 
 Later: indirect execution, queries, tiled resources (page pools), compressed
 DirectStorage, the BVH builder, async overlap of CPU and GPU.
+
+## The program's own address (`s_getpc` / `s_setpc`)
+
+A shader may read its own code (FidelityFX's upscaler programs do: they compute a table address
+relative to their own PC and then load constants from the code). Two things are needed for that:
+the code must be at a **device address this process imported**, and the root block must name
+that address so the translated program can add its PC offset to it.
+
+- `pipeline.rs` keeps, per built pipeline, `code: [u64; rootblock::CODE_SLOTS]` — the imported
+  address per stage slot (vertex 0, pixel 1, compute 2, mesh 3, amplification 4; 0 when the stage
+  does not read its code). `code_needs` carries the blob of each stage whose translation read its
+  own code; the pipeline owner imports the blob (page aligned, padded) and fills the slot.
+- `rootblock.rs` lays the slots after the user dwords (`CODE_BASE`), plus the **window table**
+  (`WINDOWS`, `WINDOW_COUNT`): the address translation table for dynamically loaded pointers.
+- `gpumem.rs` fills the window table on demand (`windows()`) and `draw.rs`/`compute.rs` pass the
+  current table and the pipeline's code slots to `rootblock::fill`.
+- The shader translator emits a `code_base[slot]` read for `s_getpc` (a PC-relative constant
+  load) and marks the translation as needing its code; a read through an address that is neither a
+  proven constant load nor a window-covered address stays refused.
+
+With this, the upscaler's compute programs no longer appear as `the program's own address outside
+a proven PC-relative constant load` in the skip list: the pipeline is built and dispatched.

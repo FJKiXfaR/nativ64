@@ -19,8 +19,23 @@
 //! `--spirv --pair <vs or mesh> <ps> -o out` writes both stages with their locations linked by
 //! semantic. Exit status 1 if any blob is refused or any code fails to decode.
 
+use nativ64_gpu::shader::container::ProgramKind;
 use nativ64_gpu::shader::{self, gfx10};
 use std::process::ExitCode;
+
+/// The root block's `code_base[slot]` of a program kind (the stage's own code buffer).
+fn code_slot(kind: ProgramKind) -> u32 {
+    match kind {
+        ProgramKind::Vertex => 0,
+        ProgramKind::Pixel => 1,
+        ProgramKind::Compute => 2,
+        ProgramKind::Mesh => 3,
+        ProgramKind::Amplification => 4,
+        ProgramKind::Geometry | ProgramKind::Hull | ProgramKind::Domain | ProgramKind::Other(_) => {
+            0
+        }
+    }
+}
 
 /// The widest wave: the subgroup size under which no program is refused for its wave size.
 const WHOLE_WAVE: u32 = 64;
@@ -1157,7 +1172,15 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             }
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
-                    .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default()))
+                    .and_then(|()| {
+                        spirv::translate_io(
+                            &func,
+                            &st,
+                            io,
+                            spirv::Host::default(),
+                            code_slot(p.kind),
+                        )
+                    })
                     .map(|t| t.words),
                 None => spirv::translate(&func, &st).map(|p| p.words),
             };

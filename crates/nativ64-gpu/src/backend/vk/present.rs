@@ -194,6 +194,13 @@ impl<'g> VkBackend<'g> {
         if planes.is_empty() {
             return;
         }
+        // `NATIV64_PLANE0_ONLY`: show the scene plane alone, for telling a black scene from a
+        // UI plane that covers it.
+        let planes = if planes.len() > 1 && std::env::var_os("NATIV64_PLANE0_ONLY").is_some() {
+            &planes[..1]
+        } else {
+            planes
+        };
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
         self.draw.mem.end_frame();
@@ -213,6 +220,15 @@ impl<'g> VkBackend<'g> {
             eprintln!("{line}");
         }
         self.pass_map_present(planes);
+        if std::env::var_os("NATIV64_DUMP_PLANES").is_some() && dump_wanted(self.frames) {
+            if let Some(dir) = self.dump.clone() {
+                for (i, (resource, _)) in planes.iter().enumerate() {
+                    if self.colour_image(*resource).is_some() {
+                        self.dump_plane(*resource, &dir, i);
+                    }
+                }
+            }
+        }
         let composed = self.compose_planes(planes);
         // Alone, the first plane that has an image (not always plane 0) and its rectangle.
         let (resource, rect) = first_drawn(planes, |r| self.colour_image(r).is_some());
@@ -300,6 +316,18 @@ impl<'g> VkBackend<'g> {
         if let Err(e) = result {
             log_once(format!("present failed: {e}"));
         }
+    }
+
+    /// Dumps one plane's own image (not the composed window), for diagnosis.
+    fn dump_plane(&mut self, resource: usize, dir: &Path, index: usize) {
+        let Some(rb) = self.read_back(resource) else {
+            return;
+        };
+        let Some(rgba) = rgba8(&rb) else {
+            return;
+        };
+        let path = dir.join(format!("plane{index}_{:05}.png", self.frames));
+        let _ = write_png(&path, rb.width, rb.height, &rgba);
     }
 
     fn dump_frame(&mut self, resource: usize, dir: &Path) {
