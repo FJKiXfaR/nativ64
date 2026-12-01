@@ -96,17 +96,32 @@ unsafe fn ansi_to_string(p: *const c_char) -> String {
     CStr::from_ptr(p).to_string_lossy().into_owned()
 }
 
+/// A host path as the title sees it: `C:\` plus the path under the package root (or under
+/// another package directory), separators `\`. A path outside every package directory is
+/// returned as it is. Titles that find their data folder from their own module path
+/// (`<dir>\<name>_Data`) need a drive-letter path to treat it as absolute.
+fn title_path(host: &str) -> String {
+    for dir in crate::paths::package_dirs() {
+        let dir = dir.to_string_lossy().into_owned();
+        let dir = dir.trim_end_matches('/');
+        if let Some(rest) = host.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+            return format!("C:\\{}", rest.replace('/', "\\"));
+        }
+    }
+    host.to_string()
+}
+
 /// The path of module `h` (NULL = main module), or None for an unknown handle.
 fn module_path(h: usize) -> Option<String> {
     let main = main_module();
     if h == 0 {
-        return main.map(|m| m.path);
+        return main.map(|m| title_path(&m.path));
     }
     if main.as_ref().is_some_and(|m| m.base == h) {
-        return main.map(|m| m.path);
+        return main.map(|m| title_path(&m.path));
     }
     if let Some(m) = registered_module_at(h) {
-        return Some(m.path);
+        return Some(title_path(&m.path));
     }
     host_name(h).map(|n| format!("C:\\Windows\\System32\\{n}.dll"))
 }
@@ -490,9 +505,10 @@ mod tests {
             assert_eq!(GetModuleHandleA(c"prog".as_ptr()), 0x1_4000_0000);
             let mut buf = [0u16; 64];
             let n = GetModuleFileNameW(0, buf.as_mut_ptr(), 64) as usize;
-            assert_eq!(String::from_utf16_lossy(&buf[..n]), "/games/prog.exe");
+            // The title sees a drive-letter path relative to the package root.
+            assert_eq!(String::from_utf16_lossy(&buf[..n]), "C:\\prog.exe");
             let n = GetModuleFileNameW(0x1_4000_0000, buf.as_mut_ptr(), 64) as usize;
-            assert_eq!(n, 15);
+            assert_eq!(n, 11);
             assert!(GetProcAddress(0x1_4000_0000, c"Foo".as_ptr()).is_null());
             assert_eq!(GetLastError(), ERROR_PROC_NOT_FOUND);
             assert_eq!(FreeLibrary(0x1_4000_0000), 1);
