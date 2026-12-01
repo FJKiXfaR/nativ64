@@ -7,9 +7,9 @@
 //! `ERROR_RESOURCE_TYPE_NOT_FOUND`.
 //! Inserts: `%1`..`%99` with an optional `!` format `!` (`s`, `S`, `d`, `i`, `u`, `x`, `X`, `c`,
 //! with an optional width / `0` flag), `%%`, `%n` (CR LF), `%r`, `%t`, `%0` (no trailing
-//! newline). The arguments are the `ARGUMENT_ARRAY` array (a `va_list` cannot be read here, so
-//! a caller without `FORMAT_MESSAGE_ARGUMENT_ARRAY` gets the array treatment too: pass `NULL`
-//! or `IGNORE_INSERTS` when there are none). String inserts are pointers in the width of the
+//! newline, after text already emitted, `%n` included). The arguments are the
+//! `FORMAT_MESSAGE_ARGUMENT_ARRAY` array, or else a `va_list *` (on x64 a `char **` to the
+//! argument slots, one dereference away from the same array). String inserts are pointers in the width of the
 //! function (narrow for `A`, UTF-16 for `W`); a missing array leaves the insert empty.
 //! `FORMAT_MESSAGE_MAX_WIDTH_MASK` line wrapping is not applied (the width is ignored, but
 //! the line breaks stay as written).
@@ -18,6 +18,7 @@ use crate::api_ms_win_core_errorhandling::set_last_error;
 
 const ALLOCATE_BUFFER: u32 = 0x100;
 const IGNORE_INSERTS: u32 = 0x200;
+const ARGUMENT_ARRAY: u32 = 0x2000;
 const FROM_STRING: u32 = 0x400;
 const FROM_HMODULE: u32 = 0x800;
 const FROM_SYSTEM: u32 = 0x1000;
@@ -126,8 +127,8 @@ unsafe fn expand(src: &str, ignore_inserts: bool, args: *const usize, wide: bool
             'r' => out.push('\r'),
             't' => out.push('\t'),
             '0' => {
-                // No trailing newline, and nothing after it.
-                return out.trim_end_matches(['\r', '\n']).to_string();
+                // Nothing after it; what was emitted (a `%n` too) stays.
+                return out;
             }
             ' ' | '.' | '!' => out.push(c),
             // An unknown escape stays literal when inserts are ignored (`%1`).
@@ -159,7 +160,13 @@ unsafe fn format(
     } else {
         return Err(ERROR_INVALID_PARAMETER);
     };
-    Ok(expand(&text, flags & IGNORE_INSERTS != 0, args, wide))
+    // Without ARGUMENT_ARRAY, `args` is a `va_list *`: the slots are behind one pointer.
+    let slots = if flags & ARGUMENT_ARRAY == 0 && !args.is_null() {
+        (args as *const *const usize).read_unaligned()
+    } else {
+        args
+    };
+    Ok(expand(&text, flags & IGNORE_INSERTS != 0, slots, wide))
 }
 
 win32! {
@@ -337,7 +344,7 @@ mod tests {
             let name = w("box");
             let args = [name.as_ptr() as usize, 42usize, 0usize];
             let n = FormatMessageW(
-                FROM_STRING,
+                FROM_STRING | ARGUMENT_ARRAY,
                 src.as_ptr(),
                 0,
                 0,
@@ -363,7 +370,7 @@ mod tests {
             let who = b"you\0";
             let args = [who.as_ptr() as usize];
             let n = FormatMessageA(
-                FROM_STRING,
+                FROM_STRING | ARGUMENT_ARRAY,
                 s.as_ptr(),
                 0,
                 0,
@@ -372,6 +379,30 @@ mod tests {
                 args.as_ptr(),
             );
             assert_eq!(&a[..n as usize], b"you!");
+            // Without ARGUMENT_ARRAY the argument is a `va_list *`.
+            let va: *const usize = args.as_ptr();
+            let n = FormatMessageA(
+                FROM_STRING,
+                s.as_ptr(),
+                0,
+                0,
+                a.as_mut_ptr(),
+                64,
+                &va as *const *const usize as *const usize,
+            );
+            assert_eq!(&a[..n as usize], b"you!");
+            // `%0` keeps a CRLF already emitted.
+            let t = w("line%n%0");
+            let n = FormatMessageW(
+                FROM_STRING,
+                t.as_ptr(),
+                0,
+                0,
+                buf.as_mut_ptr(),
+                128,
+                std::ptr::null(),
+            );
+            assert_eq!(text(&buf, n), "line\r\n");
         }
     }
 }
