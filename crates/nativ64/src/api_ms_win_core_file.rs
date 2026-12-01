@@ -204,10 +204,16 @@ pub(crate) fn attrs_of(m: &std::fs::Metadata) -> u32 {
     a
 }
 
-/// Metadata of a title path: what the title saved first, then the package.
+/// Metadata of a title path: what the title saved first, then the package. The folders a
+/// Windows install always has (known folders, temp) exist: made under the write directory.
 pub(crate) fn stat_path(path: &str) -> std::io::Result<std::fs::Metadata> {
     if !path.starts_with('/') {
         if let Some(m) = crate::paths::map_write_path(path).and_then(|p| std::fs::metadata(p).ok())
+        {
+            return Ok(m);
+        }
+        if let Some(m) =
+            crate::paths::ensure_virtual_dir(path).and_then(|p| std::fs::metadata(p).ok())
         {
             return Ok(m);
         }
@@ -227,8 +233,9 @@ pub(crate) fn exists_in_view(path: &str) -> bool {
     stat_path(path).is_ok()
 }
 
-/// `(parent, last component)` of a title path (separators unified, drive dropped); the parent
-/// is empty for a top-level name and `/` for a host path at the root.
+/// `(parent, last component)` of a title path (separators unified); the parent is empty for a
+/// top-level name, `/` for a host path at the root, `C:/` for the root of a drive and `\\` for
+/// the root of the current drive (both the package root).
 pub(crate) fn split_path(path: &str) -> (String, String) {
     let u = path.replace('\\', "/");
     let b = u.as_bytes();
@@ -239,16 +246,30 @@ pub(crate) fn split_path(path: &str) -> (String, String) {
         ("", &u[..])
     };
     match rest.rfind('/') {
+        Some(0) if !drive.is_empty() => (format!("{drive}/"), rest[1..].to_string()),
+        Some(0) if path.starts_with('\\') => ("\\".to_string(), rest[1..].to_string()),
         Some(0) => ("/".to_string(), rest[1..].to_string()),
         Some(i) => (format!("{drive}{}", &rest[..i]), rest[i + 1..].to_string()),
         None => (String::new(), rest.to_string()),
     }
 }
 
+/// Whether `parent` (from [`split_path`]) is a root that always exists: the host root or the
+/// package root as the title names it.
+fn is_root(parent: &str) -> bool {
+    parent.is_empty() || parent == "/" || is_package_root(parent)
+}
+
+/// `\\`, `C:/`: the package root as the title names it.
+pub(crate) fn is_package_root(parent: &str) -> bool {
+    let b = parent.as_bytes();
+    parent == "\\" || (b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/')
+}
+
 /// The error for a missing target: its parent directory missing is a path error.
 pub(crate) fn missing_error(path: &str) -> u32 {
     let (parent, _) = split_path(path);
-    if parent.is_empty() || parent == "/" || exists_in_view(&parent) {
+    if is_root(&parent) || exists_in_view(&parent) {
         ERROR_FILE_NOT_FOUND
     } else {
         ERROR_PATH_NOT_FOUND
@@ -315,7 +336,8 @@ fn find_entries(path: &str, dirs_only: bool) -> Result<Vec<Vec<u8>>, u32> {
     }
     let mut hosts = Vec::new();
     if !path.starts_with('/') {
-        let w = if parent.is_empty() {
+        crate::paths::ensure_virtual_dir(&parent);
+        let w = if parent.is_empty() || is_package_root(&parent) {
             Some(crate::paths::write_dir())
         } else {
             crate::paths::map_write_path(&parent)
@@ -395,7 +417,7 @@ pub(crate) fn write_target(path: &str) -> Result<std::path::PathBuf, u32> {
 /// Creates the write-side parent of `path`; the parent must exist in the view.
 pub(crate) fn prepare_parent(path: &str, host: &std::path::Path) -> Result<(), u32> {
     let (parent, _) = split_path(path);
-    if !(parent.is_empty() || parent == "/" || stat_path(&parent).is_ok_and(|m| m.is_dir())) {
+    if !(is_root(&parent) || stat_path(&parent).is_ok_and(|m| m.is_dir())) {
         return Err(ERROR_PATH_NOT_FOUND);
     }
     if let Some(p) = host.parent() {
@@ -476,7 +498,7 @@ fn disk_space(dir: Option<&str>) -> Result<(u64, u64, u64), u32> {
             .unwrap_or_else(|| ".".into()),
         Some(d) => {
             let (parent, last) = split_path(d);
-            if last.is_empty() && parent.is_empty() {
+            if last.is_empty() && (parent.is_empty() || is_package_root(&parent)) {
                 // A drive root: the write directory (or the nearest existing ancestor).
                 let mut w = crate::paths::write_dir();
                 while !w.exists() && w.pop() {}
@@ -1001,6 +1023,64 @@ pub(crate) mod tests {
             assert_eq!(FindNextFileW(0x7777_0000, d.as_mut_ptr()), 0);
             assert_eq!(last_error(), ERROR_INVALID_HANDLE);
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn drive_paths_stay_in_the_package_and_the_view() {
+        unsafe {
+            let _g = crate::paths::MAIN_MODULE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let root = sandbox();
+            let pkg = root.join("drive-pkg");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("a.pak"), b"x").unwrap();
+            crate::process::set_main_module(0x1_4000_0000, pkg.join("prog.exe").to_str().unwrap());
+            crate::api_ms_win_core_processenvironment::reset_current_dir_for_tests();
+            let names = |pat: &str| -> Vec<String> {
+                let p = w(pat);
+                let mut d = [0u8; FIND_DATA_SIZE];
+                let h = FindFirstFileW(p.as_ptr(), d.as_mut_ptr());
+                assert_ne!(h, INVALID_HANDLE_VALUE, "{pat}");
+                let mut v = vec![name_of(&d)];
+                while FindNextFileW(h, d.as_mut_ptr()) == 1 {
+                    v.push(name_of(&d));
+                }
+                FindClose(h);
+                v
+            };
+            // The root of a drive is the package root, not the host root.
+            assert_eq!(names("C:\\*.pak"), ["a.pak"]);
+            assert_eq!(names("\\*.pak"), ["a.pak"]);
+            assert_eq!(split_path("C:\\x"), ("C:/".to_string(), "x".to_string()));
+            assert_eq!(split_path("/x"), ("/".to_string(), "x".to_string()));
+            // The default current directory is the package root: a relative directory made
+            // from a full path is found again through the same name.
+            let mut buf = [0u16; 64];
+            let n = crate::api_ms_win_core_file_ext::GetFullPathNameW(
+                w("saves").as_ptr(),
+                64,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) as usize;
+            assert_eq!(String::from_utf16_lossy(&buf[..n]), "C:\\saves");
+            assert_eq!(CreateDirectoryW(buf.as_ptr(), std::ptr::null()), 1);
+            assert!(crate::paths::write_dir().join("saves").is_dir());
+            assert_eq!(GetFileAttributesW(buf.as_ptr()), FILE_ATTRIBUTE_DIRECTORY);
+            // Known folders and the temp path exist.
+            let kf = w("C:\\Users\\Player\\AppData\\Local\\Game");
+            assert_eq!(CreateDirectoryW(kf.as_ptr(), std::ptr::null()), 1);
+            assert!(crate::paths::write_dir()
+                .join("Users/Player/AppData/Local/Game")
+                .is_dir());
+            let tmp = w("C:\\Users\\Player\\AppData\\Local\\Temp\\t1");
+            assert_eq!(CreateDirectoryW(tmp.as_ptr(), std::ptr::null()), 1);
+            assert_eq!(
+                GetFileAttributesW(w("C:\\Users\\Player\\Documents").as_ptr()),
+                FILE_ATTRIBUTE_DIRECTORY
+            );
+            std::fs::remove_dir_all(pkg).unwrap();
         }
     }
 

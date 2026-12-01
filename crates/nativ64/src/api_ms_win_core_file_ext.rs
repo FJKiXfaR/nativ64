@@ -37,7 +37,7 @@ const CREATE_NEW: u32 = 1;
 const DRIVE_FIXED: u32 = 3;
 const TEMP_DIR: &str = "C:\\Users\\Player\\AppData\\Local\\Temp\\";
 
-/// The current directory as a title path; starts as the package root (a host path).
+/// The current directory as a title path; starts as the package root, `C:\`.
 pub(crate) fn current_dir() -> String {
     crate::api_ms_win_core_processenvironment::current_dir()
 }
@@ -527,11 +527,11 @@ mod tests {
         assert_eq!(full_path("C:\\x\\..\\y\\z.txt"), "C:\\y\\z.txt");
         assert_eq!(full_path("C:/up/../../top"), "C:\\top");
         // Relative paths hang off the current directory.
-        let cwd = current_dir();
-        assert_eq!(
-            full_path("sub\\f"),
-            format!("{}/sub/f", cwd.trim_end_matches('/')).replace("//", "/")
-        );
+        crate::api_ms_win_core_processenvironment::reset_current_dir_for_tests();
+        assert_eq!(current_dir(), "C:\\");
+        assert_eq!(full_path("sub\\f"), "C:\\sub\\f");
+        assert_eq!(full_path("saves"), "C:\\saves");
+        assert_eq!(full_path("\\x"), "C:\\x");
         unsafe {
             let mut buf = [0u16; 64];
             let src = w("/t/dir/file.bin");

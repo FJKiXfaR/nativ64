@@ -143,6 +143,54 @@ pub fn map_write_path(win: &str) -> Option<PathBuf> {
     any.then_some(out)
 }
 
+/// The folders a Windows install always has and that the API reports (known folders, the temp
+/// path): they exist in every title's view, created under [`write_dir`] when first looked at.
+const VIRTUAL_DIRS: &[&str] = &[
+    "Users/Player/Documents",
+    "Users/Player/AppData/Local/Temp",
+    "Users/Player/AppData/LocalLow",
+    "Users/Player/AppData/Roaming",
+    "Users/Player/Saved Games",
+    "Users/Player/Desktop",
+    "ProgramData",
+    "Windows/System32",
+    "Program Files",
+];
+
+/// Whether `win` (a drive path, not a host path) is one of [`VIRTUAL_DIRS`] or a parent of one.
+pub fn is_virtual_dir(win: &str) -> bool {
+    if win.starts_with('/') {
+        return false;
+    }
+    let unified = win.replace('\\', "/");
+    let bytes = unified.as_bytes();
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &unified[2..]
+    } else {
+        &unified[..]
+    };
+    let parts: Vec<String> = rest
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    !parts.is_empty()
+        && VIRTUAL_DIRS.iter().any(|d| {
+            let mut it = d.split('/').map(str::to_ascii_lowercase);
+            parts.iter().all(|p| it.next().as_ref() == Some(p))
+        })
+}
+
+/// Creates the write-side directory of a virtual folder; `None` when `win` is not one.
+pub fn ensure_virtual_dir(win: &str) -> Option<PathBuf> {
+    if !is_virtual_dir(win) {
+        return None;
+    }
+    let host = map_write_path(win)?;
+    std::fs::create_dir_all(&host).ok()?;
+    Some(host)
+}
+
 /// Tests that change the main module (so the write directory) or depend on it take this.
 #[cfg(test)]
 pub(crate) static MAIN_MODULE_LOCK: Mutex<()> = Mutex::new(());
@@ -189,6 +237,21 @@ mod tests {
         // No directory at all falls back to the package root.
         assert_eq!(map_read_path_in(&[], "x.bin"), package_root().join("x.bin"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn known_folders_are_virtual_dirs() {
+        assert!(is_virtual_dir("C:\\Users\\Player\\AppData\\Local\\Temp\\"));
+        assert!(is_virtual_dir("c:/users/PLAYER/appdata"));
+        assert!(is_virtual_dir("C:\\Users"));
+        assert!(is_virtual_dir("C:\\Windows"));
+        assert!(!is_virtual_dir("C:\\Users\\Other"));
+        assert!(!is_virtual_dir(
+            "C:\\Users\\Player\\AppData\\Local\\Temp\\x"
+        ));
+        assert!(!is_virtual_dir("C:\\"));
+        assert!(!is_virtual_dir("/Users/Player"));
+        assert!(!is_virtual_dir("saves"));
     }
 
     #[test]

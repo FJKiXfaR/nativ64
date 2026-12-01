@@ -27,20 +27,20 @@ unsafe fn variable_name<'a>(p: *const c_char) -> Option<&'a [u8]> {
 /// The current directory as a title path; `None` until set, meaning the package root.
 static CURRENT_DIR: Mutex<Option<String>> = Mutex::new(None);
 
-/// The current directory: the package root (a host path) until `SetCurrentDirectory`.
+/// The current directory: the package root as `C:\` until `SetCurrentDirectory`, so every path
+/// the title sees stays in drive form (`GetModuleFileName` says `C:\...` too).
 pub(crate) fn current_dir() -> String {
     CURRENT_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or_else(|| {
-            let root = crate::paths::package_root();
-            // An absolute host path, whatever the root was given as.
-            std::path::absolute(&root)
-                .unwrap_or(root)
-                .to_string_lossy()
-                .into_owned()
-        })
+        .unwrap_or_else(|| "C:\\".to_string())
+}
+
+/// Back to the default current directory (tests share the process state).
+#[cfg(test)]
+pub(crate) fn reset_current_dir_for_tests() {
+    *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn set_current_dir(p: &str) -> i32 {
