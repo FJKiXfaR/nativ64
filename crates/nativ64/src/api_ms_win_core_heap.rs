@@ -28,6 +28,8 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const HEAP_ZERO_MEMORY: u32 = 0x8;
 const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10;
 const GMEM_ZEROINIT: u32 = 0x40;
+/// `GMEM_MODIFY` / `LMEM_MODIFY`: `GlobalReAlloc` / `LocalReAlloc` change the flags only.
+const GMEM_MODIFY: u32 = 0x80;
 const LMEM_INVALID_HANDLE: usize = 0;
 
 /// Record behind the process heap's handle.
@@ -65,6 +67,16 @@ fn with_heap(heap: usize, f: impl FnOnce(Option<&mut HashSet<usize>>)) -> bool {
     }
 }
 
+/// Zeroes the bytes between the requested `size` and the usable size of `p`, so a later
+/// `HEAP_ZERO_MEMORY` growth (which zeroes from the old usable size) leaves zeros from the old
+/// requested size, as Windows does.
+unsafe fn zero_slack(p: *mut c_void, size: usize) {
+    let usable = libc::malloc_usable_size(p);
+    if usable > size {
+        std::ptr::write_bytes((p as *mut u8).add(size), 0, usable - size);
+    }
+}
+
 unsafe fn alloc_in(heap: usize, flags: u32, size: usize) -> *mut c_void {
     let mut out = std::ptr::null_mut();
     let known = with_heap(heap, |set| {
@@ -75,6 +87,7 @@ unsafe fn alloc_in(heap: usize, flags: u32, size: usize) -> *mut c_void {
             libc::malloc(size.max(1))
         };
         if !p.is_null() {
+            zero_slack(p, size);
             if let Some(set) = set {
                 set.insert(p as usize);
             }
@@ -126,6 +139,7 @@ unsafe fn realloc_in(heap: usize, flags: u32, p: *mut c_void, size: usize) -> *m
             if flags & HEAP_ZERO_MEMORY != 0 && size > old {
                 std::ptr::write_bytes((q as *mut u8).add(old), 0, size - old);
             }
+            zero_slack(q, size);
             if let Some(set) = set {
                 set.remove(&(p as usize));
                 set.insert(q as usize);
@@ -246,6 +260,10 @@ pub mod obsolete {
             alloc_in(process_heap(), zero_flag(flags), size)
         }
         Native fn GlobalReAlloc(p: *mut c_void, size: usize, flags: u32) -> *mut c_void {
+            if flags & GMEM_MODIFY != 0 {
+                // Only the flags (moveable, discardable) change; the block stays as it is.
+                return p;
+            }
             realloc_in(process_heap(), zero_flag(flags), p, size)
         }
         Native fn GlobalFree(p: *mut c_void) -> *mut c_void {
@@ -262,6 +280,9 @@ pub mod obsolete {
             alloc_in(process_heap(), zero_flag(flags), size)
         }
         Native fn LocalReAlloc(p: *mut c_void, size: usize, flags: u32) -> *mut c_void {
+            if flags & GMEM_MODIFY != 0 {
+                return p;
+            }
             realloc_in(process_heap(), zero_flag(flags), p, size)
         }
         // NULL on success, the argument on failure.
@@ -306,6 +327,22 @@ mod tests {
             assert_eq!(HeapSize(h, 0, std::ptr::null()), usize::MAX);
             assert!(HeapReAlloc(h, 0, std::ptr::null_mut(), 8).is_null());
             assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+            // HEAP_ZERO_MEMORY growth zeroes from the old requested size, even over dirty slack.
+            let dirty = libc::malloc(24) as *mut u8;
+            std::ptr::write_bytes(dirty, 0xAA, 24);
+            libc::free(dirty.cast());
+            let a = HeapAlloc(h, 0, 10) as *mut u8;
+            std::ptr::write_bytes(a, 0x55, 10);
+            let a = HeapReAlloc(h, HEAP_ZERO_MEMORY, a.cast(), 64) as *mut u8;
+            assert!((0..10).all(|i| *a.add(i) == 0x55));
+            assert!((10..64).all(|i| *a.add(i) == 0));
+            HeapFree(h, 0, a.cast());
+            // GMEM_MODIFY changes flags only: same block, same size.
+            let g = GlobalAlloc(0, 32);
+            assert_eq!(GlobalReAlloc(g, 4096, GMEM_MODIFY | 2), g);
+            assert!(GlobalSize(g) < 4096);
+            assert_eq!(LocalReAlloc(g, 4096, GMEM_MODIFY), g);
+            GlobalFree(g);
             // A zero-size allocation is still a block.
             let z = HeapAlloc(h, 0, 0);
             assert!(!z.is_null());
