@@ -54,8 +54,8 @@ pub mod ext_ms_win_rtcore_ntuser_window_ansi;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;
-pub mod format_message;
 mod filetime;
+pub mod format_message;
 pub mod gameinput;
 pub mod gdi32;
 pub mod handles;
@@ -71,8 +71,8 @@ pub mod seh;
 pub mod shell32;
 mod slots;
 pub mod stall;
-pub mod user32;
 mod topology;
+pub mod user32;
 pub mod vcruntime140;
 pub mod windowing;
 pub mod ws2_32;
@@ -87,8 +87,8 @@ pub use registry::{lookup, lookup_ordinal, nativ64_lookup, normalize_module, Exp
 
 /// One table per Windows module file. Add a new module file here.
 pub static TABLES: &[&[Export]] = &[
-    advapi32::EXPORTS,
     acphal::EXPORTS,
+    advapi32::EXPORTS,
     api_ms_win_core_com::EXPORTS,
     api_ms_win_core_com::OLE32,
     api_ms_win_core_console::EXPORTS,
@@ -139,12 +139,11 @@ pub static TABLES: &[&[Export]] = &[
     user32::EXPORTS,
     bcrypt::EXPORTS,
     chad::EXPORTS,
-    shell32::EXPORTS,
+    gameinput::EXPORTS,
     gdi32::EXPORTS,
     gdi32::opengl32::EXPORTS,
-    gameinput::EXPORTS,
+    shell32::EXPORTS,
     format_message::EXPORTS,
-    msvcp140::EXPORTS,
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
