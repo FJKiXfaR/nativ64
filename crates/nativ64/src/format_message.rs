@@ -161,7 +161,7 @@ unsafe fn format(
         return Err(ERROR_INVALID_PARAMETER);
     };
     // Without ARGUMENT_ARRAY, `args` is a `va_list *`: the slots are behind one pointer.
-    let slots = if flags & ARGUMENT_ARRAY == 0 && !args.is_null() {
+    let slots = if flags & (ARGUMENT_ARRAY | IGNORE_INSERTS) == 0 && !args.is_null() {
         (args as *const *const usize).read_unaligned()
     } else {
         args
@@ -362,6 +362,17 @@ mod tests {
                 buf.as_mut_ptr(),
                 128,
                 std::ptr::null(),
+            );
+            assert!(text(&buf, n).starts_with("%1 has %2!d!"));
+            // With IGNORE_INSERTS the va_list pointer is never read (a bogus one must not fault).
+            let n = FormatMessageW(
+                FROM_STRING | IGNORE_INSERTS,
+                src.as_ptr(),
+                0,
+                0,
+                buf.as_mut_ptr(),
+                128,
+                std::ptr::dangling::<usize>(),
             );
             assert!(text(&buf, n).starts_with("%1 has %2!d!"));
             // Narrow flavour with narrow string inserts.
