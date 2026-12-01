@@ -112,6 +112,9 @@ enum Object {
 pub struct FileObj {
     pub fd: std::os::fd::OwnedFd,
     pub pos: Mutex<u64>,
+    /// A standard handle: read and written through the descriptor's own offset (`read` /
+    /// `write`), never at an explicit one, so a redirected log appends.
+    pub stream: bool,
     waiters: Waiters,
 }
 
@@ -470,9 +473,19 @@ pub fn close_handle(h: Handle) -> i32 {
 
 /// A new handle owning an open file at position 0.
 pub fn create_file_handle(fd: std::os::fd::OwnedFd) -> Handle {
+    new_file_handle(fd, false)
+}
+
+/// A new handle for a standard stream (see [`FileObj::stream`]).
+pub fn create_stream_handle(fd: std::os::fd::OwnedFd) -> Handle {
+    new_file_handle(fd, true)
+}
+
+fn new_file_handle(fd: std::os::fd::OwnedFd, stream: bool) -> Handle {
     let o = Arc::new(Object::File(FileObj {
         fd,
         pos: Mutex::new(0),
+        stream,
         waiters: Waiters::default(),
     }));
     kernel().insert(o)

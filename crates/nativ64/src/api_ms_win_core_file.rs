@@ -116,7 +116,13 @@ unsafe fn transfer(
             overlapped_offset(ov)
         };
         let got = loop {
-            let r = if write {
+            let r = if f.stream {
+                if write {
+                    libc::write(fd, buf as *const c_void, n as usize)
+                } else {
+                    libc::read(fd, buf as *mut c_void, n as usize)
+                }
+            } else if write {
                 libc::pwrite(fd, buf as *const c_void, n as usize, at as libc::off_t)
             } else {
                 libc::pread(fd, buf as *mut c_void, n as usize, at as libc::off_t)

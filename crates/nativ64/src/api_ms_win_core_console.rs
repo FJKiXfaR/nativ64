@@ -35,6 +35,15 @@ fn std_index(id: u32) -> Option<usize> {
     }
 }
 
+/// Forgets `h` as a standard handle once it is closed, so `GetStdHandle` makes a new one.
+pub(crate) fn forget_std(h: Handle) {
+    for slot in STD.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        if *slot == h {
+            *slot = 0;
+        }
+    }
+}
+
 fn dup_std(fd: i32) -> Option<Handle> {
     // SAFETY: duplicating a descriptor we do not own.
     let d = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
@@ -42,7 +51,7 @@ fn dup_std(fd: i32) -> Option<Handle> {
         return None;
     }
     // SAFETY: a descriptor we just created.
-    Some(handles::create_file_handle(unsafe {
+    Some(handles::create_stream_handle(unsafe {
         OwnedFd::from_raw_fd(d)
     }))
 }
@@ -266,6 +275,48 @@ mod tests {
                 0
             );
             assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn std_handle_writes_append_to_a_redirected_file() {
+        let path = std::env::temp_dir().join(format!("nativ64-stdlog-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let h = handles::create_stream_handle(file.into());
+        let write = |b: &[u8]| unsafe {
+            let mut n = 0u32;
+            assert_eq!(
+                crate::api_ms_win_core_file::WriteFile(
+                    h,
+                    b.as_ptr(),
+                    b.len() as u32,
+                    &mut n,
+                    std::ptr::null()
+                ),
+                1
+            );
+            assert_eq!(n as usize, b.len());
+        };
+        write(b"one\n");
+        write(b"two\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
+        std::fs::remove_file(&path).unwrap();
+        handles::close_handle(h);
+    }
+
+    #[test]
+    fn closing_a_std_handle_clears_its_slot() {
+        unsafe {
+            let (r, w) = pipe_handles();
+            // Stdin's slot, which the other tests leave alone.
+            assert_eq!(SetStdHandle(-10i32 as u32, r), 1);
+            assert_eq!(GetStdHandle(-10i32 as u32), r);
+            assert_eq!(crate::api_ms_win_core_handle::CloseHandle(r), 1);
+            let again = GetStdHandle(-10i32 as u32);
+            assert_ne!(again, r);
+            handles::close_handle(again);
+            handles::close_handle(w);
+            forget_std(again);
         }
     }
 }

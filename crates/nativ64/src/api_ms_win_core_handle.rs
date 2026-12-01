@@ -8,7 +8,13 @@ const CURRENT_PROCESS: usize = usize::MAX;
 
 win32! {
     module "api-ms-win-core-handle" => "kernel32";
-    Native fn CloseHandle(h: usize) -> i32 { handles::close_handle(h) }
+    Native fn CloseHandle(h: usize) -> i32 {
+        let r = handles::close_handle(h);
+        if r != 0 {
+            crate::api_ms_win_core_console::forget_std(h);
+        }
+        r
+    }
 
     // Same-process only; access rights and inheritance are not modelled (every duplicate has
     // full access), so `DUPLICATE_SAME_ACCESS` and the access mask make no difference.
