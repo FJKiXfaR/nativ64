@@ -31,6 +31,7 @@ pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
 pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_MAPPED: u32 = 0x4_0000;
 pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// With `MEM_RELEASE` and a size: gives the pages back but keeps the range reserved.
@@ -581,6 +582,7 @@ pub fn release(base: usize) -> Result<(), u32> {
     // SAFETY: the whole mapping `alloc` made.
     unsafe { libc::munmap(base as *mut c_void, r.size) };
     drop(t);
+    crate::file_mapping::forget_view(base);
     note_change(base, r.size);
     Ok(())
 }
@@ -807,7 +809,11 @@ pub fn query(addr: usize) -> Result<Info, u32> {
             size: run * PAGE,
             state: if first == 0 { MEM_RESERVE } else { MEM_COMMIT },
             protect: first as u32,
-            kind: MEM_PRIVATE,
+            kind: if crate::file_mapping::is_view(b) {
+                MEM_MAPPED
+            } else {
+                MEM_PRIVATE
+            },
         });
     }
     // Free as far as the next allocation of the table or mapping of the host.

@@ -60,10 +60,6 @@ fn writable(protect: u32) -> bool {
     matches!(protect & 0xff, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
 }
 
-fn copy_on_write(protect: u32) -> bool {
-    matches!(protect & 0xff, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)
-}
-
 fn anonymous(size: u64) -> Result<OwnedFd, u32> {
     // SAFETY: plain syscalls; the descriptor is owned right after creation.
     unsafe {
@@ -182,14 +178,13 @@ pub fn map_view(
     };
     let (fd, size, protect) = res;
     let fd = fd.map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
-    let copy = access & FILE_MAP_COPY != 0;
+    // Copy-on-write only for `FILE_MAP_COPY` alone (`FILE_MAP_ALL_ACCESS` has the bit but also
+    // write): a private copy of any section, even a read-only one.
+    let copy = access & !FILE_MAP_EXECUTE == FILE_MAP_COPY;
     let write = access & FILE_MAP_WRITE != 0;
     let exec = access & FILE_MAP_EXECUTE != 0;
-    if write && !writable(protect) || copy && !(writable(protect) || copy_on_write(protect)) {
+    if write && !writable(protect) {
         return Err(ERROR_ACCESS_DENIED);
-    }
-    if write && copy {
-        return Err(ERROR_INVALID_PARAMETER);
     }
     if !offset.is_multiple_of(GRANULARITY) {
         return Err(ERROR_MAPPED_ALIGNMENT);
@@ -253,12 +248,37 @@ pub fn map_view(
     Ok(at)
 }
 
-/// `UnmapViewOfFile` core: `base` must be the address `MapViewOfFile` returned.
-pub fn unmap_view(base: usize) -> Result<(), u32> {
-    if views().as_mut().and_then(|v| v.remove(&base)).is_none() {
-        return Err(ERROR_INVALID_ADDRESS);
-    }
+/// `UnmapViewOfFile` core: unmaps the view that contains `addr`.
+pub fn unmap_view(addr: usize) -> Result<(), u32> {
+    let base = {
+        let mut g = views();
+        let v = g.as_mut();
+        let Some(b) = v.as_ref().and_then(|v| containing(v, addr)) else {
+            return Err(ERROR_INVALID_ADDRESS);
+        };
+        v.unwrap().remove(&b);
+        b
+    };
     mem::release(base)
+}
+
+/// The base of the view that holds `addr`.
+fn containing(v: &HashMap<usize, usize>, addr: usize) -> Option<usize> {
+    v.iter()
+        .find(|(&b, &l)| addr >= b && addr < b + l.next_multiple_of(PAGE))
+        .map(|(&b, _)| b)
+}
+
+/// Whether `base` is the start of a live view (`VirtualQuery` then says `MEM_MAPPED`).
+pub fn is_view(base: usize) -> bool {
+    views().as_ref().is_some_and(|v| v.contains_key(&base))
+}
+
+/// Drops the record of the view at `base`, which was released through `VirtualFree`.
+pub fn forget_view(base: usize) {
+    if let Some(v) = views().as_mut() {
+        v.remove(&base);
+    }
 }
 
 /// `FlushViewOfFile` core: writes the pages of `addr..addr+bytes` (to the end of the view when
@@ -499,6 +519,83 @@ mod tests {
             assert_eq!(*w, 1);
             UnmapViewOfFile(w as usize);
             UnmapViewOfFile(c as usize);
+            handles::close_handle(h);
+        }
+    }
+
+    #[test]
+    fn all_access_is_a_shared_write_view() {
+        unsafe {
+            let h = CreateFileMappingW(
+                ANY,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                0x1000,
+                std::ptr::null(),
+            );
+            let w = MapViewOfFile(h, 0xf001f, 0, 0, 0) as *mut u8;
+            assert!(!w.is_null(), "FILE_MAP_ALL_ACCESS maps");
+            *w = 5;
+            let r = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0) as *mut u8;
+            assert_eq!(*r, 5, "shared, not a copy");
+            UnmapViewOfFile(w as usize);
+            UnmapViewOfFile(r as usize);
+            handles::close_handle(h);
+        }
+    }
+
+    #[test]
+    fn copy_view_of_a_read_only_section() {
+        unsafe {
+            for prot in [PAGE_READONLY, PAGE_EXECUTE_READ] {
+                let h =
+                    CreateFileMappingW(ANY, std::ptr::null(), prot, 0, 0x1000, std::ptr::null());
+                assert_ne!(h, 0);
+                let c = MapViewOfFile(h, FILE_MAP_COPY, 0, 0, 0) as *mut u8;
+                assert!(!c.is_null());
+                *c = 3;
+                assert_eq!(UnmapViewOfFile(c as usize), 1);
+                handles::close_handle(h);
+            }
+        }
+    }
+
+    #[test]
+    fn views_unmap_by_inner_address_and_free_through_virtualfree() {
+        unsafe {
+            let h = CreateFileMappingW(
+                ANY,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                0x3000,
+                std::ptr::null(),
+            );
+            let p = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0) as usize;
+            assert_eq!(mem::query(p + 0x1800).unwrap().kind, mem::MEM_MAPPED);
+            assert_eq!(
+                UnmapViewOfFile(p + 0x1800),
+                1,
+                "an interior address unmaps the view"
+            );
+            assert!(!is_view(p));
+            let q = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0) as usize;
+            assert!(is_view(q));
+            assert!(mem::free(q, 0, mem::MEM_RELEASE).is_ok());
+            assert!(!is_view(q), "VirtualFree drops the view record");
+            // A new allocation at the same address is not mistaken for the old view.
+            let again = mem::alloc(
+                q,
+                0x1000,
+                mem::MEM_RESERVE | mem::MEM_COMMIT,
+                PAGE_READWRITE,
+                None,
+            );
+            if let Ok(a) = again {
+                assert_eq!(mem::query(a).unwrap().kind, mem::MEM_PRIVATE);
+                mem::release(a).unwrap();
+            }
             handles::close_handle(h);
         }
     }
