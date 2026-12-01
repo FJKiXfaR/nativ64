@@ -1,29 +1,74 @@
 //! Package DLLs mapped at run time: the guest's `LoadLibrary` of a name nothing mapped at start.
 //!
-//! The loader reads its facts from the package's own binaries: the FidelityFX plug-in loader
-//! (`amd_fidelityfx_loader_xbox.dll`) resolves its backend by calling `GetModuleHandleA` and,
-//! when that answers NULL, `LoadLibraryA("amd_fidelityfx_upscaler_xbox.dll")`
-//! (binary at image+0x10b3..0x10e6); a NULL handle is accepted and the loader carries on with
-//! every entry point NULL, so a failed load is a degraded run, not a fatal error. This module
-//! maps a package DLL the search directories hold, binds its imports to the modules already
-//! live, registers it, runs its TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)` in dependency
-//! order on the loading thread, and rolls the mapping back if `DllMain` returns FALSE. Images
-//! with static TLS get a new TLS slot in every live thread (their cross-thread callbacks are
-//! refused: it would mean running guest code inside the other threads). A `LoadLibrary` issued
-//! from inside a module's own initialisation is refused (it would re-enter the loader's lock and
-//! deadlock, which is what the loader lock does on Windows too) instead of hanging the thread.
+//! The base hands [`nativ64::process::load_module`] a request for a module that is not registered;
+//! this module maps a DLL of the search directories, binds it to the modules already live,
+//! registers it, and initialises it on the loading thread. Windows semantics are followed where
+//! they matter:
+//! - imports bind to the live modules (a second copy of an already mapped image is not made), and
+//!   the delay-load import directory is bound by the same eager path as at start;
+//! - the image's TLS callbacks run with `DLL_PROCESS_ATTACH` before its `DllMain`;
+//! - `DllMain` answering FALSE fails the load: TLS callbacks get `DLL_PROCESS_DETACH`, the
+//!   `DllMain`s that attached get their detach, the registrations are forgotten and the mapping
+//!   is freed;
+//! - a failed load answers NULL with the error, never an unwind into the guest, and leaves no
+//!   state behind (a later request starts from scratch);
+//! - the loader lock is re-entrant for its owner: a `LoadLibrary` from a `DllMain` runs (as on
+//!   Windows); another thread waits for the loader to finish.
 //!
-//! Import binding (including the eager delay-load import directory, see
-//! [`Image::bind_imports`]) goes through the same path as at startup. Not handled here (separate
-//! issues): `LOAD_LIBRARY_AS_DATAFILE`, and `FreeLibrary` reference counts (a module stays
-//! mapped for the process lifetime).
+//! Static TLS data gets a new slot in every live thread. An image with static TLS *callbacks* is
+//! refused at run time: the threads that already run would have to execute guest code inside
+//! themselves. The thread-attach notifications for the threads that already existed are not
+//! issued (new threads attach to the image: it is registered before its `DllMain` runs).
+//!
+//! Not handled here (separate issues): `LOAD_LIBRARY_AS_DATAFILE`, `FreeLibrary` reference
+//! counts (a mapped module stays for the process lifetime), and the delay-load failure hook.
 
 use crate::image::{self, Ctx, Image, LoadOptions};
 use crate::threads::{self, Module};
 use crate::tls;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+
+/// The loader lock: one run-time load at a time, except that the owner may re-enter (a `DllMain`
+/// calling `LoadLibrary`). A thread that is not the owner waits, as its thread-attach
+/// notifications must follow the in-progress image's `DllMain`.
+static LOADER_LOCK: Mutex<()> = Mutex::new(());
+
+// The owner may re-enter while this thread is inside a load.
+thread_local! {
+    static IN_LOAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The loader lock held (or re-entered) for the duration of a load.
+pub(crate) struct LoaderLock {
+    guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for LoaderLock {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            IN_LOAD.with(|i| i.set(false));
+        }
+    }
+}
+
+/// Takes the loader lock, or re-enters it when this thread already holds it.
+pub(crate) fn lock_loader() -> LoaderLock {
+    if IN_LOAD.with(|i| i.get()) {
+        return LoaderLock { guard: None };
+    }
+    let guard = LOADER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    IN_LOAD.with(|i| i.set(true));
+    LoaderLock { guard: Some(guard) }
+}
+
+/// A registration made by a load in progress, for a rollback if the load fails or panics.
+struct Pending {
+    name: String,
+    base: u64,
+}
 
 /// What a runtime load needs to remember between calls: the search directories, the modules
 /// already handled, and the next free static TLS index.
@@ -39,14 +84,22 @@ struct Runtime {
     /// The mappings this loader made: they stay for the process lifetime (`FreeLibrary` does
     /// not unmap), so the images are kept alive here.
     images: Vec<Image>,
+    /// Registrations made by the loads in progress (nested loads included), oldest first.
+    pending: Vec<Pending>,
 }
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-// SAFETY: the images are only used behind `RUNTIME`'s mutex; they are mapped guest memory whose
-// guest code runs on the thread that loads/uses them, not on the threads that hold the mutex.
+// SAFETY: the images are only used behind `RUNTIME`/the loader lock; guest code runs on the
+// thread that loads the image, and every access goes through the lock.
 unsafe impl Send for Runtime {}
 unsafe impl Sync for Runtime {}
+
+// The runtime of the load in progress on this thread; a re-entrant request uses it directly
+// (the loader lock is not taken again).
+thread_local! {
+    static CURRENT: Cell<*mut Runtime> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 /// Installs the runtime loader (called by [`crate::Image::run_main`] before the entry point) and
 /// hands it to nativ64's `LoadLibrary`.
@@ -58,6 +111,7 @@ pub(crate) fn install(opts: &LoadOptions, next_tls: usize, mapped: &HashMap<Stri
         next_tls,
         mapped: mapped.clone(),
         images: Vec::new(),
+        pending: Vec::new(),
     };
     *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
     nativ64::process::set_module_loader(request);
@@ -66,8 +120,32 @@ pub(crate) fn install(opts: &LoadOptions, next_tls: usize, mapped: &HashMap<Stri
 /// nativ64's loader hook: map, register and initialise `name` now. Called from a guest thread
 /// inside `LoadLibrary`; `None` makes the caller answer a load failure (it never unwinds).
 fn request(name: &str) -> Option<usize> {
-    let mut g = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_mut().and_then(|rt| rt.load(name))
+    let _loader = lock_loader();
+    let nested = CURRENT.with(|c| c.get());
+    if !nested.is_null() {
+        // SAFETY: this is the owner thread re-entering its own load (a DllMain calling
+        // LoadLibrary). The outer frame is suspended inside `Runtime::map` and does not use its
+        // reference while the nested call runs; the loader lock is held throughout.
+        return unsafe { (*nested).load(name) };
+    }
+    let mut runtime = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let ptr: *mut Runtime = &mut runtime;
+    CURRENT.with(|c| c.set(ptr));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.load(name)));
+    CURRENT.with(|c| c.set(std::ptr::null_mut()));
+    let out = match result {
+        Ok(v) => {
+            runtime.pending.clear();
+            v
+        }
+        Err(_) => {
+            // The loader's own bug must not leave registrations or a half-mapped image behind.
+            runtime.recover();
+            None
+        }
+    };
+    *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime);
+    out
 }
 
 impl Runtime {
@@ -101,6 +179,7 @@ impl Runtime {
     }
 
     fn map(&mut self, key: &str, path: PathBuf) -> Option<usize> {
+        let mark = self.pending.len();
         let data = match std::fs::read(&path) {
             Ok(d) => d,
             Err(e) => {
@@ -152,9 +231,23 @@ impl Runtime {
         }
         for d in &new {
             d.register_self();
+            self.pending.push(Pending {
+                name: d.name().to_string(),
+                base: d.base(),
+            });
+            // Register before the image's DllMain runs: a thread created inside it must attach to
+            // the image (its TLS slot is part of the new thread's array) and run its thread-attach
+            // notification after this load completes (the loader lock the new thread waits on).
+            threads::register_runtime_dll(
+                Module {
+                    base: d.base(),
+                    dll_main: (d.entry_rva != 0).then(|| d.entry_point()),
+                    tls: d.tls_info().map(|t| t.1.clone()),
+                },
+                d.tls_info().cloned(),
+            );
         }
         // Initialise in dependency order on the loading thread: TLS callbacks, then DllMain.
-        // A failure rolls back what ran (Windows: a DllMain answering FALSE fails the load).
         let mut tls_ran: Vec<&Image> = Vec::new();
         let mut dlls_ok: Vec<&Image> = Vec::new();
         for d in &new {
@@ -175,21 +268,12 @@ impl Runtime {
                          rolling the load back",
                         d.name()
                     );
-                    rollback(&tls_ran, &dlls_ok, &new);
+                    rollback(&tls_ran, &dlls_ok);
+                    self.rollback(mark);
                     return None;
                 }
                 dlls_ok.push(d);
             }
-        }
-        for d in &new {
-            threads::add_runtime_dll(
-                Module {
-                    base: d.base(),
-                    dll_main: (d.entry_rva != 0).then(|| d.entry_point()),
-                    tls: d.tls_info().map(|t| t.1.clone()),
-                },
-                d.tls_info().cloned(),
-            );
         }
         self.next_tls = ctx.next_tls;
         for d in &new {
@@ -207,13 +291,32 @@ impl Runtime {
         self.images.extend(new);
         Some(base)
     }
+
+    /// Forgets every registration made since `mark` (a failed nested load rolls back its own
+    /// images, not the caller's), and its module state.
+    fn rollback(&mut self, mark: usize) {
+        while self.pending.len() > mark {
+            let p = self.pending.pop().expect("pending above mark");
+            nativ64::process::unregister_module(&p.name);
+            nativ64::process::unregister_image_range(p.base as usize);
+            threads::unregister_runtime_dll(p.base);
+            self.state.remove(&p.name);
+        }
+    }
+
+    /// A failed load that unwound (a bug in the loader): forget everything it did.
+    fn recover(&mut self) {
+        let mark = 0;
+        self.rollback(mark);
+        self.state.retain(|_, &mut base| base != 0);
+        self.pending.clear();
+    }
 }
 
 /// Runs the rollback of a failed runtime load: every image whose TLS attach callbacks ran gets
 /// `DLL_PROCESS_DETACH`, every `DllMain` that answered TRUE gets its detach (the one that
-/// answered FALSE is not called again), and all registrations are forgotten; the images unmap
-/// when dropped.
-fn rollback(tls_ran: &[&Image], dlls_ok: &[&Image], all: &[Image]) {
+/// answered FALSE is not called again).
+fn rollback(tls_ran: &[&Image], dlls_ok: &[&Image]) {
     for d in tls_ran.iter().rev() {
         if let Some((_, info)) = d.tls_info() {
             // SAFETY: the loading thread has a TEB; the callbacks are guest code.
@@ -229,8 +332,5 @@ fn rollback(tls_ran: &[&Image], dlls_ok: &[&Image], all: &[Image]) {
                 unsafe { std::mem::transmute(d.entry_point() as usize) };
             f(d.base(), 0, 0);
         }
-    }
-    for d in all {
-        d.unregister_self();
     }
 }

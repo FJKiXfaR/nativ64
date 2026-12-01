@@ -123,6 +123,31 @@ pub unsafe fn unregister_thread(tls: *mut ThreadTls) {
         .retain(|&p| p != tls as usize);
 }
 
+/// A thread's registration, kept for as long as the thread's [`ThreadTls`] lives: dropping it
+/// unregisters. The pointer must be the address of the [`ThreadTls`] at its final location (a
+/// boxed guard's field), never a temporary that is then moved.
+pub struct LiveTls(*mut ThreadTls);
+
+impl LiveTls {
+    /// Registers `tls` (at its final location) for run-time image loads.
+    ///
+    /// # Safety
+    /// `tls` is a live [`ThreadTls`] that outlives the returned guard.
+    pub unsafe fn register(tls: &mut ThreadTls) -> LiveTls {
+        let p = tls as *mut ThreadTls;
+        unsafe { register_thread(p) };
+        LiveTls(p)
+    }
+}
+
+impl Drop for LiveTls {
+    fn drop(&mut self) {
+        // SAFETY: registered by `LiveTls::register`; the ThreadTls is still alive (the guard is
+        // dropped before the field that holds it).
+        unsafe { unregister_thread(self.0) };
+    }
+}
+
 /// Gives every live thread the TLS block of a runtime-loaded image: allocates the block for the
 /// loading thread's own TLS and copies it into each other registered thread's slots. False when
 /// the index is out of range (the image cannot get a static TLS slot here).
@@ -133,8 +158,7 @@ pub unsafe fn add_image_to_live_threads(index: usize, info: &TlsInfo) -> bool {
     if index >= SLOTS {
         return false;
     }
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    live.retain(|&p| !p == 0);
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     for &p in live.iter() {
         // SAFETY: the registry holds live TLS blocks; a thread stays registered while it runs
         // guest code and is unregistered before its block is dropped.

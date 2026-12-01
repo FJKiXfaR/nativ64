@@ -524,12 +524,6 @@ impl Image {
         );
     }
 
-    /// Forgets this image's registration (a rollback of a failed runtime load).
-    pub(crate) fn unregister_self(&self) {
-        nativ64::process::unregister_module(&self.name);
-        nativ64::process::unregister_image_range(self.base as usize);
-    }
-
     /// Runs the package DLLs' initialisation and the entry point as an EXE
     /// `extern "win64" fn() -> u32` on a new thread with a 64 MiB stack, a TEB/PEB and static
     /// TLS; returns its result. Before the entry, each DLL in dependency order gets its TLS
@@ -561,13 +555,22 @@ impl Image {
             .collect();
         let mut images: Vec<(usize, TlsInfo)> =
             self.dlls.iter().filter_map(|d| d.tls.clone()).collect();
+        let mut tls_bases: Vec<(u64, usize)> = self
+            .dlls
+            .iter()
+            .filter_map(|d| d.tls.as_ref().map(|t| (d.base(), t.0)))
+            .collect();
         let tls = self.tls.clone();
+        if let Some((index, _)) = &tls {
+            tls_bases.push((base, *index));
+        }
         images.extend(tls.clone());
         nativ64::process::set_default_stack_reserve(self.stack_reserve as usize);
         // Package DLLs the guest names at run time are mapped on demand from here on.
         self.enable_runtime_loading();
         crate::threads::install(crate::threads::ThreadImages {
             tls_images: images.clone(),
+            tls_bases,
             modules: self
                 .dlls
                 .iter()
@@ -591,10 +594,14 @@ impl Image {
                 let (lo, hi) = current_stack()?;
                 crate::teb::set_image_base(base)?;
                 let teb = crate::teb::install_for_current_thread(hi, lo)?;
-                let mut block = (!images.is_empty()).then(|| unsafe { ThreadTls::new(&images) });
+                // The main thread owns a TLS slot array like any other: a DLL loaded at run time
+                // fills its slot in it, and this is the thread that usually calls LoadLibrary.
+                let mut block = Some(unsafe { ThreadTls::new(&images) });
                 if let Some(b) = block.as_mut() {
                     teb.set_tls_pointer(b.array());
                 }
+                // Registered for the rest of the thread's run; dropped with the block.
+                let _live = block.as_mut().map(|b| unsafe { tls::LiveTls::register(b) });
                 for (name, dbase, main, info) in &dlls {
                     if let Some(i) = info {
                         unsafe { tls::run_callbacks(i, *dbase) };

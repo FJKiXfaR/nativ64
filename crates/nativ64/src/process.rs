@@ -114,22 +114,10 @@ pub fn load_module(name: &str) -> Option<usize> {
         let g = MODULE_LOADER.lock().unwrap_or_else(|e| e.into_inner());
         *g
     }?;
-    // A load started from inside another load (a DllMain calling LoadLibrary) would re-enter the
-    // loader's own lock: refuse it like a failed load instead of deadlocking the thread.
-    std::thread_local! {
-        static LOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if LOADING.with(|l| l.get()) {
-        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        WARNED.get_or_init(|| {
-            eprintln!("nativ64: a LoadLibrary inside a module load was refused");
-        });
-        return None;
-    }
-    LOADING.with(|l| l.set(true));
-    // A bug in the loader must fail the call, not take the title down with it.
+    // A load from inside a load (a DllMain calling LoadLibrary) is the loader's business: it
+    // re-enters its own lock for the owner thread. A bug in the loader must fail the call, not
+    // take the title down with it.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(name)));
-    LOADING.with(|l| l.set(false));
     match r {
         Ok(r) => r,
         Err(_) => {
@@ -167,6 +155,14 @@ static IMAGE_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Records that the image mapped at `base` spans `size` bytes (the main image and every guest
 /// DLL), so that an address can be mapped back to its image ([`image_base_of`]). A range
 /// registered again at the same base replaces the earlier one.
+pub fn register_image_range(base: usize, size: usize) {
+    let mut v = IMAGE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|r| r.0 != base);
+    v.push((base, size));
+    drop(v);
+    crate::seh::register_image_table(base, size);
+}
+
 /// Forgets an image range (tests that register fake images; the loader keeps its images for the
 /// process lifetime).
 pub fn unregister_image_range(base: usize) {
@@ -175,14 +171,6 @@ pub fn unregister_image_range(base: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|r| r.0 != base);
     crate::seh::register_image_table(base, 0);
-}
-
-pub fn register_image_range(base: usize, size: usize) {
-    let mut v = IMAGE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    v.retain(|r| r.0 != base);
-    v.push((base, size));
-    drop(v);
-    crate::seh::register_image_table(base, size);
 }
 
 /// Base of the registered image containing `addr`, if any.

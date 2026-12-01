@@ -117,12 +117,6 @@ compilers build around it (`clzero; add rax,0x40; cmp rax,b; jb`, and `mov rax,a
 cmp a,b; jb`) are done whole in one trap, leaving registers and flags as their last pass would.
 The same handler emulates SSE4a `extrq` / `insertq` (register forms, immediate or fields in a register) on the
 saved XMM registers; the title uses them unconditionally. `monitorx` / `mwaitx` are accepted as no-ops.
-`clwb` (`66 0f ae /6`), `clflushopt` (`66 0f ae /7`) and `clflush` (`0f ae /7`) are cache write-back
-hints with nothing a program can observe on coherent x86 caches, so they are skipped like no-ops
-(the title uses them before handing CPU-written memory to the GPU, which reads the same memory).
-A whole buffer-flush loop (`clwb [a]; add a,0x40; cmp a,b; jbe top`) is recognised and its
-arithmetic and flags are applied in one trap: skipping it per line would cost a signal per
-64 bytes, and the title flushes resources megabytes at a time.
 Other Zen-only instructions are reported as faults, not emulated, until a title needs them.
 
 ## Not done yet
@@ -130,8 +124,12 @@ Other Zen-only instructions are reported as faults, not emulated, until a title 
 - Structured exception handling is done (docs/seh.md); guard-page faults and stack overflow
   (`0xC00000FD`) are not raised, and the shipped vcruntime C++ exceptions were not run on the
   real title yet.
-- Delay-load imports. Ordinal imports resolve only against a package DLL (nativ64 has an
-  ordinal table for `ws2_32` only).
+- Delay-load imports: the directory is bound eagerly when the image is mapped (same code as the
+  normal imports, both at start and for a run-time load). Not done: VA-based descriptors
+  (`grAttrs & dlattrRva` clear) are reported and left unbound, ordinal imports resolve only
+  against a package DLL (nativ64 has an ordinal table for `ws2_32` only), and the failure hook
+  (`rvaFailureHook`) is not called for an import that resolves to nothing (a trap stub is used,
+  as for a normal import).
 - Run-time loading: `LoadLibrary*` of a package DLL the search directories hold, and that nothing
   mapped at start, maps, relocates, binds (to the modules already live), registers and
   initialises it on the spot (`runtime.rs`): its `DllMain(DLL_PROCESS_ATTACH)` runs in dependency

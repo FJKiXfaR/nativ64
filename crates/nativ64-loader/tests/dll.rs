@@ -25,6 +25,9 @@ const COUNTER: usize = 0x700;
 const REASON: usize = 0x704;
 const RELOC: usize = 0x900;
 const FUNC_IMPORTED: usize = 0x160;
+const FUNC_START: usize = 0x1a0;
+const LOAD_NAME: usize = 0x660;
+const SPAWNED: usize = 0x708;
 const IMPORT_DESC: usize = 0x580;
 const IMPORT_OFT: usize = 0x5c0;
 const IMPORT_THUNK: usize = 0x5c8;
@@ -101,6 +104,11 @@ struct DllSpec {
     /// An import `(module, function)` this DLL binds and exports as `imported` (a function
     /// returning what the imported function returns).
     import: Option<(&'static str, &'static str)>,
+    /// `DllMain` spawns a guest thread (`kernel32.CreateThread`) whose routine reads this DLL's
+    /// static TLS value and stores it at `SPAWNED`.
+    main_spawn: bool,
+    /// `DllMain` calls `LoadLibraryA` with this name (a recursive load from inside a load).
+    main_loads: Option<&'static str>,
 }
 
 impl Default for DllSpec {
@@ -110,6 +118,8 @@ impl Default for DllSpec {
             main_returns: 1,
             tls: false,
             import: None,
+            main_spawn: false,
+            main_loads: None,
         }
     }
 }
@@ -122,15 +132,72 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
     let r = |off: usize| (TEXT_RVA + off) as u32;
     {
         let t = &mut f[TEXT_RAW..];
-        // DllMain: inc [COUNTER] ; mov [REASON], edx ; mov eax, ret ; ret
+        // DllMain: inc [COUNTER] ; mov [REASON], edx ; then the optional work; mov eax, ret ; ret
         let mut c = vec![0xFF, 0x05];
         c.extend(rip(COUNTER, 6));
         c.extend([0x89, 0x15]);
         c.extend(rip(REASON, 12));
+        let special_at = c.len();
+        if spec.main_spawn || spec.main_loads.is_some() {
+            // only on DLL_PROCESS_ATTACH (edx == 1), not on thread attach/detach; the jump
+            // offset is patched after the block is emitted (reserve it now so the block's own
+            // RIP-relative operands see their final positions).
+            c.extend([0x83, 0xFA, 0x01]); // cmp edx,1
+            c.extend([0x75, 0x00]); // jne after (patched below)
+        }
+        if spec.main_spawn {
+            // CreateThread(NULL, 0, start, NULL, 0, NULL)
+            c.extend([0x48, 0x83, 0xEC, 0x38]); // sub rsp,0x38 (shadow + 2 stack args)
+            c.extend([0x31, 0xC9]); // xor ecx,ecx (attributes)
+            c.extend([0x31, 0xD2]); // xor edx,edx (stack size)
+            let at = c.len();
+            c.extend([0x4C, 0x8D, 0x05, 0, 0, 0, 0]); // lea r8,[rip+start]
+            let disp = (TEXT_RVA + FUNC_START) as i64 - (TEXT_RVA + at + 7) as i64;
+            c[at + 3..at + 7].copy_from_slice(&(disp as i32).to_le_bytes());
+            c.extend([0x45, 0x31, 0xC9]); // xor r9d,r9d (parameter)
+            c.extend([0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // flags = 0
+            c.extend([0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // thread id = NULL
+            let at = c.len();
+            c.extend([0xFF, 0x15, 0, 0, 0, 0]); // call [rip+IAT]
+            let disp = (TEXT_RVA + IMPORT_IAT) as i64 - (TEXT_RVA + at + 6) as i64;
+            c[at + 2..at + 6].copy_from_slice(&(disp as i32).to_le_bytes());
+            c.extend([0x48, 0x83, 0xC4, 0x38]); // add rsp,0x38
+        } else if spec.main_loads.is_some() {
+            // LoadLibraryA(name)
+            c.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp,0x28
+            let at = c.len();
+            c.extend([0x48, 0x8D, 0x0D, 0, 0, 0, 0]); // lea rcx,[rip+name]
+            let disp = (TEXT_RVA + LOAD_NAME) as i64 - (TEXT_RVA + at + 7) as i64;
+            c[at + 3..at + 7].copy_from_slice(&(disp as i32).to_le_bytes());
+            let at = c.len();
+            c.extend([0xFF, 0x15, 0, 0, 0, 0]); // call [rip+IAT]
+            let disp = (TEXT_RVA + IMPORT_IAT) as i64 - (TEXT_RVA + at + 6) as i64;
+            c[at + 2..at + 6].copy_from_slice(&(disp as i32).to_le_bytes());
+            c.extend([0x48, 0x83, 0xC4, 0x28]); // add rsp,0x28
+        }
+        if spec.main_spawn || spec.main_loads.is_some() {
+            // jne past the special work (rel8 over exactly the block just emitted)
+            let block = c.len() - (special_at + 5);
+            c[special_at + 4] = block as u8;
+        }
         c.push(0xB8);
         c.extend(spec.main_returns.to_le_bytes());
         c.push(0xC3);
         t[..c.len()].copy_from_slice(&c);
+        if spec.main_spawn {
+            // start: read this DLL's static TLS value into SPAWNED, return 0
+            let mut c = vec![0x8B, 0x0D];
+            c.extend(rip(TLS_INDEX, FUNC_START + 6));
+            c.extend([0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]);
+            c.extend([0x48, 0x8B, 0x04, 0xC8, 0x8B, 0x00]);
+            c.extend([0x89, 0x05]);
+            c.extend(rip(SPAWNED, FUNC_START + 27));
+            c.extend([0x31, 0xC0, 0xC3]);
+            t[FUNC_START..FUNC_START + c.len()].copy_from_slice(&c);
+        }
+        if let Some(name) = spec.main_loads {
+            t[LOAD_NAME..LOAD_NAME + name.len()].copy_from_slice(name.as_bytes());
+        }
         // answer: mov eax, [COUNTER] ; ret
         let mut c = vec![0x8B, 0x05];
         c.extend(rip(COUNTER, FUNC_ANSWER + 6));
@@ -147,7 +214,14 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
             vec![0xB8, 9, 0, 0, 0, 0xC3]
         };
         t[FUNC_ORD..FUNC_ORD + ord_code.len()].copy_from_slice(&ord_code);
-        if let Some((module, function)) = spec.import {
+        let implicit_import = if spec.main_spawn {
+            Some(("kernel32.dll", "CreateThread"))
+        } else if spec.main_loads.is_some() {
+            Some(("kernel32.dll", "LoadLibraryA"))
+        } else {
+            None
+        };
+        if let Some((module, function)) = spec.import.or(implicit_import) {
             // imported: sub rsp,0x28 ; call [rip+IAT] ; add rsp,0x28 ; ret
             let mut c = vec![0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15];
             c.extend(rip(IMPORT_IAT, FUNC_IMPORTED + 10));
@@ -210,7 +284,7 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
         }
     }
     dir_entry(&mut f, 0, TEXT_RVA + EXPORT_DIR, 0x200);
-    if spec.import.is_some() {
+    if spec.import.is_some() || spec.main_spawn || spec.main_loads.is_some() {
         dir_entry(&mut f, 1, TEXT_RVA + IMPORT_DESC, 40);
     }
     if spec.tls {
@@ -267,6 +341,25 @@ fn opts(dir: &std::path::Path) -> LoadOptions {
         search_dirs: vec![dir.to_path_buf()],
         ..LoadOptions::default()
     }
+}
+
+/// Runs `f` on a thread with the guest thread hooks (a TEB and static TLS), like a guest thread.
+fn on_guest_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .name("test-guest".into())
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let hooks = nativ64::process::thread_hooks();
+            let guard = hooks.map_or(std::ptr::null_mut(), |h| (h.attach)());
+            let r = f();
+            if let Some(h) = hooks {
+                (h.detach)(guard);
+            }
+            r
+        })
+        .expect("spawn")
+        .join()
+        .expect("guest thread")
 }
 
 fn run(exe: &[u8], o: &LoadOptions) -> Result<u32, LoadError> {
@@ -513,9 +606,9 @@ fn a_dll_named_by_a_package_dll_is_mapped_too() {
 fn an_unknown_package_dll_is_mapped_on_demand() {
     let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
     let dir = temp_dir("ondemand");
-    std::fs::write(dir.join("lazy.dll"), build_dll(&DllSpec::default())).unwrap();
+    std::fs::write(dir.join("ondemandlazy.dll"), build_dll(&DllSpec::default())).unwrap();
     std::fs::write(
-        dir.join("lazytls.dll"),
+        dir.join("ondemandtls.dll"),
         build_dll(&DllSpec {
             tls: true,
             ..DllSpec::default()
@@ -526,28 +619,31 @@ fn an_unknown_package_dll_is_mapped_on_demand() {
     let img = Image::load(&exe, &opts(&dir)).unwrap();
     assert!(img.dlls().is_empty(), "nothing is mapped at start");
     img.enable_runtime_loading();
-    assert!(registered_module("lazy").is_none());
+    assert!(registered_module("ondemandlazy").is_none());
 
-    let base = nativ64::process::load_module("lazy.dll").expect("mapped on demand");
-    let m = registered_module("lazy").expect("registered");
+    let base = nativ64::process::load_module("ondemandlazy.dll").expect("mapped on demand");
+    let m = registered_module("ondemandlazy").expect("registered");
     assert_eq!(m.base, base);
     let answer = m.export(ExportRef::Name("answer")).expect("export");
     // `answer` returns the DllMain call count: the module was initialised exactly once.
     let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(answer) };
     assert_eq!(f(), 1);
     // A second request for the same module is the same handle.
-    assert_eq!(nativ64::process::load_module("lazy.dll"), Some(base));
+    assert_eq!(
+        nativ64::process::load_module("ondemandlazy.dll"),
+        Some(base)
+    );
 
     // A DLL with static TLS gets a slot and loads too (its TLS data is per thread; this host
     // thread is not a guest thread, so only the mapping and initialisation are checked).
-    let tls = nativ64::process::load_module("lazytls.dll").expect("mapped on demand");
+    let tls = nativ64::process::load_module("ondemandtls.dll").expect("mapped on demand");
     assert!(nativ64::process::image_base_of(tls).is_some());
 
     assert!(nativ64::process::load_module("absent.dll").is_none());
+    nativ64::process::unregister_module("ondemandlazy.dll");
+    nativ64::process::unregister_module("ondemandtls.dll");
     nativ64::process::unregister_image_range(base);
     nativ64::process::unregister_image_range(tls);
-    nativ64::process::clear_module_loader();
-    nativ64::process::clear_modules();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -580,8 +676,8 @@ fn a_failed_on_demand_load_answers_none_and_rolls_back() {
     // A failure is not cached: a later call tries again and fails again, without a stale entry.
     assert!(nativ64::process::load_module("refuse.dll").is_none());
     assert!(nativ64::process::load_module("broken.dll").is_none());
-    nativ64::process::clear_module_loader();
-    nativ64::process::clear_modules();
+    nativ64::process::unregister_module("refuse.dll");
+    nativ64::process::unregister_module("broken.dll");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -593,7 +689,7 @@ fn a_runtime_loaded_dll_binds_to_a_startup_dll() {
     let dir = temp_dir("ondemand-import");
     std::fs::write(dir.join("startup.dll"), build_dll(&DllSpec::default())).unwrap();
     std::fs::write(
-        dir.join("lazy.dll"),
+        dir.join("bindlazy.dll"),
         build_dll(&DllSpec {
             import: Some(("startup.dll", "answer")),
             ..DllSpec::default()
@@ -605,8 +701,8 @@ fn a_runtime_loaded_dll_binds_to_a_startup_dll() {
     assert_eq!(img.dlls().len(), 1, "the startup DLL");
     // The entry point registers the startup DLL and enables the runtime loader.
     img.run_main().expect("the entry point");
-    let base = nativ64::process::load_module("lazy.dll").expect("mapped on demand");
-    let m = registered_module("lazy").expect("registered");
+    let base = nativ64::process::load_module("bindlazy.dll").expect("mapped on demand");
+    let m = registered_module("bindlazy").expect("registered");
     assert_eq!(m.base, base);
     // `imported` calls the import: the startup DLL's DllMain-count reader.
     let imported = m
@@ -615,8 +711,124 @@ fn a_runtime_loaded_dll_binds_to_a_startup_dll() {
     let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(imported) };
     assert_eq!(f(), 1, "the import bound to the live startup DLL");
     assert_eq!(img.dlls().len(), 1, "the startup DLL was not mapped twice");
+    nativ64::process::unregister_module("bindlazy.dll");
+    nativ64::process::unregister_module("startup.dll");
     nativ64::process::unregister_image_range(base);
-    nativ64::process::clear_module_loader();
-    nativ64::process::clear_modules();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run-time loaded DLL's static TLS value is visible on a guest thread created afterwards: the
+/// thread's `ThreadLocalStoragePointer` array includes the image's slot.
+#[test]
+fn a_runtime_loaded_dll_tls_value_is_visible_on_a_new_thread() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("ondemand-tls-thread");
+    std::fs::write(
+        dir.join("ondemandtls.dll"),
+        build_dll(&DllSpec {
+            tls: true,
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    img.run_main().expect("the entry point");
+    let base = nativ64::process::load_module("ondemandtls.dll").expect("mapped on demand");
+    let m = registered_module("ondemandtls").expect("registered");
+    assert_eq!(m.base, base);
+    let ord = m.export(ExportRef::Ordinal(6)).expect("the TLS reader");
+    // A guest thread (TEB and static TLS from the thread hooks) reads the DLL's TLS value.
+    let seen = on_guest_thread(move || {
+        let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(ord) };
+        f()
+    });
+    assert_eq!(
+        seen, TLS_VALUE,
+        "the runtime-loaded DLL's TLS data reached the new thread"
+    );
+    nativ64::process::unregister_module("tlsthread.dll");
+    nativ64::process::unregister_image_range(base);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A thread created from inside the loaded DLL's `DllMain` gets the image's TLS slot: it blocks on
+/// the loader lock, then attaches with the image registered before the `DllMain` ran.
+#[test]
+fn a_thread_spawned_in_dllmain_gets_the_new_tls_slot() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("ondemand-tls-spawn");
+    std::fs::write(
+        dir.join("spawndll.dll"),
+        build_dll(&DllSpec {
+            tls: true,
+            main_spawn: true,
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    img.run_main().expect("the entry point");
+    let base = nativ64::process::load_module("spawndll.dll").expect("mapped on demand");
+    let m = registered_module("spawndll").expect("registered");
+    assert_eq!(m.base, base);
+    // The DllMain's thread stores the TLS value at SPAWNED once the loader lock is released.
+    let basep = (m.base + TEXT_RVA) as *const u8;
+    let idx = unsafe { *((m.base + TEXT_RVA + TLS_INDEX) as *const u32) };
+    let words: Vec<u32> = (0..8)
+        .map(|i| unsafe { *((basep as usize + 0x700 + i * 4) as *const u32) })
+        .collect();
+    eprintln!("test: TLS index {idx}, 0x700.. = {words:x?}");
+    let mut seen = 0u32;
+    for _ in 0..400 {
+        seen = unsafe { *((m.base + TEXT_RVA + SPAWNED) as *const u32) };
+        if seen == TLS_VALUE {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        seen, TLS_VALUE,
+        "the thread created in DllMain read the image's TLS value"
+    );
+
+    nativ64::process::unregister_module("spawndll.dll");
+    nativ64::process::unregister_image_range(base);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A `LoadLibrary` from inside a load (a `DllMain` loading another DLL) runs: the loader lock is
+/// re-entrant for its owner thread.
+#[test]
+fn a_dllmain_may_load_library_another_package_dll() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("ondemand-recursive");
+    std::fs::write(
+        dir.join("outer.dll"),
+        build_dll(&DllSpec {
+            main_loads: Some("innerdll.dll"),
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    std::fs::write(dir.join("innerdll.dll"), build_dll(&DllSpec::default())).unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    img.run_main().expect("the entry point");
+    let base = nativ64::process::load_module("outer.dll").expect("mapped on demand");
+    assert_eq!(registered_module("outer").map(|m| m.base), Some(base));
+    assert!(
+        registered_module("innerdll").is_some(),
+        "the DllMain's LoadLibrary loaded the inner DLL"
+    );
+    // The outer DllMain still reported a successful attach (its export counts one DllMain).
+    let m = registered_module("outer").unwrap();
+    let answer = m.export(ExportRef::Name("answer")).unwrap();
+    let f: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(answer) };
+    assert_eq!(f(), 1);
+    nativ64::process::unregister_module("outer.dll");
+    nativ64::process::unregister_module("innerdll.dll");
+    nativ64::process::unregister_image_range(base);
     std::fs::remove_dir_all(&dir).unwrap();
 }
