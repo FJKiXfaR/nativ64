@@ -20,3 +20,9 @@ logs/
 
 # Rust
 target/
+/1/
+
+# Run dumps and logs (pipeline dumps, frame dumps, run logs): never version them
+*.spv
+*.log
+logs/
