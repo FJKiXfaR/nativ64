@@ -235,7 +235,20 @@ impl<'a> Tr<'a> {
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
             }
-            Some(_) => Ok(None),
+            // A vertex or pixel invocation has no console lane id, but its host subgroup lane is
+            // a lane id of the same width and shape (a pixel's low two bits are its quad's), so
+            // treating it as the console lane keeps `v_mbcnt`, constant EXEC masks and lane reads
+            // self-consistent (`docs/shaders.md`, the lane index deviation).
+            Some(StageIo::Pixel(_)) => {
+                let i = self.subgroup_id();
+                let mask = self.g.k(if wave32 { 31 } else { 63 });
+                Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
+            }
+            Some(StageIo::Vertex(_)) => {
+                let i = self.load_builtin(BuiltIn::VertexIndex, tu);
+                let mask = self.g.k(if wave32 { 31 } else { 63 });
+                Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
+            }
         }
     }
 

@@ -1206,3 +1206,10 @@ ff038ebe80000000	s_mov_b32 s14, 128
 04048abe	[w64] s_mov_b64 s[10:11], s[4:5]
 080484be	[w64] s_mov_b64 s[4:5], s[8:9]
 0a0488be	[w64] s_mov_b64 s[8:9], s[10:11]
+00030666	v_sub_f16 v3, v0, v1
+0003066a	v_mul_f16 v3, v0, v1
+038032d500030202	v_add_f16 v3, v0, v1 clamp
+03004bd700030a04	v_fma_f16 v3, v0, v1, v2
+03400ecc00030a1c	v_pk_fma_f16 v3, v0, v1, v2
+090065d700020002	[w64] v_mbcnt_lo_u32_b32 v9, s0, s1
+0a0066d700020002	[w64] v_mbcnt_hi_u32_b32 v10, s0, s1

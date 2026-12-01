@@ -8,7 +8,7 @@
 //! values, to ask whether an opcode is supported.
 
 use crate::shader::gfx10::{Enc, Instr, Mods, Operand, Sdwa, Slot};
-use crate::shader::ir::{Inst, Reg, Src};
+use crate::shader::ir::{Inst, Reg};
 
 /// An instruction the translator does not emit yet: `chunk` is the plan chunk that adds it
 /// (6 for an ALU opcode this chunk leaves out, 7 wave operations, 8 I/O, 9 memory).
@@ -848,6 +848,82 @@ impl<K: Backend> X<'_, K> {
         Ok(Res::v(self.ib(IBin::Or, halves[0], hi)))
     }
 
+    /// f16 arithmetic: widen both halves (with their source modifiers), compute in f32 and round
+    /// the result back to f16 in the low half. Double rounding through f32 is not observable for
+    /// add/sub/mul (the products are exact in f32) and is accepted for fma.
+    fn half_bin(&mut self, op: FBin, rev: bool) -> R<Res<K>> {
+        if self.mods.opsel != 0 {
+            return Err(self.un());
+        }
+        let a = self.float_src(0, true)?;
+        let b = self.float_src(1, true)?;
+        let r = if rev {
+            self.fb(op, b, a)
+        } else {
+            self.fb(op, a, b)
+        };
+        let r = if self.mods.clamp { self.fclamp(r) } else { r };
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
+    fn half_minmax(&mut self, max: bool) -> R<Res<K>> {
+        if self.mods.opsel != 0 {
+            return Err(self.un());
+        }
+        let a = self.float_src(0, true)?;
+        let b = self.float_src(1, true)?;
+        let r = self.fminmax(a, b, max);
+        let r = if self.mods.clamp { self.fclamp(r) } else { r };
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
+    fn half_fma(&mut self) -> R<Res<K>> {
+        if self.mods.opsel != 0 {
+            return Err(self.un());
+        }
+        let a = self.float_src(0, true)?;
+        let b = self.float_src(1, true)?;
+        let c = self.float_src(2, true)?;
+        let r = self.b.fma(a, b, c);
+        let r = if self.mods.clamp { self.fclamp(r) } else { r };
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
+    /// `v_pk_fma_f16`: two half FMAs, each source's half selected by its op_sel / op_sel_hi bit,
+    /// signed by the low-result (neg) and high-result (abs) modifier bits.
+    fn pk_fma(&mut self) -> R<Res<K>> {
+        let (a, b) = (self.half_src(0)?, self.half_src(1)?);
+        let c = self.half_src(2)?;
+        let m = self.mods;
+        let mut halves = [a, b];
+        for (h, (sel, neg)) in [(m.opsel, m.neg), (m.opsel_hi, m.abs)]
+            .into_iter()
+            .enumerate()
+        {
+            let source = |s: &mut Self, raw: K::V, k: u8| {
+                let raw = if sel >> k & 1 != 0 {
+                    s.shr_k(raw, 16)
+                } else {
+                    raw
+                };
+                let x = s.b.unpack_half(raw);
+                if neg >> k & 1 != 0 {
+                    s.fneg(x)
+                } else {
+                    x
+                }
+            };
+            let x = source(self, a, 0);
+            let y = source(self, b, 1);
+            let z = source(self, c, 2);
+            let r = self.b.fma(x, y, z);
+            let r = if m.clamp { self.fclamp(r) } else { r };
+            halves[h] = self.b.pack_half(r);
+        }
+        let hi = self.shl_k(halves[1], 16);
+        Ok(Res::v(self.ib(IBin::Or, halves[0], hi)))
+    }
+
     /// The two-source packed 16-bit integer ops: each half of the result takes, per source, the
     /// half op_sel (low result) or op_sel_hi (high result) names. neg_lo / neg_hi are refused.
     fn pk_int(&mut self, name: &str) -> R<Res<K>> {
@@ -1450,6 +1526,18 @@ fn float_result(n: &str) -> bool {
         || matches!(
             n,
             "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16"
+        )
+        || matches!(
+            n,
+            "v_add_f16"
+                | "v_sub_f16"
+                | "v_subrev_f16"
+                | "v_mul_f16"
+                | "v_min_f16"
+                | "v_max_f16"
+                | "v_fma_f16"
+                | "v_mad_f16"
+                | "v_pk_fma_f16"
         )
 }
 
@@ -2177,32 +2265,38 @@ impl<K: Backend> X<'_, K> {
                 data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],
                 scc: None,
             }),
-            // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
+            // Count the bits of a lane mask below this lane (and add the carry-in):
+            // `mbcnt(-1, x)` is the console lane index plus x. The mask is a wave-wide ballot,
+            // the same in every lane; the low instruction counts the bits before `lane` in this
+            // word, the high one those before `lane` in the next word.
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
-                if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {
-                    // the count of a real mask: a ballot (chunk 7c)
-                    return Err(Unsupported {
-                        chunk: 7,
-                        op: format!("{name} of a mask"),
-                    });
-                }
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {
                         chunk: 7,
                         op: format!("{name} (the lane index of a vertex or pixel program)"),
                     });
                 };
-                let x = self.v(1)?;
+                let carry = self.v(1)?;
+                let mask = self.v(0)?;
                 let c32 = self.k(32);
-                let r = if name == "v_mbcnt_lo_u32_b32" {
-                    let l = self.b.ibin(IBin::UMin, lane, c32);
-                    self.b.ibin(IBin::Add, l, x)
+                let one = self.k(1);
+                let low = name == "v_mbcnt_lo_u32_b32";
+                // the width of the prefix counted in this word: `min(lane, 32)` for the low
+                // word, `max(lane, 32) - 32` for the high one.
+                let width = if low {
+                    self.b.ibin(IBin::UMin, lane, c32)
                 } else {
                     let l = self.b.ibin(IBin::UMax, lane, c32);
-                    let l = self.b.ibin(IBin::Sub, l, c32);
-                    self.b.ibin(IBin::Add, l, x)
+                    self.b.ibin(IBin::Sub, l, c32)
                 };
-                Ok(Res::v(r))
+                let wide = self.b.icmp(ICmp::UGe, width, c32);
+                let shifted = self.shift(IBin::Shl, one, width);
+                let short = self.ib(IBin::Sub, shifted, one);
+                let all = self.k(u32::MAX);
+                let below = self.b.select(wide, all, short);
+                let bits = self.ib(IBin::And, mask, below);
+                let count = self.b.iun(IUn::BitCount, bits);
+                Ok(Res::v(self.ib(IBin::Add, count, carry)))
             }
             "v_not_b32" => {
                 let a = self.v(0)?;
@@ -2407,6 +2501,7 @@ impl<K: Backend> X<'_, K> {
             "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" => {
                 self.pk_float(name)
             }
+            "v_pk_fma_f16" => self.pk_fma(),
             // D = S2 + sum of the four byte products (RDNA2 ISA, VOP3P). op_sel does not apply to
             // these opcodes; neg_lo / neg_hi have no integer meaning and are refused.
             "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
@@ -2528,6 +2623,15 @@ impl<K: Backend> X<'_, K> {
             "v_sub_f32" => f2!(self, |a, b| self.fb(FBin::Sub, a, b)),
             "v_subrev_f32" => f2!(self, |a, b| self.fb(FBin::Sub, b, a)),
             "v_mul_f32" => f2!(self, |a, b| self.fb(FBin::Mul, a, b)),
+            // f16 arithmetic: these stages feed their half results to packed work, so widen to
+            // f32, compute and round back (exact for add/sub/mul).
+            "v_add_f16" => self.half_bin(FBin::Add, false),
+            "v_sub_f16" => self.half_bin(FBin::Sub, false),
+            "v_subrev_f16" => self.half_bin(FBin::Sub, true),
+            "v_mul_f16" => self.half_bin(FBin::Mul, false),
+            "v_min_f16" => self.half_minmax(false),
+            "v_max_f16" => self.half_minmax(true),
+            "v_fma_f16" | "v_mad_f16" => self.half_fma(),
             "v_mul_legacy_f32" => f2!(self, |a, b| self.mul_legacy(a, b)),
             "v_min_f32" => f2!(self, |a, b| self.fminmax(a, b, false)),
             "v_max_f32" => f2!(self, |a, b| self.fminmax(a, b, true)),

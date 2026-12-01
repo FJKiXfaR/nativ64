@@ -2641,3 +2641,21 @@ with no persistent cache or GPU allocation.
 - Bindless limits, `VK_EXT_shader_demote_to_helper_invocation` and `VK_EXT_mesh_shader` on
   lavapipe and the Intel driver: to check with `nativ64-vkcheck` before chunk 10 (mesh is 18%
   of the programs: without the extension those pipelines cannot be built at all).
+
+## Lane id in vertex and pixel programs, and f16 arithmetic
+
+Two instruction families the world shaders use were refused by name; both now translate.
+
+- **`v_mbcnt_lo/hi_u32_b32`**. Of a `-1` mask it is the console lane index (as before). Of a real
+  mask it used to be refused as a ballot (chunk 7); the mask is a wave-wide bitset, so the count
+  in this lane is `popcount(mask & prefix)` plus the carry-in, lane-local. For the lane id in a
+  **vertex or pixel** program (where the console lane is not `LocalInvocationIndex`) a vertex
+  program takes `VertexIndex & (wave-1)` and a pixel program its host subgroup lane (its low two
+  bits are the quad, so quad operations stay consistent). This is a deviation from the console's
+  pixel lane ordering, acceptable while the value is used as a per-wave id and the quad paths
+  keep their own hardware quads.
+- **f16 arithmetic**: `v_add_f16`, `v_sub_f16`, `v_subrev_f16`, `v_mul_f16`, `v_min_f16`,
+  `v_max_f16`, `v_fma_f16`/`v_mad_f16` and `v_pk_fma_f16` widen to f32, compute (exact for
+  add/sub/mul; double rounding accepted for fma), clamp when the modifier says so and round back
+  to f16 with RNE, matching the packed f16 ops that were already supported. `float_result` now
+  includes them, so a VOP3 clamp/output modifier is not refused before the body runs.

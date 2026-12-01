@@ -1365,6 +1365,51 @@ fn packed_half_arithmetic_selects_and_modifies_each_half() {
 }
 
 #[test]
+fn half_arithmetic_widens_computes_and_rounds_back() {
+    let two = |a, b| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
+    let three = |a, b, c| -> Io { Box::leak(Box::new([(V0, a), (V1, b), (V2, c)])) };
+    // 2.0 - 0.5 = 1.5, 2.0 * 0.5 = 1.0
+    check(
+        &["v_sub_f16 v3, v0, v1"],
+        &[(two(0x4000, 0x3800), {
+            let o: Io = Box::leak(Box::new([(V3, 0x3e00)]));
+            o
+        })],
+    );
+    check(
+        &["v_mul_f16 v3, v0, v1"],
+        &[(two(0x4000, 0x3800), {
+            let o: Io = Box::leak(Box::new([(V3, 0x3c00)]));
+            o
+        })],
+    );
+    // Clamp applies after widening: f16 infinity clamps to 1.0.
+    check(
+        &["v_add_f16 v3, v0, v1 clamp"],
+        &[(two(0x7bff, 0x7bff), {
+            let o: Io = Box::leak(Box::new([(V3, 0x3c00)]));
+            o
+        })],
+    );
+    // 2.0 * 0.5 + 0.25 = 1.25
+    check(
+        &["v_fma_f16 v3, v0, v1, v2"],
+        &[(three(0x4000, 0x3800, 0x3400), {
+            let o: Io = Box::leak(Box::new([(V3, 0x3d00)]));
+            o
+        })],
+    );
+    // Packed: low 1.0 * 2.0 + 0.5 = 2.5, high -1.0 * 2.0 + 0.5 = -1.5
+    check(
+        &["v_pk_fma_f16 v3, v0, v1, v2"],
+        &[(three(0xbc00_3c00, 0x4000_4000, 0x3800_3800), {
+            let o: Io = Box::leak(Box::new([(V3, 0xbe00_4100)]));
+            o
+        })],
+    );
+}
+
+#[test]
 fn half_precision_conversions() {
     let two = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
     let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
@@ -3023,11 +3068,29 @@ fn the_console_lane_index_is_not_the_hosts() {
     assert_eq!(v[31], 31);
     assert_eq!(v[32], 32);
     assert_eq!(v[63], 32);
-    // the count of a real mask is a ballot (7c)
-    assert_eq!(
-        first_cross_lane(&["[w64] v_mbcnt_lo_u32_b32 v9, s0, 0"]),
-        "v_mbcnt_lo_u32_b32"
-    );
+    // A real mask is counted below the lane of each word, plus the carry-in (no ballot is
+    // needed: the mask is wave-wide and the lane index is local).
+    let mask = 0b101u32;
+    let (fun, s) = wave_ok(&[
+        "[w64] v_mbcnt_lo_u32_b32 v9, s0, s1",
+        "[w64] v_mbcnt_hi_u32_b32 v10, s0, s1",
+    ]);
+    let counts = wave(&fun, &s, 64, |_| vec![(S0, mask), (S1, 7)]);
+    for (l, o) in counts.iter().enumerate() {
+        let prefix = |bits: u32| bits.count_ones();
+        let lo = if l < 32 {
+            prefix(mask & ((1u32 << l) - 1))
+        } else {
+            prefix(mask)
+        };
+        let hi = if l < 32 {
+            0
+        } else {
+            prefix(mask & ((1u32 << (l - 32)) - 1))
+        };
+        assert_eq!(get(o, Reg::V(9)), lo + 7, "low count at lane {l}");
+        assert_eq!(get(o, Reg::V(10)), hi + 7, "high count at lane {l}");
+    }
 }
 
 #[test]
