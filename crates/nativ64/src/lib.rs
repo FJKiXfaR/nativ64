@@ -56,6 +56,7 @@ pub mod chad;
 pub mod com;
 mod filetime;
 pub mod gameinput;
+pub mod gdi32;
 pub mod handles;
 mod log;
 pub mod mmdevapi;
@@ -137,6 +138,8 @@ pub static TABLES: &[&[Export]] = &[
     bcrypt::EXPORTS,
     chad::EXPORTS,
     shell32::EXPORTS,
+    gdi32::EXPORTS,
+    gdi32::opengl32::EXPORTS,
     gameinput::EXPORTS,
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
