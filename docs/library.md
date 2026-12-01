@@ -109,8 +109,9 @@ the one profile (`nativ64::output::console`):
 
 The linked GDK device-type thunk reads HKLM's
 `Software\Microsoft\Windows NT\CurrentVersion\OEM`, DWORD `ConsoleMode`.
-`RegOpenKeyW` / `RegOpenKeyExW` and `RegQueryValueExW` / `RegGetValueW` serve that one value;
-the rest of the registry is empty. Direct `xgameruntime!XSystemGetDeviceType` imports answer
+The registry is in memory (create, open, set, query, enumerate and delete keys and values, `W` and `A`
+forms); HKLM's OEM key is the only seeded content. Changes under HKCU are written to
+`$XDG_DATA_HOME/nativ64/registry-hkcu.txt` so a title's preferences survive a restart. Direct `xgameruntime!XSystemGetDeviceType` imports answer
 the same model; no guessed COM slot is installed in the system provider.
 `GlobalMemoryStatusEx` caps physical RAM and available RAM to the profile's title allowance
 (and to the host's capacity). These are reported capacities, not allocation or residency
