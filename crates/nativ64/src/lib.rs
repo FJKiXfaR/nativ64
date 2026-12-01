@@ -68,6 +68,7 @@ pub mod paths;
 pub mod printf;
 pub mod process;
 mod scanf;
+pub mod secur32;
 pub mod seh;
 pub mod shell32;
 mod slots;
@@ -144,6 +145,7 @@ pub static TABLES: &[&[Export]] = &[
     gameinput::EXPORTS,
     gdi32::EXPORTS,
     gdi32::opengl32::EXPORTS,
+    secur32::EXPORTS,
     shell32::EXPORTS,
     format_message::EXPORTS,
     file_mapping::EXPORTS,
