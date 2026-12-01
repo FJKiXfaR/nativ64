@@ -4,6 +4,17 @@
 graphics memory, DirectStorage, later `xg_xs`), apart from `crates/nativ64`, which stays host
 APIs only (libc as its only dependency).
 
+## Reported run status
+
+Not playable yet. On an RTX 2070 the run reaches the legal screens and intro, then the
+first 3D scene, which renders black. A crash ends long runs: the title's own hang watchdog
+fires when its main thread stalls for 30 s (under investigation). Speed is a blocker.
+`spirv-val` validity of the shaders is not proof of correct rendering.
+
+At 1080p, the goal is under 10 GB RAM and 4 GB VRAM; runs are capped at 10 GB of RAM. The
+virtual console memory allowance and the backend's image/import caps described below are
+separate limits, not total process or device memory measurements.
+
 ## Role
 
 - Same registry type as the library: exports are `nativ64::Export` values declared with
@@ -433,8 +444,15 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   4. Return S_OK. All earlier work is complete (null backend), so the flip is immediate.
 - **G3:** `PresentX` becomes a queue operation after the submissions before it: the backend
   copies (or blits, with `source_rect`) plane 0's first resource to the swapchain image of
-  the title's window and, with `NATIV64_DUMP_FRAMES=<dir>`, writes it as a PNG. Extra planes
-  (a UI plane over the game's) are composed in order once the run shows any.
+  the title's window and, with `NATIV64_DUMP_FRAMES=<dir>`, writes it as a PNG.
+- **Two planes** (seen since the title is told it runs on the lower-tier console: a 1920x1080
+  scene plane 0 and a 3840x2160 interface plane 1, the stride 0x48 confirmed): plane 0 alone
+  left every boot, setup and legal screen black, as they are drawn only in plane 1. Each
+  plane with a resource of ours is passed on (`shown_planes`); with two, the compute shader of
+  `shader/spirv/composite.rs` (`backend/vk/composite.rs`) writes `over + under * (1 - over.a)`
+  (premultiplied alpha, as the display and VIctory's compositor blend), each sampled
+  linearly in its source window, into an `rgba8` image the size of the largest window; the
+  swapchain blit and the frame dump take that image. Planes past the second are ignored.
 
 ### CopyPageMappingsBatchX (queue slot 31, +0xf8)
 
@@ -571,6 +589,31 @@ Console facts were read in VIctory `crates/victory-gpu/src/list.rs` (`dispatch_m
 and `draw.rs` (`dispatch_mesh`, graphics roots), without copying code. The Vulkan contract is
 [EXT mesh shader](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
 and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawMeshTasksEXT.html).
+
+### Pipeline compiles
+
+A pipeline is first needed when a submission draws or dispatches with it, and the title waits
+for that submission: compiling its misses one after the other can hold it for tens of seconds.
+
+- **Together** (`draw.rs` `prefetch_pipelines`, `pipeline.rs` `Pipelines::prefetch`): before
+  recording, the lists are scanned for the (pipeline, rectangle variant) pairs with no outcome,
+  which are translated and compiled on all the process's processors but two (`parallel.rs`,
+  whose threads undo the affinity the title gave the replay thread; one thread under
+  `NATIV64_PIPELINE_TRACE`). Only the pipeline layouts are made under a lock. A variant for
+  another target format is only known at its draw and is built there. The longest single
+  pipeline of a batch still bounds the wait.
+- **Kept** (`pipecache.rs`): one `VkPipelineCache` per device, in
+  `$XDG_CACHE_HOME/nativ64/<NATIV64_APP_ID or exe stem>/pipelines.bin` (default `~/.cache`).
+  A file whose header names another device or driver is removed. A thread saves it (beside,
+  then renamed) after 64 new pipelines or 5 s with any, `exit` saves it too; `_exit` and
+  crashes lose what came after the last save. Each load and save logs the size.
+- **Hang detector** (`nativ64/src/stall.rs`): even so, a cold cache holds the title up for 30 s
+  across a few submissions, and our title then stops itself on purpose (a write to address 0):
+  its watchdog thread counts 30 `Sleep(1000)` calls without a heartbeat, and restarts the count
+  when one of them took more than 2 s (the process was held up as a whole). Each `execute` is
+  marked busy; a `Sleep(1000)` overlapping one that lasts 500 ms or more returns after 2.1 s.
+  Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns the stretching off. Not
+  covered: executes each under 500 ms that add up to 30 s without a heartbeat (not seen).
 
 ### Validation
 

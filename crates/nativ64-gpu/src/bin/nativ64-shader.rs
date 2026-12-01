@@ -135,7 +135,7 @@ fn print_ir(p: &shader::ParsedShader) -> bool {
     };
     let code = p.native.code(rec);
     let regs = shader::ir::EntryRegs::from_stage(rec);
-    match shader::ir::build(code, rec.entry as usize, rec.wave32(), &regs) {
+    match shader::ir::build(code, gfx10::ENTRY, rec.wave32(), &regs) {
         Ok(f) => {
             print!("{f}");
             true
@@ -765,7 +765,7 @@ fn spirv_write(blob: &str, out: &str) -> ExitCode {
         };
     }
     let regs = ir::EntryRegs::from_stage(rec);
-    let func = match ir::build(p.native.code(rec), rec.entry as usize, rec.wave32(), &regs) {
+    let func = match ir::build(p.native.code(rec), gfx10::ENTRY, rec.wave32(), &regs) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{blob}: IR error: {e}");
@@ -1155,7 +1155,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             st.exchange = wave.unwrap_or_default();
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
-                    .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default(), 0))
+                    .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default()))
                     .map(|t| t.words),
                 None => spirv::translate(&func, &st).map(|p| p.words),
             };
@@ -1421,8 +1421,6 @@ mod linked_stats_tests {
             }
             payload.extend(words.into_iter().flat_map(u32::to_le_bytes));
             let record = Record {
-                entry: gfx10::ENTRY as u32,
-                from_fspx: false,
                 at: 0,
                 code_offset: 0,
                 code_size: payload.len() as u64,

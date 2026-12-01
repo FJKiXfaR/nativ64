@@ -95,7 +95,10 @@ pub fn config() -> &'static AppConfig {
     })
 }
 
-/// The folder behind the title's persistent local storage, created on first use.
+/// The folder behind the title's persistent local storage, created on first use. Kept for
+/// packaging tools; the runtime no longer features that need it after the persistent pipeline
+/// cache moved to `pipecache`.
+#[allow(dead_code)]
 pub fn pls_dir() -> std::path::PathBuf {
     let dir = paths::write_dir().join("pls");
     let _ = std::fs::create_dir_all(&dir);
@@ -104,6 +107,7 @@ pub fn pls_dir() -> std::path::PathBuf {
 
 /// Bytes the title occupies under `root`: regular files only, links and reparse points never
 /// followed (they can point outside the quota), the sum saturating instead of overflowing.
+#[allow(dead_code)]
 pub fn used_bytes(root: &Path) -> u64 {
     let mut used = 0u64;
     let mut pending = vec![root.to_path_buf()];
@@ -128,6 +132,7 @@ pub fn used_bytes(root: &Path) -> u64 {
 }
 
 /// The host's free and total bytes of the file system holding `path` (0, 0 when unknown).
+#[allow(dead_code)]
 pub fn free_space(path: &Path) -> (u64, u64) {
     use std::ffi::CString;
     let Ok(c) = CString::new(path.as_os_str().to_string_lossy().as_bytes()) else {

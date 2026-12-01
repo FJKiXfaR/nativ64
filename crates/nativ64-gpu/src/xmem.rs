@@ -17,8 +17,6 @@ use std::sync::{Mutex, OnceLock};
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
-#[cfg(test)]
-const MEM_RELEASE: u32 = 0x8000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 /// 2 MiB pages (alignment); with `PAGES_64K_BIT`, 64 KiB pages.
 const PAGES_2M: u32 = 0x2000_0000;
@@ -946,47 +944,6 @@ pub const GPU_ALLOC_ATTRIBUTES: u64 = 0x0080_0000 | CLASS_GPU;
 /// free(ptr, attributes), .. }`. Zero until the base registers it.
 static HOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The live GPU-class `XMemAlloc`ations: `(address, length)`. Their memory is a title virtual
-/// address a root descriptor or a shader may name, but it comes from the title's own allocator
-/// (its pool, not the `VirtualAlloc`/`XMemVirtualAlloc` calls the memory table records), so the
-/// GPU backend reads this list to import it (`GpuMemory::run_around`).
-static GPU_RANGES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-
-/// The `(address, length)` of every live GPU-class `XMemAlloc`ation, for the GPU backend.
-pub fn gpu_ranges() -> Vec<(usize, usize)> {
-    GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-fn register_gpu_range(address: *mut c_void, size: usize, attributes: u64) {
-    if address.is_null() || size == 0 || attributes & CLASS_GPU == 0 {
-        return;
-    }
-    // NATIV64_XMEM_GPU_RANGES=0 disables the listing (a bisect switch: with the list the
-    // dispatches whose root descriptors name these allocations stop being skipped, and one of
-    // them hung the GPU on the first try)
-    if std::env::var("NATIV64_XMEM_GPU_RANGES").is_ok_and(|v| v == "0") {
-        return;
-    }
-    GPU_RANGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((address as usize, size));
-}
-
-fn unregister_gpu_range(address: *mut c_void, attributes: u64) {
-    if address.is_null() || attributes & CLASS_GPU == 0 {
-        return;
-    }
-    let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(k) = ranges.iter().position(|&(a, _)| a == address as usize) {
-        let (at, len) = ranges.remove(k);
-        drop(ranges);
-        // the GPU's imports over it name memory that may go: have them dropped like any other
-        // range the title changed (the table does not know these allocations)
-        nativ64::api_ms_win_core_memory::note_change(at, len);
-    }
-}
-
 /// The title's heap (`malloc`, and the default `XMemAlloc`) is glibc's, whose mmap threshold
 /// grows to 32 MiB as big blocks are freed: later big blocks then come from the arenas and a
 /// free leaves them in the process. Fixed thresholds (which also stop the growth) make every
@@ -1023,7 +980,7 @@ fn alloc_with(table: *const usize, size: usize, attributes: u64) -> *mut c_void 
     let hook = (!table.is_null())
         .then(|| unsafe { table.read() })
         .filter(|&f| f != 0);
-    let address = match hook {
+    match hook {
         Some(f) => {
             // SAFETY: the table's first entry is the title's `void *(size, attributes)`.
             let f: unsafe extern "win64" fn(usize, u64) -> *mut c_void =
@@ -1031,9 +988,7 @@ fn alloc_with(table: *const usize, size: usize, attributes: u64) -> *mut c_void 
             unsafe { f(size, attributes) }
         }
         None => default_alloc(size, attributes),
-    };
-    register_gpu_range(address, size, attributes);
-    address
+    }
 }
 
 /// `XMemFree`: through the title's free hook when it has one, else the default allocator.
@@ -1050,7 +1005,6 @@ fn free_with(table: *const usize, address: *mut c_void, attributes: u64) {
     let hook = (!table.is_null())
         .then(|| unsafe { table.add(1).read() })
         .filter(|&f| f != 0);
-    unregister_gpu_range(address, attributes);
     match hook {
         Some(f) => {
             // SAFETY: the table's second entry is the title's `void (ptr, attributes)`.
@@ -1117,32 +1071,6 @@ fn default_free(address: *mut c_void, attributes: u64) {
     }
 }
 
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-/// `PAGE_GUARD`; and the protections a program can read through.
-const PAGE_GUARD: u32 = 0x100;
-const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
-
-/// The console's `XMEM_BASIC_INFORMATION`: the host's `MEMORY_BASIC_INFORMATION` (0x30 bytes) and
-/// a 16-byte tail of XMem flags (bit 0 CPU-readable, bit 1 GPU-addressable), a tag code and a
-/// 4-byte tag. The layout is fixed by the title's call sites, not by a published header.
-#[repr(C)]
-struct XmemBasicInformation {
-    base: usize,
-    allocation_base: usize,
-    allocation_protect: u32,
-    _pad: u32,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    kind: u32,
-    _pad2: u32,
-    flags: u64,
-    tag_code: u32,
-    tag: [u8; 4],
-}
-const _: () = assert!(size_of::<XmemBasicInformation>() == 0x40);
-
 nativ64::win32! {
     module "xmem";
 
@@ -1193,7 +1121,7 @@ nativ64::win32! {
                     -1,
                     0,
                 );
-                nativ64::api_ms_win_core_memory::note_change_tag(a, PHYSICAL_PAGE, 7);
+                nativ64::api_ms_win_core_memory::note_change(a, PHYSICAL_PAGE);
             }
             if let Some(fd) = p.fd {
                 // Reused slots start zeroed.
@@ -1300,58 +1228,6 @@ nativ64::win32! {
     // A retail console has no tools memory.
     Native fn XMemIsToolsMemAvailable() -> i32 {
         0
-    }
-
-    // `BOOL XMemVirtualQuery(HANDLE process, const void* address, XMEM_BASIC_INFORMATION* info)`:
-    // the host's `MEMORY_BASIC_INFORMATION` plus the console's flag/tag words. The title's BVH
-    // builder middleware is the only caller; its call site (read from `XboxBvhBuilder.dll`,
-    // image offset 0x19c69 and the three repeats after it) fixes the contract: it passes
-    // `GetCurrentProcess()` as the handle, zeroes the whole 0x40-byte structure, then requires
-    // `State & MEM_COMMIT`, a readable protection and a nonzero low byte of the flags word.
-    Native fn XMemVirtualQuery(process: usize, address: *const c_void, info: *mut u8) -> i32 {
-        if info.is_null() {
-            nativ64::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        if process != usize::MAX {
-            nativ64::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        if address.is_null() {
-            nativ64::api_ms_win_core_errorhandling::set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        match nativ64::api_ms_win_core_memory::query(address as usize) {
-            Ok(q) => {
-                let readable = q.state == MEM_COMMIT
-                    && q.protect & PAGE_GUARD == 0
-                    && q.protect & READABLE != 0;
-                let mbi = XmemBasicInformation {
-                    base: q.base,
-                    allocation_base: q.allocation_base,
-                    allocation_protect: q.allocation_protect,
-                    region_size: q.size,
-                    state: q.state,
-                    protect: q.protect,
-                    kind: q.kind,
-                    _pad: 0,
-                    _pad2: 0,
-                    // bit 0: CPU-readable memory; bit 1: GPU-addressable memory. Every committed
-                    // page is host memory here, so it is GPU-addressable too.
-                    flags: readable as u64 | ((q.state == MEM_COMMIT) as u64) << 1,
-                    tag_code: 0,
-                    tag: [0; 4],
-                };
-                // SAFETY: the caller passes room for the whole structure (it zeroes 0x40 bytes);
-                // the write is unaligned-safe because a title is not trusted to align it.
-                unsafe { std::ptr::write_unaligned(info.cast::<XmemBasicInformation>(), mbi) };
-                1
-            }
-            Err(e) => {
-                nativ64::api_ms_win_core_errorhandling::set_last_error(e);
-                0
-            }
-        }
     }
 }
 
@@ -1838,26 +1714,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_class_allocations_are_listed_for_the_backend() {
-        let attrs = GPU_ALLOC_ATTRIBUTES | 16 << ALIGNMENT_SHIFT;
-        let p = alloc_with(std::ptr::null(), 0x2000, attrs);
-        assert!(!p.is_null());
-        assert!(
-            gpu_ranges()
-                .iter()
-                .any(|&(a, n)| a == p as usize && n == 0x2000),
-            "the GPU-class allocation is not listed"
-        );
-        // a non-GPU allocation is not
-        let cpu = alloc_with(std::ptr::null(), 0x1000, 16 << ALIGNMENT_SHIFT);
-        assert!(!cpu.is_null());
-        assert!(!gpu_ranges().iter().any(|&(a, _)| a == cpu as usize));
-        free_with(std::ptr::null(), cpu, 16 << ALIGNMENT_SHIFT);
-        free_with(std::ptr::null(), p, attrs);
-        assert!(!gpu_ranges().iter().any(|&(a, _)| a == p as usize));
-    }
-
-    #[test]
     fn gpu_class_memory_is_graphics_memory_without_hooks() {
         let attrs = GPU_ALLOC_ATTRIBUTES | 16 << ALIGNMENT_SHIFT;
         let p = alloc_with(std::ptr::null(), 3 * MIB, attrs);
@@ -1876,79 +1732,5 @@ mod tests {
         assert_eq!(p as usize % 4096, 0);
         unsafe { XMemFree(p, attrs) };
         assert_eq!(unsafe { XMemIsToolsMemAvailable() }, 0);
-    }
-    #[test]
-    fn virtual_query_reports_committed_xmem_as_usable() {
-        let attrs = GPU_ALLOC_ATTRIBUTES | 12 << ALIGNMENT_SHIFT;
-        let p = unsafe { XMemAlloc(0x3000, attrs) };
-        assert!(!p.is_null());
-        let mut mbi = XmemBasicInformation {
-            base: 0,
-            allocation_base: 0,
-            allocation_protect: 0,
-            _pad: 0,
-            region_size: 0,
-            state: 0,
-            protect: 0,
-            kind: 0,
-            _pad2: 0,
-            flags: 0,
-            tag_code: 7,
-            tag: [7; 4],
-        };
-        unsafe {
-            let at = (p as *mut u8).add(0x1000);
-            assert_eq!(
-                XMemVirtualQuery(
-                    usize::MAX,
-                    at.cast(),
-                    (&mut mbi as *mut XmemBasicInformation).cast()
-                ),
-                1
-            );
-            assert_eq!(mbi.base, at as usize & !0xFFF);
-            assert_eq!(mbi.allocation_base, p as usize);
-            assert_eq!(mbi.state, MEM_COMMIT);
-            assert_ne!(mbi.protect & READABLE, 0);
-            assert_eq!(mbi.protect & PAGE_GUARD, 0);
-            assert_eq!(mbi.flags & 3, 3);
-            assert_eq!((mbi.tag_code, mbi.tag), (0, [0; 4]));
-            assert!(mbi.region_size >= 0x1000);
-            XMemFree(p, attrs);
-        }
-    }
-
-    #[test]
-    fn virtual_query_refuses_bad_arguments_and_reserved_pages() {
-        let mut mbi = [0u8; 0x40];
-        unsafe {
-            let info = mbi.as_mut_ptr();
-            assert_eq!(XMemVirtualQuery(usize::MAX, std::ptr::null(), info), 0);
-            assert_eq!(
-                nativ64::api_ms_win_core_errorhandling::GetLastError(),
-                ERROR_INVALID_PARAMETER
-            );
-            assert_eq!(
-                XMemVirtualQuery(usize::MAX, info.cast(), std::ptr::null_mut()),
-                0
-            );
-            assert_eq!(
-                nativ64::api_ms_win_core_errorhandling::GetLastError(),
-                ERROR_INVALID_PARAMETER
-            );
-            assert_eq!(XMemVirtualQuery(0, info.cast(), info), 0);
-            assert_eq!(
-                nativ64::api_ms_win_core_errorhandling::GetLastError(),
-                ERROR_INVALID_HANDLE
-            );
-            // a reserved (not committed) XMem range reports no readable/GPU flags in the low byte
-            let held = XMemVirtualAlloc(std::ptr::null_mut(), 0x2000, MEM_RESERVE, 0, 0);
-            assert!(!held.is_null());
-            assert_eq!(XMemVirtualQuery(usize::MAX, held, info), 1);
-            let mbi = (info as *const XmemBasicInformation).read_unaligned();
-            assert_eq!(mbi.state, MEM_RESERVE);
-            assert_eq!(mbi.flags & 3, 0);
-            XMemVirtualAlloc(held, 0x2000, MEM_RELEASE, 0, 0);
-        }
     }
 }

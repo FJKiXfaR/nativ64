@@ -86,6 +86,9 @@ impl<'a> Stage<'a> {
         }
         if let StageIo::Compute(c) = self.io {
             m.exec_mode(main, ExecutionMode::LocalSize, &c.group);
+            if self.res.compute_derivatives {
+                m.exec_mode(main, ExecutionMode::DerivativeGroupLinearKHR, &[]);
+            }
         }
         if matches!(self.io, StageIo::Pixel(_)) {
             m.exec_mode(main, ExecutionMode::OriginUpperLeft, &[]);
@@ -141,21 +144,6 @@ impl<'a> Tr<'a> {
 
     pub(super) fn io(&self) -> &'a StageIo {
         self.stage.as_ref().expect("a stage entry").io
-    }
-
-    /// Whether this translation has a compute stage entry (probe translations have none).
-    pub(super) fn is_compute(&self) -> bool {
-        self.stage
-            .as_ref()
-            .is_some_and(|s| matches!(s.io, StageIo::Compute(_)))
-    }
-
-    /// Whether this is a console FSPX program's translation (its buffer loads use a 64-bit
-    /// address in their first two descriptor words; the upper words are not written).
-    pub(super) fn is_fspx(&self) -> bool {
-        self.stage
-            .as_ref()
-            .is_some_and(|s| matches!(&s.io, StageIo::Compute(c) if c.from_fspx))
     }
 
     pub(super) fn t_i32(&mut self) -> u32 {
@@ -564,16 +552,11 @@ impl<'a> Tr<'a> {
         self.g.m.decorate(arr, Decoration::ArrayStride, &[4]);
         let arr64 = self.g.m.global(Op::TypeArray, None, &[t64, n]);
         self.g.m.decorate(arr64, Decoration::ArrayStride, &[8]);
-        // user_data[32], table_base[32], view_table, table_reach[32], code_base[5],
-        // windows (u64), window_count (u32)
-        let five = self.g.k(5);
-        let code_arr = self.g.m.global(Op::TypeArray, None, &[t64, five]);
-        self.g.m.decorate(code_arr, Decoration::ArrayStride, &[8]);
-        let root = self.g.m.global(
-            Op::TypeStruct,
-            None,
-            &[arr, arr64, t64, arr, code_arr, t64, tu],
-        );
+        // user_data[32], table_base[32], view_table, table_reach[32]
+        let root = self
+            .g
+            .m
+            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr]);
         self.g.m.decorate(root, Decoration::Block, &[]);
         self.g.m.member_decorate(root, 0, Decoration::Offset, &[0]);
         self.g
@@ -585,15 +568,6 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .member_decorate(root, 3, Decoration::Offset, &[392]);
-        self.g
-            .m
-            .member_decorate(root, 4, Decoration::Offset, &[520]);
-        self.g
-            .m
-            .member_decorate(root, 5, Decoration::Offset, &[560]);
-        self.g
-            .m
-            .member_decorate(root, 6, Decoration::Offset, &[568]);
         self.g.m.name(root, "RootBlock");
         let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
         let zero = self.g.k(0);

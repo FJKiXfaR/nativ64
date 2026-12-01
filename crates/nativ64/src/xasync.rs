@@ -131,15 +131,13 @@ impl Port {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => {
-                std::thread::spawn(move || crate::process::on_guest_thread(|| task.run(false)));
+                spawn_named("n64-xtask", move || task.run(false));
             }
             Mode::Serialized => {
                 let port = self.clone();
-                std::thread::spawn(move || {
-                    crate::process::on_guest_thread(|| {
-                        let _one_at_a_time = lock(&port.serial);
-                        task.run(false);
-                    });
+                spawn_named("n64-xserial", move || {
+                    let _one_at_a_time = lock(&port.serial);
+                    task.run(false);
                 });
             }
             Mode::Manual => {
@@ -197,11 +195,9 @@ impl Queue {
         if delay_ms == 0 {
             port.submit(task);
         } else {
-            std::thread::spawn(move || {
-                crate::process::on_guest_thread(|| {
-                    std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                    port.submit(task);
-                });
+            spawn_named("n64-xdelay", move || {
+                std::thread::sleep(Duration::from_millis(delay_ms.into()));
+                port.submit(task);
             });
         }
         S_OK
@@ -246,19 +242,11 @@ pub struct ProviderData {
 
 /// One call in flight, until its result is taken or it fails.
 struct Call {
-    /// The provider, until the call is cleaned up (`None` afterwards: the block's status and
-    /// result size stay readable until the result is taken or the block is reused).
-    provider: Mutex<Option<Provider>>,
+    provider: Provider,
     context: usize,
     identity: usize,
     done: Mutex<bool>,
     finished: Condvar,
-    /// The call's status and required result size. Kept here, not in the title's block: the
-    /// title's own inlined async helpers keep state in the block's internal words (one run
-    /// crashed jumping to a value that had been overwritten there), so the block's system area
-    /// is left alone.
-    status: AtomicUsize,
-    size: AtomicUsize,
 }
 
 impl Call {
@@ -269,16 +257,13 @@ impl Call {
         size: usize,
         buffer: *mut c_void,
     ) -> HRESULT {
-        let Some(provider) = *lock(&self.provider) else {
-            return S_OK;
-        };
         let data = ProviderData {
             block,
             buffer_size: size,
             buffer,
             context: self.context as *mut c_void,
         };
-        provider(op, &data)
+        (self.provider)(op, &data)
     }
 }
 
@@ -289,29 +274,26 @@ fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).as_ref()?.get(&(block as usize)).cloned()
 }
 
-fn status(block: *mut AsyncBlock) -> HRESULT {
-    let hr = call(block)
-        .map(|c| c.status.load(Ordering::Acquire) as u32 as i32)
-        .unwrap_or(E_PENDING);
-    // `NATIV64_ASYNC_LOG=1`: what the title waits on (a block polled with a status), and
-    // whether it has completed (hr >= 0). Capped so one hot loop does not bury the rest.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if *ON.get_or_init(|| std::env::var("NATIV64_ASYNC_LOG").is_ok_and(|v| v != "0"))
-        && N.fetch_add(1, Ordering::Relaxed) < 600
-    {
-        eprintln!("nativ64-async: status {block:p} -> {hr:#x}");
+/// The block's status and result-size words.
+fn words(block: *mut AsyncBlock) -> (&'static AtomicUsize, &'static AtomicUsize) {
+    // SAFETY: the title's block outlives the call; its system area is ours.
+    unsafe {
+        let internal = std::ptr::addr_of_mut!((*block).internal).cast::<AtomicUsize>();
+        (&*internal.add(1), &*internal.add(2))
     }
-    hr
 }
 
-/// Ends the call on `block`: its provider cleans up, and the entry stays (with no provider) so
-/// the status and result size remain readable until the result is taken or the block is reused.
+fn status(block: *mut AsyncBlock) -> HRESULT {
+    words(block).0.load(Ordering::Acquire) as u32 as i32
+}
+
+/// Ends the call on `block`: removed, its provider cleans up.
 fn release(block: *mut AsyncBlock) {
-    let Some(call) = call(block) else { return };
-    let provider = lock(&call.provider).take();
-    if provider.is_some() {
-        let _ = call.provide(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    let removed = lock(&CALLS)
+        .as_mut()
+        .and_then(|c| c.remove(&(block as usize)));
+    if let Some(call) = removed {
+        call.provide(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
 }
 
@@ -335,14 +317,15 @@ pub extern "win64" fn XAsyncBegin(
         }
         release(block);
     }
+    let (status, size) = words(block);
+    status.store(E_PENDING as u32 as usize, Ordering::Release);
+    size.store(0, Ordering::Release);
     let call = Arc::new(Call {
-        provider: Mutex::new(Some(provider)),
+        provider,
         context: context as usize,
         identity: identity as usize,
         done: Mutex::new(false),
         finished: Condvar::new(),
-        status: AtomicUsize::new(E_PENDING as u32 as usize),
-        size: AtomicUsize::new(0),
     });
     lock(&CALLS)
         .get_or_insert_with(HashMap::new)
@@ -381,6 +364,39 @@ pub extern "win64" fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> H
     hr
 }
 
+/// `XAsyncRun(block, work)`: runs `work(block)` once on the block's work port; its return value
+/// is the call's result, with no payload.
+pub extern "win64" fn XAsyncRun(
+    block: *mut AsyncBlock,
+    work: Option<extern "win64" fn(*mut AsyncBlock) -> HRESULT>,
+) -> HRESULT {
+    static IDENTITY: u8 = 0;
+    extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+        // SAFETY: valid provider data.
+        let data = unsafe { &*data };
+        match op {
+            OP_BEGIN => XAsyncSchedule(data.block, 0),
+            OP_DO_WORK => {
+                // SAFETY: the context is the `work` pointer `XAsyncRun` was given.
+                let work: extern "win64" fn(*mut AsyncBlock) -> HRESULT =
+                    unsafe { std::mem::transmute(data.context) };
+                work(data.block)
+            }
+            _ => S_OK,
+        }
+    }
+    let Some(work) = work else {
+        return E_INVALIDARG;
+    };
+    XAsyncBegin(
+        block,
+        work as *mut c_void,
+        (&raw const IDENTITY).cast(),
+        std::ptr::null(),
+        Some(provider),
+    )
+}
+
 /// Records the result (the first completion wins), wakes waiters and queues the block's
 /// completion routine on its completion port.
 pub extern "win64" fn XAsyncComplete(
@@ -409,21 +425,16 @@ pub extern "win64" fn XAsyncComplete(
     // Read before publishing: once the status is set, the title may free the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
     }
-    call.size.store(required_size, Ordering::Release);
-    call.status.store(result as u32 as usize, Ordering::Release);
+    size.store(required_size, Ordering::Release);
+    status.store(result as u32 as usize, Ordering::Release);
     call.finished.notify_all();
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
-        // `NATIV64_ASYNC_INLINE=1` runs the completion routine on this thread instead of the
-        // queue's port: a hook for the start-up race where the title's GDK code runs a
-        // completion before its own state is ready.
-        static INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let inline =
-            *INLINE.get_or_init(|| std::env::var("NATIV64_ASYNC_INLINE").is_ok_and(|v| v != "0"));
-        if inline || queue(handle).submit(COMPLETION, 0, task) != S_OK {
+        if queue(handle).submit(COMPLETION, 0, task) != S_OK {
             task.run(true);
         }
     }
@@ -449,11 +460,7 @@ pub extern "win64" fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usiz
     let hr = status(block);
     if hr >= 0 {
         // SAFETY: checked non-null.
-        let size = call(block)
-            .map(|c| c.size.load(Ordering::Acquire))
-            .unwrap_or(0);
-        // SAFETY: checked non-null.
-        unsafe { out.write(size) };
+        unsafe { out.write(words(block).1.load(Ordering::Acquire)) };
     }
     hr
 }
@@ -479,11 +486,8 @@ pub extern "win64" fn XAsyncGetResult(
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let Some(call) = call(block) else {
-        return E_ILLEGAL_METHOD_CALL;
-    };
-    let hr = call.status.load(Ordering::Acquire) as u32 as i32;
-    let size = call.size.load(Ordering::Acquire);
+    let hr = status(block);
+    let size = words(block).1.load(Ordering::Acquire);
     if hr < 0 || size == 0 {
         if hr >= 0 && !used.is_null() {
             // SAFETY: checked non-null.
@@ -491,6 +495,9 @@ pub extern "win64" fn XAsyncGetResult(
         }
         return hr;
     }
+    let Some(call) = call(block) else {
+        return E_ILLEGAL_METHOD_CALL;
+    };
     if call.identity != identity as usize {
         return E_INVALIDARG;
     }
@@ -503,10 +510,6 @@ pub extern "win64" fn XAsyncGetResult(
         unsafe { used.write(size) };
     }
     release(block);
-    // The result is taken: the block is free until its next begin.
-    if let Some(calls) = lock(&CALLS).as_mut() {
-        calls.remove(&(block as usize));
-    }
     hr
 }
 
@@ -556,121 +559,6 @@ pub fn finished(
         drop(unsafe { Box::from_raw(context) });
     }
     started
-}
-
-/// Whether `addr` lies in a readable mapping of this process.
-fn readable(addr: usize) -> bool {
-    use std::sync::OnceLock;
-    static MAPS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
-    let maps = MAPS.get_or_init(|| mappings(false));
-    maps.iter().any(|&(a, b)| addr >= a && addr < b)
-}
-
-/// `/proc/self/maps` ranges, executable-only or readable, for pointer checks.
-fn mappings(exec: bool) -> Vec<(usize, usize)> {
-    let mut v = Vec::new();
-    if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
-        for line in text.lines() {
-            let mut it = line.split_whitespace();
-            let (Some(range), Some(perms)) = (it.next(), it.next()) else {
-                continue;
-            };
-            if (exec && !perms.contains('x')) || (!exec && !perms.contains('r')) {
-                continue;
-            }
-            if let Some((a, b)) = range.split_once('-') {
-                if let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
-                {
-                    v.push((a, b));
-                }
-            }
-        }
-    }
-    v
-}
-
-/// Whether `addr` lies in an executable mapping of this process (`/proc/self/maps`): guest
-/// code lives in mappings loaded from the title's images, not in the registered image table
-/// alone, so this is the check the console's function pointers are validated with.
-fn executable(addr: usize) -> bool {
-    use std::sync::OnceLock;
-    static MAPS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
-    let maps = MAPS.get_or_init(|| {
-        let mut v = Vec::new();
-        if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
-            for line in text.lines() {
-                let mut it = line.split_whitespace();
-                let (Some(range), Some(_perms)) = (it.next(), it.next()) else {
-                    continue;
-                };
-                if line
-                    .split_whitespace()
-                    .nth(1)
-                    .is_some_and(|p| p.contains('x'))
-                {
-                    if let Some((a, b)) = range.split_once('-') {
-                        if let (Ok(a), Ok(b)) =
-                            (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
-                        {
-                            v.push((a, b));
-                        }
-                    }
-                }
-            }
-        }
-        v
-    });
-    maps.iter().any(|&(a, b)| addr >= a && addr < b)
-}
-
-/// Queue slot 6: the title's runtime calls it as `slot(block, work)` - an `XAsyncBlock` and the
-/// address of the completion dispatcher that reads the block's context and calls the context's
-/// completion callback (the caller at image+0x55ddd30 does `call [vtbl+0x30]` with exactly those
-/// two arguments). The block and the dispatcher are validated; the call is then refused, which
-/// the title's start-up flow tolerates, until the slot's contract is proven further (calling
-/// the dispatcher synchronously from here stalled the next submission's fence).
-pub extern "win64" fn xasync_begin_guest(
-    _this: *mut c_void,
-    block: *mut AsyncBlock,
-    work: usize,
-) -> HRESULT {
-    {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 4 {
-            // SAFETY: read only when the pointer's page is readable.
-            let words = unsafe {
-                if block.is_null() || !readable(block as usize) {
-                    [0; 6]
-                } else {
-                    let p = block.cast::<usize>();
-                    [
-                        p.read(),
-                        p.add(1).read(),
-                        p.add(2).read(),
-                        p.add(3).read(),
-                        p.add(4).read(),
-                        p.add(5).read(),
-                    ]
-                }
-            };
-            eprintln!(
-                "nativ64: async slot6 block {block:p} {words:x?} work {work:#x} (executable {})",
-                executable(work)
-            );
-        }
-    }
-    // The dispatcher's contract: the runtime invokes it for the block, and the dispatcher in
-    // turn calls the completion function the helper stored for that block. Refusing leaves the
-    // title's async chain (and its loading screen) waiting, so run it here.
-    if block.is_null() || work == 0 || !executable(work) {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the caller passes its own block and a dispatcher of its own images.
-    let work: unsafe extern "win64" fn(*mut AsyncBlock) = unsafe { std::mem::transmute(work) };
-    // SAFETY: as above.
-    unsafe { work(block) };
-    S_OK
 }
 
 // Queue functions, as the provider object's methods.
@@ -816,6 +704,13 @@ extern "win64" fn m_begin(
 extern "win64" fn m_schedule(_: This, b: *mut AsyncBlock, delay: u32) -> HRESULT {
     XAsyncSchedule(b, delay)
 }
+extern "win64" fn m_run(
+    _: This,
+    b: *mut AsyncBlock,
+    work: Option<extern "win64" fn(*mut AsyncBlock) -> HRESULT>,
+) -> HRESULT {
+    XAsyncRun(b, work)
+}
 extern "win64" fn m_complete(_: This, b: *mut AsyncBlock, hr: HRESULT, size: usize) {
     XAsyncComplete(b, hr, size)
 }
@@ -864,18 +759,6 @@ extern "win64" fn m_submit(
     context: *mut c_void,
     callback: Option<Callback>,
 ) -> HRESULT {
-    // A callback that is not code (some slot layouts pass the context and callback in the
-    // other order) would jump anywhere when the port runs it: refuse it instead.
-    let code = callback.map(|f| f as usize).unwrap_or(0);
-    if code == 0 || !executable(code) {
-        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        WARNED.get_or_init(|| {
-            eprintln!(
-                "nativ64: XTaskQueueSubmitCallback with a callback that is not executable ({code:#x}, context {context:p}): refused"
-            )
-        });
-        return E_INVALIDARG;
-    }
     XTaskQueueSubmitDelayedCallback(q, port, 0, context, callback)
 }
 extern "win64" fn m_submit_delayed(
@@ -907,7 +790,7 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
     m_get_status,        // 3 XAsyncGetStatus
     m_get_result_size,   // 4
     m_cancel,            // 5
-    xasync_begin_guest,  // XAsyncBegin
+    m_run,               // 6 XAsyncRun
     m_begin,             // 7
     t::<8>(),            // (unknown)
     m_schedule,          // 9
@@ -937,6 +820,14 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
 /// The provider's object for `QueryApiImpl`.
 pub fn query(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     (*api == PROVIDER && *iid == PROVIDER).then(|| new_object(&VTBL, &IIDS))
+}
+
+/// A detached thread with a Linux name (`top -H`); falls back to a panic like `thread::spawn`.
+fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("failed to spawn thread");
 }
 
 #[cfg(test)]
@@ -1101,6 +992,38 @@ mod tests {
             }
             _ => S_OK,
         }
+    }
+
+    #[test]
+    fn run_executes_the_work_once_and_returns_its_result() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "win64" fn work(_: *mut AsyncBlock) -> HRESULT {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            S_OK
+        }
+        extern "win64" fn failing(_: *mut AsyncBlock) -> HRESULT {
+            E_ABORT
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut b = block(q);
+        assert_eq!(XAsyncRun(&mut b, None), E_INVALIDARG);
+        assert_eq!(XAsyncRun(&mut b, Some(work)), S_OK);
+        assert_eq!(XAsyncGetStatus(&mut b, false), E_PENDING);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(XAsyncGetStatus(&mut b, true), S_OK);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        let mut used = 7;
+        assert_eq!(
+            XAsyncGetResult(&mut b, std::ptr::null(), 0, std::ptr::null_mut(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 0);
+        let mut f = block(q);
+        assert_eq!(XAsyncRun(&mut f, Some(failing)), S_OK);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(XAsyncGetStatus(&mut f, true), E_ABORT);
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]

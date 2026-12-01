@@ -118,16 +118,6 @@ fn activate_msg(hwnd: usize, was: bool, now: bool) -> Option<Msg> {
     (was != now).then(|| Msg::new(hwnd, WM_ACTIVATE, if now { WA_ACTIVE } else { 0 }, 0))
 }
 
-/// `NATIV64_WINDOW_ACTIVE=1` keeps the window reported as the active one: a compositor without a
-/// seat (a headless session, say) never marks the toplevel active, and titles pause their intro
-/// videos while they believe they are in the background.
-fn forced_active() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("NATIV64_WINDOW_ACTIVE").is_ok_and(|v| v != "0" && !v.is_empty())
-    })
-}
-
 /// The gamepad bit of a Linux evdev key code (0 when the key does nothing).
 fn key_button(code: u32) -> u32 {
     match code {
@@ -268,15 +258,17 @@ fn arm_close_exit(armed: &AtomicBool, grace: std::time::Duration) -> bool {
     if armed.swap(true, Ordering::SeqCst) {
         return false;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(grace);
-        let msg = b"nativ64: window closed\n";
-        // SAFETY: async-signal-safe write of a static buffer, then immediate process exit.
-        unsafe {
-            libc::write(2, msg.as_ptr().cast(), msg.len());
-            libc::_exit(0)
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("n64-closetimer".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            let msg = b"nativ64: window closed\n";
+            // SAFETY: async-signal-safe write of a static buffer, then immediate process exit.
+            unsafe {
+                libc::write(2, msg.as_ptr().cast(), msg.len());
+                libc::_exit(0)
+            }
+        });
     true
 }
 
@@ -645,8 +637,7 @@ impl Dispatch<XdgSurface, usize> for State {
             let Some(win) = st.wins.get_mut(&hwnd) else {
                 return;
             };
-            if let Some((hint, mut active, maximized)) = win.pending.take() {
-                active = active || forced_active();
+            if let Some((hint, active, maximized)) = win.pending.take() {
                 if let Some((m, new)) = size_msg(hwnd, win.size, hint, maximized) {
                     win.size = new;
                     st.out.push(m);

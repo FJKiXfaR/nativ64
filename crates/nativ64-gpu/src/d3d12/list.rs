@@ -104,17 +104,11 @@ const _: () = assert!(std::mem::offset_of!(ListData, pipeline_shadow) + 32 + 8 =
 /// The title's layout is the "newer" one of VIctory: every method from the base list's slot 59
 /// on sits two slots later than on PC-derived tables (confirmed by the title's pipeline sync
 /// calls at `+0x418`/`+0x420`). Slots below 59 are as on PC.
-/// The console command-list interface is much longer than the PC one (600 slots); the methods
-/// past the last one we implement answer a clean `E_NOTIMPL` instead of reading past the table.
-static TABLE: SlotTable<600> = list_record::with_recording(
+static TABLE: SlotTable<160> = list_record::with_recording(
     with_child_methods(SlotTable::new(Iface::CommandList).with_iunknown::<ListData>())
         .with(8, get_type as *const ())
         .with(9, close as *const ())
         .with(10, reset as *const ()),
-)
-.with_extension(
-    160,
-    crate::xobj::not_implemented_ext::<{ Iface::CommandList as usize }> as *const (),
 );
 
 unsafe fn data<'a>(this: *mut c_void) -> &'a ListData {
@@ -159,35 +153,7 @@ unsafe fn new_list(
     )
 }
 
-/// `NATIV64_BIND_DEBUG`: prints every pipeline a list binds and whether it has graphics state
-/// (a draw with a compute pipeline bound is skipped by the backend).
-pub(crate) fn bind_debug(where_: &str, pipeline: *mut c_void) {
-    if std::env::var_os("NATIV64_BIND_DEBUG").is_none() {
-        return;
-    }
-    if pipeline.is_null() {
-        eprintln!("nativ64-bind: {where_}: none");
-        return;
-    }
-    let iface =
-        unsafe { crate::xobj::XObject::<crate::d3d12::pipeline::PipelineData>::prefix(pipeline) }
-            .iface();
-    if iface != crate::xobj::Iface::PipelineState {
-        eprintln!("nativ64-bind: {where_}: not a pipeline");
-        return;
-    }
-    // SAFETY: the object is a live pipeline of ours.
-    let d = unsafe { crate::xobj::XObject::<crate::d3d12::pipeline::PipelineData>::data(pipeline) };
-    eprintln!(
-        "nativ64-bind: {where_}: pipeline #{} graphics {} stages {:?}",
-        d.serial,
-        d.graphics.is_some(),
-        d.stages.iter().map(|s| s.name).collect::<Vec<_>>()
-    );
-}
-
 fn initial(pipeline: *mut c_void) -> Vec<Command> {
-    bind_debug("create/reset", pipeline);
     if pipeline.is_null() {
         Vec::new()
     } else {
@@ -316,72 +282,11 @@ pub(crate) unsafe fn upload_memory(this: *mut c_void, size: u64, align: u64) -> 
 /// # Safety
 /// `this` is a live list of ours.
 pub unsafe fn record(this: *mut c_void, command: Command) {
-    if std::env::var_os("NATIV64_CMD_DEBUG").is_some() {
-        cmd_debug(&command);
-    }
     data(this)
         .commands
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(command);
-}
-
-/// `NATIV64_CMD_DEBUG`: the first few hundred commands with the pipeline bound at each draw.
-fn cmd_debug(c: &Command) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    static LAST: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let anomaly = matches!(c, Command::Draw { .. } | Command::DrawIndexed { .. })
-        && !describe_pipeline(LAST.load(Ordering::Relaxed)).contains("graphics true");
-    let name = match c {
-        Command::SetPipeline { pipeline } => {
-            LAST.store(*pipeline, Ordering::Relaxed);
-            format!("set {}", describe_pipeline(*pipeline))
-        }
-        Command::ClearState { pipeline } => {
-            LAST.store(*pipeline, Ordering::Relaxed);
-            format!("clear {}", describe_pipeline(*pipeline))
-        }
-        Command::Draw { .. } => format!(
-            "draw under {}",
-            describe_pipeline(LAST.load(Ordering::Relaxed))
-        ),
-        Command::DrawIndexed { .. } => format!(
-            "draw indexed under {}",
-            describe_pipeline(LAST.load(Ordering::Relaxed))
-        ),
-        Command::Dispatch { .. } => "dispatch".into(),
-        Command::DispatchMesh { .. } | Command::DispatchMeshX { .. } => "mesh".into(),
-        other => format!("{other:?}"),
-    };
-    if n < 400 || anomaly {
-        eprintln!("nativ64-cmd: {name}");
-    }
-}
-
-/// `#serial graphics k [stages]` of a pipeline pointer.
-fn describe_pipeline(ptr: usize) -> String {
-    if ptr == 0 {
-        return "none".into();
-    }
-    let iface = unsafe {
-        crate::xobj::XObject::<crate::d3d12::pipeline::PipelineData>::prefix(ptr as *mut _)
-    }
-    .iface();
-    if iface != crate::xobj::Iface::PipelineState {
-        return "not a pipeline".into();
-    }
-    // SAFETY: the object is a live pipeline of ours.
-    let d = unsafe {
-        crate::xobj::XObject::<crate::d3d12::pipeline::PipelineData>::data(ptr as *mut _)
-    };
-    format!(
-        "#{} graphics {} {:?}",
-        d.serial,
-        d.graphics.is_some(),
-        d.stages.iter().map(|s| s.name).collect::<Vec<_>>()
-    )
 }
 
 #[cfg(test)]

@@ -6,7 +6,6 @@
 //! `NATIV64_DUMP_SHADERS=<dir>` writes every distinct blob a pipeline is created with, with a
 //! text summary; `nativ64-shader <blob>` prints the same summary for a file.
 
-pub mod cache;
 pub mod container;
 pub mod gfx10;
 pub mod io;
@@ -90,36 +89,7 @@ impl ParsedShader {
 /// container and list their slots, with no record.
 pub fn parse(bytes: &[u8]) -> Result<ParsedShader, ShaderError> {
     let c = Container::parse(bytes)?;
-    let dxil: Dxil = match c.dxil() {
-        Ok(d) => d,
-        Err(e) => {
-            // Native-compiled console programs (the upscaler's compute shaders) carry an
-            // `FSPX` program in `ACCC` instead of a `DXIL` part: unpack it into the same native
-            // program the DXIL path produces, so the single translation path takes it.
-            let Some(fspx) = c.fspx() else {
-                return Err(e);
-            };
-            let fspx = match fspx {
-                Ok(p) => p,
-                Err(e) => {
-                    return Err(ShaderError::Unsupported(format!(
-                        "native FSPX console program: {e}"
-                    )))
-                }
-            };
-            let native = NativeProgram::from_fspx(&fspx)?;
-            return Ok(ParsedShader {
-                kind: ProgramKind::Compute,
-                program_version: (6, 0),
-                dxil_version: 0,
-                parts: c.parts.iter().map(|p| (p.fourcc, p.size)).collect(),
-                input_signature: c.signature(b"ISG1")?,
-                output_signature: c.signature(b"OSG1")?,
-                native,
-                native_programs: 1,
-            });
-        }
-    };
+    let dxil: Dxil = c.dxil()?;
     let mut programs = Vec::new();
     for e in dxil.xdat.iter().filter(|e| e.kind == XDAT_NATIVE) {
         programs.push(NativeProgram::parse(dxil.entry(e))?);
@@ -321,40 +291,6 @@ impl ParsedShader {
 /// Blobs already seen this run (parsed once, logged once, dumped once).
 static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
-/// A census of the blobs seen this run (`NATIV64_SHADER_STATS=1`): how many distinct blobs
-/// per stage, how many are FSPX programs, and how the parse went. Printed at power-of-two
-/// counts so a load burst of tens of thousands of blobs stays one line per doubling.
-fn census(stage: &str, len: usize, parsed: &Result<ParsedShader, ShaderError>) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TOTAL: AtomicU64 = AtomicU64::new(0);
-    static FSPX: AtomicU64 = AtomicU64::new(0);
-    static FAILED: AtomicU64 = AtomicU64::new(0);
-    static LINES: AtomicU64 = AtomicU64::new(0);
-    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-    let failed = parsed.is_err();
-    if failed {
-        FAILED.fetch_add(1, Ordering::Relaxed);
-    }
-    let fspx = match parsed {
-        Ok(p) => {
-            p.native.cs.as_ref().is_some_and(|c| c.from_fspx)
-                || p.parts.iter().any(|(f, _)| f == b"ACCC")
-        }
-        Err(e) => e.to_string().contains("FSPX"),
-    };
-    if fspx {
-        FSPX.fetch_add(1, Ordering::Relaxed);
-    }
-    if n.is_power_of_two() || LINES.load(Ordering::Relaxed) == 0 {
-        LINES.fetch_add(1, Ordering::Relaxed);
-        eprintln!(
-            "nativ64: shader census: {n} distinct blobs (last {stage} {len} B), FSPX {} , failed {}",
-            FSPX.load(Ordering::Relaxed),
-            FAILED.load(Ordering::Relaxed)
-        );
-    }
-}
-
 /// Records `hash` as seen; true the first time.
 fn first_time(hash: u64) -> bool {
     SEEN.lock()
@@ -371,33 +307,11 @@ pub fn observe(stage: &str, bytes: &[u8]) {
         return;
     }
     let parsed = parse(bytes);
-    if std::env::var_os("NATIV64_SHADER_STATS").is_some_and(|v| v != "0") {
-        census(stage, bytes.len(), &parsed);
-    }
     if let Err(e) = &parsed {
-        // A loading burst can create thousands of these (the title's pipeline library): print
-        // the first few of each distinct error and count the rest, so the log does not become
-        // the frame time.
-        static COUNTS: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
-        let text = e.to_string();
-        let n = {
-            let mut g = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-            let map = g.get_or_insert_with(std::collections::HashMap::new);
-            let n = map.entry(text.clone()).or_insert(0);
-            *n += 1;
-            *n
-        };
-        if n <= 3 || n.is_power_of_two() {
-            eprintln!(
-                "nativ64: shader {hash:016x} ({stage}, {} bytes): {text}{}",
-                bytes.len(),
-                if n > 3 {
-                    format!(" (x{n} such blobs)")
-                } else {
-                    String::new()
-                }
-            );
-        }
+        eprintln!(
+            "nativ64: shader {hash:016x} ({stage}, {} bytes): {e}",
+            bytes.len()
+        );
     }
     if let Some(dir) = std::env::var_os("NATIV64_DUMP_SHADERS") {
         if let Err(e) = dump(Path::new(&dir), stage, hash, bytes, &parsed) {
@@ -547,115 +461,6 @@ mod tests {
             (b"DXIL", dxil(kind, &entries)),
             (b"PRIV", vec![0; 12]),
         ])
-    }
-
-    /// Parses and translates a dumped FSPX container when `NATIV64_FSPX_BLOB` names one: the
-    /// title's upscaler blobs are not versioned (they are game data), so the check is opt-in.
-    /// Translates every dumped FSPX container in `NATIV64_FSPX_DIR` (the upscaler DLL's
-    /// programs): prints the failures and their first refusal, so a batch can be measured
-    /// without running the title.
-    #[test]
-    fn the_dumped_fspx_programs_translate() {
-        let Some(dir) = std::env::var_os("NATIV64_FSPX_DIR") else {
-            return;
-        };
-        let mut ok = 0;
-        let mut failed = Vec::new();
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .expect("the dump directory")
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "dxbc"))
-            .collect();
-        entries.sort();
-        for path in &entries {
-            let bytes = std::fs::read(path).expect("a blob");
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let p = match parse(&bytes) {
-                Ok(p) => p,
-                Err(e) => {
-                    failed.push(format!("{name}: parse: {e}"));
-                    continue;
-                }
-            };
-            match super::io::translate_stage(&p, &[], None, 32) {
-                Ok(_) => ok += 1,
-                Err(e) => failed.push(format!("{name}: {e}")),
-            }
-        }
-        eprintln!("fspx dump: {} of {} translate", ok, entries.len());
-        for f in &failed {
-            eprintln!("  {f}");
-        }
-        assert!(
-            failed.is_empty(),
-            "{} programs do not translate",
-            failed.len()
-        );
-    }
-
-    #[test]
-    fn a_dumped_fspx_container_translates() {
-        let Some(path) = std::env::var_os("NATIV64_FSPX_BLOB") else {
-            return;
-        };
-        let bytes = std::fs::read(path).expect("the blob path");
-        let p = parse(&bytes).expect("the FSPX container parses");
-        eprintln!("fspx: {}", p.summary());
-        if std::env::var_os("NATIV64_FSPX_DISASM").is_some() {
-            let cs = p.native.cs.as_ref().expect("a compute record");
-            let code = p.native.code(cs);
-            let mut at = 0usize;
-            for i in 0..64 {
-                match crate::shader::gfx10::decode_wave(code, at, cs.wave32()) {
-                    Ok(ins) => {
-                        eprintln!(
-                            "fspx disasm {i} +{at:#x}: {}",
-                            crate::shader::gfx10::disasm_instr(&ins)
-                        );
-                        at += ins.len;
-                    }
-                    Err(e) => {
-                        eprintln!("fspx disasm {i} +{at:#x}: {e:?}");
-                        break;
-                    }
-                }
-            }
-        }
-        match super::io::translate_stage(&p, &[], None, 32) {
-            Ok(t) => eprintln!("fspx: translated to {} words", t.words.len()),
-            Err(e) => panic!("the FSPX program does not translate: {e}"),
-        }
-    }
-
-    #[test]
-    fn an_fspx_compute_container_parses_into_a_native_program() {
-        let fspx = super::container::fspx_tests::synthetic_fspx();
-        let blob = container(&[
-            (b"SFI0", vec![0; 8]),
-            (b"ISG1", sig(&[])),
-            (b"OSG1", sig(&[])),
-            (b"ACCC", fspx),
-        ]);
-        let p = parse(&blob).unwrap();
-        assert_eq!(p.kind, ProgramKind::Compute);
-        let cs = p.native.cs.as_ref().expect("a compute record");
-        assert_eq!(
-            cs.data,
-            StageData::Compute(super::native::CsData {
-                rsrc2: 0x1234,
-                group: [8, 4, 1]
-            })
-        );
-        assert!(!cs.wave32(), "the synthetic packet is wave64");
-        assert_eq!(cs.vgprs, 12);
-        assert_eq!(p.native.code(cs), &[0x11, 0, 0, 0, 0x22, 0, 0, 0]);
-        assert_eq!(cs.used.len(), 1);
-        assert_eq!(cs.layout.len(), 1);
     }
 
     #[test]

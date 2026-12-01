@@ -82,6 +82,7 @@ pub mod process;
 mod scanf;
 pub mod seh;
 mod slots;
+pub mod stall;
 mod topology;
 pub mod vcruntime140;
 pub mod windowing;

@@ -21,9 +21,6 @@ pub enum LaneUse {
     RowShift { amount: u8, zero: bool },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
-    /// `v_readlane s, v, lane` at a constant lane of a value the lanes may disagree on: the
-    /// value that console lane holds (a subgroup shuffle, wave32 only).
-    ReadLane { lane: u8 },
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
     /// the first lane EXEC lets run. A host subgroup narrower than the wave has its own first
     /// lane (`dependence.rs`).
@@ -42,14 +39,6 @@ pub enum LaneUse {
     /// `ds_swizzle_b32` in quad mode, or a DPP `quad_perm` / `dpp8` that stays in the quad of
     /// 4 lanes: lane `k` of each quad reads the source of lane `sel[k]`.
     Quad { sel: [u8; 4] },
-    /// A DPP16 `row_mirror` / `row_half_mirror`: lane `k` of each row of 16 reads the source
-    /// of the row's mirror image, whole or within each half of it.
-    RowMirror { half: bool },
-    /// `v_permlane16_b32` / `v_permlanex16_b32`: lane `k` reads another lane of its 32-lane
-    /// wave, picked by a 4-bit field of a control word (its own 16-lane row, or the other one
-    /// with x16). `fi` takes the inactive lanes' value when the target lane is inactive, else
-    /// the destination keeps its value (`bound` replaces it with zero).
-    PermLane { x16: bool, fi: bool, bound: bool },
     /// A DS swizzle within each group of 32 (bitmask, rotate or FFT mode).
     Swizzle { offset: u16 },
     /// `s_bcnt1_i32` of a lane mask: the number of invocations (of the host's active set)
@@ -720,18 +709,6 @@ pub(super) fn lane_use(
             offset: i.mem.offset as u16,
         });
     }
-    if n == "v_permlane16_b32" || n == "v_permlanex16_b32" {
-        // the shuffle below speaks the host subgroup's lanes: only a wave32 program's 32-lane
-        // wave maps onto one
-        if f.wave32 && !(i.mods.abs != 0 || i.mods.neg != 0 || i.mods.clamp) {
-            return Some(LaneUse::PermLane {
-                x16: n == "v_permlanex16_b32",
-                fi: i.mods.opsel & 1 != 0,
-                bound: i.mods.opsel & 2 != 0,
-            });
-        }
-        return None;
-    }
     if let Some(d) = i.dpp {
         let whole = |s: Src| match s {
             Src::Const(c) => c == u32::MAX,
@@ -757,22 +734,6 @@ pub(super) fn lane_use(
                 amount: (d.ctrl & 15) as u8,
                 zero: d.bound_ctrl,
             });
-        }
-        if d.kind == crate::shader::gfx10::DppKind::Dpp16
-            && d.ctrl == 0x140
-            && d.row_mask == 15
-            && d.bank_mask == 15
-            && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
-        {
-            return Some(LaneUse::RowMirror { half: false });
-        }
-        if d.kind == crate::shader::gfx10::DppKind::Dpp16
-            && d.ctrl == 0x141
-            && d.row_mask == 15
-            && d.bank_mask == 15
-            && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
-        {
-            return Some(LaneUse::RowMirror { half: true });
         }
         return None;
     }
@@ -824,11 +785,6 @@ pub(super) fn lane_use(
         }
         if uniform(src(0)) {
             return Some(LaneUse::Copy);
-        }
-        if f.wave32 {
-            if let Some(lane) = lane_of(src(1)) {
-                return Some(LaneUse::ReadLane { lane });
-            }
         }
         return matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v))
             .then_some(LaneUse::ReadHostLane);

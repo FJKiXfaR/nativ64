@@ -8,11 +8,12 @@
 
 pub mod alu;
 pub mod builder;
+pub mod composite;
 pub mod emit;
 pub mod rect;
 
 pub use alu::Unsupported;
-pub use emit::{translate, translate_io, Host, Probe, SpirvError};
+pub use emit::{translate, translate_io, ComputeDerivatives, Host, Probe, SpirvError};
 
 #[cfg(test)]
 mod gpu;

@@ -56,7 +56,6 @@ pub const fn with_state<const N: usize>(t: SlotTable<N>) -> SlotTable<N> {
 
 /// Slot 11: `ClearState(pipeline)`.
 unsafe extern "win64" fn clear_state(this: *mut c_void, pipeline: *mut c_void) {
-    super::list::bind_debug("clear", pipeline);
     record(
         this,
         Command::ClearState {
@@ -92,7 +91,6 @@ unsafe extern "win64" fn stencil_ref(this: *mut c_void, reference: u32) {
 
 /// Slot 25: `SetPipelineState(pipeline)`.
 unsafe extern "win64" fn set_pipeline(this: *mut c_void, pipeline: *mut c_void) {
-    super::list::bind_debug("set", pipeline);
     record(
         this,
         Command::SetPipeline {

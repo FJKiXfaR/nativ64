@@ -32,12 +32,6 @@ pub const FLAG_DEPTH_STENCIL: u32 = 2;
 /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`.
 pub const FLAG_UNORDERED: u32 = 4;
 
-/// The R32_UINT/R32_SINT color targets, on unless `NATIV64_R32_INT_TARGETS=0` (the bisect
-/// switch for the regression these newly built pipelines can introduce).
-fn r32_int_targets() -> bool {
-    std::env::var("NATIV64_R32_INT_TARGETS").map_or(true, |v| v != "0")
-}
-
 fn info(format: vk::Format, aspect: vk::ImageAspectFlags, bytes: u32) -> Option<FormatInfo> {
     Some(FormatInfo {
         format,
@@ -57,33 +51,16 @@ fn block(format: vk::Format, bytes: u32) -> Option<FormatInfo> {
 }
 
 /// The Vulkan side of DXGI format `dxgi` for a resource created with `flags`.
-/// `format` as its sRGB twin, when it has one (8-bit colour targets).
-fn srgb(format: vk::Format) -> Option<vk::Format> {
-    Some(match format {
-        vk::Format::R8G8B8A8_UNORM => vk::Format::R8G8B8A8_SRGB,
-        vk::Format::B8G8R8A8_UNORM => vk::Format::B8G8R8A8_SRGB,
-        _ => return None,
-    })
-}
-
 pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
     use vk::Format as F;
     let ds = flags & FLAG_DEPTH_STENCIL != 0;
-    let info = match dxgi {
+    match dxgi {
         1 | 2 => info(F::R32G32B32A32_SFLOAT, COLOR, 16),
         3 => info(F::R32G32B32A32_UINT, COLOR, 16),
         9 | 10 => info(F::R16G16B16A16_SFLOAT, COLOR, 8),
         11 => info(F::R16G16B16A16_UNORM, COLOR, 8),
         13 => info(F::R16G16B16A16_SNORM, COLOR, 8),
-        4 => info(F::R32G32B32A32_SINT, COLOR, 16),
-        6 => info(F::R32G32B32_SFLOAT, COLOR, 12),
-        7 => info(F::R32G32B32_UINT, COLOR, 12),
-        8 => info(F::R32G32B32_SINT, COLOR, 12),
-        12 => info(F::R16G16B16A16_UINT, COLOR, 8),
-        14 => info(F::R16G16B16A16_SINT, COLOR, 8),
         15 | 16 => info(F::R32G32_SFLOAT, COLOR, 8),
-        17 => info(F::R32G32_UINT, COLOR, 8),
-        18 => info(F::R32G32_SINT, COLOR, 8),
         19 | 20 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         23 | 24 => info(F::A2B10G10R10_UNORM_PACK32, COLOR, 4),
         26 => info(F::B10G11R11_UFLOAT_PACK32, COLOR, 4),
@@ -96,11 +73,7 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         39 if ds => info(F::D32_SFLOAT, DEPTH, 4),
         39 | 41 => info(F::R32_SFLOAT, COLOR, 4),
         40 => info(F::D32_SFLOAT, DEPTH, 4),
-        // R32_UINT / R32_SINT color targets (visibility buffers, cluster data). The switch is
-        // for bisecting a regression these newly built pipelines can introduce: with 0 they are
-        // refused as before.
-        42 if r32_int_targets() => info(F::R32_UINT, COLOR, 4),
-        43 if r32_int_targets() => info(F::R32_SINT, COLOR, 4),
+        42 => info(F::R32_UINT, COLOR, 4),
         44 | 45 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         48 | 49 => info(F::R8G8_UNORM, COLOR, 2),
         51 => info(F::R8G8_SNORM, COLOR, 2),
@@ -135,17 +108,7 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         97 | 98 => block(F::BC7_UNORM_BLOCK, 16),
         99 => block(F::BC7_SRGB_BLOCK, 16),
         _ => None,
-    }?;
-    // NATIV64_RT_SRGB=1: create 8-bit colour targets as their sRGB twin so the hardware
-    // encodes the fragment output on write (what the console's display controller does at
-    // scan-out; vkCmdBlitImage does not convert the transfer function). For checking the
-    // washed-out look of the 4K target the present fallback shows.
-    if flags & FLAG_RENDER_TARGET != 0 && std::env::var("NATIV64_RT_SRGB").is_ok_and(|v| v != "0") {
-        if let Some(f) = srgb(info.format) {
-            return Some(FormatInfo { format: f, ..info });
-        }
     }
-    Some(info)
 }
 
 /// ClearRenderTargetView accepts numeric floats, even for integer targets. Vulkan requires
@@ -325,14 +288,6 @@ mod tests {
             // SAFETY: clear_color selects uint32 for these formats.
             assert_eq!(unsafe { clear.uint32 }, [1, 17, 65536, 16777216]);
         }
-        // the signed twin and the float forms of R32 stay as they were
-        assert_eq!(
-            lookup(43, FLAG_RENDER_TARGET).unwrap().format,
-            vk::Format::R32_SINT
-        );
-        for t in [39, 41] {
-            assert_eq!(lookup(t, 0).unwrap().format, vk::Format::R32_SFLOAT);
-        }
         let clear = clear_color(vk::Format::R8G8B8A8_UNORM, [0.25, 0.5, 0.75, 1.0]);
         // SAFETY: clear_color selects float32 for a normalized format.
         assert_eq!(unsafe { clear.float32 }, [0.25, 0.5, 0.75, 1.0]);
@@ -495,16 +450,6 @@ mod tests {
         );
         assert!(bc1.compressed);
         assert_eq!(lookup(99, 0).unwrap().format, vk::Format::BC7_SRGB_BLOCK);
-        // integer colour formats the title builds render targets in
-        assert_eq!(
-            lookup(17, FLAG_RENDER_TARGET).unwrap().format,
-            vk::Format::R32G32_UINT
-        );
-        assert_eq!(
-            lookup(18, FLAG_RENDER_TARGET).unwrap().format,
-            vk::Format::R32G32_SINT
-        );
-        assert_eq!(lookup(12, 0).unwrap().format, vk::Format::R16G16B16A16_UINT);
     }
 
     #[test]

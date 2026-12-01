@@ -228,6 +228,7 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
         tx,
     } = *unsafe { Box::from_raw(arg as *mut Boot) };
     let me = tid();
+    set_comm(&format!("g{me}"));
     {
         let mut k = kernel();
         k.threads.insert(me, Arc::downgrade(&obj));
@@ -317,6 +318,50 @@ pub fn create_thread(
     Some((h, id))
 }
 
+/// Longest Linux thread name (`comm`), without the NUL.
+const COMM_MAX: usize = 15;
+
+/// A description as a Linux thread name: printable ASCII only (anything else becomes `_`),
+/// at most [`COMM_MAX`] bytes; `None` when nothing is left (empty description).
+pub(super) fn sanitize_comm(desc: &str) -> Option<String> {
+    let s: String = desc
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(COMM_MAX)
+        .collect();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Names the calling thread (visible in `top -H`, `/proc/<pid>/task/<tid>/comm`).
+fn set_comm(name: &str) {
+    if let Ok(c) = std::ffi::CString::new(name.as_bytes()) {
+        // SAFETY: `c` is NUL-terminated and PR_SET_NAME reads at most 16 bytes of it, so
+        // names are cut to COMM_MAX by the callers.
+        unsafe { libc::prctl(libc::PR_SET_NAME, c.as_ptr()) };
+    }
+}
+
+/// `SetThreadDescription`: renames the Linux thread after the (sanitized) description.
+pub fn set_description(h: Handle, desc: &str) -> bool {
+    let Some(o) = thread_arg(h) else { return false };
+    let target = lock(&as_thread(&o).state).tid;
+    let Some(text) = sanitize_comm(desc) else {
+        return true;
+    };
+    if target == tid() {
+        set_comm(&text);
+        true
+    } else {
+        std::fs::write(format!("/proc/self/task/{target}/comm"), text).is_ok()
+    }
+}
+
 pub fn get_exit_code(h: Handle) -> Option<u32> {
     let o = thread_arg(h)?;
     let code = lock(&as_thread(&o).state).exit_code;
@@ -403,9 +448,32 @@ fn get_affinity(tid: u32) -> Option<u64> {
     }
 }
 
+/// The logical processors (below 64) the process may run on: read before the title first
+/// narrows a thread's affinity (`set_affinity`).
+pub fn process_processors() -> u64 {
+    crate::topology::topology().all
+}
+
+/// Lets the calling thread run on all of `process_processors`. For host worker threads: a new
+/// thread starts with its creator's affinity, which the title may have narrowed to one core.
+pub fn unpin_current_thread() {
+    let all = process_processors();
+    // SAFETY: a zeroed set, filled below `CPU_SETSIZE`, then passed with its size. A refusal
+    // leaves the affinity as it was.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for i in (0..64usize).filter(|i| all >> i & 1 == 1) {
+            libc::CPU_SET(i, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
+    }
+}
+
 /// Sets the affinity of the thread; returns the previous mask or 0 with the last error set.
 /// `!0` means "all processors of the process".
 pub fn set_affinity(h: Handle, mask: usize) -> usize {
+    // before any thread is pinned
+    process_processors();
     let Some(o) = thread_arg(h) else { return 0 };
     let id = lock(&as_thread(&o).state).tid;
     let process = get_affinity(std::process::id()).unwrap_or(0);
@@ -837,6 +905,25 @@ mod tests {
     }
 
     #[test]
+    fn comm_names_are_sanitized() {
+        assert_eq!(sanitize_comm("Render"), Some("Render".into()));
+        assert_eq!(
+            sanitize_comm("Worker Thread 12345678"),
+            Some("Worker Thread 1".into())
+        );
+        assert_eq!(sanitize_comm("é\u{1F600}ab\t"), Some("__ab_".into()));
+        assert_eq!(sanitize_comm(""), None);
+        assert!(sanitize_comm(&"x".repeat(100)).unwrap().len() <= COMM_MAX);
+    }
+
+    #[test]
+    fn description_renames_the_thread() {
+        let comm = |t: u32| std::fs::read_to_string(format!("/proc/self/task/{t}/comm")).unwrap();
+        assert!(set_description(CURRENT_THREAD, "NamedHere"));
+        assert_eq!(comm(tid()).trim(), "NamedHere");
+    }
+
+    #[test]
     fn exported_through_lookup() {
         for f in [
             "CreateThread",
@@ -848,6 +935,7 @@ mod tests {
             "GetThreadPriority",
             "SetThreadPriority",
             "SetThreadAffinityMask",
+            "SetThreadDescription",
             "SwitchToThread",
         ] {
             for m in ["api-ms-win-core-processthreads-l1-1-0.dll", "KERNEL32.dll"] {

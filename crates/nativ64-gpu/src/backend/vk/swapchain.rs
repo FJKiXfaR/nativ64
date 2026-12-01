@@ -73,26 +73,6 @@ fn pick_format_or_opposite(
 
 /// The extent to use: the surface's own when it has one, else the requested size clamped to
 /// what the surface allows.
-/// The present mode `NATIV64_PRESENT_MODE` asks for (`fifo`, `mailbox`, `immediate`), when the
-/// surface supports it; a presentation that can block on a hidden window is a bisection axis, so
-/// `immediate`/`mailbox` never throttle. FIFO is the default (and the fallback when the switch
-/// names an unsupported mode).
-fn pick_present_mode(supported: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    static WANT: std::sync::OnceLock<Option<vk::PresentModeKHR>> = std::sync::OnceLock::new();
-    let want = *WANT.get_or_init(|| {
-        let text = std::env::var("NATIV64_PRESENT_MODE").ok()?;
-        Some(match text.trim().to_ascii_lowercase().as_str() {
-            "mailbox" => vk::PresentModeKHR::MAILBOX,
-            "immediate" => vk::PresentModeKHR::IMMEDIATE,
-            _ => vk::PresentModeKHR::FIFO,
-        })
-    });
-    match want {
-        Some(mode) if supported.contains(&mode) => mode,
-        _ => vk::PresentModeKHR::FIFO,
-    }
-}
-
 fn pick_extent(caps: &vk::SurfaceCapabilitiesKHR, want: (u32, u32)) -> vk::Extent2D {
     if caps.current_extent.width != u32::MAX {
         return caps.current_extent;
@@ -151,12 +131,7 @@ impl Gpu {
             cur: 0,
             want: size,
             stale: true,
-            // NATIV64_PRESENT_SRGB=1 asks the compositor for an sRGB swapchain even when the
-            // presented target is UNORM: the host compositor then applies the transfer
-            // function the console's display controller applies at scan-out. Under test
-            // (whether vkCmdBlitImage converts the transfer function at all).
-            source_srgb: super::format::is_srgb(source)
-                || std::env::var("NATIV64_PRESENT_SRGB").is_ok_and(|v| v != "0"),
+            source_srgb: super::format::is_srgb(source),
         };
         // From here `Drop` cleans up whatever exists.
         // SAFETY: valid handles.
@@ -238,12 +213,6 @@ impl Swapchain<'_> {
                     .get_physical_device_surface_capabilities(g.phys, self.surface),
             )?;
             let extent = pick_extent(&caps, self.want);
-            let supported_modes = vk_try(
-                "vkGetPhysicalDeviceSurfacePresentModesKHR",
-                self.surf_fn
-                    .get_physical_device_surface_present_modes(g.phys, self.surface),
-            )?;
-            let present_mode = pick_present_mode(&supported_modes);
             if extent.width == 0 || extent.height == 0 {
                 return Ok(false);
             }
@@ -291,7 +260,7 @@ impl Swapchain<'_> {
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(alpha)
-                .present_mode(present_mode)
+                .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true)
                 .old_swapchain(old);
             let _ = g.device.device_wait_idle();

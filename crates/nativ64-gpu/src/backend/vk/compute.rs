@@ -108,18 +108,10 @@ impl VkBackend<'_> {
             return Err(Skip::State("no view table".into()));
         };
         let mem = &mut self.draw.mem;
-        let windows = mem.windows();
-        let block = rootblock::fill(
-            &built.rows,
-            &self.draw.list.croot,
-            view_table,
-            &built.code,
-            windows,
-            &mut |a| {
-                let m = mem.translate(a, 1)?;
-                Some((m.address, mem.reach(a)))
-            },
-        )
+        let block = rootblock::fill(&built.rows, &self.draw.list.croot, view_table, &mut |a| {
+            let m = mem.translate(a, 1)?;
+            Some((m.address, mem.reach(a)))
+        })
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),
             rootblock::FillError::Layout(w) => Skip::State(w),
@@ -514,6 +506,39 @@ mod tests {
             "{:?}",
             b.stats
         );
+    }
+
+    #[test]
+    fn the_pipelines_a_submission_misses_are_built_before_it_is_recorded() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipes: Vec<_> = (0..24).map(|_| compute_pipeline(Some(WRITER))).collect();
+        let bad = compute_pipeline(None);
+        // two lists, each pipeline twice, one that cannot be built
+        let list: Vec<_> = pipes
+            .iter()
+            .chain([&bad])
+            .flat_map(|&p| dispatch(p, out, index, table))
+            .collect();
+        let lists = [list.clone(), list];
+        b.draw.prefetch_pipelines(&lists);
+        assert_eq!(
+            (b.draw.pipelines.len(), b.draw.pipelines.built()),
+            (25, 24),
+            "the injected modules reach the worker threads"
+        );
+        b.execute(&lists);
+        assert_eq!(
+            (b.stats.dispatched, b.stats.dispatch_skips.pipeline),
+            (48, 2),
+            "{:?}",
+            b.stats
+        );
+        assert_eq!(b.draw.pipelines.len(), 25);
+        assert_eq!(words_at(out, 2), [0xCAFE_0000, 0xCAFE_0001]);
     }
 
     #[test]

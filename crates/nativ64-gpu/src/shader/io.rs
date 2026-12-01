@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::ops::Range;
 
-use super::container::{ProgramKind, SigElement, Signature};
+use super::container::{SigElement, Signature};
+use super::gfx10;
 use super::ir::{self, EntryRegs, IrError, PS_INPUT_DWORDS};
 use super::native::{PsInput, Record, StageData, VsInput, VsOutput};
 use super::resource::Translated;
@@ -193,9 +194,6 @@ pub struct CsIo {
     pub used: Vec<CsUsed>,
     /// LDS size in bytes.
     pub lds_bytes: u32,
-    /// The program came from an unpacked FSPX container (its buffer descriptors' words are
-    /// read as numbers by the FFX code).
-    pub from_fspx: bool,
 }
 
 /// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
@@ -274,20 +272,6 @@ impl StageIo {
         used.iter()
             .find(|u| u.sgpr == sgpr && u.offset == offset)
             .map(|u| u.kind)
-    }
-
-    /// The kind of every descriptor of the table in user SGPR `sgpr`, when every row that names
-    /// the table names the same one: an image whose descriptor is loaded at a run-time offset
-    /// (no row names that offset) can still tell its SRV from a UAV.
-    pub fn descriptor_kind_only(&self, sgpr: u16) -> Option<u8> {
-        let used = match self {
-            Self::Compute(c) => &c.used,
-            Self::Mesh(m) => &m.used,
-            _ => return None,
-        };
-        let mut kinds = used.iter().filter(|u| u.sgpr == sgpr).map(|u| u.kind);
-        let first = kinds.next()?;
-        kinds.all(|k| k == first).then_some(first)
     }
 
     /// Whether a used-resource row calls some descriptor a UAV (compute and mesh programs;
@@ -641,7 +625,6 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         thread_ids: d.thread_id_vgprs(),
         used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
-        from_fspx: rec.from_fspx,
     })
 }
 
@@ -904,21 +887,10 @@ fn translate_stage_blend_on(
     refuse_entry(rec).map_err(StageError::Spirv)?;
     let code = stage_code(p, rec);
     let regs = EntryRegs::from_stage(rec);
-    let func = ir::build(&code, rec.entry as usize, rec.wave32(), &regs).map_err(StageError::Ir)?;
+    let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    st.exchange = refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec))
-        .map_err(StageError::Spirv)?;
-    // the root block's `code_base[slot]`: which stage's code buffer `s_getpc` reads
-    let slot = match p.kind {
-        ProgramKind::Vertex => 0,
-        ProgramKind::Pixel => 1,
-        ProgramKind::Compute => 2,
-        ProgramKind::Mesh => 3,
-        ProgramKind::Amplification => 4,
-        ProgramKind::Geometry | ProgramKind::Hull | ProgramKind::Domain => 0,
-        ProgramKind::Other(_) => 0,
-    };
-    spirv::translate_io(&func, &st, &io, host, slot).map_err(StageError::Spirv)
+    st.exchange = refuse_stage_wave(&func, &st, subgroup_size, rec).map_err(StageError::Spirv)?;
+    spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)
 }
 
 /// Translates a VS+PS (or mesh+PS) pair with the locations they share. The static samplers are one list

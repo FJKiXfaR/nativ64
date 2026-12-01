@@ -12,7 +12,7 @@ pub mod vk;
 use crate::d3d12::command::{Command, Rect};
 use nativ64::windowing::{main_window, window_client_size, window_surface};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// What the queue and `PresentX` ask of a backend. Every `execute` completes before it
 /// returns (the first synchronisation step of docs/gpu.md).
@@ -20,9 +20,9 @@ pub trait Backend: Send {
     fn name(&self) -> &'static str;
     /// Replay `lists` in order.
     fn execute(&mut self, lists: &[Vec<Command>]);
-    /// Show `resource` (a resource of ours, as a pointer) after the earlier submissions,
-    /// restricted to `rect` when given.
-    fn present(&mut self, resource: usize, rect: Option<Rect>);
+    /// Show the `PresentX` planes (a resource of ours, as a pointer, and the source rectangle
+    /// when given, each) after the earlier submissions: plane 1 over plane 0.
+    fn present(&mut self, planes: &[(usize, Option<Rect>)]);
 }
 
 /// Counts and completes at once.
@@ -42,9 +42,8 @@ impl Backend for NullBackend {
         self.commands += lists.iter().map(|l| l.len() as u64).sum::<u64>();
         trace::execute(lists);
     }
-    fn present(&mut self, _: usize, _: Option<Rect>) {
+    fn present(&mut self, _: &[(usize, Option<Rect>)]) {
         self.presents += 1;
-        nativ64::apitrace::note_present();
         trace::present(None);
     }
 }
@@ -61,12 +60,10 @@ impl Backend for VulkanBackend {
         "vulkan"
     }
     fn execute(&mut self, lists: &[Vec<Command>]) {
-        let _call = nativ64::apitrace::enter("gpu.execute");
         trace::execute(lists);
         self.0.execute(lists);
     }
-    fn present(&mut self, resource: usize, rect: Option<Rect>) {
-        let _call = nativ64::apitrace::enter("gpu.present");
+    fn present(&mut self, planes: &[(usize, Option<Rect>)]) {
         let window = main_window().and_then(|hwnd| {
             let surface = window_surface(hwnd)?;
             let size = window_client_size(hwnd)
@@ -88,7 +85,7 @@ impl Backend for VulkanBackend {
             a.target - b.target,
             a.state - b.state
         )));
-        self.0.present(resource, rect, window);
+        self.0.present_planes(planes, window);
     }
 }
 
@@ -106,6 +103,21 @@ fn dump_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The device is never dropped: a title that leaves through `exit` writes its pipeline cache
+/// from here (`_exit` and crashes keep the saver thread's last write).
+fn save_at_exit(gpu: &'static vk::Gpu) {
+    static GPU: OnceLock<&vk::Gpu> = OnceLock::new();
+    extern "C" fn save() {
+        if let Some(gpu) = GPU.get() {
+            gpu.save_pipeline_cache();
+        }
+    }
+    if GPU.set(gpu).is_ok() {
+        // SAFETY: `save` is a plain function of this library, which is never unloaded.
+        unsafe { libc::atexit(save) };
+    }
+}
+
 /// The backend for this run, and whether to choose again at the next call.
 fn select() -> (Box<dyn Backend>, bool) {
     let null = |retry| (Box::new(NullBackend::default()) as Box<dyn Backend>, retry);
@@ -120,7 +132,7 @@ fn select() -> (Box<dyn Backend>, bool) {
         return null(true);
     }
     match vk::Gpu::open() {
-        Ok(gpu) => {
+        Ok(mut gpu) => {
             eprintln!(
                 "nativ64-gpu: Vulkan backend on {} ({})",
                 gpu.name(),
@@ -132,7 +144,9 @@ fn select() -> (Box<dyn Backend>, bool) {
                     "headless"
                 }
             );
+            gpu.persist_pipelines();
             let gpu: &'static vk::Gpu = Box::leak(Box::new(gpu));
+            save_at_exit(gpu);
             let mut b = vk::VkBackend::new(gpu);
             if let Some(d) = dump {
                 b.set_dump_dir(d);
@@ -163,7 +177,7 @@ mod tests {
     fn null_backend_counts() {
         let mut n = NullBackend::default();
         n.execute(&[vec![Command::Topology(4)], vec![]]);
-        n.present(0, None);
+        n.present(&[(0, None)]);
         assert_eq!((n.lists, n.commands, n.presents), (2, 1, 1));
     }
 }

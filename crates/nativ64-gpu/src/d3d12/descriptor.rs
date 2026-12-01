@@ -93,7 +93,7 @@ impl Drop for Memory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|r| *r != range);
-        nativ64::api_ms_win_core_memory::note_change_tag(range.0, range.1, 6);
+        nativ64::api_ms_win_core_memory::note_change(range.0, range.1);
         // SAFETY: allocated with this layout.
         unsafe { std::alloc::dealloc(self.at, self.layout) };
     }
@@ -1322,32 +1322,6 @@ mod tests {
     fn create(d: HeapDesc, p: Placement, out: &mut *mut c_void) -> HRESULT {
         let e = Extended(d, p);
         unsafe { create_descriptor_heap(std::ptr::null_mut(), &e.0, &DESCRIPTOR_HEAP_IIDS[0], out) }
-    }
-
-    #[test]
-    fn rewriting_a_view_reuses_its_registry_index() {
-        unsafe {
-            // Other tests of this module record views in parallel: the registry index is stable
-            // but the global count is not.
-            let made = View::Constant(0x1234_0000, 256);
-            let mut slot = [0u32; 4];
-            record(slot.as_mut_ptr() as u64, made.clone());
-            let index = registry_index_at(slot.as_mut_ptr() as u64).unwrap() as usize;
-            // The same view in another slot: same index, no new entry.
-            let mut other = [0u32; 4];
-            record(other.as_mut_ptr() as u64, made.clone());
-            assert_eq!(
-                registry_index_at(other.as_mut_ptr() as u64),
-                Some(index as u32)
-            );
-            assert_eq!(view_at(index), Some(made.clone()));
-            assert_eq!(view(slot.as_mut_ptr() as u64), Some(made));
-            // A different view gets its own index.
-            record(other.as_mut_ptr() as u64, View::Constant(0x1234_1000, 256));
-            let second = registry_index_at(other.as_mut_ptr() as u64).unwrap() as usize;
-            assert_ne!(second, index);
-            assert_eq!(view_at(second), Some(View::Constant(0x1234_1000, 256)));
-        }
     }
 
     #[test]

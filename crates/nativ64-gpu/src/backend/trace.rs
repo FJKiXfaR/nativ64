@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use crate::d3d12::command::Command;
 
 /// What one frame (the commands between two presents) did.
-#[derive(Default, Debug, PartialEq, Eq, Clone)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct FrameTrace {
     pub draw: u32,
     pub draw_indexed: u32,
@@ -116,21 +116,6 @@ fn with_tracer(f: impl FnOnce(&mut Tracer)) {
 /// Counts the commands of `lists` into the current frame.
 pub fn execute(lists: &[Vec<Command>]) {
     with_tracer(|t| t.execute(lists));
-}
-
-/// The frame in progress's line, for a backend that is about to submit it (`NATIV64_TRACE_DRAWS`):
-/// the line a crash or a hung fence takes away is not printed at the present that never comes.
-pub fn pending_line() -> Option<String> {
-    if !enabled() {
-        return None;
-    }
-    let mut line = None;
-    with_tracer(|t| {
-        let mut f = t.frame.clone();
-        f.replay = None;
-        line = Some(f.line(t.frames + 1));
-    });
-    line
 }
 
 /// A frame was presented: prints its line when wanted, flushes `pipelines.txt`. `replay` is

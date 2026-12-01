@@ -70,8 +70,6 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
         | LaneUse::Quad { .. }
-        | LaneUse::RowMirror { .. }
-        | LaneUse::PermLane { .. }
         | LaneUse::Swizzle { .. } => None,
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip => None,
@@ -79,7 +77,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         LaneUse::BallotCount => Some("a lane count of a mask"),
         LaneUse::FirstSet | LaneUse::MaskFirst => Some("the first lane of a mask"),
         LaneUse::FirstLane => Some("the first active lane"),
-        LaneUse::ReadHostLane | LaneUse::ReadLane { .. } => Some("a read of another lane"),
+        LaneUse::ReadHostLane => Some("a read of another lane"),
         LaneUse::Rank { .. } => Some("a rank in a mask"),
         LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. } => {
             let uniform = inst

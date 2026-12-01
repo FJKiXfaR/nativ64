@@ -629,16 +629,24 @@ struct Tr<'a> {
     /// The invocations of a wave probe (`translate_wave`); `None` for one lane or a stage.
     wave_lanes: Option<u32>,
     extra_iface: Vec<u32>,
-    /// Which `code_base` dword of the root block `s_getpc` reads (the stage's slot).
-    code_slot: u32,
-    /// `Src::CodeLo/CodeHi` values materialized so far; a program that computes hundreds of
-    /// addresses into its own code makes a huge module (one corpus compute shader translated to
-    /// 22 MB of SPIR-V and the driver spent minutes compiling it), so past a limit the stage is
-    /// refused rather than risking the pipeline build.
-    code_reads: u32,
-    /// Read-only native constant arrays (`code_data.rs`), shared by loads of the same byte
-    /// range: the proven PC-relative constant loads are materialized as SPIR-V constants.
+    /// Read-only native constant arrays, shared by loads of the same byte range.
     code_arrays: HashMap<(u32, u32), u32>,
+}
+
+/// The enabled compute-derivative extension; NV and KHR use the same linear quad layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeDerivatives {
+    Nv,
+    Khr,
+}
+
+impl ComputeDerivatives {
+    pub(crate) fn spirv_extension(self) -> &'static str {
+        match self {
+            Self::Nv => "SPV_NV_compute_shader_derivatives",
+            Self::Khr => "SPV_KHR_compute_shader_derivatives",
+        }
+    }
 }
 
 /// What the host running the module offers, as far as the translator must know: a capability it
@@ -648,16 +656,21 @@ struct Tr<'a> {
 pub struct Host {
     /// `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`): 64-bit image atomics.
     pub image_int64: bool,
+    /// `shaderSharedInt64Atomics`: native 64-bit LDS atomics.
+    pub shared_int64: bool,
+    /// KHR/NV `computeDerivativeGroupLinear`, enabled on the logical device.
+    pub compute_derivatives: Option<ComputeDerivatives>,
 }
 
 impl Default for Host {
     fn default() -> Self {
-        Self { image_int64: true }
+        Self {
+            image_int64: true,
+            shared_int64: true,
+            compute_derivatives: Some(ComputeDerivatives::Khr),
+        }
     }
 }
-
-/// Most program-address values (`s_getpc` escapes) one stage may materialize.
-const MAX_CODE_READS: u32 = 1024;
 
 /// Translates a structured program to the probe module.
 pub fn translate(f: &Func, s: &Structured) -> Result<Probe, SpirvError> {
@@ -673,7 +686,7 @@ pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Pro
 }
 
 fn probe(f: &Func, s: &Structured, lanes: Option<u32>) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, Host::default(), 0)?;
+    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, Host::default())?;
     Ok(Probe {
         words,
         inputs,
@@ -688,16 +701,14 @@ pub fn translate_io(
     s: &Structured,
     io: &StageIo,
     host: Host,
-    code_slot: u32,
 ) -> Result<Translated, SpirvError> {
-    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, host, code_slot)?;
+    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, host)?;
     Ok(Translated {
         words,
         samplers,
         images: flags.0,
         storage_images: flags.2,
         memory_addresses: flags.1,
-        code: flags.3,
     })
 }
 
@@ -706,7 +717,7 @@ type Built = (
     Vec<Reg>,
     Vec<(Reg, bool)>,
     Vec<SamplerDesc>,
-    (bool, bool, bool, bool),
+    (bool, bool, bool),
 );
 
 fn build<'a>(
@@ -715,7 +726,6 @@ fn build<'a>(
     io: Option<&'a StageIo>,
     lanes: Option<u32>,
     host: Host,
-    code_slot: u32,
 ) -> Result<Built, SpirvError> {
     let mut g = Gen::new();
     let (tu, tb) = (g.t_u32(), g.t_bool());
@@ -774,12 +784,7 @@ fn build<'a>(
     let stage = match io {
         Some(io) => Some(stage::Stage::new(
             io,
-            resource::analyze(
-                f,
-                io.tables(),
-                &s.masks.lanes,
-                matches!(io, StageIo::Compute(c) if c.from_fspx),
-            )?,
+            resource::analyze(f, io.tables(), &s.masks.lanes)?,
         )),
         None => None,
     };
@@ -827,8 +832,6 @@ fn build<'a>(
         local_id: None,
         wave_lanes: lanes,
         extra_iface: Vec::new(),
-        code_slot,
-        code_reads: 0,
         code_arrays: HashMap::new(),
     };
     let entry = t.g.m.id();
@@ -871,7 +874,7 @@ fn build<'a>(
         t.g.m.add_function(&words);
     }
     let mut samplers = Vec::new();
-    let mut flags = (false, false, false, false);
+    let mut flags = (false, false, false);
     iface.extend(std::mem::take(&mut t.extra_iface));
     if t.g.wave {
         // the host's active set at a subgroup operation is the set of invocations whose
@@ -983,38 +986,14 @@ impl Tr<'_> {
             }
             Src::Const(c) => Opd::V(self.g.k(c)),
             Src::Undef => Opd::V(self.g.k(0)),
-            Src::CodeLo(o) => {
-                self.code_read()?;
-                // the backend puts the device address of this stage's code buffer in the root
-                // block; the console value is the address of the code after this instruction
-                let base = self.code_base()?;
-                let k = self.k64(u64::from(o));
-                let at = self.add64(base, k);
-                let tu = self.g.t_u32();
-                Opd::V(self.g.op(Op::UConvert, tu, &[at]))
-            }
-            Src::CodeHi => {
-                self.code_read()?;
-                let base = self.code_base()?;
-                let t64 = self.t64();
-                let shift = self.g.k(32);
-                let hi = self.g.op(Op::ShiftRightLogical, t64, &[base, shift]);
-                let tu = self.g.t_u32();
-                Opd::V(self.g.op(Op::UConvert, tu, &[hi]))
+            Src::CodeLo(_) | Src::CodeHi => {
+                return Err(SpirvError::Unsupported(Unsupported {
+                    chunk: 9,
+                    op: "the program's own address outside a proven PC-relative constant load"
+                        .to_string(),
+                }))
             }
         })
-    }
-
-    /// Counts a materialized program-address value, refusing past [`MAX_CODE_READS`].
-    fn code_read(&mut self) -> R<()> {
-        self.code_reads += 1;
-        if self.code_reads > MAX_CODE_READS {
-            return Err(SpirvError::Unsupported(Unsupported {
-                chunk: 9,
-                op: "more program-address accesses than the translator accepts".to_string(),
-            }));
-        }
-        Ok(())
     }
 
     fn write(&mut self, reg: Reg, val: Val, o: Opd<Gen>) -> R<()> {
@@ -1048,47 +1027,6 @@ impl Tr<'_> {
         Ok(())
     }
 
-    /// `s_wqm_b32`/`s_wqm_b64`: the whole-quad-mode mask of the source: lane `l` of the result
-    /// is set iff any lane of `l`'s quad is set in the source (`s_wqm`'s documented purpose: it
-    /// lets the helper invocations of a quad run where a pixel shader needs neighbouring lanes).
-    /// Each result dword is written as a mask, so later `readfirstlane`/branch decisions see the
-    /// expanded EXEC.
-    fn wqm(&mut self, i: &Inst) -> R<()> {
-        let words = if i.instr.name().ends_with("_b64") {
-            2
-        } else {
-            1
-        };
-        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
-        for k in 0..words {
-            let Some(&src) = i.srcs.first().and_then(|s| s.get(k)) else {
-                return bad("an s_wqm without its source dwords");
-            };
-            let x = self.read(src)?;
-            let x = match x {
-                Opd::B(b) => b,
-                Opd::V(v) => {
-                    let zero = self.g.k(0);
-                    self.g.op(Op::INotEqual, tb, &[v, zero])
-                }
-            };
-            let (one, zero) = (self.g.k(1), self.g.k(0));
-            let x = self.g.select(x, one, zero);
-            let mut any = self.g.quad_broadcast(x, 0);
-            for lane in 1..4 {
-                let q = self.g.quad_broadcast(x, lane);
-                let or = self.g.op(Op::BitwiseOr, tu, &[any, q]);
-                any = or;
-            }
-            let any = self.g.op(Op::INotEqual, tb, &[any, zero]);
-            let Some(&(reg, val)) = i.dsts.get(k) else {
-                return bad("an s_wqm without its destination dwords");
-            };
-            self.write(reg, val, Opd::B(any))?;
-        }
-        Ok(())
-    }
-
     fn code(&mut self, b: usize) -> R<()> {
         let f = self.f;
         let blk = &f.blocks[b];
@@ -1099,14 +1037,17 @@ impl Tr<'_> {
                 }
                 continue;
             }
-            // uses the proven constant-load path did not take fall through to the generic
-            // own-address translation (`read`): the backend imports the code buffer and names
-            // it in the root block
-            let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
-            if i.instr.name().starts_with("s_wqm_") {
-                self.wqm(i)?;
-                continue;
+            if i.srcs
+                .iter()
+                .flatten()
+                .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi))
+            {
+                return Err(SpirvError::Unsupported(Unsupported {
+                    chunk: 9,
+                    op: format!("the program's own address outside a proven PC-relative constant load: {} at +{:#x}", i.instr.name(), i.instr.at),
+                }));
             }
+            let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
             match lane_use {
                 // a spill slot is one scalar variable per lane used; EXEC does not gate it
                 Some(LaneUse::SlotWrite { vgpr, lane }) => {
@@ -1135,7 +1076,6 @@ impl Tr<'_> {
                     continue;
                 }
                 Some(LaneUse::WaveSkip) => continue,
-                // a lane mask word, or its first set bit, as data
                 Some(u @ (LaneUse::MaskFirst | LaneUse::MaskWord { .. })) => {
                     let words = self.mask_words(i)?;
                     let r = match u {
@@ -1145,21 +1085,6 @@ impl Tr<'_> {
                     let (reg, val) = i.dsts[0];
                     let pred = self.exec_pred(b, k, i)?;
                     self.guarded(pred, |t| t.write(reg, val, Opd::V(r)))?;
-                    continue;
-                }
-                // a constant lane of a per-lane value: the subgroup shuffle of that lane
-                Some(LaneUse::ReadLane { lane }) => {
-                    if !i.instr.wave32 {
-                        return bad("a constant-lane v_readlane in a wave64 program");
-                    }
-                    let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
-                    else {
-                        return bad("a v_readlane of something that is not a dword");
-                    };
-                    let lane = self.g.k(u32::from(lane));
-                    let r = self.g.shuffle(x, lane);
-                    let (reg, val) = i.dsts[0];
-                    self.write(reg, val, Opd::V(r))?;
                     continue;
                 }
                 // the first lane EXEC lets run: the host's first active invocation, or, where
@@ -1251,105 +1176,6 @@ impl Tr<'_> {
                 srcs.push(v);
             }
             let mut wave = Wave::None;
-            if let Some(LaneUse::RowMirror { half }) = lane_use {
-                let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
-                    return bad("a DPP mirror of something that is not a dword");
-                };
-                // lane `k` of each row of 16 reads the row's mirror image (within the row's
-                // halves for row_half_mirror); the row and its halves stay in the host subgroup
-                let tu = self.g.t_u32();
-                let Some(lane) = self.lane_index(i.instr.wave32)? else {
-                    return bad("a DPP mirror without the lane index");
-                };
-                let fifteen = self.g.k(15);
-                let row = self.g.op(Op::BitwiseAnd, tu, &[lane, fifteen]);
-                let sel = if half {
-                    let seven = self.g.k(7);
-                    let low = self.g.op(Op::BitwiseAnd, tu, &[row, seven]);
-                    let low = self.g.op(Op::ISub, tu, &[seven, low]);
-                    let eight = self.g.k(8);
-                    let high = self.g.op(Op::BitwiseAnd, tu, &[row, eight]);
-                    self.g.op(Op::BitwiseOr, tu, &[high, low])
-                } else {
-                    self.g.op(Op::ISub, tu, &[fifteen, row])
-                };
-                let not15 = self.g.k(!15u32);
-                let base = self.g.op(Op::BitwiseAnd, tu, &[lane, not15]);
-                let target = self.g.op(Op::BitwiseOr, tu, &[base, sel]);
-                srcs[0][0] = Opd::V(self.g.shuffle(x, target));
-                wave = Wave::Source;
-            }
-            if let Some(LaneUse::PermLane { x16, fi, bound }) = lane_use {
-                let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
-                    return bad("a permute of something that is not a dword");
-                };
-
-                let ty = self.g.t_bool();
-                let tu = self.g.t_u32();
-                let Some(lane) = self.lane_index(i.instr.wave32)? else {
-                    return bad("a lane permute without the lane index");
-                };
-                let fifteen = self.g.k(15);
-                let row = self.g.op(Op::BitwiseAnd, tu, &[lane, fifteen]);
-                let eight = self.g.k(8);
-                let lo8 = self.g.op(Op::ULessThan, ty, &[row, eight]);
-                let c1 = self.dword_of(srcs.get(1).and_then(|d| d.first()).copied());
-                let c2 = self.dword_of(srcs.get(2).and_then(|d| d.first()).copied());
-                let w = self.g.select(lo8, c1, c2);
-                let seven = self.g.k(7);
-                let q = self.g.op(Op::BitwiseAnd, tu, &[lane, seven]);
-                let two = self.g.k(2);
-                let shift = self.g.op(Op::ShiftLeftLogical, tu, &[q, two]);
-                let nsel = self.g.op(Op::ShiftRightLogical, tu, &[w, shift]);
-                let nsel = self.g.op(Op::BitwiseAnd, tu, &[nsel, fifteen]);
-                let not31 = self.g.k(!31u32);
-                let base = self.g.op(Op::BitwiseAnd, tu, &[lane, not31]);
-                let sixteen = self.g.k(16);
-                let mut row = self.g.op(Op::BitwiseAnd, tu, &[lane, sixteen]);
-                if x16 {
-                    let x = self.g.op(Op::BitwiseXor, tu, &[row, sixteen]);
-                    row = self.g.op(Op::BitwiseAnd, tu, &[x, sixteen]);
-                }
-                let target = self.g.op(Op::BitwiseOr, tu, &[base, row]);
-                let target = self.g.op(Op::BitwiseOr, tu, &[target, nsel]);
-                let v = self.g.shuffle(x, target);
-                let ok = if fi {
-                    self.g.kb(true)
-                } else {
-                    match self.exec_pred(b, k, i)? {
-                        Some(pred) => {
-                            let bits = self.g.ballot(pred);
-                            let word = self.g.op(Op::CompositeExtract, tu, &[bits, 0]);
-                            let bit = self.g.op(Op::ShiftRightLogical, tu, &[word, target]);
-                            let one = self.g.k(1);
-                            let bit = self.g.op(Op::BitwiseAnd, tu, &[bit, one]);
-                            let zero = self.g.k(0);
-                            self.g.op(Op::INotEqual, ty, &[bit, zero])
-                        }
-                        None => self.g.kb(true),
-                    }
-                };
-                let old = match i.imps.iter().find(|(r, _)| *r == i.dsts[0].0) {
-                    Some(&(_, s)) => self.read(s)?,
-                    None => Opd::V(v),
-                };
-                let old = match old {
-                    Opd::V(x) => x,
-                    Opd::B(b) => {
-                        let (one, zero) = (self.g.k(1), self.g.k(0));
-                        self.g.select(b, one, zero)
-                    }
-                };
-                let zero = self.g.k(0);
-                let r = if bound {
-                    self.g.select(ok, v, zero)
-                } else {
-                    self.g.select(ok, v, old)
-                };
-                let (reg, val) = i.dsts[0];
-                self.write(reg, val, Opd::V(r))?;
-                continue;
-            }
             if let Some(LaneUse::Quad { sel }) = lane_use {
                 let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
                     return bad("a quad operation on something that is not a dword");
@@ -1545,18 +1371,6 @@ impl Tr<'_> {
                 self.g.op(Op::INotEqual, tb, &[v, z])
             }
         }))
-    }
-
-    /// An operand as a 32-bit dword (a lane-mask bit becomes 0 or 1); zero when absent.
-    fn dword_of(&mut self, o: Option<Opd<Gen>>) -> u32 {
-        match o {
-            Some(Opd::V(v)) => v,
-            Some(Opd::B(b)) => {
-                let (one, zero) = (self.g.k(1), self.g.k(0));
-                self.g.select(b, one, zero)
-            }
-            None => self.g.k(0),
-        }
     }
 
     /// The lane's bit of a lane mask operand (its dwords are all the lane's bit; zeros
@@ -1848,21 +1662,6 @@ impl Tr<'_> {
         Ok(if set { nz } else { self.g.bnot(nz) })
     }
 
-    /// Whether any instruction of these nodes is an `s_barrier`.
-    fn nodes_have_barrier(&self, ns: &[Node]) -> bool {
-        ns.iter().any(|n| match n {
-            Node::Code(b) => self.f.blocks[*b]
-                .insts
-                .iter()
-                .any(|i| i.instr.name() == "s_barrier"),
-            Node::Block { body, .. } | Node::Loop { body, .. } => self.nodes_have_barrier(body),
-            Node::If { taken, fall, .. } => {
-                self.nodes_have_barrier(taken) || self.nodes_have_barrier(fall)
-            }
-            _ => false,
-        })
-    }
-
     fn nodes(&mut self, ns: &[Node]) -> R<()> {
         for n in ns {
             self.node(n)?;
@@ -1969,24 +1768,10 @@ impl Tr<'_> {
                 let Some(&c) = self.conds.get(head) else {
                     return bad("an If without the condition of its block");
                 };
-                let lane = matches!(self.s.branches.get(*head), Some(Some(BranchKind::Lane(_))));
-                // A console barrier inside a per-lane branch runs once per wave (EXEC does not
-                // gate it), and a valid program lets every wave reach it. Entering such a
-                // branch when any lane of the wave wants it keeps the barrier reachable by all
-                // invocations, which is what a Vulkan workgroup barrier needs; the lanes that
-                // enter without wanting the branch keep the console's masked-off behaviour for
-                // the values they do not write.
-                // Only compute programs: a mesh program's barrier placement is stricter (its
-                // shared memory is written by only some invocations), and the other stages have
-                // no barrier at all.
-                let barrier = lane
-                    && self.is_compute()
-                    && (self.nodes_have_barrier(taken) || self.nodes_have_barrier(fall));
-                let c = if barrier { self.g.any(c) } else { c };
                 let (t, e, merge) = (self.g.m.id(), self.g.m.id(), self.g.m.id());
                 self.g.op0(Op::SelectionMerge, &[merge, 0]);
                 self.g.term(Op::BranchConditional, &[c, t, e]);
-                let lane = lane && !barrier;
+                let lane = matches!(self.s.branches.get(*head), Some(Some(BranchKind::Lane(_))));
                 self.lane_ifs += u32::from(lane);
                 for (l, arm) in [(t, taken), (e, fall)] {
                     self.g.label(l);

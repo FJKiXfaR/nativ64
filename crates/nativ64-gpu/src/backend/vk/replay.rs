@@ -282,18 +282,6 @@ pub struct VkBackend<'g> {
     pub(super) frames: u64,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
-    /// The colour targets the draws of the frame being recorded wrote to `(resource, w, h)`:
-    /// `PresentX` falls back to the largest of them when the resource it names was not drawn
-    /// (see `present_source`; the console's display controller scans out a plane resource we
-    /// cannot name yet).
-    pub(super) frame_targets: Vec<(usize, u32, u32)>,
-    /// Creation order of the colour targets (the newest one is usually the current screen:
-    /// a UI opened later is a newer resource than the video/logo target behind it).
-    pub(super) created_seq: std::collections::HashMap<usize, u64>,
-    /// Draw calls per colour target in the frame being recorded: a UI/composite target is
-    /// drawn many times (a text/sprite pass), a full-screen video target once or twice.
-    pub(super) frame_draws: std::collections::HashMap<usize, u32>,
-    pub(super) next_seq: u64,
     /// The addresses of evicted images not made again since (upload counters): at most one
     /// per address a texture was made at.
     pub(super) evicted_at: HashSet<u64>,
@@ -310,6 +298,9 @@ pub struct VkBackend<'g> {
     /// While the textures only a whole-heap shader could read are made: they take the room
     /// under `extra_budget` and evict nothing.
     pub(super) extra: bool,
+    /// The compositor of multi-plane presents: None before the first, Some(None) if it
+    /// could not be made.
+    pub(super) compositor: Option<Option<super::composite::Compositor>>,
     /// An image found no room in this round of extras.
     pub(super) extra_full: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
@@ -441,11 +432,6 @@ pub(super) fn stage_bytes(g: &Gpu, data: &[u8], staging: &mut Vec<Staging>) -> R
 }
 
 impl<'g> VkBackend<'g> {
-    /// Builds every pipeline dump in `dir` into the driver's pipeline cache (offline warm-up).
-    pub fn precompile(&mut self, dir: &std::path::Path) -> std::result::Result<usize, String> {
-        super::pdump::build_all(self.gpu, &mut self.draw, dir)
-    }
-
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,
@@ -460,15 +446,12 @@ impl<'g> VkBackend<'g> {
             frames: 0,
             dd: Default::default(),
             evicted_at: HashSet::new(),
-            frame_targets: Vec::new(),
-            created_seq: std::collections::HashMap::new(),
-            frame_draws: std::collections::HashMap::new(),
-            next_seq: 0,
             mem_report: None,
             image_live: 0,
             alloc_budget: u64::MAX,
             hard_budget: u64::MAX,
             extra: false,
+            compositor: None,
             extra_full: false,
             full_at: None,
             #[cfg(test)]
@@ -482,6 +465,8 @@ impl<'g> VkBackend<'g> {
     /// Replay `lists` in order and wait for the GPU to be idle.
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
         let gpu = self.gpu;
+        // pipeline compiles and memory imports can hold the title up for tens of seconds
+        let _busy = nativ64::stall::busy();
         let t0 = std::time::Instant::now();
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
@@ -542,7 +527,7 @@ impl<'g> VkBackend<'g> {
                 passes += 1;
                 self.tex.staged = 0;
                 self.tex.more = false;
-                let r = gpu.submit_once_what("a texture sync", |d, cb| {
+                let r = gpu.submit_once(|d, cb| {
                     let t = super::profile::start();
                     self.sync_textures(d, cb);
                     super::profile::stop(super::profile::Phase::SyncRec, t);
@@ -563,14 +548,11 @@ impl<'g> VkBackend<'g> {
         let _step = super::profile::step(super::profile::Step::Record);
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
-        if let Some(line) = crate::backend::trace::pending_line() {
-            eprintln!("nativ64-gpu: submitting {line}");
-        }
-        let r = gpu.submit_once_what("a draw submission", |d, cb| {
+        self.draw.prefetch_pipelines(lists);
+        let r = gpu.submit_once(|d, cb| {
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
-                let skips_before = self.stats.draw_skips.total();
                 for c in list {
                     self.stats.commands += 1;
                     if self.inspecting() {
@@ -600,14 +582,6 @@ impl<'g> VkBackend<'g> {
                     }
                 }
                 self.end_rendering(d, cb);
-                if std::env::var_os("NATIV64_LIST_DUMP").is_some()
-                    && self.stats.draw_skips.total() > skips_before
-                {
-                    eprintln!("nativ64-list: a list of {} commands:", list.len());
-                    for c in list.iter().take(40) {
-                        eprintln!("  {c:?}");
-                    }
-                }
             }
         });
         if let Err(e) = r {
@@ -630,98 +604,6 @@ impl<'g> VkBackend<'g> {
                 super::profile::slow_line(total, sync, passes, record, draws, took)
             );
         }
-    }
-
-    /// Replays one `ExecuteIndirect`: the signature names the draw kind and the stride of the
-    /// GPU-written arguments, which are bound to Vulkan as the indirect argument buffer.
-    #[allow(clippy::too_many_arguments)]
-    fn indirect(
-        &mut self,
-        d: &Device,
-        cb: vk::CommandBuffer,
-        signature: usize,
-        max: u32,
-        arguments: usize,
-        offset: u64,
-        count: usize,
-        count_offset: u64,
-    ) {
-        let Some(sig) = (unsafe { crate::d3d12::signature::signature_data(signature) }) else {
-            log_once("ExecuteIndirect: the signature is not one of ours".into());
-            return;
-        };
-        if max == 0 {
-            return;
-        }
-        let kind = match sig.arguments.as_slice() {
-            [a] => a[0],
-            _ => {
-                log_once(format!(
-                    "ExecuteIndirect: {} arguments in a signature, not replayed",
-                    sig.arguments.len()
-                ));
-                return;
-            }
-        };
-        let indexed = match kind {
-            0 => false,
-            1 => true,
-            k => {
-                log_once(format!(
-                    "ExecuteIndirect: argument type {k} is not replayed"
-                ));
-                return;
-            }
-        };
-        let stride = sig.stride;
-        if stride != if indexed { 20 } else { 16 } {
-            log_once(format!(
-                "ExecuteIndirect: a stride of {stride} for the argument type {kind}"
-            ));
-            return;
-        }
-        // SAFETY: the pointer was recorded from a live resource of ours.
-        let Some((_, address)) = (unsafe { info_of(arguments as *mut _) }) else {
-            log_once("ExecuteIndirect: the argument buffer is not one of ours".into());
-            return;
-        };
-        let args_va = address.wrapping_add(offset);
-        let len = u64::from(stride) * u64::from(max);
-        let Some(args) = self.draw.mem.translate(args_va, len) else {
-            log_once(format!(
-                "ExecuteIndirect: the arguments at {args_va:#x} are not imported"
-            ));
-            return;
-        };
-        let count_arg = if count == 0 {
-            None
-        } else {
-            // SAFETY: as above.
-            let Some((_, address)) = (unsafe { info_of(count as *mut _) }) else {
-                return;
-            };
-            let va = address.wrapping_add(count_offset);
-            let Some(m) = self.draw.mem.translate(va, 4) else {
-                return;
-            };
-            Some((m.buffer, m.offset))
-        };
-        if crate::backend::trace::enabled() {
-            log_once(format!(
-                "ExecuteIndirect: {} indexed, max {max}, stride {stride}, pipeline {}",
-                if indexed { "indexed" } else { "plain" },
-                self.describe_bound_pipeline()
-            ));
-        }
-        self.draw_indirect(
-            d,
-            cb,
-            indexed,
-            (args.buffer, args.offset),
-            max,
-            stride,
-            count_arg,
-        );
     }
 
     /// Image of `res`, made (and moved to `GENERAL`) at first use; None when the resource is
@@ -757,8 +639,6 @@ impl<'g> VkBackend<'g> {
         let made = self.make_image(d, cb, desc, address);
         let out = made.as_ref().map(TitleImage::img);
         self.images.insert(res, made);
-        self.next_seq += 1;
-        self.created_seq.insert(res, self.next_seq);
         out
     }
 
@@ -1240,25 +1120,9 @@ impl<'g> VkBackend<'g> {
                 self.stats.mesh_dispatches += 1;
                 self.mesh_command(d, cb, c);
             }
-            C::ExecuteIndirect {
-                signature,
-                max,
-                arguments,
-                offset,
-                count,
-                count_offset,
-            } => {
+            C::ExecuteIndirect { .. } => {
                 self.stats.draws += 1;
-                self.indirect(
-                    d,
-                    cb,
-                    *signature,
-                    *max,
-                    *arguments,
-                    *offset,
-                    *count,
-                    *count_offset,
-                );
+                self.stats.draw_skips.state += 1;
             }
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {
@@ -1732,10 +1596,21 @@ impl<'g> VkBackend<'g> {
         if t.info.aspect != vk::ImageAspectFlags::COLOR {
             return None;
         }
-        let g = self.gpu;
         let (w, h, bytes) = (t.desc.width as u32, t.desc.height, t.info.bytes);
+        self.read_back_image(t.image, w, h, bytes, t.info.format)
+    }
+
+    /// The bytes of colour `image` (`w` x `h`, `bytes` per pixel, in GENERAL, idle).
+    pub(super) fn read_back_image(
+        &self,
+        image: vk::Image,
+        w: u32,
+        h: u32,
+        bytes: u32,
+        format: vk::Format,
+    ) -> Option<Readback> {
+        let g = self.gpu;
         let size = u64::from(w) * u64::from(h) * u64::from(bytes);
-        let image = t.image;
         let d = &g.device;
         // SAFETY: the buffer and its memory are destroyed before returning; the copy has
         // completed when `submit_once` returns.
@@ -1780,7 +1655,7 @@ impl<'g> VkBackend<'g> {
                     },
                     ..Default::default()
                 }];
-                let done = g.submit_once_what("a readback copy", |d, cb| {
+                let done = g.submit_once(|d, cb| {
                     d.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buffer, &region)
                 });
                 if done.is_ok() {
@@ -1791,7 +1666,7 @@ impl<'g> VkBackend<'g> {
                         out = Some(Readback {
                             width: w,
                             height: h,
-                            format: t.info.format,
+                            format,
                             bytes: v,
                         });
                     }
@@ -1810,6 +1685,9 @@ impl Drop for VkBackend<'_> {
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
             self.swapchains.clear();
+            if let Some(Some(c)) = self.compositor.take() {
+                c.destroy(&self.gpu.device);
+            }
             for (_, t) in std::mem::take(&mut self.images) {
                 if let Some(t) = t {
                     self.destroy(t);

@@ -21,6 +21,7 @@ pub struct Gpu {
     pub subgroup_sizes: (u32, u32),
     /// 64-bit image atomics are enabled (`R64_UINT` views of `R32G32_UINT` images).
     pub image_int64: bool,
+    pub shared_int64: bool,
 }
 
 /// A module's pipeline with its two buffers.
@@ -147,6 +148,7 @@ impl Gpu {
             mem_type,
             subgroup_sizes,
             image_int64,
+            shared_int64: f12.shader_shared_int64_atomics != 0,
         })
     }
 
@@ -333,72 +335,6 @@ impl Gpu {
         images: &[StageImage],
         out_words: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        let (out, back, _) =
-            self.run_stage_impl(words, groups, user, tables, images, out_words, None, &[])?;
-        Ok((out, back))
-    }
-
-    /// `run_stage` with a window table: each `(start, end)` title range is mapped to the output
-    /// buffer's device address, so a program that translates an address it read from memory
-    /// finds it. A translated address outside every range reads 0 / drops its store.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_stage_windows(
-        &self,
-        words: &[u32],
-        groups: [u32; 3],
-        user: &[(usize, u32)],
-        tables: &[(usize, Vec<u32>)],
-        images: &[StageImage],
-        out_words: usize,
-        windows: &[(u64, u64)],
-    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        let (out, back, _) = self.run_stage_impl(
-            words, groups, user, tables, images, out_words, None, windows,
-        )?;
-        Ok((out, back))
-    }
-
-    /// `run_stage` with the program's code slice behind `s_getpc`: the bytes are imported as host
-    /// memory and their device address is put in the root block's compute `code_base`, which the
-    /// returned value is. The console's "program's own address" then points into the code, so a
-    /// program can load its own data (the test checks the loaded value).
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::type_complexity)]
-    pub fn run_stage_code(
-        &self,
-        words: &[u32],
-        groups: [u32; 3],
-        user: &[(usize, u32)],
-        tables: &[(usize, Vec<u32>)],
-        images: &[StageImage],
-        out_words: usize,
-        code: &[u8],
-    ) -> Result<(Vec<u32>, Vec<Vec<f32>>, u64), String> {
-        let (out, back, at) = self.run_stage_impl(
-            words,
-            groups,
-            user,
-            tables,
-            images,
-            out_words,
-            Some(code),
-            &[],
-        )?;
-        Ok((out, back, at.expect("the code address")))
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn run_stage_impl(
-        &self,
-        words: &[u32],
-        groups: [u32; 3],
-        user: &[(usize, u32)],
-        tables: &[(usize, Vec<u32>)],
-        images: &[StageImage],
-        out_words: usize,
-        code: Option<&[u8]>,
-        windows: &[(u64, u64)],
-    ) -> Result<(Vec<u32>, Vec<Vec<f32>>, Option<u64>), String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         const OUT_AT: u64 = 4096;
@@ -430,60 +366,15 @@ impl Gpu {
             for &(k, v) in user {
                 put32(4 * k as u64, v);
             }
-            // code_base[5] at 520: zero unless the program reads its own code
-            for k in 0..5usize {
-                put64(520 + 8 * k as u64, 0);
-            }
-            let mut code_addr = None;
-            let mut code_keep = None;
-            if let Some(bytes) = code {
-                let len = bytes.len().max(16).next_multiple_of(16);
-                let (cbuf, _cmem, cp) = self.host_buffer(
-                    len as u64,
-                    vk::BufferUsageFlags::STORAGE_BUFFER
-                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                )?;
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), cp, bytes.len());
-                std::ptr::write_bytes(cp.add(bytes.len()), 0, len - bytes.len());
-                let at = d.get_buffer_device_address(
-                    &vk::BufferDeviceAddressInfo::default().buffer(cbuf),
+            // Eight 32-byte view records, beyond the root block and before the tables.
+            put64(384, base + 768);
+            for image in images {
+                assert!(image.index < 8);
+                put32(
+                    768 + 32 * u64::from(image.index),
+                    if image.storage { 3 } else { 2 },
                 );
-                put64(520 + 8 * 2, at);
-                code_addr = Some(at);
-                code_keep = Some((cbuf, _cmem));
             }
-            let _ = &code_keep;
-            // windows[560] and window_count[568]: a sorted {start, end, device} table, the
-            // 8192 slots the translator's branchless binary search walks
-            const WINDOW_CAP: usize = 8192;
-            let mut window_keep = None;
-            if windows.is_empty() {
-                put64(560, 0);
-                put32(568, 0);
-            } else {
-                let size = (WINDOW_CAP * 24) as u64;
-                let (wbuf, _wmem, wp) = self.host_buffer(
-                    size,
-                    vk::BufferUsageFlags::STORAGE_BUFFER
-                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                )?;
-                let waddr = d.get_buffer_device_address(
-                    &vk::BufferDeviceAddressInfo::default().buffer(wbuf),
-                );
-                for k in 0..WINDOW_CAP {
-                    let at = wp.add(24 * k);
-                    let start = windows.get(k).map_or(u64::MAX, |w| w.0);
-                    let end = windows.get(k).map_or(0, |w| w.1);
-                    let device = if k < windows.len() { out_addr } else { 0 };
-                    std::ptr::copy_nonoverlapping(start.to_le_bytes().as_ptr(), at, 8);
-                    std::ptr::copy_nonoverlapping(end.to_le_bytes().as_ptr(), at.add(8), 8);
-                    std::ptr::copy_nonoverlapping(device.to_le_bytes().as_ptr(), at.add(16), 8);
-                }
-                put64(560, waddr);
-                put32(568, windows.len() as u32);
-                window_keep = Some((wbuf, _wmem));
-            }
-            let _ = &window_keep;
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
                 .map_err(e)?;
@@ -837,7 +728,7 @@ impl Gpu {
                         .collect()
                 })
                 .collect();
-            Ok((out, back, code_addr))
+            Ok((out, back))
         }
     }
 }

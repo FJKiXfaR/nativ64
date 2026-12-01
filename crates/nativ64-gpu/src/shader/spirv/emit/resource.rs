@@ -4,9 +4,11 @@
 //! bindless arrays.
 //!
 //! A descriptor a table slot holds is never interpreted: the load that reads it writes the
-//! slot's registry index into the first dword of its result (the rest is 0), and the
+//! slot's registry index into the first dword, reconstructs only proven numeric fields,
+//! and leaves other words zero. The
 //! operands that use the descriptor find the object by that index. The words of such a
-//! descriptor used as numbers are refused, so nothing can see the stand-in.
+//! descriptor used as numbers require a bit-demand proof and separate view metadata,
+//! so nothing can observe the stand-in as native descriptor bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -20,7 +22,7 @@ use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
-use crate::shader::structure::{Guard, LaneUse};
+use crate::shader::structure::{BranchKind, Guard, LaneUse};
 
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
@@ -40,26 +42,14 @@ pub(in crate::shader::spirv) struct Analysis {
     /// offset in the table, when the program loads it at a constant one (chunk 10c: the used
     /// rows say whether such a slot is an SRV or a UAV).
     origin: HashMap<Val, (u16, u32)>,
-    /// Every value that holds a dword of a loaded descriptor (the loads' results, and copies
-    /// and phis of them).
+    /// Values carrying the opaque registry index (only the load's first word), and
+    /// copies, agreeing phis and scalar spills of those indices.
     loaded: HashSet<Val>,
-    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load) or
-    /// word 2 of a buffer descriptor (a 4-dword load): the program may compute with them (a
-    /// texture's size, a buffer's `num_records`).
-    numeric: HashSet<Val>,
-    /// The table loads whose numeric words the program computes with: they are read from the
-    /// view table.
+    /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
-    /// By the dword of a descriptor loaded from a used table: that table's user SGPR, so that an
-    /// image whose descriptor is loaded at a run-time offset still finds its slot's kind when
-    /// every row of the table names the same one.
-    table_of_load: HashMap<Val, u16>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
-    /// address the program read from memory or computed from it. Those instructions translate
-    /// their address through the root block's window table at run time (`translate_va`), so the
-    /// stage is not refused; the set names the `(block, instruction)` pairs.
-    dynamic: HashSet<(usize, usize)>,
-    /// Kept at false: every address form is translated now (`Translated::memory_addresses`).
+    /// address the program read from memory or computed from it, which the backend cannot
+    /// translate (`Translated::memory_addresses`).
     memory_addresses: bool,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
     /// carries no used-resource rows, an image load through a descriptor without an origin
@@ -71,8 +61,7 @@ pub(in crate::shader::spirv) struct Analysis {
 /// phis of such): a root descriptor's address, or a flag word of a buffer the code builds.
 fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
     let Src::Val(v) = s else {
-        // a constant, or the code address the backend supplies (`s_getpc`): both safe
-        return matches!(s, Src::Const(_) | Src::CodeLo(_) | Src::CodeHi);
+        return matches!(s, Src::Const(_));
     };
     if depth > 24 {
         return false;
@@ -97,84 +86,18 @@ fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
     }
 }
 
-/// The operands of an `Enc::Flat` instruction (`global_*`, `flat_*`, `scratch_*`): the index
-/// into `Inst::srcs` of the address and its dword count, of the data, and of the scalar base
-/// (`None` where the opcode has none). `lower_flat` pushes the present ones in that order.
-fn flat_parts(i: &Inst) -> (Option<(usize, usize)>, Option<usize>, Option<usize>) {
-    use crate::shader::gfx10::ops::Slot;
-    use crate::shader::gfx10::Operand;
-    let (mut addr, mut data, mut saddr) = (None, None, None);
-    let mut at = 0usize;
-    for (slot, op) in i.instr.info.slots.iter().zip(&i.instr.operands) {
-        match slot {
-            Slot::FlatAddr => {
-                if let Operand::Reg { count, .. } = op {
-                    addr = Some((at, *count as usize));
-                    at += 1;
-                }
-            }
-            Slot::Vdata(_) => {
-                data = Some(at);
-                at += 1;
-            }
-            Slot::FlatSaddr => {
-                if let Operand::Reg { .. } = op {
-                    saddr = Some(at);
-                    at += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    (addr, data, saddr)
-}
-
 /// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
-/// user-derived./// Whether the program reads memory through an address that is not user data: a raw scalar
-/// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
-/// The instructions whose address is not user data: it was read from memory (a buffer base, a
-/// pointer chase) and must be translated through the root block's window table at run time.
-fn dynamic_addresses(
+fn reads_memory_addresses(
     f: &Func,
     loaded: &HashSet<Val>,
     table_loads: &HashMap<(usize, usize), u16>,
-) -> HashSet<(usize, usize)> {
+) -> bool {
     let is_loaded = |s: &Src| matches!(s, Src::Val(v) if loaded.contains(v));
-    let mut dynamic = HashSet::new();
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
             let name = i.instr.name();
-            if matches!(i.instr.enc, Enc::Flat) {
-                let (addr, _, saddr) = flat_parts(i);
-                let mut words: Vec<Src> = Vec::new();
-                if let Some((at, n)) = addr {
-                    if let Some(w) = i.srcs.get(at) {
-                        words.extend(w.iter().take(n).copied());
-                    }
-                }
-                if let Some(at) = saddr {
-                    if let Some(w) = i.srcs.get(at) {
-                        words.extend(w.iter().copied());
-                    }
-                }
-                // a global access's base is the translated root descriptor; the vector address
-                // is an offset into it (a value read from memory is fine there). Without a
-                // base the vector address *is* the address: it must be user data, else it is
-                // translated through the window table.
-                let base_only: Vec<Src> = match saddr {
-                    Some(at) => i.srcs.get(at).map(|w| w.to_vec()).unwrap_or_default(),
-                    None => words.clone(),
-                };
-                if base_only.is_empty()
-                    || base_only.iter().any(is_loaded)
-                    || !base_only.iter().all(|s| user_derived(f, *s, 0))
-                {
-                    dynamic.insert((b, k));
-                }
-                continue;
-            }
             let words: Option<&[Src]> = match i.instr.enc {
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k))
@@ -196,18 +119,14 @@ fn dynamic_addresses(
             };
             let Some(w) = words else { continue };
             if w.first().is_some_and(is_loaded) {
-                // a loaded descriptor: a view-table index, not an address
                 continue;
             }
-            // only the buffer's base words (0, 1) are an address; the size, stride and format
-            // may be computed from memory without any translation
-            let base = &w[..w.len().min(2)];
-            if !base.iter().all(|s| user_derived(f, *s, 0)) {
-                dynamic.insert((b, k));
+            if !w.iter().all(|s| user_derived(f, *s, 0)) {
+                return true;
             }
         }
     }
-    dynamic
+    false
 }
 
 fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
@@ -356,8 +275,295 @@ fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
     match i.instr.enc {
         Enc::Smem => i.instr.name().starts_with("s_buffer_load") && j == 0,
         Enc::Mubuf | Enc::Mtbuf => j + 2 == n,
-        Enc::Mimg => j + 2 >= n,
+        Enc::Mimg => {
+            let descriptors = 1 + usize::from(
+                i.instr
+                    .info
+                    .slots
+                    .contains(&crate::shader::gfx10::Slot::ImgSamp),
+            );
+            j + descriptors >= n
+        }
         _ => false,
+    }
+}
+
+/// Buffer, image and sampler operand roles, traced back to the load's first word.
+/// A four-word load alone does not distinguish a V# from an S#.
+fn descriptor_roles(
+    f: &Func,
+    lanes: &HashMap<usize, LaneUse>,
+    slot_writes: &HashMap<(u16, u8), Vec<Src>>,
+    slot_reads: &[(Val, (u16, u8))],
+) -> HashMap<Val, u32> {
+    let mut roles = HashMap::<Val, u32>::new();
+    let mut stack = Vec::new();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        for (j, srcs) in i.srcs.iter().enumerate() {
+            if !descriptor_operand(i, j, i.srcs.len()) {
+                continue;
+            }
+            let role = if i.instr.enc != Enc::Mimg {
+                1
+            } else if j + 1 == i.srcs.len()
+                && i.instr
+                    .info
+                    .slots
+                    .contains(&crate::shader::gfx10::Slot::ImgSamp)
+            {
+                4
+            } else if !matches!(i.instr.img.dim, 0..=5) {
+                16 // The backend has no numeric record for this image dimension.
+            } else {
+                2 // Numeric metadata is available for both SRV and UAV image views.
+            };
+            if let Some(Src::Val(v)) = srcs.first() {
+                stack.push((*v, role));
+            }
+        }
+    }
+    let reads: HashMap<_, _> = slot_reads.iter().copied().collect();
+    while let Some((v, role)) = stack.pop() {
+        let bits = roles.entry(v).or_default();
+        if *bits & role == role {
+            continue;
+        }
+        *bits |= role;
+        let mut push = |s: Src| {
+            if let Src::Val(v) = s {
+                stack.push((v, role));
+            }
+        };
+        if let Some(writes) = reads.get(&v).and_then(|slot| slot_writes.get(slot)) {
+            writes.iter().copied().for_each(&mut push);
+            continue;
+        }
+        match f.vals[v.0 as usize].def {
+            ValDef::Phi { block, index } => f.blocks[block].phis[index]
+                .args
+                .iter()
+                .for_each(|(_, s)| push(*s)),
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                if is_copy(i) || matches!(lanes.get(&i.instr.at), Some(LaneUse::Copy)) {
+                    if let Some(k) = i.dsts.iter().position(|d| d.1 == v) {
+                        if let Some(s) = i.srcs.first().and_then(|srcs| srcs.get(k)) {
+                            push(*s);
+                        }
+                    }
+                }
+            }
+            ValDef::Arg => {}
+        }
+    }
+    roles
+}
+
+/// Bits backed by the view record, not by the opaque heap tag/index. Layout facts:
+/// VIctory-mirror `emit/mod.rs` documents the console's 16-bit image dimensions;
+/// xcl-mirror `gpu/desc.rs` describes the V# stride and generic GFX10 T# fields.
+/// Eight-word table loads use the T# metadata path even for size-only queries,
+/// which need no image operand. The metadata reader checks the view's image kind.
+/// Bound-range counts likewise retain their guarded metadata path without a buffer
+/// operand. An incompatible operand role still refuses the read. Buffer stride and
+/// selectors require a proven buffer use, since a four-word load also fits a sampler.
+fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
+    match (width, word, role) {
+        (8, 1, 0 | 2) => 0xc000_0000, // WIDTH low two bits
+        (8, 2, 0 | 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
+        (8, 3, 0 | 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
+        (4, 1, 1) => 0x3fff_0000,     // STRIDE
+        (4, 2, 0 | 1) => u32::MAX,    // NUM_RECORDS
+        (4, 3, 1) => 0x0000_0fff,     // DST_SEL
+        _ => 0,
+    }
+}
+
+fn numeric_field_name(width: usize, word: usize, mask: u32, role: u32) -> &'static str {
+    if role == 4 {
+        return match word {
+            0 => "sampler clamp/filter/aniso fields",
+            1 => "sampler MIN_LOD/MAX_LOD",
+            2 => "sampler LOD_BIAS/filter fields",
+            _ => "sampler border/metadata fields",
+        };
+    }
+    match (width, word) {
+        (_, 0) => "BASE_ADDRESS",
+        (8, 1) if mask & 0xff != 0 => "BASE_ADDRESS_HI",
+        (8, 1) if mask & 0x1ff0_0000 != 0 => "FORMAT",
+        (8, 1) if mask & 0xc000_0000 != 0 => "WIDTH",
+        (8, 1) => "MIN_LOD or resource flags",
+        (8, 2) if mask & 0x3fff_ffff != 0 => "WIDTH/HEIGHT",
+        (8, 2) => "resource flags or reserved bits",
+        (8, 3) if mask & 0xfff != 0 => "DST_SEL",
+        (8, 3) if mask & 0xf000_0000 != 0 => "TYPE",
+        (8, 3) if mask & 0x000f_f000 != 0 => "BASE_LEVEL/LAST_LEVEL",
+        (8, 3) => "SW_MODE or resource flags",
+        (8, 4) => "DEPTH or BASE_ARRAY",
+        (8, 5) => "MAX_MIP or metadata flags",
+        (8, _) => "metadata address or compression flags",
+        (4, 1) if mask & 0xffff != 0 => "BASE_ADDRESS_HI",
+        (4, 1) if mask & 0x3fff_0000 != 0 => "STRIDE",
+        (4, 1) => "buffer flags",
+        (4, 2) => "NUM_RECORDS",
+        (4, 3) if mask & 0xfff != 0 => "DST_SEL",
+        (4, 3) if mask & 0x7f000 != 0 => "FORMAT",
+        (4, 3) => "buffer flags",
+        _ => "unknown descriptor field",
+    }
+}
+
+/// Transfer the demanded result bits through simple integer operations. Anything else
+/// consumes all operand bits. In particular arithmetic, compares and dynamic extracts do
+/// not constitute a proof that an opaque address/format bit is irrelevant.
+fn bit_inputs(i: &Inst, result: u32) -> Option<Vec<u32>> {
+    if i.instr.sdwa.is_some() || i.instr.dpp.is_some() || i.instr.mods != Default::default() {
+        return None;
+    }
+    let at = |n: usize| i.srcs.get(n)?.first().copied();
+    let constant = |n: usize| match at(n) {
+        Some(Src::Const(k)) => Some(k),
+        _ => None,
+    };
+    let name = i.instr.name();
+    if is_copy(i) || name == "v_mov_b32" {
+        return Some(vec![result; i.srcs.len()]);
+    }
+    let pair = match name {
+        "s_and_b32" | "v_and_b32" => [
+            result & constant(1).unwrap_or(u32::MAX),
+            result & constant(0).unwrap_or(u32::MAX),
+        ],
+        "s_or_b32" | "v_or_b32" => [
+            result & !constant(1).unwrap_or(0),
+            result & !constant(0).unwrap_or(0),
+        ],
+        "s_xor_b32" | "v_xor_b32" => [result; 2],
+        "s_lshr_b32" => [result << (constant(1)? & 31), 0],
+        "s_lshl_b32" => [result >> (constant(1)? & 31), 0],
+        "s_bfe_u32" => {
+            let control = constant(1)?;
+            let offset = control & 31;
+            let width = ((control >> 16) & 0x7f).min(32 - offset);
+            let field = u32::MAX.checked_shr(32 - width).unwrap_or(0);
+            [(result & field) << offset, 0]
+        }
+        "v_alignbit_b32" => {
+            let shift = constant(2)? & 31;
+            return Some(vec![
+                result.checked_shr(32 - shift).unwrap_or(0),
+                result << shift,
+                0,
+            ]);
+        }
+        _ => return None,
+    };
+    Some(pair.to_vec())
+}
+
+/// A backwards bit-demand fixed point. Only shader-local analysis data is retained, and
+/// every value's mask grows monotonically (at most 32 bits). Copies, agreeing or mixed
+/// phis, and spills all transfer demand, including cycles; unused joins need no bytes.
+fn numeric_demand(
+    f: &Func,
+    loaded: &HashSet<Val>,
+    lanes: &HashMap<usize, LaneUse>,
+    slot_writes: &HashMap<(u16, u8), Vec<Src>>,
+    slot_reads: &[(Val, (u16, u8))],
+) -> HashMap<Val, u32> {
+    let mut demand: HashMap<Val, u32> = HashMap::new();
+    loop {
+        let mut changed = false;
+        let mut next = Vec::new();
+        for blk in &f.blocks {
+            for p in &blk.phis {
+                let mask = demand.get(&p.dst).copied().unwrap_or(0);
+                next.extend(p.args.iter().map(|(_, s)| (*s, mask)));
+            }
+            for i in &blk.insts {
+                if matches!(
+                    lanes.get(&i.instr.at),
+                    Some(LaneUse::SlotWrite { .. } | LaneUse::SlotRead { .. })
+                ) {
+                    continue;
+                }
+                let result = i.dsts.iter().fold(0, |mask, (reg, v)| {
+                    let bits = demand.get(v).copied().unwrap_or(0);
+                    // SCC observes whether the entire integer result is zero.
+                    mask | if *reg == Reg::Scc && bits != 0 {
+                        u32::MAX
+                    } else {
+                        bits
+                    }
+                });
+                let masks = if matches!(
+                    lanes.get(&i.instr.at),
+                    Some(LaneUse::Copy | LaneUse::FirstLane | LaneUse::Waterfall)
+                ) {
+                    Some(vec![result; i.srcs.len()])
+                } else {
+                    bit_inputs(i, result)
+                };
+                for (j, srcs) in i.srcs.iter().enumerate() {
+                    let symbolic = descriptor_operand(i, j, i.srcs.len())
+                        && matches!(srcs.first(), Some(Src::Val(v)) if loaded.contains(v));
+                    if symbolic {
+                        continue;
+                    }
+                    if is_copy(i) {
+                        // A 64-bit copy has separate demand for its two dwords.
+                        for (k, s) in srcs.iter().enumerate() {
+                            let mask = i
+                                .dsts
+                                .get(k)
+                                .and_then(|d| demand.get(&d.1))
+                                .copied()
+                                .unwrap_or(0);
+                            next.push((*s, mask));
+                        }
+                    } else {
+                        let mask = masks.as_ref().map_or(u32::MAX, |m| m[j]);
+                        next.extend(srcs.iter().map(|s| (*s, mask)));
+                    }
+                }
+                // A masked vector write may preserve its old value. Other implicit
+                // operands (EXEC, carry, condition) conservatively consume all bits.
+                for (reg, s) in &i.imps {
+                    let mask = i
+                        .dsts
+                        .iter()
+                        .find(|d| d.0 == *reg)
+                        .map(|d| demand.get(&d.1).copied().unwrap_or(0))
+                        .unwrap_or(u32::MAX);
+                    next.push((*s, mask));
+                }
+            }
+            if let Term::Branch { cond, .. } = &blk.term {
+                next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX)));
+            }
+        }
+        for (dst, slot) in slot_reads {
+            let mask = demand.get(dst).copied().unwrap_or(0);
+            if let Some(writes) = slot_writes.get(slot) {
+                next.extend(writes.iter().map(|s| (*s, mask)));
+            }
+        }
+        for (s, mask) in next {
+            if mask == 0 {
+                continue;
+            }
+            if let Src::Val(v) = s {
+                let bits = demand.entry(v).or_default();
+                if mask & !*bits != 0 {
+                    *bits |= mask;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return demand;
+        }
     }
 }
 
@@ -365,16 +571,12 @@ pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     tables: &BTreeSet<u16>,
     lanes: &HashMap<usize, LaneUse>,
-    buffer_descriptor_words: bool,
 ) -> Result<Analysis, SpirvError> {
     let mut a = Analysis {
         table_loads: HashMap::new(),
         origin: HashMap::new(),
         loaded: HashSet::new(),
-        dynamic: HashSet::new(),
-        numeric: HashSet::new(),
         numeric_loads: HashSet::new(),
-        table_of_load: HashMap::new(),
         memory_addresses: false,
         image_writes: f.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| {
@@ -399,19 +601,7 @@ pub(in crate::shader::spirv) fn analyze(
                 return refuse("a table address with a high dword");
             }
             a.table_loads.insert((b, k), n);
-            a.loaded.extend(i.dsts.iter().map(|d| d.1));
-            a.table_of_load.extend(i.dsts.iter().map(|d| (d.1, n)));
-            if name == "s_load_dwordx8" {
-                a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
-            } else if name == "s_load_dwordx4" {
-                a.numeric.insert(i.dsts[2].1);
-                if buffer_descriptor_words {
-                    // The FFX native (FSPX) code reads the high address and format words of a
-                    // buffer descriptor as numbers; our replay answers them as zero.
-                    a.numeric.insert(i.dsts[1].1);
-                    a.numeric.insert(i.dsts[3].1);
-                }
-            }
+            a.loaded.insert(i.dsts[0].1);
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset
             let soff = match i.srcs.get(1).and_then(|s| s.first()) {
@@ -428,8 +618,7 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
-        a.dynamic = dynamic_addresses(f, &a.loaded, &a.table_loads);
-        a.memory_addresses = false;
+        a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
         return Ok(a);
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
@@ -454,12 +643,12 @@ pub(in crate::shader::spirv) fn analyze(
     let spilled = |a: &Analysis, slot: &(u16, u8)| {
         slot_writes.get(slot).is_some_and(|w| {
             w.iter()
-                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v)))
+                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v)))
         })
     };
-    // copies, phis and spill slots of loaded dwords are loaded dwords
+    // Copies, phis and spill slots preserve the opaque index only for word zero.
     loop {
-        let before = (a.loaded.len(), a.origin.len(), a.numeric.len());
+        let before = (a.loaded.len(), a.origin.len());
         for blk in &f.blocks {
             for p in &blk.phis {
                 if !p.args.is_empty()
@@ -468,12 +657,6 @@ pub(in crate::shader::spirv) fn analyze(
                         .all(|(_, s)| matches!(s, Src::Val(v) if a.loaded.contains(v)))
                 {
                     a.loaded.insert(p.dst);
-                    if p.args
-                        .iter()
-                        .all(|(_, s)| matches!(s, Src::Val(v) if a.numeric.contains(v)))
-                    {
-                        a.numeric.insert(p.dst);
-                    }
                     let mut from = p.args.iter().filter_map(|(_, s)| match s {
                         Src::Val(v) if *v != p.dst => Some(a.origin.get(v).copied()),
                         _ => None,
@@ -481,15 +664,6 @@ pub(in crate::shader::spirv) fn analyze(
                     if let Some(Some(o)) = from.next() {
                         if from.all(|x| x == Some(o)) {
                             a.origin.insert(p.dst, o);
-                        }
-                    }
-                    let mut tables = p.args.iter().filter_map(|(_, s)| match s {
-                        Src::Val(v) if *v != p.dst => a.table_of_load.get(v).copied(),
-                        _ => None,
-                    });
-                    if let Some(t) = tables.next() {
-                        if tables.all(|x| x == t) {
-                            a.table_of_load.insert(p.dst, t);
                         }
                     }
                 }
@@ -501,14 +675,8 @@ pub(in crate::shader::spirv) fn analyze(
                     {
                         a.loaded.insert(*val);
                         if let Some(Src::Val(v)) = from {
-                            if a.numeric.contains(v) {
-                                a.numeric.insert(*val);
-                            }
                             if let Some(&o) = a.origin.get(v) {
                                 a.origin.insert(*val, o);
-                            }
-                            if let Some(&t) = a.table_of_load.get(v) {
-                                a.table_of_load.insert(*val, t);
                             }
                         }
                     }
@@ -530,113 +698,53 @@ pub(in crate::shader::spirv) fn analyze(
                 }
             }
         }
-        if (a.loaded.len(), a.origin.len(), a.numeric.len()) == before {
+        if (a.loaded.len(), a.origin.len()) == before {
             break;
         }
     }
-    // the write of a loaded dword to its spill slot is a copy
-    let spill_copy = |i: &Inst| match lanes.get(&i.instr.at) {
-        Some(&LaneUse::SlotWrite { vgpr, lane }) => spilled(&a, &(vgpr, lane)),
-        _ => false,
-    };
-    let used_as_number = |s: Src, site: String| {
-        let origin = match s {
-            Src::Val(v) => a.origin.get(&v).copied(),
-            _ => None,
-        };
-        let slot = match origin {
-            Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
-            None => "a dynamic or merged table slot".into(),
-        };
-        refuse(&format!("the words of a loaded descriptor used as numbers: {site}, {slot}; the requested dword is not reconstructed"))
-    };
-    // a loaded word that only a descriptor operand may hold
-    let is_loaded =
-        |s: &Src| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v));
-    for blk in &f.blocks {
-        for p in &blk.phis {
-            if !a.loaded.contains(&p.dst) {
-                if let Some((_, s)) = p.args.iter().find(|(_, s)| is_loaded(s)) {
-                    return used_as_number(
-                        *s,
-                        format!("phi for {} at block +{:#x}", p.reg, blk.at),
-                    );
+    // Numeric demand follows copies, phis and scalar spills even when they also carry
+    // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
+    // symbolic identity, so a mixed phi must not silently become a built descriptor.
+    let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads);
+    let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            if !a.table_loads.contains_key(&(b, k)) {
+                continue;
+            }
+            let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
+            for (word, (_, v)) in i.dsts.iter().enumerate() {
+                let mask = demand.get(v).copied().unwrap_or(0);
+                let missing = mask & !numeric_fields(i.dsts.len(), word, role);
+                if missing != 0 {
+                    let slot = match a.origin.get(v) {
+                        Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
+                        None => "a dynamic or merged table slot".into(),
+                    };
+                    let kind = match role {
+                        1 => "buffer operand",
+                        2 => "image operand",
+                        4 => "sampler operand",
+                        16 => "image dimension has no numeric view record",
+                        0 => "descriptor kind not proven",
+                        _ => "inconsistent descriptor operand kinds",
+                    };
+                    return refuse(&format!(
+                        "the words of a loaded descriptor used as numbers: word {word} \
+                         ({}) bits {missing:#010x}, s_load_dwordx{} at +{:#x}, {slot}; \
+                         the requested field is not reconstructed; {kind}",
+                        numeric_field_name(i.dsts.len(), word, missing, role),
+                        i.dsts.len(),
+                        i.instr.at
+                    ));
                 }
-            }
-        }
-        for i in blk.insts.iter().filter(|i| !is_copy(i) && !spill_copy(i)) {
-            let n = i.srcs.len();
-            for (j, s) in i.srcs.iter().enumerate() {
-                if !descriptor_operand(i, j, n) {
-                    if let Some(&s) = s.iter().find(|s| is_loaded(s)) {
-                        return used_as_number(
-                            s,
-                            format!("{} operand {j} at +{:#x}", i.instr.name(), i.instr.at),
-                        );
-                    }
-                }
-            }
-        }
-        if let Term::Branch { op, cond, .. } = &blk.term {
-            if let Some((_, s)) = cond.iter().find(|(_, s)| is_loaded(s)) {
-                return used_as_number(*s, format!("{op} at the end of block +{:#x}", blk.at));
-            }
-        }
-    }
-    // the loads whose numeric words something other than a descriptor operand or a copy reads
-    let mut read: HashSet<Val> = HashSet::new();
-    let numeric = |s: &Src| match s {
-        Src::Val(v) if a.numeric.contains(v) => Some(*v),
-        _ => None,
-    };
-    for blk in &f.blocks {
-        let phis = blk.phis.iter().filter(|p| !a.numeric.contains(&p.dst));
-        read.extend(phis.flat_map(|p| p.args.iter().filter_map(|(_, s)| numeric(s))));
-        for i in blk.insts.iter().filter(|i| !is_copy(i)) {
-            let n = i.srcs.len();
-            for (j, s) in i.srcs.iter().enumerate() {
-                if !descriptor_operand(i, j, n) {
-                    read.extend(s.iter().filter_map(numeric));
-                }
-            }
-        }
-        if let Term::Branch { cond, .. } = &blk.term {
-            read.extend(cond.iter().filter_map(|(_, s)| numeric(s)));
-        }
-    }
-    // back through the copies and phis to the loads
-    let mut seen = read.clone();
-    let mut stack: Vec<Val> = read.into_iter().collect();
-    while let Some(v) = stack.pop() {
-        let from: Vec<Src> = match f.vals[v.0 as usize].def {
-            ValDef::Phi { block, index } => f.blocks[block].phis[index]
-                .args
-                .iter()
-                .map(|a| a.1)
-                .collect(),
-            ValDef::Inst { block, index } => {
-                if a.table_loads.contains_key(&(block, index)) {
-                    a.numeric_loads.insert((block, index));
-                    continue;
-                }
-                let i = &f.blocks[block].insts[index];
-                let k = i.dsts.iter().position(|d| d.1 == v);
-                k.and_then(|k| i.srcs.first()?.get(k).copied())
-                    .into_iter()
-                    .collect()
-            }
-            ValDef::Arg => Vec::new(),
-        };
-        for s in from {
-            if let Src::Val(u) = s {
-                if seen.insert(u) {
-                    stack.push(u);
+                if mask != 0 {
+                    a.numeric_loads.insert((b, k));
                 }
             }
         }
     }
-    a.dynamic = dynamic_addresses(f, &a.loaded, &a.table_loads);
-    a.memory_addresses = false;
+    a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
     Ok(a)
 }
 
@@ -661,6 +769,8 @@ pub(in crate::shader::spirv) struct Res {
     atomic64_images: BTreeMap<u8, (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
+    /// The entry point needs linear groups of four for implicit compute derivatives.
+    pub(super) compute_derivatives: bool,
     /// Static samplers: set 1, binding k = `samplers[k]`.
     pub(super) samplers: Vec<SamplerDesc>,
     static_vars: Vec<u32>,
@@ -670,23 +780,14 @@ pub(in crate::shader::spirv) struct Res {
     tmp: Option<u32>,
     /// The same for the high dword of a 64-bit result.
     tmp_hi: Option<u32>,
-    /// The entry materialized a `Src::CodeLo/CodeHi`: it reads its own code through the code
-    /// buffer's device address in the root block.
-    code: bool,
-    /// The instruction being translated has an address the program read from memory: its
-    /// address is translated through the window table (`translate_va`).
-    dyn_inst: bool,
-    /// A per-invocation cache of the last translated window: function variables holding
-    /// `(va >> 12, its device page base, whether the last translate hit)`. A shader that walks
-    /// one buffer touches the same window every time: the hit path is a compare and an add
-    /// instead of the 13-load search.
-    va_cache: Option<(u32, u32, u32)>,
+    /// One vec4 result shared by image loads with run-time binding selection.
+    tmp_image: Option<u32>,
 }
 
 impl Res {
     /// Whether the entry reads a texture or a sampler of the bindless set, and whether it reads
     /// memory through an address that is not user data.
-    pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool, bool) {
+    pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool) {
         (
             !self.textures.is_empty()
                 || !self.images.is_empty()
@@ -699,7 +800,6 @@ impl Res {
             !self.images.is_empty()
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty(),
-            self.code,
         )
     }
 
@@ -714,14 +814,13 @@ impl Res {
             atomic_images: BTreeMap::new(),
             atomic64_images: BTreeMap::new(),
             lds: None,
+            compute_derivatives: false,
             formats: None,
             samplers: Vec::new(),
             static_vars: Vec::new(),
             tmp: None,
             tmp_hi: None,
-            code: false,
-            dyn_inst: false,
-            va_cache: None,
+            tmp_image: None,
         }
     }
 }
@@ -731,9 +830,6 @@ struct Buf {
     base: u32,
     size: u32,
     stride: u32,
-    /// Whether the base is in a translated window: `translate_va`'s validity, an access
-    /// outside every imported window reads 0 / is dropped.
-    valid: Option<u32>,
 }
 
 /// `(set, binding)` of the bindless arrays (`docs/shaders.md`, Resources).
@@ -753,12 +849,12 @@ impl<'a> Tr<'a> {
         &mut self.st().res
     }
 
-    pub(super) fn t64(&mut self) -> u32 {
+    fn t64(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         self.g.m.global(Op::TypeInt, None, &[64, 0])
     }
 
-    pub(super) fn k64(&mut self, v: u64) -> u32 {
+    fn k64(&mut self, v: u64) -> u32 {
         let t = self.t64();
         self.g
             .m
@@ -770,7 +866,7 @@ impl<'a> Tr<'a> {
         self.g.op(Op::UConvert, t, &[x])
     }
 
-    pub(super) fn add64(&mut self, a: u32, b: u32) -> u32 {
+    fn add64(&mut self, a: u32, b: u32) -> u32 {
         let t = self.t64();
         self.g.op(Op::IAdd, t, &[a, b])
     }
@@ -785,170 +881,6 @@ impl<'a> Tr<'a> {
             .as_ref()
             .and_then(|s| s.res.root)
             .expect("the root block")
-    }
-
-    /// The device address of this stage's code slice (root block `code_base[slot]`), which the
-    /// backend fills with the imported code buffer's address; `Src::CodeLo/CodeHi` materialize
-    /// it into the console's "program's own address".
-    pub(super) fn code_base(&mut self) -> R<u32> {
-        if self.stage.is_none() {
-            // the probe has no root block to name the code buffer in
-            return Err(SpirvError::Unsupported(Unsupported {
-                chunk: 9,
-                op: "the program's own address outside a proven PC-relative constant load (a probe has no root block)".to_string(),
-            }));
-        }
-        self.res().code = true;
-        let root = self.root();
-        let t64 = self.t64();
-        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
-        let (member, slot) = (self.g.k(4), self.g.k(self.code_slot));
-        let a = self.g.op(Op::AccessChain, p, &[root, member, slot]);
-        // MemoryAccess Aligned, 8
-        Ok(self.g.op(Op::Load, t64, &[a, 2, 8]))
-    }
-
-    /// A `u64` member of the root block (one of the small scalars after the arrays).
-    fn root_member64(&mut self, member: u32) -> u32 {
-        let root = self.root();
-        let t64 = self.t64();
-        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
-        let m = self.g.k(member);
-        let a = self.g.op(Op::AccessChain, p, &[root, m]);
-        self.g.op(Op::Load, t64, &[a, 2, 8])
-    }
-
-    /// The device address of the window table (root block member 5).
-    fn windows_addr(&mut self) -> u32 {
-        self.root_member64(5)
-    }
-
-    /// A `u64` at a device address.
-    fn bda_u64(&mut self, addr: u32) -> u32 {
-        let t64 = self.t64();
-        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
-        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
-        // MemoryAccess Aligned, 8
-        self.g.op(Op::Load, t64, &[ptr, 2, 8])
-    }
-
-    /// `(device address, valid)` of a title virtual address, through the per-invocation cache:
-    /// a value in the same page as the last translated one reuses its window, the rest goes to
-    /// the table search. The cache is updated with every result (a page that missed stays
-    /// "no window" in the result because the search runs again next time the value changes
-    /// pages).
-    fn translate_va(&mut self, va: u32) -> (u32, u32) {
-        let (t64, tb) = (self.t64(), self.g.t_bool());
-        let (page_var, base_var, valid_cache) = match self.res().va_cache {
-            Some((p, b, v)) => (p, b, v),
-            None => {
-                let p = self.tmp_var_of(t64);
-                let b = self.tmp_var_of(t64);
-                let v = self.tmp_var_of(tb);
-                let zero = self.k64(0);
-                let no = self.g.kb(false);
-                self.g.store(p, zero);
-                self.g.store(b, zero);
-                self.g.store(v, no);
-                self.res().va_cache = Some((p, b, v));
-                (p, b, v)
-            }
-        };
-        let (twelve, page_mask) = (self.k64(12), self.k64(!0xfff));
-        let page = self.g.op(Op::ShiftRightLogical, t64, &[va, twelve]);
-        let cached = self.g.load(t64, page_var);
-        let same = self.g.op(Op::IEqual, tb, &[page, cached]);
-        let was_valid = self.g.load(tb, valid_cache);
-        let hit = self.g.op(Op::LogicalAnd, tb, &[same, was_valid]);
-        let cached_base = self.g.load(t64, base_var);
-        let mask12 = self.k64(0xfff);
-        let off = self.g.op(Op::BitwiseAnd, t64, &[va, mask12]);
-        let fast = {
-            let t64 = self.t64();
-            self.g.op(Op::IAdd, t64, &[cached_base, off])
-        };
-        // the slow path runs the table search and writes its result into the function
-        // variables; both paths store the cache before the merge
-        let dev_var = self.tmp_var_of(t64);
-        let valid_var = self.tmp_var_of(tb);
-        let (then, slow, next) = (self.g.m.id(), self.g.m.id(), self.g.m.id());
-        self.g.op0(Op::SelectionMerge, &[next, 0]);
-        self.g.term(Op::BranchConditional, &[hit, then, slow]);
-        self.g.label(then);
-        self.g.store(dev_var, fast);
-        let yes = self.g.kb(true);
-        self.g.store(valid_var, yes);
-        if !self.g.terminated {
-            self.g.branch(next);
-        }
-        self.g.label(slow);
-        let (dev, ok) = self.translate_va_search(va);
-        self.g.store(dev_var, dev);
-        self.g.store(valid_var, ok);
-        if !self.g.terminated {
-            self.g.branch(next);
-        }
-        self.g.label(next);
-        let dev = self.g.load(t64, dev_var);
-        let ok = self.g.load(tb, valid_var);
-        // cache the page, its device page base and whether it hit: a miss leaves the page
-        // cached but invalid, so the next access to the same page runs the search again
-        let base = self.g.op(Op::BitwiseAnd, t64, &[dev, page_mask]);
-        self.g.store(page_var, page);
-        self.g.store(base_var, base);
-        self.g.store(valid_cache, ok);
-        (dev, ok)
-    }
-
-    /// `(device address, valid)` of a title virtual address: a branchless binary search of the
-    /// root block's window table (`{start, end, device}` records sorted by start; unused slots
-    /// have `start = u64::MAX`). A miss reads as device address 0 and `valid` false, so the
-    /// caller's guarded load reads 0 / its store is dropped.
-    fn translate_va_search(&mut self, va: u32) -> (u32, u32) {
-        let (t64, tu, tb) = (self.t64(), self.g.t_u32(), self.g.t_bool());
-        let win = self.windows_addr();
-        let stride = self.k64(24);
-        // `lo | (1 << b) <= va` for the last record that starts at or before `va`
-        let mut lo = self.g.k(0);
-        for b in (0..13).rev() {
-            let bit = self.g.k(1u32 << b);
-            let mid = self.g.op(Op::BitwiseOr, tu, &[lo, bit]);
-            let mid64 = self.g.op(Op::UConvert, t64, &[mid]);
-            let off = self.g.op(Op::IMul, t64, &[mid64, stride]);
-            let at = self.add64(win, off);
-            let start = self.bda_u64(at);
-            let le = self.g.op(Op::ULessThanEqual, tb, &[start, va]);
-            lo = self.g.op(Op::Select, tu, &[le, mid, lo]);
-        }
-        let lo64 = self.g.op(Op::UConvert, t64, &[lo]);
-        let off = self.g.op(Op::IMul, t64, &[lo64, stride]);
-        let at = self.add64(win, off);
-        let start = self.bda_u64(at);
-        let eight = self.k64(8);
-        let at8 = self.add64(at, eight);
-        let end = self.bda_u64(at8);
-        let sixteen = self.k64(16);
-        let at16 = self.add64(at, sixteen);
-        let device = self.bda_u64(at16);
-        let ge = self.g.op(Op::UGreaterThanEqual, tb, &[va, start]);
-        let lt = self.g.op(Op::ULessThan, tb, &[va, end]);
-        let valid = self.g.op(Op::LogicalAnd, tb, &[ge, lt]);
-        let delta = self.g.op(Op::ISub, t64, &[va, start]);
-        let dev = self.add64(device, delta);
-        let zero = self.k64(0);
-        let dev = self.g.op(Op::Select, t64, &[valid, dev, zero]);
-        (dev, valid)
-    }
-
-    /// `a && b` where either may be absent (always true).
-    fn combine(&mut self, a: Option<u32>, b: Option<u32>) -> Option<u32> {
-        match (a, b) {
-            (None, x) | (x, None) => x,
-            (Some(a), Some(b)) => {
-                let tb = self.g.t_bool();
-                Some(self.g.op(Op::LogicalAnd, tb, &[a, b]))
-            }
-        }
     }
 
     /// A `u32` at a device address.
@@ -1009,17 +941,6 @@ impl<'a> Tr<'a> {
             .locals
             .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
         self.res().tmp = Some(v);
-        v
-    }
-
-    /// A function-scope variable of type `ty` (for the 64-bit values the tmp var is too narrow
-    /// for).
-    fn tmp_var_of(&mut self, ty: u32) -> u32 {
-        let pf = self.g.t_ptr(StorageClass::Function, ty);
-        let v = self.g.m.id();
-        self.g
-            .locals
-            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
         v
     }
 
@@ -1088,29 +1009,45 @@ impl<'a> Tr<'a> {
         let is_buf = self.g.op(Op::IEqual, tb, &[kind, one]);
         let none = self.k64(0);
         let size = self.g.op(Op::Select, t64, &[is_buf, size, none]);
-        Buf {
-            base,
-            size,
-            stride,
-            valid: None,
-        }
+        Buf { base, size, stride }
     }
 
-    /// Words 1 to 3 of the image descriptor of the texture registry index `index` names, from
-    /// its view record (kind 2); 0 for a record of another kind.
+    /// Proven size/type/mip fields of the image descriptor the registry index names,
+    /// from its numeric view record (kind 2 or 3), independent of SRV/UAV image binding.
     fn texture_words(&mut self, index: u32) -> [u32; 3] {
         let rec = self.record(index);
         let tb = self.g.t_bool();
         let tu = self.g.t_u32();
         let kind = self.bda_u32(rec);
         let two = self.g.k(2);
-        let is_texture = self.g.op(Op::IEqual, tb, &[kind, two]);
+        let three = self.g.k(3);
+        let sampled = self.g.op(Op::IEqual, tb, &[kind, two]);
+        let storage = self.g.op(Op::IEqual, tb, &[kind, three]);
+        let is_texture = self.g.op(Op::LogicalOr, tb, &[sampled, storage]);
         [8, 12, 16].map(|o| {
             let a = self.add_k64(rec, o);
             let w = self.bda_u32(a);
             let zero = self.g.k(0);
             self.g.op(Op::Select, tu, &[is_texture, w, zero])
         })
+    }
+
+    /// One exact field of a V# from registered buffer-view metadata. This cannot
+    /// expose the host address stored in the same record as a native numeric address.
+    fn buffer_field(&mut self, index: u32, offset: u64, mask: u32, shift: u32) -> u32 {
+        let rec = self.record(index);
+        let kind = self.bda_u32(rec);
+        let at = self.add_k64(rec, offset);
+        let value = self.bda_u32(at);
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        let one = self.g.k(1);
+        let buffer = self.g.op(Op::IEqual, tb, &[kind, one]);
+        let mask = self.g.k(mask);
+        let value = self.g.op(Op::BitwiseAnd, tu, &[value, mask]);
+        let shift = self.g.k(shift);
+        let word = self.g.op(Op::ShiftLeftLogical, tu, &[value, shift]);
+        let zero = self.g.k(0);
+        self.g.select(buffer, word, zero)
     }
 
     /// Word 2 of the buffer descriptor of the registry index `index` names, from its view
@@ -1173,12 +1110,7 @@ impl<'a> Tr<'a> {
         let bytes = self.g.op(Op::Select, t64, &[raw, n64, scaled]);
         let max = self.k64(u64::MAX);
         let size = self.g.op(Op::Select, t64, &[unbounded, max, bytes]);
-        Buf {
-            base,
-            size,
-            stride,
-            valid: None,
-        }
+        Buf { base, size, stride }
     }
 
     /// The buffer a descriptor operand names: loaded from a table, or built by the code.
@@ -1193,15 +1125,7 @@ impl<'a> Tr<'a> {
             return bad("a buffer resource of fewer than four dwords");
         }
         let w = [0, 1, 2, 3].map(|k| self.bits_of(vals[k]));
-        let mut buf = self.built_buf(w);
-        if self.res().dyn_inst {
-            // the base is a title virtual address read from memory: translate it through the
-            // window table (a miss reads 0 / drops the access)
-            let (dev, valid) = self.translate_va(buf.base);
-            buf.base = dev;
-            buf.valid = Some(valid);
-        }
-        Ok(buf)
+        Ok(self.built_buf(w))
     }
 
     /// The element decoding (`typed_code`) of the buffer a descriptor operand names: the view
@@ -1275,17 +1199,18 @@ impl<'a> Tr<'a> {
     }
 
     /// Component `j` of the element of decoding `format` at byte `off` of `buf` (address
-    /// `at`), as the register's bits: converted from its numeric type; a component the format
+    /// `at`; `address` is `(off, at)`), as the register's bits: converted from its numeric type; a component the format
     /// has not is 0, or 1 for the fourth; one outside the buffer reads as 0 bytes.
     fn typed_load(
         &mut self,
         buf: &Buf,
-        off: u32,
-        at: u32,
+        address: (u32, u32),
         format: u32,
         j: u32,
         active: Option<u32>,
+        d16: bool,
     ) -> R<u32> {
+        let (off, at) = address;
         let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
         let field = |t: &mut Self, shift: u32, mask: u32| {
             let (s, m) = (t.g.k(shift), t.g.k(mask));
@@ -1310,7 +1235,6 @@ impl<'a> Tr<'a> {
         let size64 = self.zext(size);
         let end = self.add64(from, size64);
         let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
-        let inside = self.and(inside, buf.valid);
         let ok = self.g.op(Op::LogicalAnd, tb, &[present, inside]);
         let ok = self.and(ok, active);
         // the aligned dword that holds the component
@@ -1354,12 +1278,15 @@ impl<'a> Tr<'a> {
             let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
             value = self.g.select(is, v, value);
         }
+        if d16 {
+            value = self.typed_half(raw, bits, numeric, value);
+        }
         // the default of a component the format has not
         let missing = if j == 3 {
             // uint (2) and sint (3) are the numeric types whose half is 1
             let half = self.g.op(Op::ShiftRightLogical, tu, &[numeric, one]);
             let integer = self.g.op(Op::IEqual, tb, &[half, one]);
-            let float_one = self.g.k(1.0f32.to_bits());
+            let float_one = self.g.k(if d16 { 0x3c00 } else { 1.0f32.to_bits() });
             let v = self.g.select(integer, one, float_one);
             let any = self.g.op(Op::INotEqual, tb, &[count, zero]);
             self.g.select(any, v, zero)
@@ -1369,12 +1296,267 @@ impl<'a> Tr<'a> {
         Ok(self.g.select(present, value, missing))
     }
 
+    /// Convert a decoded channel to the d16 register representation. Normalized integers
+    /// round directly to half: an intermediate f32 can double-round a 16-bit UNORM/SNORM.
+    fn typed_half(&mut self, raw: u32, bits: u32, numeric: u32, value: u32) -> u32 {
+        let (tu, tb, t64) = (self.g.t_u32(), self.g.t_bool(), self.t64());
+        let (zero, one) = (self.g.k(0), self.g.k(1));
+        let signed = self.g.op(Op::BitFieldSExtract, tu, &[raw, zero, bits]);
+        let max_u16 = self.g.k(0xffff);
+        let uint = self.g.ext(tu, GL::UMin, &[value, max_u16]);
+        let (min_i16, max_i16) = (self.g.k((-32768i32) as u32), self.g.k(32767));
+        let sint = self.g.ext(tu, GL::SClamp, &[value, min_i16, max_i16]);
+        let sint = self.g.op(Op::BitwiseAnd, tu, &[sint, max_u16]);
+        let float = self.g.pack_half(value);
+        let is_signed = self.g.op(Op::IEqual, tb, &[numeric, one]);
+        let negative = self.g.op(Op::SLessThan, tb, &[signed, zero]);
+        let abs = self.g.ext(tu, GL::SAbs, &[signed]);
+        let magnitude = self.g.select(is_signed, abs, raw);
+        let signed_bits = self.g.op(Op::ISub, tu, &[bits, one]);
+        let width = self.g.select(is_signed, signed_bits, bits);
+        let sixteen = self.g.k(16);
+        let width = self.g.ext(tu, GL::UMin, &[width, sixteen]);
+        let max = self.g.op(Op::ShiftLeftLogical, tu, &[one, width]);
+        let max = self.g.op(Op::ISub, tu, &[max, one]);
+        let magnitude = self.g.ext(tu, GL::UMin, &[magnitude, max]);
+        let msb = self.g.ext(tu, GL::FindUMsb, &[magnitude]);
+        let shift = self.g.op(Op::ISub, tu, &[width, msb]);
+        let ten = self.g.k(10);
+        let shift = self.g.op(Op::IAdd, tu, &[shift, ten]);
+        let twenty_four = self.g.k(24);
+        let shift = self.g.ext(tu, GL::UMin, &[shift, twenty_four]);
+        let mag64 = self.zext(magnitude);
+        let scaled = self.g.op(Op::ShiftLeftLogical, t64, &[mag64, shift]);
+        let max64 = self.zext(max);
+        let q = self.g.op(Op::UDiv, t64, &[scaled, max64]);
+        let rem = self.g.op(Op::UMod, t64, &[scaled, max64]);
+        let twice = self.g.op(Op::ShiftLeftLogical, t64, &[rem, one]);
+        let above = self.g.op(Op::UGreaterThan, tb, &[twice, max64]);
+        let tie = self.g.op(Op::IEqual, tb, &[twice, max64]);
+        let q = self.g.op(Op::UConvert, tu, &[q]);
+        let odd = self.g.op(Op::BitwiseAnd, tu, &[q, one]);
+        let odd = self.g.op(Op::INotEqual, tb, &[odd, zero]);
+        let tie_odd = self.g.op(Op::LogicalAnd, tb, &[tie, odd]);
+        let up = self.g.op(Op::LogicalOr, tb, &[above, tie_odd]);
+        let up = self.g.select(up, one, zero);
+        let q = self.g.op(Op::IAdd, tu, &[q, up]);
+        let exponent = self.g.op(Op::ISub, tu, &[twenty_four, shift]);
+        let exponent = self.g.op(Op::ShiftLeftLogical, tu, &[exponent, ten]);
+        let norm = self.g.op(Op::IAdd, tu, &[exponent, q]);
+        let is_zero = self.g.op(Op::IEqual, tb, &[magnitude, zero]);
+        let norm = self.g.select(is_zero, zero, norm);
+        let sign = self.g.op(Op::LogicalAnd, tb, &[is_signed, negative]);
+        let sign_bit = self.g.k(0x8000);
+        let sign = self.g.select(sign, sign_bit, zero);
+        let norm = self.g.op(Op::BitwiseOr, tu, &[norm, sign]);
+        let mut result = norm;
+        for (kind, v) in [(2, uint), (3, sint), (4, float)] {
+            let k = self.g.k(kind);
+            let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
+            result = self.g.select(is, v, result);
+        }
+        // PackHalf2x16 already supplies a zero upper half.
+        result
+    }
+
+    /// Format-store selection is a component-swap rule, rather than the inverse of a load
+    /// swizzle. Facts: RDNA2 hardware measurements in AnyPS5's docs/dev/debt/shader.md,
+    /// StoreTexel (commit c8b83bac8b); no implementation code used.
+    fn typed_store_channels(&mut self, c: &Ctx<Gen>, format: u32, selectors: u32) -> R<[u32; 4]> {
+        if c.srcs[0].len() != 4 {
+            return bad("a format store with fewer than four data dwords");
+        }
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let (zero, one, four, five, seven) = (
+            self.g.k(0),
+            self.g.k(1),
+            self.g.k(4),
+            self.g.k(5),
+            self.g.k(7),
+        );
+        let data = [0, 1, 2, 3].map(|k| self.bits_of(c.srcs[0][k]));
+        let count = self.g.op(Op::BitwiseAnd, tu, &[format, seven]);
+        let six = self.g.k(6);
+        let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
+        let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
+        let float_one = self.g.k(1.0f32.to_bits());
+        let constant_one = self.g.select(integer, one, float_one);
+        let sels = [0, 1, 2, 3].map(|j| {
+            let shift = self.g.k(3 * j);
+            let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
+            self.g.op(Op::BitwiseAnd, tu, &[sel, seven])
+        });
+        let x = self.g.op(Op::IEqual, tb, &[sels[0], four]);
+        let forward = self.g.op(Op::IEqual, tb, &[sels[1], five]);
+        let y_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sels[1], four]);
+        let z_constant = self.g.op(Op::ULessThanEqual, tb, &[sels[2], one]);
+        let use_y = self.g.op(Op::LogicalAnd, tb, &[y_channel, z_constant]);
+        let z_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sels[2], four]);
+        let reversed = self.g.op(Op::LogicalOr, tb, &[use_y, z_channel]);
+        let single = self.g.op(Op::IEqual, tb, &[count, one]);
+        let two = self.g.k(2);
+        let pair = self.g.op(Op::IEqual, tb, &[count, two]);
+        let three = self.g.k(3);
+        let vector_ty = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+        let vector = self.g.op(Op::CompositeConstruct, vector_ty, &data);
+        Ok([0, 1, 2, 3].map(|j| {
+            let sel = self.g.select(forward, sels[j], sels[3 - j]);
+            let index = self.g.op(Op::BitwiseAnd, tu, &[sel, three]);
+            let rev = self.g.op(Op::ISub, tu, &[three, index]);
+            let index = self.g.select(forward, index, rev);
+            let channel = self.g.op(Op::VectorExtractDynamic, tu, &[vector, index]);
+            let is_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sel, four]);
+            let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
+            let constant = self.g.select(is_one, constant_one, zero);
+            let value = self.g.select(is_channel, channel, constant);
+            let single_value = self.g.select(x, data[0], data[3]);
+            let other = self.g.select(use_y, data[1], data[3]);
+            let pair_value = if j == 0 {
+                let rev = self.g.select(reversed, other, data[0]);
+                self.g.select(x, data[0], rev)
+            } else {
+                let rev = self.g.select(reversed, data[0], data[3]);
+                self.g.select(x, other, rev)
+            };
+            let value = self.g.select(pair, pair_value, value);
+            self.g.select(single, single_value, value)
+        }))
+    }
+
+    /// Encode one component using the same descriptor formats as typed_load. Subword
+    /// updates use CAS so adjacent lanes can write distinct bytes/halves of one dword.
+    /// `address` is the byte offset in the buffer and its device address.
+    fn typed_store(
+        &mut self,
+        buf: &Buf,
+        address: (u32, u32),
+        format: u32,
+        j: u32,
+        value: u32,
+        active: Option<u32>,
+    ) -> R<()> {
+        let (off, at) = address;
+        let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
+        let field = |t: &mut Self, shift: u32, mask: u32| {
+            let (s, m) = (t.g.k(shift), t.g.k(mask));
+            let x = t.g.op(Op::ShiftRightLogical, tu, &[format, s]);
+            t.g.op(Op::BitwiseAnd, tu, &[x, m])
+        };
+        let count = field(self, 0, 7);
+        let log2 = field(self, 3, 3);
+        let numeric = field(self, 5, 7);
+        let (zero, one, jj) = (self.g.k(0), self.g.k(1), self.g.k(j));
+        let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
+        let packed_log2 = self.g.k(PACKED);
+        let packed = self.g.op(Op::IEqual, tb, &[log2, packed_log2]);
+        let four = self.g.k(4);
+        let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+        let size = self.g.select(packed, four, size);
+        let skip = self.g.op(Op::IMul, tu, &[jj, size]);
+        let skip = self.g.select(packed, zero, skip);
+        let skip64 = self.zext(skip);
+        let from = self.add64(off, skip64);
+        let size64 = self.zext(size);
+        let end = self.add64(from, size64);
+        let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[present, inside]);
+        let valid = self.and(valid, active);
+        let at = self.add64(at, skip64);
+        let align = self.k64(!3);
+        let aligned = self.g.op(Op::BitwiseAnd, t64, &[at, align]);
+        let low = self.g.op(Op::UConvert, tu, &[at]);
+        let (three, eight, all) = (self.g.k(3), self.g.k(8), self.g.k(u32::MAX));
+        let byte = self.g.op(Op::BitwiseAnd, tu, &[low, three]);
+        let shift = self.g.op(Op::IMul, tu, &[byte, eight]);
+        let packed_shift = self.g.k(10 * j);
+        let shift = self.g.select(packed, packed_shift, shift);
+        let bits = self.g.op(Op::ShiftLeftLogical, tu, &[eight, log2]);
+        let packed_bits = self.g.k(if j == 3 { 2 } else { 10 });
+        let bits = self.g.select(packed, packed_bits, bits);
+        let thirty_two = self.g.k(32);
+        let unused = self.g.op(Op::ISub, tu, &[thirty_two, bits]);
+        let ones = self.g.op(Op::ShiftRightLogical, tu, &[all, unused]);
+        let half_max = self.g.op(Op::ShiftRightLogical, tu, &[ones, one]);
+        let min = self.g.op(Op::Not, tu, &[half_max]);
+        let sint = self.g.ext(tu, GL::SClamp, &[value, min, half_max]);
+        let uint = self.g.ext(tu, GL::UMin, &[value, ones]);
+        let f = self.g.as_f32(value);
+        let (fzero, fone, flow) = (self.g.fconst(0.0), self.g.fconst(1.0), self.g.fconst(-1.0));
+        // NaNs become zero before either normalized conversion.
+        let nan = self.g.op(Op::IsNan, tb, &[f]);
+        let f = self.g.op(Op::Select, tf, &[nan, fzero, f]);
+        let u = self.g.ext(tf, GL::FClamp, &[f, fzero, fone]);
+        let maxf = self.g.op(Op::ConvertUToF, tf, &[ones]);
+        let u = self.g.op(Op::FMul, tf, &[u, maxf]);
+        let u = self.g.ext(tf, GL::RoundEven, &[u]);
+        let unorm = self.g.op(Op::ConvertFToU, tu, &[u]);
+        let sn = self.g.ext(tf, GL::FClamp, &[f, flow, fone]);
+        let maxf = self.g.op(Op::ConvertUToF, tf, &[half_max]);
+        let sn = self.g.op(Op::FMul, tf, &[sn, maxf]);
+        let sn = self.g.ext(tf, GL::RoundEven, &[sn]);
+        let snorm = self.g.op(Op::ConvertFToS, tu, &[sn]);
+        let half = self.g.pack_half(value);
+        let is_half = self.g.op(Op::IEqual, tb, &[log2, one]);
+        let float = self.g.select(is_half, half, value);
+        let mut raw = uint;
+        for (kind, v) in [(0, unorm), (1, snorm), (3, sint), (4, float)] {
+            let kind = self.g.k(kind);
+            let is = self.g.op(Op::IEqual, tb, &[numeric, kind]);
+            raw = self.g.select(is, v, raw);
+        }
+        let raw = self.g.op(Op::BitwiseAnd, tu, &[raw, ones]);
+        let raw = self.g.op(Op::ShiftLeftLogical, tu, &[raw, shift]);
+        let mask = self.g.op(Op::ShiftLeftLogical, tu, &[ones, shift]);
+        let keep = self.g.op(Op::Not, tu, &[mask]);
+        self.guarded(Some(valid), |t| {
+            let full = t.g.op(Op::IEqual, tb, &[bits, thirty_two]);
+            t.guarded(Some(full), |t| {
+                t.bda_store_u32(aligned, raw);
+                Ok(())
+            })?;
+            let subword = t.g.bnot(full);
+            t.guarded(Some(subword), |t| t.bda_store_bits(aligned, keep, raw))
+        })
+    }
+
+    /// Atomically replace the selected bits of an aligned dword, with relaxed device scope.
+    fn bda_store_bits(&mut self, at: u32, keep: u32, value: u32) -> R<()> {
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let ptr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let ptr = self.g.op(Op::ConvertUToPtr, ptr, &[at]);
+        let (scope, relaxed) = (self.g.k(1), self.g.k(0));
+        let tmp = self.tmp_var();
+        let old = self.g.op(Op::AtomicLoad, tu, &[ptr, scope, relaxed]);
+        self.g.store(tmp, old);
+        let (header, body, cont, merge) =
+            (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.branch(header);
+        self.g.label(header);
+        self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
+        self.g.term(Op::Branch, &[body]);
+        self.g.label(body);
+        let old = self.g.load(tu, tmp);
+        let new = self.g.op(Op::BitwiseAnd, tu, &[old, keep]);
+        let new = self.g.op(Op::BitwiseOr, tu, &[new, value]);
+        let seen = self.g.op(
+            Op::AtomicCompareExchange,
+            tu,
+            &[ptr, scope, relaxed, relaxed, new, old],
+        );
+        self.g.store(tmp, seen);
+        let done = self.g.op(Op::IEqual, tb, &[seen, old]);
+        self.g.term(Op::BranchConditional, &[done, merge, cont]);
+        self.g.label(cont);
+        self.g.branch(header);
+        self.g.label(merge);
+        Ok(())
+    }
+
     /// Whether the dword at byte `off + 4 * k` of `buf` is inside it.
     fn in_range(&mut self, buf: &Buf, off: u32, k: u64) -> u32 {
         let tb = self.g.t_bool();
         let end = self.add_k64(off, 4 * k + 4);
-        let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
-        self.and(inside, buf.valid)
+        self.g.op(Op::ULessThanEqual, tb, &[end, buf.size])
     }
 
     /// The SMEM address operands: the immediate plus the optional SGPR offset, as a `u64`.
@@ -1400,9 +1582,6 @@ impl<'a> Tr<'a> {
         b: usize,
         k: usize,
     ) -> R<Option<Vec<Opd<Gen>>>> {
-        // an instruction whose address the program read from memory translates it through the
-        // root block's window table (see `analyze`)
-        self.res().dyn_inst = self.res().analysis.dynamic.contains(&(b, k));
         match c.inst.instr.enc {
             Enc::Smem => self.smem(c, b, k),
             Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
@@ -1411,7 +1590,6 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
-            Enc::Flat => self.flat(c),
             _ => Ok(None),
         }
     }
@@ -1447,7 +1625,7 @@ impl<'a> Tr<'a> {
         let tu = self.g.t_u32();
         let off = self.smem_offset(c);
         let mut out = Vec::new();
-        if buffer && !self.is_fspx() {
+        if buffer {
             let buf = self.buffer_of(&c.inst.srcs[0], &c.srcs[0])?;
             for j in 0..n {
                 let valid = self.in_range(&buf, off, j as u64);
@@ -1492,9 +1670,10 @@ impl<'a> Tr<'a> {
                 if n == 8 {
                     out.extend(self.texture_words(index).map(Opd::V));
                 } else {
-                    let zero = self.g.k(0);
+                    let stride = self.buffer_field(index, 20, 0x3fff, 16);
                     let records = self.num_records(index);
-                    out.extend([Opd::V(zero), Opd::V(records)]);
+                    let selectors = self.buffer_field(index, 28, 0xfff, 0);
+                    out.extend([Opd::V(stride), Opd::V(records), Opd::V(selectors)]);
                 }
             }
             while out.len() < n {
@@ -1502,8 +1681,7 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
-        // a raw load from an address the program has: a root descriptor or computed (an
-        // address read from memory goes through the window table)
+        // a raw load from an address the program has: a root descriptor or computed
         let (lo, hi) = (self.bits_of(c.srcs[0][0]), self.bits_of(c.srcs[0][1]));
         let (lo, hi) = (self.zext(lo), self.zext(hi));
         let t64 = self.t64();
@@ -1511,21 +1689,9 @@ impl<'a> Tr<'a> {
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
         let base = self.add64(base, off);
-        let valid = if self.res().dyn_inst {
-            let (dev, ok) = self.translate_va(base);
-            Some((dev, ok))
-        } else {
-            None
-        };
-        let base = valid.map_or(base, |(dev, _)| dev);
-        let ok = valid.map(|(_, ok)| ok);
         for j in 0..n {
             let a = self.add_k64(base, 4 * j as u64);
-            let v = match ok {
-                Some(ok) => self.guarded_load(a, ok)?,
-                None => self.bda_u32(a),
-            };
-            out.push(Opd::V(v));
+            out.push(Opd::V(self.bda_u32(a)));
         }
         Ok(Some(out))
     }
@@ -1543,176 +1709,29 @@ impl<'a> Tr<'a> {
         Opd::V(self.g.select(act, new, old))
     }
 
-    /// `(lo, hi)` dwords as a `u64`.
-    fn pair64(&mut self, lo: u32, hi: u32) -> u32 {
-        let t = self.t64();
-        let lo = self.zext(lo);
-        let hi = self.zext(hi);
-        let shift = self.g.k(32);
-        let hi = self.g.op(Op::ShiftLeftLogical, t, &[hi, shift]);
-        self.g.op(Op::BitwiseOr, t, &[lo, hi])
-    }
-
-    /// `global_load_*` / `global_store_*` and the `flat_*` twins: the address is the scalar
-    /// base (`s[base:base+1]`, the translated device address of a root descriptor) plus the
-    /// vector address (a `u64` pair, or a zero-extended dword when a base is present) plus the
-    /// instruction's constant offset; the access is a raw device-address load or store (like
-    /// the scalar `s_load` of a root descriptor). `scratch_*` and the flat atomics are refused.
-    fn flat(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
-        use Op::*;
-        let tu = self.g.t_u32();
-        let i = &c.inst.instr;
-        let name = i.name();
-        if name.starts_with("scratch_") {
-            return refuse(&format!("{name} (scratch memory)"));
-        }
-        let Some(rest) = name
-            .strip_prefix("global_")
-            .or_else(|| name.strip_prefix("flat_"))
-        else {
-            return refuse(name);
-        };
-        if rest.contains("atomic") {
-            return refuse(&format!("{name} (flat/global atomics)"));
-        }
-        let (load, n, narrow) = match rest {
-            "load_ubyte" => (true, 1, Some((1, false))),
-            "load_sbyte" => (true, 1, Some((1, true))),
-            "load_ushort" => (true, 1, Some((2, false))),
-            "load_sshort" => (true, 1, Some((2, true))),
-            "load_dword" => (true, 1, None),
-            "load_dwordx2" => (true, 2, None),
-            "load_dwordx3" => (true, 3, None),
-            "load_dwordx4" => (true, 4, None),
-            "store_dword" => (false, 1, None),
-            "store_dwordx2" => (false, 2, None),
-            "store_dwordx3" => (false, 3, None),
-            "store_dwordx4" => (false, 4, None),
-            _ => return refuse(name),
-        };
-        let (addr, data, saddr) = flat_parts(c.inst);
-        let t64 = self.t64();
-        // the offset counts as signed (the decoder already sign-extends it for global); adding
-        // its two's complement to the address is the same whether or not it is
-        let mut at = self.k64(i.mem.offset as i64 as u64);
-        if let Some((idx, dwords)) = addr {
-            let lo = self.bits_of(c.srcs[idx][0]);
-            if dwords > 1 {
-                let hi = self.bits_of(c.srcs[idx][1]);
-                let pair = self.pair64(lo, hi);
-                at = self.add64(at, pair);
-            } else {
-                let lo = self.zext(lo);
-                at = self.add64(at, lo);
-            }
-        }
-        if let Some(idx) = saddr {
-            let lo = self.bits_of(c.srcs[idx][0]);
-            let hi = self.bits_of(c.srcs[idx][1]);
-            let pair = self.pair64(lo, hi);
-            at = self.add64(at, pair);
-        }
-        // an address the program read from memory is a title virtual address: translate it
-        // through the window table, and guard the access with whether it is mapped
-        let mut valid: Option<u32> = None;
-        if self.res().dyn_inst {
-            let (dev, ok) = self.translate_va(at);
-            at = dev;
-            valid = Some(ok);
-        }
-        let mut out = Vec::new();
-        if let Some((bytes, signed)) = narrow {
-            // load the dword holding the bytes (the access is naturally aligned to its size)
-            let mask = self.k64(!3u64);
-            let aligned = self.g.op(BitwiseAnd, t64, &[at, mask]);
-            // the import is page aligned, so the low bits of the title address are the low
-            // bits of its device address: the dword holding the bytes is `at & !3`
-            let ok = self.combine(valid, c.active);
-            let d = match ok {
-                Some(ok) => self.guarded_load(aligned, ok)?,
-                None => self.bda_u32(aligned),
-            };
-            let three = self.k64(3);
-            let bits_off = self.g.op(BitwiseAnd, t64, &[at, three]);
-            let bits_off = self.g.op(UConvert, tu, &[bits_off]);
-            let eight = self.g.k(8);
-            let shift = self.g.op(IMul, tu, &[bits_off, eight]);
-            let d = self.g.op(ShiftRightLogical, tu, &[d, shift]);
-            let bits = 8 * bytes as u32;
-            let ones = self.g.k((1u32 << bits) - 1);
-            let v = self.g.op(BitwiseAnd, tu, &[d, ones]);
-            let v = if signed {
-                let zero = self.g.k(0);
-                let kbits = self.g.k(bits);
-                self.g.op(BitFieldSExtract, tu, &[v, zero, kbits])
-            } else {
-                v
-            };
-            out.push(self.lane_result(c, 0, v));
-        } else if load {
-            if c.inst.dsts.len() != n {
-                return bad("a global load whose results do not match its width");
-            }
-            let ok = self.combine(valid, c.active);
-            for j in 0..n {
-                let a = self.add_k64(at, 4 * j as u64);
-                let v = match ok {
-                    Some(ok) => self.guarded_load(a, ok)?,
-                    None => self.bda_u32(a),
-                };
-                out.push(self.lane_result(c, j, v));
-            }
-        } else {
-            let Some(data) = data else {
-                return bad("a global store without data");
-            };
-            if c.srcs[data].len() < n {
-                return bad("a global store with too few data dwords");
-            }
-            let ok = self.combine(valid, c.active);
-            for (j, s) in c.srcs[data].iter().take(n).enumerate() {
-                let v = self.bits_of(*s);
-                let a = self.add_k64(at, 4 * j as u64);
-                match ok {
-                    Some(ok) => self.guarded(Some(ok), |t| {
-                        t.bda_store_u32(a, v);
-                        Ok(())
-                    })?,
-                    None => self.bda_store_u32(a, v),
-                }
-            }
-        }
-        Ok(Some(out))
-    }
-
     fn mubuf(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
-        // `[t]buffer_load_format_x..xyzw`: the components converted from a format (with a
-        // `d16_` prefix, converted to halves two per dword); `buffer_store_format_x..xyzw`:
-        // the components written in the buffer's format (a `d16_` store takes packed halves)
-        let bare = name.strip_prefix('t').unwrap_or(name);
-        let typed = bare
-            .strip_prefix("buffer_load_format_")
-            .and_then(Self::format_width);
-        let typed_store = bare
-            .strip_prefix("buffer_store_format_")
-            .and_then(Self::format_width);
-        let typed_half = typed.is_some_and(|(_, half)| half);
+        // d16 counts components, while the IR counts packed VGPR dwords.
+        let tail = name.strip_prefix('t').unwrap_or(name);
+        let store_format = tail == "buffer_store_format_xyzw";
+        let typed = tail.strip_prefix("buffer_load_format_").and_then(|tail| {
+            let tail = tail.strip_prefix("d16_").unwrap_or(tail);
+            ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == tail)
+        });
+        let d16 = tail.starts_with("buffer_load_format_d16_");
+        let atomic_or = name == "buffer_atomic_or";
         let (load, n) = match name {
-            _ if typed.is_some() => (true, typed.unwrap_or((1, false)).0),
-            _ if typed_store.is_some() => (false, typed_store.unwrap_or((1, false)).0),
+            _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
+            _ if store_format => (false, 4),
             "buffer_load_dword" => (true, 1),
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
             "buffer_load_dwordx4" => (true, 4),
-            "buffer_store_dword" => (false, 1),
+            "buffer_store_dword" | "buffer_atomic_or" => (false, 1),
             "buffer_store_dwordx2" => (false, 2),
             "buffer_store_dwordx3" => (false, 3),
             "buffer_store_dwordx4" => (false, 4),
-            // the atomics carry their data and result in the buffer instruction's slots; the
-            // data dwords come as sources and the old value as a destination (GLC)
-            n if n.starts_with("buffer_atomic_") => (false, 0),
             _ => return Ok(None),
         };
         let m = i.mem;
@@ -1720,8 +1739,8 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with tfe"));
         }
         let ns = c.srcs.len();
-        let dst_words = if typed_half { n.div_ceil(2) } else { n };
-        if ns < 2 || (load && c.inst.dsts.len() != dst_words) {
+        let ndst = if d16 { n.div_ceil(2) } else { n };
+        if ns < 2 || (load && c.inst.dsts.len() != ndst) {
             return bad("a buffer instruction whose operands do not match its width");
         }
         let buf = self.buffer_of(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
@@ -1754,11 +1773,34 @@ impl<'a> Tr<'a> {
             off = self.add64(off, vo);
         }
         let base = self.add64(buf.base, off);
-        if let Some(rest) = name.strip_prefix("buffer_atomic_") {
-            return self.buffer_atomic(c, &buf, base, off, rest, name);
-        }
         let mut out = Vec::new();
-        if typed.is_some() {
+        if atomic_or {
+            let Some(&data) = c.srcs[0].first() else {
+                return bad("a buffer atomic without data");
+            };
+            let data = self.bits_of(data);
+            let tu = self.g.t_u32();
+            let tmp = self.tmp_var();
+            let zero = self.g.k(0);
+            self.g.store(tmp, zero);
+            let valid = self.in_range(&buf, off, 0);
+            let ok = self.and(valid, c.active);
+            self.guarded(Some(ok), |t| {
+                let pt = t.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+                let ptr = t.g.op(Op::ConvertUToPtr, pt, &[base]);
+                // Device scope, relaxed, as for image atomics. glc only controls the result.
+                let (scope, sem) = (t.g.k(1), t.g.k(0));
+                let old = t.g.op(Op::AtomicOr, tu, &[ptr, scope, sem, data]);
+                t.g.store(tmp, old);
+                Ok(())
+            })?;
+            if !c.inst.dsts.is_empty() {
+                let old = self.g.load(tu, tmp);
+                out.push(self.lane_result(c, 0, old));
+            }
+            return Ok(Some(out));
+        }
+        if typed.is_some() || store_format {
             let format = if i.enc == Enc::Mtbuf {
                 // the instruction's format overrides the resource's
                 let code = unified_typed(m.format);
@@ -1769,11 +1811,31 @@ impl<'a> Tr<'a> {
             } else {
                 self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
             };
+            if store_format {
+                let selectors = if i.enc == Enc::Mtbuf {
+                    self.g.k(0xfac) // MTBUF uses identity selection
+                } else {
+                    self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
+                };
+                let data = if i.enc == Enc::Mtbuf {
+                    [0, 1, 2, 3].map(|j| self.bits_of(c.srcs[0][j]))
+                } else {
+                    self.typed_store_channels(c, format, selectors)?
+                };
+                for (j, value) in data.into_iter().enumerate() {
+                    self.typed_store(&buf, (off, base), format, j as u32, value, c.active)?;
+                }
+                return Ok(Some(out));
+            }
             // Decode before swizzling: even an x-only load can select w or a constant.
-            let selectors = self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
+            let selectors = if i.enc == Enc::Mtbuf {
+                self.g.k(0xfac)
+            } else {
+                self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
+            };
             let mut decoded = Vec::new();
             for j in 0..4 {
-                decoded.push(self.typed_load(&buf, off, base, format, j, c.active)?);
+                decoded.push(self.typed_load(&buf, (off, base), format, j, c.active, d16)?);
             }
             let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
             let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
@@ -1788,8 +1850,9 @@ impl<'a> Tr<'a> {
             let six = self.g.k(6);
             let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
             let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
-            let float_one = self.g.k(1.0f32.to_bits());
+            let float_one = self.g.k(if d16 { 0x3c00 } else { 1.0f32.to_bits() });
             let constant_one = self.g.select(integer, one, float_one);
+            let mut values = Vec::new();
             for j in 0..n {
                 let shift = self.g.k(3 * j as u32);
                 let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
@@ -1800,33 +1863,35 @@ impl<'a> Tr<'a> {
                 let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
                 let constant = self.g.select(is_one, constant_one, zero);
                 let v = self.g.select(is_channel, channel, constant);
-                out.push(self.lane_result(c, j, v));
+                values.push(v);
             }
-            if typed_half {
-                let mut comps = Vec::new();
-                for o in out {
-                    match o {
-                        Opd::V(v) => comps.push(v),
-                        Opd::B(_) => return bad("a half component that is a mask"),
-                    }
+            if d16 {
+                let sixteen = self.g.k(16);
+                let high_mask = self.g.k(0xffff0000);
+                for (j, pair) in values.chunks(2).enumerate() {
+                    let high = match pair.get(1) {
+                        Some(&v) => self.g.op(Op::ShiftLeftLogical, tu, &[v, sixteen]),
+                        None => {
+                            // Odd component counts leave the last VGPR's upper half intact.
+                            let reg = c.inst.dsts[j].0;
+                            let old = c
+                                .imps
+                                .iter()
+                                .find(|(r, _)| *r == reg)
+                                .map(|(_, v)| self.bits_of(*v))
+                                .unwrap_or(zero);
+                            self.g.op(Op::BitwiseAnd, tu, &[old, high_mask])
+                        }
+                    };
+                    let packed = self.g.op(Op::BitwiseOr, tu, &[pair[0], high]);
+                    out.push(self.lane_result(c, j, packed));
                 }
-                return Ok(Some(self.half_words(comps, numeric)?));
+            } else {
+                for (j, value) in values.into_iter().enumerate() {
+                    out.push(self.lane_result(c, j, value));
+                }
             }
             return Ok(Some(out));
-        }
-        if let Some(typed_store) = typed_store {
-            let format = if i.enc == Enc::Mtbuf {
-                // the instruction's format overrides the resource's
-                let code = unified_typed(m.format);
-                if code == 0 {
-                    return refuse(&format!("{name} of format {}", m.format));
-                }
-                self.g.k(code)
-            } else {
-                self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
-            };
-            let (width, half) = typed_store;
-            return self.typed_store(c, &buf, base, off, format, width, half, name);
         }
         for j in 0..n {
             let valid = self.in_range(&buf, off, j as u64);
@@ -1848,383 +1913,6 @@ impl<'a> Tr<'a> {
             }
         }
         Ok(Some(out))
-    }
-
-    /// The component count of a `*_format_` opcode suffix and whether its data are halves
-    /// (`d16_` prefixes them: components converted to halves, two per dword).
-    fn format_width(suffix: &str) -> Option<(usize, bool)> {
-        let (suffix, half) = match suffix.strip_prefix("d16_") {
-            Some(r) => (r, true),
-            None => (suffix, false),
-        };
-        let n = match suffix {
-            "x" => 1,
-            "xy" => 2,
-            "xyz" => 3,
-            "xyzw" => 4,
-            _ => return None,
-        };
-        Some((n, half))
-    }
-
-    /// The destination words of a d16 load: each component converted to f16, two per dword (a
-    /// lone last component leaves the high half zero). `numeric` is the format's numeric field.
-    fn half_words(&mut self, comps: Vec<u32>, numeric: u32) -> R<Vec<Opd<Gen>>> {
-        let tu = self.g.t_u32();
-        let sixteen = self.g.k(16);
-        let zero = self.g.k(0);
-        let mut words = Vec::new();
-        for pair in comps.chunks(2) {
-            let lo = self.half_bits_of(pair[0], numeric);
-            let hi = match pair.get(1) {
-                Some(&h) => self.half_bits_of(h, numeric),
-                None => zero,
-            };
-            let hi = self.g.op(Op::ShiftLeftLogical, tu, &[hi, sixteen]);
-            let word = self.g.op(Op::BitwiseOr, tu, &[lo, hi]);
-            words.push(Opd::V(word));
-        }
-        Ok(words)
-    }
-
-    /// The f16 bits of one component of a d16 load: the decoded value is f32 bits for the
-    /// normalized and float formats, an integer for the integer ones.
-    fn half_bits_of(&mut self, bits: u32, numeric: u32) -> u32 {
-        let (tf, tu, tb) = (self.g.t_f32(), self.g.t_u32(), self.g.t_bool());
-        let float = self.g.pack_half_rte(bits);
-        let uint = self.g.op(Op::ConvertUToF, tf, &[bits]);
-        let uint = self.g.as_bits(uint);
-        let uint = self.g.pack_half_rte(uint);
-        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let signed = self.g.op(Op::Bitcast, ti, &[bits]);
-        let sint = self.g.op(Op::ConvertSToF, tf, &[signed]);
-        let sint = self.g.as_bits(sint);
-        let sint = self.g.pack_half_rte(sint);
-        let two = self.g.k(2);
-        let three = self.g.k(3);
-        let is_uint = self.g.op(Op::IEqual, tb, &[numeric, two]);
-        let is_sint = self.g.op(Op::IEqual, tb, &[numeric, three]);
-        let v = self.g.select(is_uint, uint, float);
-        let _ = tu;
-        self.g.select(is_sint, sint, v)
-    }
-
-    /// Component `j` of a format store's data: a d16 store holds two halves per data dword, so
-    /// the half is unpacked to the f32 bits the component conversion takes.
-    fn store_data(&mut self, c: &Ctx<Gen>, j: usize, half: bool, name: &str) -> R<u32> {
-        let at = if half { j / 2 } else { j };
-        let Some(&d) = c.srcs[0].get(at) else {
-            return bad(&format!("{name} with too few data dwords"));
-        };
-        let d = self.bits_of(d);
-        if !half {
-            return Ok(d);
-        }
-        let tu = self.g.t_u32();
-        let x = if j.is_multiple_of(2) {
-            d
-        } else {
-            let sh = self.g.k(16);
-            self.g.op(Op::ShiftRightLogical, tu, &[d, sh])
-        };
-        let mask = self.g.k(0xffff);
-        let x = self.g.op(Op::BitwiseAnd, tu, &[x, mask]);
-        Ok(self.g.unpack_half(x))
-    }
-
-    /// `buffer_atomic_*`: an atomic on the dword (or, for the `_x2` forms, the 64-bit value) at
-    /// the buffer address. GLC makes the old value the destination (the IR says so by giving
-    /// one); a store outside the buffer does nothing. The compare-and-swap data is
-    /// {new, compared} (the same order as the image atomic). `csub` and the float atomics stay
-    /// refused.
-    fn buffer_atomic(
-        &mut self,
-        c: &Ctx<Gen>,
-        buf: &Buf,
-        base: u32,
-        off: u32,
-        rest: &str,
-        name: &str,
-    ) -> R<Option<Vec<Opd<Gen>>>> {
-        use Op::*;
-        let wide = rest.ends_with("_x2");
-        let rest = rest.strip_suffix("_x2").unwrap_or(rest);
-        let (op, signed, ndata) = match rest {
-            "swap" => (AtomicExchange, false, 1),
-            "cmpswap" => (AtomicCompareExchange, false, 2),
-            "add" => (AtomicIAdd, false, 1),
-            "sub" => (AtomicISub, false, 1),
-            "smin" => (AtomicSMin, true, 1),
-            "umin" => (AtomicUMin, false, 1),
-            "smax" => (AtomicSMax, true, 1),
-            "umax" => (AtomicUMax, false, 1),
-            "and" => (AtomicAnd, false, 1),
-            "or" => (AtomicOr, false, 1),
-            "xor" => (AtomicXor, false, 1),
-            "inc" => (AtomicIAdd, false, 0),
-            "dec" => (AtomicISub, false, 0),
-            _ => return refuse(name),
-        };
-        // a 64-bit atomic takes two dwords per value, the old value two destination dwords
-        let ndata = if wide { ndata * 2 } else { ndata };
-        if wide && signed && !matches!(rest, "smin" | "smax") {
-            return refuse(name);
-        }
-        if wide {
-            self.g.m.extension("SPV_KHR_shader_atomic_int64");
-            self.g.m.capability(spirv::Capability::Int64Atomics);
-        }
-        let dst_words = if wide { 2 } else { 1 };
-        if c.inst.dsts.len() > dst_words {
-            return bad("a buffer atomic with more results than it writes");
-        }
-        if wide && !c.inst.dsts.is_empty() && c.inst.dsts.len() != 2 {
-            return refuse(&format!("{name} returning half of the old 64-bit value"));
-        }
-        let Some(data) = c.srcs.first() else {
-            return bad("a buffer atomic without its data");
-        };
-        if data.len() != ndata {
-            return bad("a buffer atomic whose data does not match its form");
-        }
-        let dwords: Vec<u32> = data.iter().map(|&d| self.bits_of(d)).collect();
-        let tu = self.g.t_u32();
-        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let t64 = self.t64();
-        let ti64 = self.g.m.global(Op::TypeInt, None, &[64, 1]);
-        let ty = if !wide {
-            if signed {
-                ti
-            } else {
-                tu
-            }
-        } else if signed {
-            ti64
-        } else {
-            t64
-        };
-        // the value(s) the atomic takes: a 64-bit one is two dwords bitcast from a uvec2
-        let uvec2 = self.g.m.global(Op::TypeVector, None, &[tu, 2]);
-        let values: Vec<u32> = if wide {
-            dwords
-                .chunks(2)
-                .map(|dw| {
-                    let pair = self.g.op(CompositeConstruct, uvec2, dw);
-                    let v = self.g.op(Bitcast, t64, &[pair]);
-                    if signed {
-                        self.g.op(Bitcast, ti64, &[v])
-                    } else {
-                        v
-                    }
-                })
-                .collect()
-        } else if signed {
-            dwords
-                .iter()
-                .map(|&d| self.g.op(Bitcast, ti, &[d]))
-                .collect()
-        } else {
-            dwords
-        };
-        let valid = if wide {
-            let a = self.in_range(buf, off, 0);
-            let b = self.in_range(buf, off, 1);
-            self.and(a, Some(b))
-        } else {
-            self.in_range(buf, off, 0)
-        };
-        let ok = self.and(valid, c.active);
-        let ret = !c.inst.dsts.is_empty();
-        let tmp = if !ret {
-            None
-        } else if wide {
-            Some(self.tmp_var_of(t64))
-        } else {
-            Some(self.tmp_var())
-        };
-        if let Some(tmp) = tmp {
-            let zero = if wide { self.k64(0) } else { self.g.k(0) };
-            self.g.store(tmp, zero);
-        }
-        self.guarded(Some(ok), |t| {
-            let p = t.g.t_ptr(StorageClass::PhysicalStorageBuffer, ty);
-            let ptr = t.g.op(ConvertUToPtr, p, &[base]);
-            // scope Device, semantics none (relaxed)
-            let (scope, sem) = (t.g.k(1), t.g.k(0));
-            let one = if wide { t.k64(1) } else { t.g.k(1) };
-            let old = if rest == "inc" || rest == "dec" {
-                t.g.op(op, ty, &[ptr, scope, sem, one])
-            } else if op == AtomicCompareExchange {
-                // the data is {new value, compared value}
-                t.g.op(op, ty, &[ptr, scope, sem, sem, values[0], values[1]])
-            } else {
-                t.g.op(op, ty, &[ptr, scope, sem, values[0]])
-            };
-            if let Some(tmp) = tmp {
-                let old = if wide {
-                    old
-                } else if signed {
-                    t.g.op(Bitcast, tu, &[old])
-                } else {
-                    old
-                };
-                t.g.store(tmp, old);
-            }
-            Ok(())
-        })?;
-        let Some(tmp) = tmp else {
-            return Ok(Some(Vec::new()));
-        };
-        if !wide {
-            let old = self.g.load(tu, tmp);
-            return Ok(Some(vec![self.lane_result(c, 0, old)]));
-        }
-        // the old 64-bit value comes back in the two dwords of the destination
-        let old = self.g.load(t64, tmp);
-        let pair = self.g.op(Bitcast, uvec2, &[old]);
-        let lo = self.g.op(CompositeExtract, tu, &[pair, 0]);
-        let hi = self.g.op(CompositeExtract, tu, &[pair, 1]);
-        Ok(Some(vec![
-            self.lane_result(c, 0, lo),
-            self.lane_result(c, 1, hi),
-        ]))
-    }
-
-    /// `buffer_store_format_x..xyzw`: the value converted into the format's field and written
-    /// back into the containing dword (the rest of the dword keeps its bytes: a store writes
-    /// only the format's components, as the hardware does).
-    #[allow(clippy::too_many_arguments)]
-    fn typed_store(
-        &mut self,
-        c: &Ctx<Gen>,
-        buf: &Buf,
-        base: u32,
-        off: u32,
-        format: u32,
-        width: usize,
-        half: bool,
-        name: &str,
-    ) -> R<Option<Vec<Opd<Gen>>>> {
-        // the format's fields: components (bits 0-2), log2 of the component size (3-4, PACKED
-        // for one dword of 10, 10, 10 and 2 bits) and numeric type (5-7)
-        let tu = self.g.t_u32();
-        let tb = self.g.t_bool();
-        let field = |t: &mut Self, shift: u32, mask: u32| {
-            let s = t.g.k(shift);
-            let m = t.g.k(mask);
-            let x = t.g.op(Op::ShiftRightLogical, tu, &[format, s]);
-            t.g.op(Op::BitwiseAnd, tu, &[x, m])
-        };
-        let count = field(self, 0, 7);
-        let log2 = field(self, 3, 3);
-        let numeric = field(self, 5, 7);
-        let packed_k = self.g.k(PACKED);
-        let packed = self.g.op(Op::IEqual, tb, &[log2, packed_k]);
-        let one = self.g.k(1);
-        let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
-        let four = self.g.k(4);
-        let size = self.g.select(packed, four, size);
-        let three = self.g.k(3);
-        let all = self.g.k(u32::MAX);
-        let thirty_two = self.g.k(32);
-        let wide = self.g.op(Op::ISub, tu, &[thirty_two, log2]);
-        let _narrow = self.g.op(Op::ShiftRightLogical, tu, &[all, wide]);
-        let packed_mask = if width == 4 {
-            self.g.k(0x3)
-        } else {
-            self.g.k(0x3ff)
-        };
-        let clear = self.g.k(!3);
-        let eight = self.g.k(8);
-        let zero_u = self.g.k(0);
-        for j in 0..width {
-            let value = self.store_data(c, j, half, name)?;
-            let jj = self.g.k(j as u32);
-            let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
-            let skip = self.g.op(Op::IMul, tu, &[jj, size]);
-            let skip = self.g.select(packed, zero_u, skip);
-            let dword = self.g.op(Op::BitwiseAnd, tu, &[skip, clear]);
-            let byte = self.g.op(Op::BitwiseAnd, tu, &[skip, three]);
-            let byte_shift = self.g.op(Op::IMul, tu, &[byte, eight]);
-            let packed_shift = self.g.k(if j == 3 { 30 } else { 10 * j as u32 });
-            let shift = self.g.select(packed, packed_shift, byte_shift);
-            let packed_bits = self.g.k(if j == 3 { 2 } else { 10 });
-            let bits_unpacked = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
-            let bits = self.g.select(packed, packed_bits, bits_unpacked);
-            let wide = self.g.op(Op::ISub, tu, &[thirty_two, bits]);
-            let mask = self.g.op(Op::ShiftRightLogical, tu, &[all, wide]);
-            let mask = self.g.select(packed, packed_mask, mask);
-            let raw = self.typed_store_value(value, log2, numeric, mask);
-            let field_bits = self.g.op(Op::BitwiseAnd, tu, &[raw, mask]);
-            let field_bits = self.g.op(Op::ShiftLeftLogical, tu, &[field_bits, shift]);
-            let mask = self.g.op(Op::ShiftLeftLogical, tu, &[mask, shift]);
-            let clear_mask = self.g.op(Op::Not, tu, &[mask]);
-            let dword64 = self.zext(dword);
-            let a = self.add64(base, dword64);
-            let end = self.add64(off, dword64);
-            let end = self.add_k64(end, 4);
-            let valid = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
-            let ok = self.and(valid, c.active);
-            let ok = self.and(present, Some(ok));
-            let word = self.guarded_load(a, ok)?;
-            let cleared = self.g.op(Op::BitwiseAnd, tu, &[word, clear_mask]);
-            let updated = self.g.op(Op::BitwiseOr, tu, &[cleared, field_bits]);
-            self.guarded(Some(ok), |t| {
-                t.bda_store_u32(a, updated);
-                Ok(())
-            })?;
-        }
-        Ok(Some(Vec::new()))
-    }
-
-    /// The bits a typed store writes for one component: the program's value converted to the
-    /// format's numeric type. `log2` and `numeric` are the format's runtime fields, `mask` the
-    /// field's mask (its maximum for unorm, twice its half for snorm).
-    fn typed_store_value(&mut self, value: u32, log2: u32, numeric: u32, mask: u32) -> u32 {
-        let tu = self.g.t_u32();
-        let tb = self.g.t_bool();
-        let tf = self.g.t_f32();
-        let f = self.g.as_f32(value);
-        let maxf = self.g.op(Op::ConvertUToF, tf, &[mask]);
-        // unorm: clamp to [0, 1] times the maximum, rounded to nearest
-        let zero_f = self.g.fconst(0.0);
-        let one_f = self.g.fconst(1.0);
-        let neg_one = self.g.fconst(-1.0);
-        let half_f = self.g.fconst(0.5);
-        let a = self.g.ext(tf, GL::FMax, &[f, zero_f]);
-        let f01 = self.g.ext(tf, GL::FMin, &[a, one_f]);
-        let scaled = self.g.op(Op::FMul, tf, &[f01, maxf]);
-        let scaled = self.g.op(Op::FAdd, tf, &[scaled, half_f]);
-        let unorm = self.g.op(Op::ConvertFToU, tu, &[scaled]);
-        // snorm: clamp to [-1, 1] times half the maximum, rounded, two's complement in the bits
-        let one = self.g.k(1);
-        let half = self.g.op(Op::ShiftRightLogical, tu, &[mask, one]);
-        let half = self.g.op(Op::ConvertUToF, tf, &[half]);
-        let a = self.g.ext(tf, GL::FMax, &[f, neg_one]);
-        let f11 = self.g.ext(tf, GL::FMin, &[a, one_f]);
-        let scaled = self.g.op(Op::FMul, tf, &[f11, half]);
-        let scaled = self.g.op(Op::FAdd, tf, &[scaled, half_f]);
-        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let snorm = self.g.op(Op::ConvertFToS, ti, &[scaled]);
-        let snorm = self.g.op(Op::Bitcast, tu, &[snorm]);
-        // float: f32 bits as they are, an f16 field packed from the value
-        let half_bits = {
-            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
-            let v = self.g.op(Op::CompositeConstruct, v2, &[f, zero_f]);
-            let packed = self.g.ext(tu, GL::PackHalf2x16, &[v]);
-            let k = self.g.k(0xffff);
-            self.g.op(Op::BitwiseAnd, tu, &[packed, k])
-        };
-        let is_half = self.g.op(Op::IEqual, tb, &[log2, one]);
-        let float = self.g.select(is_half, half_bits, value);
-        // integers store their bits; the caller masks them to the field
-        let mut raw = value;
-        for (kind, candidate) in [(0u32, unorm), (1, snorm), (4, float)] {
-            let k = self.g.k(kind);
-            let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
-            raw = self.g.select(is, candidate, raw);
-        }
-        raw
     }
 
     // -----------------------------------------------------------------------------------
@@ -2529,10 +2217,31 @@ impl<'a> Tr<'a> {
         if is_vertex && !explicit {
             return refuse("image_sample in a vertex stage");
         }
-        // A compute or mesh program has no quad derivatives: the console's sample there runs
-        // as the explicit level 0 form (the ISA derives the LOD from the stage: derivatives
-        // of a non-pixel stage are zero). [unverified: no captured compute sample to compare]
-        let lod0 = matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) && !explicit;
+        if !explicit {
+            match self.io() {
+                StageIo::Compute(cs) => {
+                    // Console compute quads are lanes 4k..4k+3; console lanes here are
+                    // LocalInvocationIndex modulo wave size. QuadsKHR instead groups x/y
+                    // coordinates, which disagrees for most workgroup shapes.
+                    if !cs.group.iter().product::<u32>().is_multiple_of(4) {
+                        return refuse(&format!("{name} with implicit compute derivatives requires a workgroup size divisible by four"));
+                    }
+                    let Some(extension) = self.host.compute_derivatives else {
+                        return refuse(&format!("{name} with implicit compute derivatives requires KHR/NV computeDerivativeGroupLinear"));
+                    };
+                    // A surviving lane branch may have returned or bypassed the definitions
+                    // used by another member of this quad. Do not invent helper invocations.
+                    if c.active.is_some() || self.s.branches.iter().flatten().any(|b| !matches!(b, BranchKind::Uniform)) {
+                        return refuse(&format!("{name} with implicit compute derivatives: complete lane quads are not proven under EXEC or lane branches"));
+                    }
+                    self.g.m.extension(extension.spirv_extension());
+                    self.g.m.capability(Capability::ComputeDerivativeGroupLinearKHR);
+                    self.res().compute_derivatives = true;
+                }
+                StageIo::Mesh(_) => return refuse(&format!("{name} with implicit mesh derivatives: console lane quad mapping and mesh derivative support are not proven")),
+                _ => {}
+            }
+        }
         let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
         if gather {
             // one channel, four texels
@@ -2568,14 +2277,6 @@ impl<'a> Tr<'a> {
             let var = self.static_sampler(desc);
             self.g.load(ts, var)
         } else {
-            if std::env::var_os("NATIV64_SAMPLER_DEBUG").is_some() {
-                eprintln!(
-                    "nativ64: sampler debug: {} at +{:#x}: operand words {:?}",
-                    c.inst.instr.name(),
-                    c.inst.instr.at,
-                    samp
-                );
-            }
             return refuse("a sampler that is neither constant nor loaded from a table");
         };
         let tsi = self.g.m.global(Op::TypeSampledImage, None, &[img]);
@@ -2629,7 +2330,7 @@ impl<'a> Tr<'a> {
                 tf,
                 &[si, coord, dref, 2, lod],
             )
-        } else if !explicit && !lod0 {
+        } else if !explicit {
             self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
         } else if grad {
             let mut d = [0; 2];
@@ -2649,7 +2350,7 @@ impl<'a> Tr<'a> {
             self.g
                 .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 4, d[0], d[1]])
         } else {
-            let lod = if zero_lod || lod0 {
+            let lod = if zero_lod {
                 self.g.fconst(0.0)
             } else {
                 self.address_f32(addr, m.a16, at_coord, ncoord)
@@ -2792,56 +2493,41 @@ impl<'a> Tr<'a> {
         if origin.is_none() && !loaded {
             return refuse("an image that is not loaded from a table slot at a constant offset");
         }
-        // A descriptor loaded at a run-time offset has no row naming that offset: the table's
-        // own rows still give its kind when they all name the same one.
-        let table_kind = first
-            .and_then(|v| self.res().analysis.table_of_load.get(&v).copied())
-            .and_then(|sgpr| self.io().descriptor_kind_only(sgpr));
         // Only compute and mesh programs carry used-resource rows. A load in a vertex or pixel
         // program is taken as a read of an SRV (a typed texture fetch) [unverified: a UAV
         // load in a graphics stage would be read through the wrong binding].
-        // An image store's resource is a UAV by the instruction's own semantics (the hardware
-        // writes through it; an SRV would fault on the console), so a missing row does not
-        // stop it when the descriptor came from a table the program uses.
-        let store_kind = (store && loaded).then_some(3u8);
         let kind = match origin {
-            Some((sgpr, offset)) => self
-                .io()
-                .descriptor_kind(sgpr, offset)
-                .or(table_kind)
-                .or(store_kind)
-                .or_else(|| {
-                    let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
-                    (!store && graphics).then_some(0)
-                }),
+            Some((sgpr, offset)) => self.io().descriptor_kind(sgpr, offset).or_else(|| {
+                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+                (!store && graphics).then_some(0)
+            }),
             // a slot the program indexes at run time: a read is an SRV's when no row of the
             // program is a UAV (the rows do not say which slot is which)
             None => {
                 let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
                 // a graphics stage has no rows to say the slot is an SRV: with an image write in
                 // the program it may be the UAV that is written, which a fetch would misread
-                if !store && graphics && self.res().analysis.image_writes {
-                    return refuse(
-                        "an image load through a descriptor without an origin in a vertex or \
-                         pixel program that writes images",
-                    );
-                }
-                table_kind
-                    .or(store_kind)
-                    .or_else(|| (!store && !self.io().has_uav_rows()).then_some(0))
+                (!store
+                    && !self.io().has_uav_rows()
+                    && !(graphics && self.res().analysis.image_writes))
+                    .then_some(0)
             }
         };
-        let Some(kind) = kind else {
+        // A storage view exposes just one mip. Until explicit mip access on that binding
+        // is implemented, a run-time tag cannot make an ambiguous *_mip access safe.
+        if kind.is_none() && mip {
             let slot = match origin {
                 Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
                 None => "a dynamic or merged table slot".into(),
             };
             return refuse(&format!("an image whose table slot no used-resource row names: {name} at +{:#x}, {slot}; SRV/UAV kind is unproved", c.inst.instr.at));
-        };
-        if (store && kind != 3) || !matches!(kind, 0 | 3) {
-            return refuse(&format!("{name} on a resource of kind {kind}"));
         }
-        if kind == 3 && mip {
+        if let Some(kind) = kind {
+            if (store && kind != 3) || !matches!(kind, 0 | 3) {
+                return refuse(&format!("{name} on a resource of kind {kind}"));
+            }
+        }
+        if kind == Some(3) && mip {
             return refuse(&format!("{name} on a UAV"));
         }
         // the coordinates (and the mip level)
@@ -2869,9 +2555,18 @@ impl<'a> Tr<'a> {
         self.non_uniform(index);
         let tf = self.g.t_f32();
         let v4 = self.vec4(Class::Float);
+        // Unknown/merged slots use replay's explicit image tag, never the absence of a
+        // used-resource row. Do not dereference an inactive lane's descriptor index.
+        let runtime_kind = if kind.is_none() {
+            let rec = self.record(index);
+            Some(match c.active {
+                Some(active) => self.guarded_load(rec, active)?,
+                None => self.bda_u32(rec),
+            })
+        } else {
+            None
+        };
         if store {
-            let (var, img) = self.storage_array(dim);
-            let image = self.array_element(var, img, index);
             if c.srcs[0].len() != 4 {
                 return bad("an image store whose data is not four dwords");
             }
@@ -2881,32 +2576,80 @@ impl<'a> Tr<'a> {
                 chans.push(self.g.as_f32(bits));
             }
             let texel = self.g.op(Op::CompositeConstruct, v4, &chans);
-            self.guarded(c.active, |t| {
+            let active = if let Some(tag) = runtime_kind {
+                let tb = self.g.t_bool();
+                let three = self.g.k(3);
+                let storage = self.g.op(Op::IEqual, tb, &[tag, three]);
+                Some(self.and(storage, c.active))
+            } else {
+                c.active
+            };
+            self.guarded(active, |t| {
+                let (var, img) = t.storage_array(dim);
+                let image = t.array_element(var, img, index);
                 t.g.op0(Op::ImageWrite, &[image, coord, texel]);
                 Ok(())
             })?;
             return Ok(Some(Vec::new()));
         }
-        let res = if kind == 0 {
-            let (var, img) = self.texture_array(dim);
-            let image = self.array_element(var, img, index);
-            let lod = if mip {
-                comps[ncoord as usize]
-            } else {
-                self.g.k(0)
-            };
-            // ImageOperands Lod
-            self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod])
+        let lod = if mip {
+            comps[ncoord as usize]
         } else {
-            let (var, img) = self.storage_array(dim);
-            let image = self.array_element(var, img, index);
-            self.g.op(Op::ImageRead, v4, &[image, coord])
+            self.g.k(0)
+        };
+        let res = if let Some(tag) = runtime_kind {
+            let tmp = if let Some(tmp) = self.res().tmp_image {
+                tmp
+            } else {
+                let ptr = self.g.t_ptr(StorageClass::Function, v4);
+                let tmp = self.g.m.id();
+                self.g.locals.extend(inst(
+                    Op::Variable,
+                    &[ptr, tmp, StorageClass::Function as u32],
+                ));
+                self.res().tmp_image = Some(tmp);
+                tmp
+            };
+            let zero = self.g.m.global(Op::ConstantNull, Some(v4), &[]);
+            self.g.store(tmp, zero);
+            for (value, storage) in [(2, false), (3, true)] {
+                let tb = self.g.t_bool();
+                let value = self.g.k(value);
+                let matches = self.g.op(Op::IEqual, tb, &[tag, value]);
+                let active = self.and(matches, c.active);
+                self.guarded(Some(active), |t| {
+                    let texel = t.image_read_at(dim, index, coord, storage, lod);
+                    t.g.store(tmp, texel);
+                    Ok(())
+                })?;
+            }
+            self.g.load(v4, tmp)
+        } else {
+            self.image_read_at(dim, index, coord, kind == Some(3), lod)
         };
         let mut vals = Vec::new();
         for ch in (0..4).filter(|ch| m.dmask >> ch & 1 != 0) {
             vals.push(self.g.op(Op::CompositeExtract, tf, &[res, ch]));
         }
         Ok(Some(self.image_results(c, vals, m.d16, "an image load")?))
+    }
+
+    /// Fetch through the sampled binding or read through the storage binding. Keep the
+    /// descriptor load inside the selected branch: the other binding may have no image.
+    fn image_read_at(&mut self, dim: u8, index: u32, coord: u32, storage: bool, lod: u32) -> u32 {
+        let (var, img) = if storage {
+            self.storage_array(dim)
+        } else {
+            self.texture_array(dim)
+        };
+        let image = self.array_element(var, img, index);
+        let v4 = self.vec4(Class::Float);
+        if storage {
+            self.g.op(Op::ImageRead, v4, &[image, coord])
+        } else {
+            // ImageOperands Lod
+            self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod])
+        }
     }
 
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
@@ -3023,11 +2766,6 @@ impl<'a> Tr<'a> {
         if !wide && u32::from(m.dmask) != (1 << ndata) - 1 {
             return refuse(&format!("{name} with dmask {:#x}", m.dmask));
         }
-        if wide {
-            // SPV_EXT_shader_image_atomic_int64: 64-bit image atomics
-            self.g.m.extension("SPV_EXT_shader_image_atomic_int64");
-            self.g.m.capability(Capability::Int64ImageEXT);
-        }
         let dim = match m.dim {
             0 | 1 | 2 | 5 => m.dim,
             d => return refuse(&format!("{name} on dimension {d}")),
@@ -3059,14 +2797,7 @@ impl<'a> Tr<'a> {
         if origin.is_none() && !loaded {
             return refuse("an image that is not loaded from a table slot at a constant offset");
         }
-        let kind = origin
-            .and_then(|(sgpr, off)| self.io().descriptor_kind(sgpr, off))
-            .or_else(|| {
-                first
-                    .and_then(|v| self.res().analysis.table_of_load.get(&v).copied())
-                    .and_then(|sgpr| self.io().descriptor_kind_only(sgpr))
-            });
-        if let Some(kind) = kind {
+        if let Some(kind) = origin.and_then(|(sgpr, off)| self.io().descriptor_kind(sgpr, off)) {
             if kind != 3 {
                 return refuse(&format!("{name} on a resource of kind {kind}"));
             }
@@ -3171,7 +2902,316 @@ impl<'a> Tr<'a> {
     // -----------------------------------------------------------------------------------
     // Workgroup memory (chunk 10c)
 
-    /// The workgroup memory: a `u32` array of the record's LDS size.
+    /// One backing array keeps ordinary dword accesses and qword atomics on the same bytes.
+    /// Use qwords only in programs that need them; no pointer cast or second LDS allocation.
+    fn wide_lds(&self) -> bool {
+        self.f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| Self::ds_atomic_op(i.instr.name()).is_some())
+    }
+
+    fn ds_atomic_op(name: &str) -> Option<&str> {
+        let rest = name.strip_prefix("ds_")?;
+        let rest = rest
+            .strip_suffix("_u64")
+            .or_else(|| rest.strip_suffix("_i64"))
+            .or_else(|| rest.strip_suffix("_b64"))?;
+        let op = rest.strip_suffix("_rtn").unwrap_or(rest);
+        matches!(
+            op,
+            "add"
+                | "sub"
+                | "rsub"
+                | "inc"
+                | "dec"
+                | "min"
+                | "max"
+                | "and"
+                | "or"
+                | "xor"
+                | "mskor"
+                | "cmpst"
+                | "wrxchg"
+        )
+        .then_some(op)
+    }
+
+    /// Prove the low three address bits, without assuming an arbitrary VGPR is aligned.
+    /// Copies, shifts, masks and additions cover the usual byte address computations.
+    fn lds_low_bits(&self, s: Src, use_inst: &Inst, depth: u32) -> Option<u32> {
+        if let Src::Const(k) = s {
+            return Some(k & 7);
+        }
+        if depth >= 24 {
+            return None;
+        }
+        let Src::Val(v) = s else {
+            return None;
+        };
+        let ValDef::Inst { block, index } = self.f.vals[v.0 as usize].def else {
+            return None;
+        };
+        let i = &self.f.blocks[block].insts[index];
+        if i.instr.dpp.is_some() || i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
+            return None;
+        }
+        let exec = |i: &Inst| {
+            i.imps
+                .iter()
+                .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        if self.s.guards[block][index] != Guard::Proved && exec(i) != exec(use_inst) {
+            return None;
+        }
+        let a = *i.srcs.first()?.first()?;
+        let low = |s| self.lds_low_bits(s, i, depth + 1);
+        match i.instr.name() {
+            "v_mov_b32" => low(a),
+            "v_lshlrev_b32" => {
+                let Src::Const(shift) = a else {
+                    return None;
+                };
+                let shift = shift & 31;
+                if shift >= 3 {
+                    Some(0)
+                } else {
+                    Some((low(i.srcs[1][0])? << shift) & 7)
+                }
+            }
+            "v_and_b32" if a == Src::Const(0xffff_fff8) => Some(0),
+            "v_add_nc_u32" => Some(low(a)?.wrapping_add(low(i.srcs[1][0])?) & 7),
+            "v_sub_nc_u32" => Some(low(a)?.wrapping_sub(low(i.srcs[1][0])?) & 7),
+            _ => None,
+        }
+    }
+
+    /// Atomic read-modify-write for operations without a native SPIR-V instruction.
+    /// Retry from the value returned by compare/exchange, so concurrent updates are kept.
+    fn lds_update(&mut self, ptr: u32, update: impl FnOnce(&mut Self, u32) -> u32) -> u32 {
+        let ty = self.t64();
+        let pf = self.g.t_ptr(StorageClass::Function, ty);
+        let expected = self.g.m.id();
+        self.g.locals.extend(inst(
+            Op::Variable,
+            &[pf, expected, StorageClass::Function as u32],
+        ));
+        let (scope, sem) = (self.g.k(2), self.g.k(0)); // Workgroup, relaxed
+        let initial = self.g.op(Op::AtomicLoad, ty, &[ptr, scope, sem]);
+        self.g.store(expected, initial);
+        let (header, body, cont, merge) =
+            (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.branch(header);
+        self.g.label(header);
+        self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
+        self.g.branch(body);
+        self.g.label(body);
+        let old = self.g.load(ty, expected);
+        let new = update(self, old);
+        let got = self.g.op(
+            Op::AtomicCompareExchange,
+            ty,
+            &[ptr, scope, sem, sem, new, old],
+        );
+        self.g.store(expected, got);
+        let tb = self.g.t_bool();
+        let done = self.g.op(Op::IEqual, tb, &[got, old]);
+        self.g.term(Op::BranchConditional, &[done, merge, cont]);
+        self.g.label(cont);
+        self.g.branch(header);
+        self.g.label(merge);
+        got
+    }
+
+    fn lds_dword_ptr(&mut self, var: u32, idx: u32) -> (u32, u32) {
+        let (tu, ty) = (self.g.t_u32(), self.t64());
+        let one = self.g.k(1);
+        let word = self.g.op(Op::ShiftRightLogical, tu, &[idx, one]);
+        let half = self.g.op(Op::BitwiseAnd, tu, &[idx, one]);
+        let five = self.g.k(5);
+        let shift = self.g.op(Op::ShiftLeftLogical, tu, &[half, five]);
+        let pt = self.g.t_ptr(StorageClass::Workgroup, ty);
+        (self.g.op(Op::AccessChain, pt, &[var, word]), shift)
+    }
+
+    fn lds_load_dword(&mut self, var: u32, idx: u32) -> u32 {
+        let tu = self.g.t_u32();
+        if !self.wide_lds() {
+            let pt = self.g.t_ptr(StorageClass::Workgroup, tu);
+            let ptr = self.g.op(Op::AccessChain, pt, &[var, idx]);
+            return self.g.load(tu, ptr);
+        }
+        let (ptr, shift) = self.lds_dword_ptr(var, idx);
+        let ty = self.t64();
+        let (scope, sem) = (self.g.k(2), self.g.k(0));
+        let value = self.g.op(Op::AtomicLoad, ty, &[ptr, scope, sem]);
+        let value = self.g.op(Op::ShiftRightLogical, ty, &[value, shift]);
+        self.g.op(Op::UConvert, tu, &[value])
+    }
+
+    fn lds_store_dword(&mut self, var: u32, idx: u32, value: u32) {
+        let tu = self.g.t_u32();
+        if !self.wide_lds() {
+            let pt = self.g.t_ptr(StorageClass::Workgroup, tu);
+            let ptr = self.g.op(Op::AccessChain, pt, &[var, idx]);
+            self.g.store(ptr, value);
+            return;
+        }
+        let (ptr, shift) = self.lds_dword_ptr(var, idx);
+        let ty = self.t64();
+        let mask = self.k64(0xffff_ffff);
+        let mask = self.g.op(Op::ShiftLeftLogical, ty, &[mask, shift]);
+        let keep = self.g.op(Op::Not, ty, &[mask]);
+        let value = self.zext(value);
+        let value = self.g.op(Op::ShiftLeftLogical, ty, &[value, shift]);
+        self.lds_update(ptr, |t, old| {
+            let old = t.g.op(Op::BitwiseAnd, ty, &[old, keep]);
+            t.g.op(Op::BitwiseOr, ty, &[old, value])
+        });
+    }
+
+    fn ds_atomic(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        let name = i.name();
+        let Some(op) = Self::ds_atomic_op(name) else {
+            if name.starts_with("ds_") && (name.contains("_src2_") || name.contains("condxchg")) {
+                return refuse(&format!(
+                    "{name}: source2/conditional-exchange LDS semantics are not implemented"
+                ));
+            }
+            return Ok(None);
+        };
+        if i.mem.gds {
+            return refuse(&format!("{name} on GDS"));
+        }
+        if !self.host.shared_int64 {
+            return refuse(&format!("{name} requires shaderSharedInt64Atomics"));
+        }
+        let offset = i.mem.offset as u32 & 0xffff;
+        if self
+            .lds_low_bits(c.inst.srcs[0][0], c.inst, 0)
+            .is_none_or(|bits| (bits + offset) & 7 != 0)
+        {
+            return refuse(&format!(
+                "{name}: cannot prove an 8-byte-aligned LDS address"
+            ));
+        }
+        let (var, _) = self.lds()?;
+        let complete_qwords = match self.io() {
+            StageIo::Compute(c) => c.lds_bytes / 8,
+            StageIo::Mesh(m) => m.lds_bytes / 8,
+            _ => unreachable!("lds checked the stage"),
+        };
+        let (tu, ty, tb) = (self.g.t_u32(), self.t64(), self.g.t_bool());
+        self.g.m.capability(Capability::Int64Atomics);
+        let tv = self.g.m.global(Op::TypeVector, None, &[tu, 2]);
+        let mut data = Vec::new();
+        for src in c.srcs.iter().skip(1) {
+            if src.len() != 2 {
+                return bad("a 64-bit DS atomic with incomplete data");
+            }
+            let (lo, hi) = (self.bits_of(src[0]), self.bits_of(src[1]));
+            let pair = self.g.op(Op::CompositeConstruct, tv, &[lo, hi]);
+            data.push(self.g.op(Op::Bitcast, ty, &[pair]));
+        }
+        if data.len()
+            != if matches!(op, "cmpst" | "mskor") {
+                2
+            } else {
+                1
+            }
+        {
+            return bad("a 64-bit DS atomic with the wrong data count");
+        }
+        let addr = self.bits_of(c.srcs[0][0]);
+        let off = self.g.k(offset);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, off]);
+        let three = self.g.k(3);
+        let idx = self.g.op(Op::ShiftRightLogical, tu, &[byte, three]);
+        let len = self.g.k(complete_qwords); // no atomic on a partial final qword
+        let valid = self.g.op(Op::ULessThan, tb, &[idx, len]);
+        let ok = self.and(valid, c.active);
+        let (lo_tmp, hi_tmp) = (self.tmp_var(), self.tmp_hi_var());
+        let zero = self.g.k(0);
+        self.g.store(lo_tmp, zero);
+        self.g.store(hi_tmp, zero);
+        self.guarded(Some(ok), |t| {
+            let pt = t.g.t_ptr(StorageClass::Workgroup, ty);
+            let ptr = t.g.op(Op::AccessChain, pt, &[var, idx]);
+            let (scope, sem) = (t.g.k(2), t.g.k(0));
+            let native = match op {
+                "add" => Some(Op::AtomicIAdd),
+                "sub" => Some(Op::AtomicISub),
+                "min" if name.ends_with("i64") => Some(Op::AtomicSMin),
+                "max" if name.ends_with("i64") => Some(Op::AtomicSMax),
+                "min" => Some(Op::AtomicUMin),
+                "max" => Some(Op::AtomicUMax),
+                "and" => Some(Op::AtomicAnd),
+                "or" => Some(Op::AtomicOr),
+                "xor" => Some(Op::AtomicXor),
+                "wrxchg" => Some(Op::AtomicExchange),
+                _ => None,
+            };
+            let old = if let Some(native) = native {
+                t.g.op(native, ty, &[ptr, scope, sem, data[0]])
+            } else if op == "cmpst" {
+                // DS DATA0 is the comparison; DATA1 is the replacement (unlike MIMG).
+                t.g.op(
+                    Op::AtomicCompareExchange,
+                    ty,
+                    &[ptr, scope, sem, sem, data[1], data[0]],
+                )
+            } else {
+                t.lds_update(ptr, |t, old| {
+                    let (zero, one) = (t.k64(0), t.k64(1));
+                    match op {
+                        "rsub" => t.g.op(Op::ISub, ty, &[data[0], old]),
+                        "inc" => {
+                            let wrap = t.g.op(Op::UGreaterThanEqual, tb, &[old, data[0]]);
+                            let inc = t.g.op(Op::IAdd, ty, &[old, one]);
+                            t.g.op(Op::Select, ty, &[wrap, zero, inc])
+                        }
+                        "dec" => {
+                            let empty = t.g.op(Op::IEqual, tb, &[old, zero]);
+                            let over = t.g.op(Op::UGreaterThan, tb, &[old, data[0]]);
+                            let wrap = t.g.op(Op::LogicalOr, tb, &[empty, over]);
+                            let dec = t.g.op(Op::ISub, ty, &[old, one]);
+                            t.g.op(Op::Select, ty, &[wrap, data[0], dec])
+                        }
+                        "mskor" => {
+                            let keep = t.g.op(Op::Not, ty, &[data[0]]);
+                            let masked = t.g.op(Op::BitwiseAnd, ty, &[old, keep]);
+                            t.g.op(Op::BitwiseOr, ty, &[masked, data[1]])
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+            };
+            let pair = t.g.op(Op::Bitcast, tv, &[old]);
+            let lo = t.g.op(Op::CompositeExtract, tu, &[pair, 0]);
+            let hi = t.g.op(Op::CompositeExtract, tu, &[pair, 1]);
+            t.g.store(lo_tmp, lo);
+            t.g.store(hi_tmp, hi);
+            Ok(())
+        })?;
+        if c.inst.dsts.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if c.inst.dsts.len() != 2 {
+            return bad("a 64-bit DS atomic with the wrong result width");
+        }
+        let lo = self.g.load(tu, lo_tmp);
+        let hi = self.g.load(tu, hi_tmp);
+        Ok(Some(vec![
+            self.lane_result(c, 0, lo),
+            self.lane_result(c, 1, hi),
+        ]))
+    }
+
+    /// The workgroup memory, addressed in dwords, backed by u64 when atomics need it.
     fn lds(&mut self) -> R<(u32, u32)> {
         let bytes = match self.io() {
             StageIo::Compute(c) => c.lds_bytes,
@@ -3185,221 +3225,22 @@ impl<'a> Tr<'a> {
         if let Some(v) = self.res().lds {
             return Ok((v, n));
         }
-        let tu = self.g.t_u32();
-        let len = self.g.k(n);
-        let arr = self.g.m.global(Op::TypeArray, None, &[tu, len]);
+        let wide = self.wide_lds();
+        if wide && !self.host.shared_int64 {
+            return refuse("64-bit LDS storage requires shaderSharedInt64Atomics");
+        }
+        let ty = if wide {
+            self.g.m.capability(Capability::Int64Atomics);
+            self.t64()
+        } else {
+            self.g.t_u32()
+        };
+        let len = self.g.k(if wide { n.div_ceil(2) } else { n });
+        let arr = self.g.m.fresh_array(ty, len);
         let var = self.global(StorageClass::Workgroup, arr);
         self.g.m.name(var, "lds");
         self.res().lds = Some(var);
         Ok((var, n))
-    }
-
-    /// The 32-bit LDS atomics the emitter translates: the instruction, whether its type is
-    /// signed and the value it adds (for inc/dec). The float, 64-bit, `rsub`, `mskor`,
-    /// `wrxchg`, `cmpst` and `wrap` forms return `None` (the table refuses them by name).
-    fn ds_atomic_kind(name: &str) -> Option<(Op, bool, Option<u32>)> {
-        Some(match name {
-            "ds_add_u32" | "ds_add_rtn_u32" => (Op::AtomicIAdd, false, None),
-            "ds_sub_u32" | "ds_sub_rtn_u32" => (Op::AtomicISub, false, None),
-            "ds_inc_u32" | "ds_inc_rtn_u32" => (Op::AtomicIAdd, false, Some(1)),
-            "ds_dec_u32" | "ds_dec_rtn_u32" => (Op::AtomicISub, false, Some(1)),
-            "ds_min_i32" | "ds_min_rtn_i32" => (Op::AtomicSMin, true, None),
-            "ds_max_i32" | "ds_max_rtn_i32" => (Op::AtomicSMax, true, None),
-            "ds_min_u32" | "ds_min_rtn_u32" => (Op::AtomicUMin, false, None),
-            "ds_max_u32" | "ds_max_rtn_u32" => (Op::AtomicUMax, false, None),
-            "ds_and_b32" | "ds_and_rtn_b32" => (Op::AtomicAnd, false, None),
-            "ds_or_b32" | "ds_or_rtn_b32" => (Op::AtomicOr, false, None),
-            "ds_xor_b32" | "ds_xor_rtn_b32" => (Op::AtomicXor, false, None),
-            _ => return None,
-        })
-    }
-
-    /// `ds_*_u32`/`ds_*_i32`/`ds_*_b32`: a workgroup-memory atomic (scope Workgroup, semantics
-    /// none). The `_rtn_` forms give the old value (the IR gives a destination); a dword past
-    /// the LDS does nothing.
-    fn lds_atomic(
-        &mut self,
-        c: &Ctx<Gen>,
-        kind: (Op, bool, Option<u32>),
-        name: &str,
-    ) -> R<Option<Vec<Opd<Gen>>>> {
-        let (op, signed, add) = kind;
-        let i = &c.inst.instr;
-        if i.mem.gds {
-            return refuse(&format!("{name} on GDS"));
-        }
-        let (var, n) = self.lds()?;
-        let tu = self.g.t_u32();
-        let tb = self.g.t_bool();
-        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let ty = if signed { ti } else { tu };
-        let Some(&a) = c.srcs.first().and_then(|s| s.first()) else {
-            return bad("a DS atomic without its address");
-        };
-        let addr = self.bits_of(a);
-        let k = self.g.k(i.mem.offset as u32 & 0xffff);
-        let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
-        let two = self.g.k(2);
-        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
-        let nn = self.g.k(n);
-        let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
-        let ok = self.and(inside, c.active);
-        let zero = self.g.k(0);
-        let safe = self.g.select(inside, word, zero);
-        let data = match add {
-            Some(v) => Some(v),
-            None => {
-                let Some(&d) = c.srcs.get(1).and_then(|s| s.first()) else {
-                    return bad(&format!("{name} without its data"));
-                };
-                Some(self.bits_of(d))
-            }
-        };
-        let ret = !c.inst.dsts.is_empty();
-        let tmp = if ret { Some(self.tmp_var()) } else { None };
-        if let Some(tmp) = tmp {
-            self.g.store(tmp, zero);
-        }
-        self.guarded(Some(ok), |t| {
-            let p = t.g.t_ptr(StorageClass::Workgroup, ty);
-            let ptr = t.g.op(Op::AccessChain, p, &[var, safe]);
-            // scope Workgroup, semantics none (relaxed)
-            let (scope, sem) = (t.g.k(2), t.g.k(0));
-            let v = data.expect("the value of an LDS atomic");
-            let v = if signed {
-                t.g.op(Op::Bitcast, ti, &[v])
-            } else {
-                v
-            };
-            let old = t.g.op(op, ty, &[ptr, scope, sem, v]);
-            if let Some(tmp) = tmp {
-                let old = if signed {
-                    t.g.op(Op::Bitcast, tu, &[old])
-                } else {
-                    old
-                };
-                t.g.store(tmp, old);
-            }
-            Ok(())
-        })?;
-        let Some(tmp) = tmp else {
-            return Ok(Some(Vec::new()));
-        };
-        let old = self.g.load(tu, tmp);
-        Ok(Some(vec![self.lane_result(c, 0, old)]))
-    }
-
-    /// `ds_read_u8` / `ds_read_i8` / `ds_read_u16` / `ds_read_i16`: one or two bytes of the
-    /// workgroup dword at a byte address, zero- or sign-extended; a dword past the LDS reads 0.
-    fn ds_read_narrow(
-        &mut self,
-        c: &Ctx<Gen>,
-        bytes: u32,
-        signed: bool,
-        name: &str,
-    ) -> R<Option<Vec<Opd<Gen>>>> {
-        let i = &c.inst.instr;
-        if i.mem.gds {
-            return refuse(&format!("{name} on GDS"));
-        }
-        let (var, n) = self.lds()?;
-        let tu = self.g.t_u32();
-        let tb = self.g.t_bool();
-        let Some(&a) = c.srcs.first().and_then(|s| s.first()) else {
-            return bad("a DS read without its address");
-        };
-        let addr = self.bits_of(a);
-        let k = self.g.k(i.mem.offset as u32 & 0xffff);
-        let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
-        let two = self.g.k(2);
-        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
-        let nn = self.g.k(n);
-        let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
-        let ok = self.and(inside, c.active);
-        let zero = self.g.k(0);
-        let safe = self.g.select(inside, word, zero);
-        let three = self.g.k(3);
-        let shift = self.g.op(Op::BitwiseAnd, tu, &[byte, three]);
-        let eight_u = self.g.k(8);
-        let shift = self.g.op(Op::IMul, tu, &[shift, eight_u]);
-        let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
-        let at = self.g.op(Op::AccessChain, ptr, &[var, safe]);
-        let tmp = self.tmp_var();
-        self.g.store(tmp, zero);
-        self.guarded(Some(ok), |t| {
-            let v = t.g.load(tu, at);
-            t.g.store(tmp, v);
-            Ok(())
-        })?;
-        let raw = self.g.load(tu, tmp);
-        let bits = self.g.k(8 * bytes);
-        let ones = {
-            let one = self.g.k(1);
-            let x = self.g.op(Op::ShiftLeftLogical, tu, &[one, bits]);
-            self.g.op(Op::ISub, tu, &[x, one])
-        };
-        let shifted = self.g.op(Op::ShiftRightLogical, tu, &[raw, shift]);
-        let v = self.g.op(Op::BitwiseAnd, tu, &[shifted, ones]);
-        let v = if signed {
-            self.g.op(Op::BitFieldSExtract, tu, &[v, zero, bits])
-        } else {
-            v
-        };
-        Ok(Some(vec![self.lane_result(c, 0, v)]))
-    }
-
-    /// `ds_write_b8` / `ds_write_b16`: one or two bytes written into the workgroup dword at a
-    /// byte address, the other bytes of the dword kept (read-modify-write); a dword past the
-    /// LDS does nothing.
-    fn ds_write_narrow(
-        &mut self,
-        c: &Ctx<Gen>,
-        bytes: u32,
-        name: &str,
-    ) -> R<Option<Vec<Opd<Gen>>>> {
-        let i = &c.inst.instr;
-        if i.mem.gds {
-            return refuse(&format!("{name} on GDS"));
-        }
-        let (var, n) = self.lds()?;
-        let tu = self.g.t_u32();
-        let tb = self.g.t_bool();
-        let Some(&a) = c.srcs.first().and_then(|s| s.first()) else {
-            return bad("a DS store without its address");
-        };
-        let Some(&d) = c.srcs.get(1).and_then(|s| s.first()) else {
-            return bad(&format!("{name} without its data"));
-        };
-        let addr = self.bits_of(a);
-        let data = self.bits_of(d);
-        let k = self.g.k(i.mem.offset as u32 & 0xffff);
-        let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
-        let two = self.g.k(2);
-        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
-        let nn = self.g.k(n);
-        let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
-        let ok = self.and(inside, c.active);
-        let zero = self.g.k(0);
-        let safe = self.g.select(inside, word, zero);
-        let three = self.g.k(3);
-        let shift = self.g.op(Op::BitwiseAnd, tu, &[byte, three]);
-        let eight = self.g.k(8);
-        let shift = self.g.op(Op::IMul, tu, &[shift, eight]);
-        let field_mask = self.g.k((1u32 << (8 * bytes)) - 1);
-        let mask = self.g.op(Op::ShiftLeftLogical, tu, &[field_mask, shift]);
-        let field = self.g.op(Op::BitwiseAnd, tu, &[data, field_mask]);
-        let field = self.g.op(Op::ShiftLeftLogical, tu, &[field, shift]);
-        self.guarded(Some(ok), |t| {
-            let ptr = t.g.t_ptr(StorageClass::Workgroup, tu);
-            let at = t.g.op(Op::AccessChain, ptr, &[var, safe]);
-            let old = t.g.load(tu, at);
-            let not_mask = t.g.op(Op::Not, tu, &[mask]);
-            let cleared = t.g.op(Op::BitwiseAnd, tu, &[old, not_mask]);
-            let new = t.g.op(Op::BitwiseOr, tu, &[cleared, field]);
-            t.g.store(at, new);
-            Ok(())
-        })?;
-        Ok(Some(Vec::new()))
     }
 
     /// `ds_read*` / `ds_write*` (b32 to b128, the `2` and `2st64` pairs): byte address plus
@@ -3410,29 +3251,14 @@ impl<'a> Tr<'a> {
         let Some(rest) = name.strip_prefix("ds_") else {
             return Ok(None);
         };
-        if let Some(kind) = Self::ds_atomic_kind(name) {
-            return self.lds_atomic(c, kind, name);
+        if let Some(out) = self.ds_atomic(c)? {
+            return Ok(Some(out));
         }
         let (read, rest) = match (rest.strip_prefix("read"), rest.strip_prefix("write")) {
             (Some(r), _) => (true, r),
             (_, Some(r)) => (false, r),
             _ => return Ok(None),
         };
-        // the narrow stores write bytes inside a dword, read-modify-written; the narrow reads
-        // take one or two bytes out of the dword that holds them
-        match rest {
-            "b8" | "_b8" => return self.ds_write_narrow(c, 1, name),
-            "b16" | "_b16" => return self.ds_write_narrow(c, 2, name),
-            "_u8" | "_u16" => {
-                let bytes = if rest == "_u8" { 1 } else { 2 };
-                return self.ds_read_narrow(c, bytes, false, name);
-            }
-            "_i8" | "_i16" => {
-                let bytes = if rest == "_i8" { 1 } else { 2 };
-                return self.ds_read_narrow(c, bytes, true, name);
-            }
-            _ => {}
-        }
         // (elements, scale of the paired offsets in bytes, dwords per element)
         let (elems, scale, w) = match rest {
             "_b32" => (1, 0, 1),
@@ -3463,7 +3289,6 @@ impl<'a> Tr<'a> {
                 u32::from(i.mem.offset1) * scale,
             ]
         };
-        let p = self.g.t_ptr(StorageClass::Workgroup, tu);
         let two = self.g.k(2);
         let nn = self.g.k(n);
         let mut out = Vec::new();
@@ -3478,8 +3303,7 @@ impl<'a> Tr<'a> {
                 if read {
                     let zero = self.g.k(0);
                     let safe = self.g.select(inside, idx, zero);
-                    let ptr = self.g.op(Op::AccessChain, p, &[var, safe]);
-                    let v = self.g.load(tu, ptr);
+                    let v = self.lds_load_dword(var, safe);
                     let v = self.g.select(inside, v, zero);
                     out.push(self.lane_result(c, e * w + j, v));
                 } else {
@@ -3489,8 +3313,7 @@ impl<'a> Tr<'a> {
                     let d = self.bits_of(d);
                     let ok = self.and(inside, c.active);
                     self.guarded(Some(ok), |t| {
-                        let ptr = t.g.op(Op::AccessChain, p, &[var, idx]);
-                        t.g.store(ptr, d);
+                        t.lds_store_dword(var, idx, d);
                         Ok(())
                     })?;
                 }
@@ -3523,13 +3346,6 @@ impl<'a> Tr<'a> {
             return Ok(());
         }
         if self.lane_ifs > 0 {
-            if std::env::var_os("NATIV64_REFUSAL_DEBUG").is_some() {
-                eprintln!(
-                    "refusal: s_barrier under {} lane branches (stage {:?})",
-                    self.lane_ifs,
-                    matches!(self.io(), StageIo::Compute(_))
-                );
-            }
             return refuse("s_barrier under a per-lane branch");
         }
         // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory

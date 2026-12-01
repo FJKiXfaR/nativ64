@@ -203,14 +203,6 @@ pub enum StageData {
 pub struct Record {
     /// Payload offset of the record.
     pub at: usize,
-    /// Byte offset in the code where the program's entry starts (the console's native format
-    /// has a 24-byte prologue; an unpacked FSPX program starts at its own code, after
-    /// `s_inst_prefetch`).
-    pub entry: u32,
-    /// The program came from an unpacked FSPX container rather than an XBCH entry: its
-    /// descriptors are ones the native path does not model (buffer words the FFX code reads
-    /// as numbers).
-    pub from_fspx: bool,
     pub code_offset: u64,
     pub code_size: u64,
     pub flags: u32,
@@ -346,111 +338,6 @@ impl NativeProgram {
         })
     }
 
-    /// A native program from an unpacked `FSPX` compute program (the upscaler's shaders): the
-    /// kind-6 code becomes the payload and the single record, the kind-0 state supplies the
-    /// dispatch settings, and the kind-7 `0x41` records become the root layout and used-resource
-    /// entries. The wave32 flag sits in the record flags bit 5; FSPX has no SGPR count, so the
-    /// bound is left at the hardware maximum (the decoder scans what the code uses).
-    pub fn from_fspx(fspx: &crate::shader::container::FspxProgram) -> Result<Self, ShaderError> {
-        if fspx.code.is_empty() {
-            return Err(ShaderError::Truncated("FSPX: empty code".into()));
-        }
-        // A 36-byte prologue of three 12-byte VOP3 words (opcode 0x180 alias) comes first; it
-        // carries the shader hash in literals and is a hardware no-op, so translation starts
-        // after it. A 24-byte variant leaves only the first two words.
-        let word = |at: usize| {
-            fspx.code
-                .get(at..at + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-        };
-        let prologue_word =
-            |w: u32, second: u32| w >> 16 & 0x3ff == 0x180 && second & 0xfffe_0100 == 0x03fe_0100;
-        let skip = {
-            let (w0, w1) = (word(0), word(4));
-            let (w3, w4) = (word(12), word(16));
-            let (w6, w7) = (word(24), word(28));
-            let two = matches!((w0, w1, w3, w4), (Some(a), Some(b), Some(c), Some(d))
-                if prologue_word(a, b) && prologue_word(c, d));
-            let three = two && matches!((w6, w7), (Some(a), Some(b)) if prologue_word(a, b));
-            if three {
-                36
-            } else if two {
-                24
-            } else {
-                0
-            }
-        };
-        if fspx.code.len() <= skip {
-            return Err(ShaderError::Truncated("FSPX: code is all prologue".into()));
-        }
-        let mut layout = Vec::new();
-        let mut used = Vec::new();
-        // A 0x41 record names one resource the program reads, in the console layout: tag, then
-        // u8 resource kind (0 SRV, 1 sampler, 2 CBV, 3 UAV), u8 root type, u16 0, u32 table
-        // offset in dwords, u32 shader register of the first descriptor, u32 view dimension
-        // (1 buffer, 4 2D, 0 root view), u8 descriptor dwords, u8 first user-data dword, u8
-        // root slot, u8 0, u32 -1, u32 0.
-        for r in &fspx.records {
-            if r[0] != 0x41 {
-                continue;
-            }
-            let w = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().expect("4 bytes"));
-            let (root_type, table_offset, register, descriptor_dwords, user_dword, root_slot) =
-                (r[5], w(8), w(12), r[20], r[21], r[22]);
-            layout.push(RootLayout {
-                root_type: u32::from(root_type),
-                table_offset,
-                user_sgprs: 2,
-                base_register: register,
-                first_user_dword: user_dword,
-                root_slot,
-            });
-            used.push(UsedResource {
-                kind: r[4],
-                root_type,
-                table_offset,
-                lower_bound: register,
-                stride: 0,
-                descriptor_dwords,
-                first_user_dword: user_dword,
-                root_slot,
-            });
-        }
-        // COMPUTE_PGM_RSRC1's SGPR field counts granules of eight; the allocation may reach
-        // the hardware's 112 even when no user data is that wide.
-        let sgpr_granules = (fspx.rsrc1 >> 6) & 0xf;
-        let sgprs = ((sgpr_granules + 1) * 8).min(112);
-        let cs = Record {
-            at: 0,
-            entry: 4,
-            from_fspx: true,
-            code_offset: skip as u64,
-            code_size: (fspx.code.len() - skip) as u64,
-            flags: if fspx.wave64 { 0 } else { 0x20 },
-            // The FSPX state carries no decoded LDS size yet; the programs do use LDS, and the
-            // Vulkan-guaranteed 32 KiB is above every offset a program of this family uses, so
-            // the structurer may map `ds_*` accesses. Refine from RSRC2's LDS_SIZE once its
-            // field position is pinned.
-            lds_bytes: 32 * 1024,
-            vgprs: u32::from(fspx.vgprs),
-            sgprs,
-            layout,
-            used,
-            data: StageData::Compute(CsData {
-                rsrc2: fspx.rsrc2,
-                group: fspx.threads,
-            }),
-        };
-        Ok(NativeProgram {
-            payload: fspx.code.clone(),
-            present: vec![("cs", 0)],
-            vs: None,
-            ps: None,
-            cs: Some(cs),
-            mesh: None,
-        })
-    }
-
     /// The decoded records, `(slot name, record)`, in slot order.
     pub fn records(&self) -> Vec<(&'static str, &Record)> {
         [
@@ -569,8 +456,6 @@ fn decode_record(p: &[u8], at: u64, stage: Stage) -> Result<Record, ShaderError>
     };
     Ok(Record {
         at: r,
-        entry: crate::shader::gfx10::ENTRY as u32,
-        from_fspx: false,
         code_offset,
         code_size,
         flags: w(0x14)?,
@@ -750,46 +635,6 @@ pub(super) mod tests {
     }
 
     /// A payload with a VS record (`vs`) and/or a PS record (`ps`), 0x2000 bytes.
-    #[test]
-    fn the_fspx_hash_prologue_is_skipped() {
-        use std::ffi::c_void;
-        let prologue = |literal: u32| {
-            let mut w = vec![0u8; 12];
-            // a VOP3 alias word (opcode 0x180) followed by the shape the parser checks
-            w[0..4].copy_from_slice(&0xd580_0000u32.to_le_bytes());
-            w[4..8].copy_from_slice(&0x03fe_0100u32.to_le_bytes());
-            w[8..12].copy_from_slice(&literal.to_le_bytes());
-            w
-        };
-        let code_word = 0xbfa0_0000u32; // s_inst_prefetch, the first real instruction
-        let make = |third: bool| {
-            let mut code = prologue(0x1111_1111);
-            code.extend(prologue(0x2222_2222));
-            if third {
-                code.extend(prologue(0x3333_3333));
-            }
-            code.extend(code_word.to_le_bytes());
-            crate::shader::container::FspxProgram {
-                wave64: true,
-                vgprs: 8,
-                rsrc1: 0,
-                threads: [8, 8, 1],
-                rsrc2: 0,
-                code,
-                records: Vec::new(),
-            }
-        };
-        for (third, skip) in [(true, 36usize), (false, 24usize)] {
-            let p = NativeProgram::from_fspx(&make(third)).unwrap();
-            let cs = p.cs.as_ref().expect("a compute record");
-            assert_eq!(cs.code_offset, skip as u64);
-            assert_eq!(cs.code_size as usize, 4);
-            let c: *mut c_void = std::ptr::null_mut();
-            let _ = c;
-            assert_eq!(p.code(cs), code_word.to_le_bytes());
-        }
-    }
-
     pub fn payload(vs: bool, ps: bool) -> Vec<u8> {
         payload_all(vs, ps, false, false)
     }

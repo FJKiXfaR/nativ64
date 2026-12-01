@@ -5,6 +5,7 @@
 //! `VkError::Load`, never a link error. Driver failures are `VkError`s, not panics.
 
 mod bindless;
+mod composite;
 mod compute;
 mod device;
 mod draw;
@@ -19,7 +20,8 @@ mod memory;
 mod mesh;
 #[cfg(test)]
 mod mesh_tests;
-mod pdump;
+mod parallel;
+mod pipecache;
 mod pipeline;
 #[cfg(test)]
 mod pool_chunks_probe;
@@ -31,7 +33,6 @@ mod replay;
 mod residency;
 mod rootblock;
 mod sampler;
-mod skip;
 mod staging;
 pub(crate) mod subgroup;
 mod swapchain;
@@ -95,15 +96,6 @@ fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
         fault::on_error(e);
         VkError::Vk(call, e)
     })
-}
-
-/// Opens the GPU and builds every dumped pipeline into its cache (`nativ64-precompile`).
-pub fn precompile_pipelines(dir: &std::path::Path) -> std::result::Result<usize, String> {
-    let gpu = Gpu::open().map_err(|e| format!("no Vulkan device: {e}"))?;
-    let mut backend = VkBackend::new(&gpu);
-    let built = backend.precompile(dir)?;
-    gpu.save_pipeline_cache_now();
-    Ok(built)
 }
 
 /// `NATIV64_VA_LOG=1`: appends `+`/`-` lines (time in ms, GPU address, length, kind, detail) for
