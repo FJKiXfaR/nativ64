@@ -7,6 +7,7 @@ use std::ffi::c_void;
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_GEN_FAILURE: u32 = 31;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ATTR_LIST_HEADER: usize = 32;
 const ATTR_ENTRY: usize = 24;
 
@@ -359,6 +360,22 @@ win32! {
         (list.add(8) as *mut u32).write_unaligned(used + 1);
         1
     }
+    // A title cannot start other programs here (its helper executables are Windows ones that
+    // need the full OS): the call fails the way a sandboxed process sees it.
+    Native fn CreateProcessW(
+        _app: *const u16, _cmd: *mut u16, _pa: *const c_void, _ta: *const c_void, _inherit: i32,
+        _flags: u32, _env: *const c_void, _dir: *const u16, _si: *const c_void, _pi: *mut c_void
+    ) -> i32 {
+        set_last_error(ERROR_ACCESS_DENIED);
+        0
+    }
+    Native fn CreateProcessA(
+        _app: *const u8, _cmd: *mut u8, _pa: *const c_void, _ta: *const c_void, _inherit: i32,
+        _flags: u32, _env: *const c_void, _dir: *const u8, _si: *const c_void, _pi: *mut c_void
+    ) -> i32 {
+        set_last_error(ERROR_ACCESS_DENIED);
+        0
+    }
     Native fn TlsSetValue(index: u32, value: *mut c_void) -> i32 {
         if TLS.set(index, value as usize, &TLS_VALUES) {
             1
@@ -405,6 +422,27 @@ mod tests {
             assert_eq!(buf[4], 0x20007);
             assert_eq!(buf[6], 0x1000);
             DeleteProcThreadAttributeList(list);
+        }
+    }
+
+    #[test]
+    fn create_process_is_refused() {
+        unsafe {
+            let n = std::ptr::null::<c_void>();
+            let w = std::ptr::null::<u16>();
+            let r = CreateProcessW(
+                w,
+                std::ptr::null_mut(),
+                n,
+                n,
+                0,
+                0,
+                n,
+                w,
+                n,
+                std::ptr::null_mut(),
+            );
+            assert_eq!((r, GetLastError()), (0, ERROR_ACCESS_DENIED));
         }
     }
 
