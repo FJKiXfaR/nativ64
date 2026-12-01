@@ -196,6 +196,55 @@ pub fn main_window() -> Option<usize> {
     })
 }
 
+/// `(x, y, width, height)` of `hwnd` (the client size is the window size), if it exists.
+pub fn window_rect(hwnd: usize) -> Option<(i32, i32, i32, i32)> {
+    windows(|t| t.get(&hwnd).map(|w| (w.x, w.y, w.w, w.h)))
+}
+
+/// Moves and resizes `hwnd`; `WM_MOVE` / `WM_SIZE` follow when the position or size changed.
+/// False for an unknown window.
+pub fn set_window_rect(hwnd: usize, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let old = windows(|t| {
+        t.get_mut(&hwnd).map(|win| {
+            let old = (win.x, win.y, win.w, win.h);
+            (win.x, win.y, win.w, win.h) = (x, y, w, h);
+            old
+        })
+    });
+    let Some(old) = old else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    };
+    if (old.0, old.1) != (x, y) {
+        send_message(hwnd, WM_MOVE, 0, makelong(x, y));
+    }
+    if (old.2, old.3) != (w, h) {
+        send_message(hwnd, WM_SIZE, SIZE_RESTORED, makelong(w, h));
+    }
+    true
+}
+
+/// `(visible, parent, owning thread, minimized)` of `hwnd`, if it exists.
+pub fn window_info(hwnd: usize) -> Option<(bool, usize, u32, bool)> {
+    windows(|t| {
+        t.get(&hwnd)
+            .map(|w| (w.visible, w.parent, w.thread, w.minimized))
+    })
+}
+
+/// The top-level windows, oldest first.
+pub fn top_level_windows() -> Vec<usize> {
+    windows(|t| {
+        let mut v: Vec<usize> = t
+            .iter()
+            .filter(|(_, w)| w.parent == 0)
+            .map(|(&h, _)| h)
+            .collect();
+        v.sort_unstable();
+        v
+    })
+}
+
 /// The host's current client size of `hwnd` (None when headless or unknown).
 pub fn window_client_size(hwnd: usize) -> Option<(i32, i32)> {
     with_backend(|b| b.client_size(hwnd))
@@ -226,9 +275,7 @@ struct Window {
     visible: bool,
     #[allow(dead_code)]
     title: String,
-    #[allow(dead_code)]
     x: i32,
-    #[allow(dead_code)]
     y: i32,
     w: i32,
     h: i32,

@@ -67,6 +67,7 @@ mod scanf;
 pub mod seh;
 mod slots;
 pub mod stall;
+pub mod user32;
 mod topology;
 pub mod vcruntime140;
 pub mod windowing;
@@ -129,6 +130,7 @@ pub static TABLES: &[&[Export]] = &[
     ext_ms_win_rtcore_ntuser_message_ansi::EXPORTS,
     ext_ms_win_rtcore_ntuser_window::EXPORTS,
     ext_ms_win_rtcore_ntuser_window_ansi::EXPORTS,
+    user32::EXPORTS,
     bcrypt::EXPORTS,
     chad::EXPORTS,
     gameinput::EXPORTS,
