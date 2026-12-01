@@ -19,6 +19,12 @@ pub const XAPU_QUEUE_FULL: HRESULT = 0x8AC8_1000u32 as i32;
 pub const XAPU_NO_RESULTS: HRESULT = 0x8AC8_1001u32 as i32;
 pub const XAPU_INVALID_COMMAND: HRESULT = 0x8AC8_1002u32 as i32;
 pub const XAPU_INVALID_STREAM: HRESULT = 0x8AC8_1003u32 as i32;
+/// A stream was activated twice.
+pub const XAPU_ALREADY_ACTIVE: HRESULT = 0x8AC8_1005u32 as i32;
+/// The output buffer is too small for the decoded block.
+pub const XAPU_OUTPUT_TOO_SMALL: HRESULT = 0x8AC8_1006u32 as i32;
+/// The compressed block is not a valid Opus packet.
+pub const XAPU_BAD_PACKET: HRESULT = 0x8AC8_1008u32 as i32;
 
 pub const ACTIVATE: u32 = 1;
 pub const DEACTIVATE: u32 = 2;
@@ -106,6 +112,8 @@ struct Stream {
     channels: u32,
     active: bool,
     queued: u32,
+    /// One decoder per stream: consecutive packets share their prediction history.
+    decoder: Option<opus_pure::OpusDecoder>,
 }
 
 struct State {
@@ -128,27 +136,101 @@ fn state(c: &Connection) -> MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Silence for `frames` of `channels` float32 samples; the frame count the result reports.
-unsafe fn process(c: &Connection, s: &Stream, p: &Process, r: &mut XApuResult) {
-    let channels = s.channels.max(1);
-    let asked = if p.frames != 0 {
-        p.frames
-    } else {
-        c.frames_per_output
-    };
-    let asked = if asked != 0 { asked } else { 960 };
-    let frames = asked.min(p.output_bytes / (channels * 4));
-    let bytes = frames * channels * 4;
-    if !p.output.is_null() && bytes != 0 {
-        std::ptr::write_bytes(p.output.cast::<u8>(), 0, bytes as usize);
-    }
-    r.state = STATE_READY | STATE_WANT_INPUT;
-    r.frames = frames;
-    r.output_bytes = bytes;
-    r.output = p.output;
+/// Decodes one Opus packet (command kind 3) into the stream's float32 output buffer, as the
+/// console decoder does: 48 kHz, `channels` interleaved, `first_frame` leading frames dropped and
+/// at most `frames` (or the connection's period when 0) produced. Errors are reported in the
+/// result, not as a failed enqueue: the title sees them when it dequeues.
+unsafe fn process(c: &Connection, s: &mut Stream, p: &Process, r: &mut XApuResult) -> bool {
     r.pitch = p.pitch;
     r.input_bytes = p.input_bytes;
     r.input = p.input;
+    r.output = p.output;
+    r.state = STATE_READY | STATE_WANT_INPUT;
+    if !s.active {
+        r.state = 0;
+        r.error = XAPU_INVALID_STREAM;
+        return false;
+    }
+    let channels = s.channels.max(1) as usize;
+    let Some(decoder) = s.decoder.as_mut() else {
+        r.state = 0;
+        r.error = XAPU_INVALID_STREAM;
+        return false;
+    };
+    if p.input.is_null() || p.input_bytes == 0 {
+        // Nothing to decode: a period of silence keeps the mixer fed (as before decoding).
+        let asked = if p.frames != 0 {
+            p.frames
+        } else {
+            c.frames_per_output
+        };
+        let asked = if asked != 0 { asked } else { 960 };
+        let frames = asked.min(p.output_bytes / (channels as u32 * 4));
+        let bytes = frames * channels as u32 * 4;
+        if !p.output.is_null() && bytes != 0 {
+            std::ptr::write_bytes(p.output.cast::<u8>(), 0, bytes as usize);
+        }
+        r.frames = frames;
+        r.output_bytes = bytes;
+        return true;
+    }
+    // SAFETY: the title passes a packet of `input_bytes` readable bytes and an output buffer of
+    // `output_bytes` writable bytes (the command's contract).
+    let packet = std::slice::from_raw_parts(p.input.cast::<u8>(), p.input_bytes as usize);
+    let total_frames = match opus_pure::packet::samples_48k(packet) {
+        Ok(frames) => frames,
+        Err(_) => {
+            r.state = 0;
+            r.error = XAPU_BAD_PACKET;
+            return false;
+        }
+    };
+    let skip = (p.first_frame as usize).min(total_frames);
+    let asked = if p.frames != 0 {
+        p.frames as usize
+    } else {
+        c.frames_per_output as usize
+    };
+    let asked = if asked != 0 { asked } else { 960 };
+    let max_frames = total_frames.saturating_sub(skip).min(asked);
+    let capacity_frames = p.output_bytes as usize / (channels * 4);
+    if p.output.is_null() {
+        r.state = 0;
+        r.error = XAPU_INVALID_COMMAND;
+        return false;
+    }
+    let mut pcm = vec![0f32; total_frames * channels];
+    let decoded = match decoder.decode(packet, total_frames, &mut pcm) {
+        Ok(frames) => frames,
+        Err(_) => {
+            r.state = 0;
+            r.error = XAPU_BAD_PACKET;
+            return false;
+        }
+    };
+    let out_frames = decoded
+        .saturating_sub(skip)
+        .min(max_frames)
+        .min(capacity_frames);
+    if out_frames < decoded.saturating_sub(skip)
+        && capacity_frames < decoded.saturating_sub(skip).min(max_frames)
+    {
+        r.state = 0;
+        r.error = XAPU_OUTPUT_TOO_SMALL;
+        return false;
+    }
+    let samples = out_frames * channels;
+    // SAFETY: `capacity_frames` was checked against `output_bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            pcm.as_ptr().add(skip * channels),
+            p.output.cast::<f32>(),
+            samples,
+        );
+    }
+    r.frames = out_frames as u32;
+    r.output_bytes = (samples * 4) as u32;
+    true
 }
 
 win32! {
@@ -181,7 +263,7 @@ win32! {
             0
         };
         let streams = (0..i.streams)
-            .map(|_| Stream { channels: 2, active: false, queued: 0 })
+            .map(|_| Stream { channels: 2, active: false, queued: 0, decoder: None })
             .collect();
         let c = Box::new(Connection {
             data,
@@ -248,23 +330,38 @@ win32! {
         match id.kind {
             ACTIVATE => {
                 let channels = command.cast::<Activate>().read_unaligned().channels;
-                if (1..=2).contains(&channels) {
-                    st.streams[n].channels = channels;
-                    st.streams[n].active = true;
+                if st.streams[n].active {
+                    r.error = XAPU_ALREADY_ACTIVE;
+                } else if (1..=2).contains(&channels) {
+                    match opus_pure::OpusDecoder::new(48_000, channels as usize) {
+                        Ok(decoder) => {
+                            st.streams[n].channels = channels;
+                            st.streams[n].active = true;
+                            st.streams[n].decoder = Some(decoder);
+                        }
+                        Err(_) => r.error = E_INVALIDARG,
+                    }
                 } else {
                     r.error = E_INVALIDARG;
                 }
             }
-            DEACTIVATE => st.streams[n].active = false,
+            DEACTIVATE => {
+                st.streams[n].active = false;
+                st.streams[n].decoder = None;
+            }
             PROCESS => {
-                if st.streams[n].active {
-                    let p = command.cast::<Process>().read_unaligned();
-                    process(c, &st.streams[n], &p, &mut r);
-                } else {
-                    r.error = XAPU_INVALID_STREAM;
+                let p = command.cast::<Process>().read_unaligned();
+                process(c, &mut st.streams[n], &p, &mut r);
+            }
+            RESET => {
+                if let Some(decoder) = st.streams[n].decoder.as_mut() {
+                    if decoder.reset_state().is_err() {
+                        r.error = E_INVALIDARG;
+                    }
                 }
             }
-            _ => {}
+            NOTIFY => {}
+            _ => r.error = XAPU_INVALID_COMMAND,
         }
         st.streams[n].queued += 1;
         st.enqueued = st.enqueued.wrapping_add(1);
@@ -307,6 +404,23 @@ win32! {
 
 #[cfg(test)]
 mod tests {
+    /// Decodes a hex literal at compile time.
+    macro_rules! hex {
+        ($($line:literal),* $(,)?) => {{
+            const LEN: usize = 0 $(+ $line.len() / 2)*;
+            const fn nibble(b: u8) -> u8 {
+                match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0 }
+            }
+            const fn parse() -> [u8; LEN] {
+                let mut out = [0u8; LEN];
+                let mut at = 0;
+                $(let bytes = $line.as_bytes(); let mut i = 0; while i < bytes.len() { out[at] = nibble(bytes[i]) * 16 + nibble(bytes[i + 1]); at += 1; i += 2; })*
+                out
+            }
+            parse()
+        }};
+    }
+
     use super::*;
     use crate::lookup;
     use std::ptr::{null, null_mut};
@@ -462,25 +576,37 @@ mod tests {
         }
     }
 
+    /// A 20 ms, 48 kHz, mono Opus packet (a 440 Hz tone, encoded by libopus).
+    const OPUS_PACKET: &[u8] = &hex!(
+        "f87249472710e4c85b78278b8717413812a2b1e3ec36e611f21027da2688b538cacef2f45142d3bda8bb045778149d81",
+        "65db59427e0adaf338a6b8da7672e6a7ebb840c0802622f73176d52415491bcff901342ae6b839665b1ca415d6933c04",
+        "e0618541a4ff9e1322fd5aa72cac110857291671ff36a3f1ed1863a6fce2700bbf6e50bfb11ca000b39fe9b951e87624",
+        "39bec12e7fd59f78a3a9d4d5c02cf0b5ca5653685b09750e5a74c4b9750e59a3a640acbcce6a9883333b68eb9ea3fdac",
+        "8873e9a262de8873e9e0d1f47290fadea912bf8fd7c57f0cc0a86d83d22f2e94e4fc82791bfb2f2c1478531bc9a039a0",
+        "e399c3d7beca7ce53195fa02dd81a92562930a968dd6eeb88adfb5be4a44eec7da2c8b9254d6f3e810ce211133339a4f",
+        "91d23216d2938d3ace70626bf0a0c64f243225",
+    );
+
     #[test]
-    fn process_answers_silence_of_the_length_asked_for() {
+    fn process_decodes_opus_into_the_output_buffer() {
         unsafe {
             let (h, out) = connect(1, 8, CONNECT_EVENT);
-            let mut buf = vec![0xAAu8; 3840];
+            let mut buf = vec![0xAAu8; 8192];
             let bp = buf.as_mut_ptr();
-            let process = |frames, output_bytes, options| Process {
+            let packet_ptr = OPUS_PACKET.as_ptr();
+            let process = |input_bytes, first_frame, frames, output_bytes, options| Process {
                 id: id(PROCESS, 0, options),
                 ramp: 0.0,
-                pitch: 48000.0,
-                first_frame: 312,
+                pitch: 1.0,
+                first_frame,
                 frames,
-                input_bytes: 80,
-                input: out.data,
+                input_bytes,
+                input: packet_ptr.cast_mut().cast(),
                 output_bytes,
                 output: bp.cast(),
             };
             // not active yet
-            let p = process(960, 3840, 0);
+            let p = process(OPUS_PACKET.len() as u32, 0, 0, 3840, 0);
             assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
             assert_eq!({ dequeue(h).unwrap().error }, XAPU_INVALID_STREAM);
             let act = Activate {
@@ -489,38 +615,55 @@ mod tests {
             };
             assert_eq!(XApuEnqueueCommand(h, &act.id, null_mut()), S_OK);
             assert_eq!({ dequeue(h).unwrap().error }, S_OK);
-            let p = process(960, 3840, OPT_SIGNAL);
+            // No packet: a period of silence keeps the mixer fed.
+            buf.fill(0xAA);
+            let p = process(0, 0, 0, 3840, OPT_SIGNAL);
             assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
             assert_eq!(handles::wait(&[out.ready], false, 0), 0, "event signalled");
             let r = dequeue(h).unwrap();
             assert_eq!({ r.state }, STATE_READY | STATE_WANT_INPUT);
             assert_eq!({ r.frames }, 960);
             assert_eq!({ r.output_bytes }, 3840);
-            assert_eq!({ r.output }, bp.cast());
-            assert_eq!({ r.input_bytes }, 80);
-            assert_eq!({ r.pitch }, 48000.0);
-            assert!(buf.iter().all(|&b| b == 0));
-            // an output buffer shorter than the frames asked for limits the frames
-            buf.fill(0xAA);
-            let p = process(960, 400, 0);
+            assert!(buf[..3840].iter().all(|&b| b == 0) && buf[3840..].iter().all(|&b| b == 0xAA));
+            // A real packet decodes to 960 frames; the first 312 are dropped.
+            buf.fill(0);
+            let p = process(OPUS_PACKET.len() as u32, 312, 0, 3840, 0);
+            assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
+            let r = dequeue(h).unwrap();
+            assert_eq!({ r.error }, S_OK);
+            assert_eq!({ r.frames }, 960 - 312);
+            assert_eq!({ r.output_bytes }, (960 - 312) * 4);
+            assert!(
+                buf[..(960 - 312) * 4].iter().any(|&b| b != 0),
+                "decoded PCM is written"
+            );
+            // frames != 0 limits how many decoded frames are produced.
+            buf.fill(0);
+            let p = process(OPUS_PACKET.len() as u32, 0, 100, 3840, 0);
             assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
             let r = dequeue(h).unwrap();
             assert_eq!({ r.frames }, 100);
-            assert!(buf[..400].iter().all(|&b| b == 0) && buf[400] == 0xAA);
-            // stereo takes twice the bytes per frame; frames of 0 mean the connection's 960
+            assert_eq!({ r.output_bytes }, 400);
+            // An output buffer too small for the block is an error, not a truncated write.
+            let p = process(OPUS_PACKET.len() as u32, 0, 0, 100, 0);
+            assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
+            assert_eq!({ dequeue(h).unwrap().error }, XAPU_OUTPUT_TOO_SMALL);
+            // Stereo takes twice the bytes per frame.
+            let deact = id(DEACTIVATE, 0, 0);
+            assert_eq!(XApuEnqueueCommand(h, &deact, null_mut()), S_OK);
+            dequeue(h).unwrap();
             let act = Activate {
                 id: id(ACTIVATE, 0, 0),
                 channels: 2,
             };
             assert_eq!(XApuEnqueueCommand(h, &act.id, null_mut()), S_OK);
-            let p = process(0, 3840, 0);
-            assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
             dequeue(h).unwrap();
+            buf.fill(0);
+            let p = process(OPUS_PACKET.len() as u32, 0, 0, 7680, 0);
+            assert_eq!(XApuEnqueueCommand(h, &p.id, null_mut()), S_OK);
             let r = dequeue(h).unwrap();
-            assert_eq!({ r.frames }, 480);
-            assert_eq!({ r.output_bytes }, 3840);
-            let deact = id(DEACTIVATE, 0, 0);
-            assert_eq!(XApuEnqueueCommand(h, &deact, null_mut()), S_OK);
+            assert_eq!({ r.frames }, 960);
+            assert_eq!({ r.output_bytes }, 7680);
             assert_eq!(XApuDisconnect(h), S_OK);
         }
     }

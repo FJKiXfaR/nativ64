@@ -19,7 +19,7 @@ use crate::com::{
 };
 use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const CLSID_MMDEVICE_ENUMERATOR: Guid = Guid::new(
@@ -253,6 +253,30 @@ struct StreamShared {
     stop: AtomicBool,
     event: usize,
     max_objects: u32,
+    /// The objects activated on this stream: their buffers are the render destination.
+    objects: Mutex<Vec<Arc<ObjectShared>>>,
+}
+
+/// One `ISpatialAudioObject`: a mono float32 period the title renders into. The stream keeps a
+/// reference while mixing, so the buffer outlives the title's object handle.
+struct ObjectShared {
+    /// The activation type: a speaker mask bit for a static object, otherwise dynamic.
+    ty: u32,
+    active: AtomicBool,
+    /// Last position the title set (dynamic objects), for the stereo pan.
+    position: Mutex<(f32, f32, f32)>,
+    buffer: Box<[f32]>,
+}
+
+impl ObjectShared {
+    fn new(ty: u32) -> Arc<ObjectShared> {
+        Arc::new(ObjectShared {
+            ty,
+            active: AtomicBool::new(true),
+            position: Mutex::new((0.0, 0.0, 0.0)),
+            buffer: vec![0f32; PERIOD_FRAMES as usize].into_boxed_slice(),
+        })
+    }
 }
 
 /// Per-object payload.
@@ -262,14 +286,17 @@ enum Extra {
         shared: Arc<StreamShared>,
         clock_running: bool,
     },
-    /// An audio object's buffer (mono float32, one stream period); its bytes are never read.
-    Buffer(Box<[f32]>),
+    /// An audio object: a mono float32 period written by the title and mixed by the stream.
+    Buffer(Arc<ObjectShared>),
 }
 
 impl Drop for Obj {
     fn drop(&mut self) {
         if let Extra::Stream { shared, .. } = &self.extra {
             shared.stop.store(true, Ordering::Release);
+        }
+        if let Extra::Buffer(object) = &self.extra {
+            object.active.store(false, Ordering::Release);
         }
     }
 }
@@ -670,6 +697,7 @@ unsafe extern "win64" fn spatial_activate_stream(
         stop: AtomicBool::new(false),
         event,
         max_objects,
+        objects: Mutex::new(Vec::new()),
     });
     *out = new_obj_with(
         Kind::Stream,
@@ -700,6 +728,8 @@ unsafe extern "win64" fn stream_available_objects(this: *mut Obj, out: *mut u32)
 
 unsafe extern "win64" fn stream_start(this: *mut Obj) -> HRESULT {
     let shared = stream_shared(this).clone();
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| eprintln!("nativ64: the title started its spatial audio render stream"));
     shared.started.store(true, Ordering::Release);
     if let Extra::Stream { clock_running, .. } = &mut (*this).extra {
         if !*clock_running {
@@ -740,19 +770,69 @@ unsafe extern "win64" fn stream_begin(
     S_OK
 }
 
-unsafe extern "win64" fn stream_end(_this: *mut Obj) -> HRESULT {
+unsafe extern "win64" fn stream_end(this: *mut Obj) -> HRESULT {
+    let objects: Vec<Arc<ObjectShared>> = stream_shared(this)
+        .objects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut mix = vec![0f32; PERIOD_FRAMES as usize * 2];
+    for object in objects {
+        if !object.active.load(Ordering::Acquire) {
+            continue;
+        }
+        let (left, right) = speaker_gains(
+            object.ty,
+            *object.position.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        for (frame, sample) in object.buffer.iter().enumerate() {
+            mix[frame * 2] += sample * left;
+            mix[frame * 2 + 1] += sample * right;
+        }
+    }
+    if mix.iter().any(|s| s.abs() > 1.0e-4) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            eprintln!("nativ64: the title is rendering audio into its render stream")
+        });
+    }
+    crate::audio::sink().push(&mix);
     S_OK
 }
 
-/// `ActivateSpatialAudioObject(type, &object)`.
-unsafe extern "win64" fn stream_activate_object(_this: *mut Obj, _ty: u32, out: Out) -> HRESULT {
+/// Where a static speaker goes in the stereo output; a dynamic object is panned by its x position.
+fn speaker_gains(ty: u32, position: (f32, f32, f32)) -> (f32, f32) {
+    match ty {
+        0x1 => (1.0, 0.0),   // front left
+        0x2 => (0.0, 1.0),   // front right
+        0x4 => (0.7, 0.7),   // front centre
+        0x8 => (0.35, 0.35), // low frequency
+        0x10 => (0.7, 0.0),  // back left
+        0x20 => (0.0, 0.7),  // back right
+        0 => {
+            // A dynamic object: equal power from its horizontal position (x in -1..1).
+            let x = position.0.clamp(-1.0, 1.0);
+            let angle = (x + 1.0) * std::f32::consts::FRAC_PI_4;
+            (angle.cos(), angle.sin())
+        }
+        // Speaker masks a stereo output cannot place: fold into both.
+        _ => (0.5, 0.5),
+    }
+}
+
+/// `ActivateSpatialAudioObject(type, &object)`: the object gets a mono float32 period and is
+/// registered on the stream, whose `EndUpdatingAudioObjects` mixes every active one to the host.
+unsafe extern "win64" fn stream_activate_object(this: *mut Obj, ty: u32, out: Out) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    *out = new_obj_with(
-        Kind::SpatialObject,
-        Extra::Buffer(vec![0f32; PERIOD_FRAMES as usize].into_boxed_slice()),
-    );
+    let object = ObjectShared::new(ty);
+    stream_shared(this)
+        .objects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(object.clone());
+    *out = new_obj_with(Kind::SpatialObject, Extra::Buffer(object));
     S_OK
 }
 
@@ -767,10 +847,10 @@ unsafe extern "win64" fn object_get_buffer(
     if buf.is_null() || bytes.is_null() {
         return E_POINTER;
     }
-    match &mut (*this).extra {
-        Extra::Buffer(b) => {
-            *buf = b.as_mut_ptr().cast();
-            *bytes = (b.len() * 4) as u32;
+    match &(*this).extra {
+        Extra::Buffer(object) => {
+            *buf = object.buffer.as_ptr().cast_mut().cast();
+            *bytes = (object.buffer.len() * 4) as u32;
             S_OK
         }
         _ => E_FAIL,
@@ -797,12 +877,10 @@ unsafe extern "win64" fn object_get_type(_this: *mut Obj, out: *mut u32) -> HRES
     S_OK
 }
 
-unsafe extern "win64" fn object_set_position(
-    _this: *mut Obj,
-    _x: f32,
-    _y: f32,
-    _z: f32,
-) -> HRESULT {
+unsafe extern "win64" fn object_set_position(this: *mut Obj, x: f32, y: f32, z: f32) -> HRESULT {
+    if let Extra::Buffer(object) = &(*this).extra {
+        *object.position.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z);
+    }
     S_OK
 }
 

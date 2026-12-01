@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 libc = "0.2"
+opus-pure = "=0.2.5"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nativ64_tsan)"] }

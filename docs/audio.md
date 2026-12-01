@@ -71,19 +71,45 @@ shared. "VI" and "XCL" below name them.
 - xapu: commands complete when queued and results come in order; each stream's queue is bounded
   by `commands_per_stream`. The result event is a handle-table event.
 
+## Decoding (implemented)
+
+- A stream's `Activate` command creates one Opus decoder (48 kHz, 1 or 2 channels); `Reset`
+  resets it; `Deactivate` drops it. One decoder per stream keeps the packets' prediction history.
+- `Process` decodes the packet at `input` into float32 interleaved PCM at `output`, drops the
+  first `first_frame` frames and produces at most `frames` (the connection's period when 0).
+  Errors are reported in the result: a bad packet (`0x8AC81008`), an output buffer too small for
+  the block (`0x8AC81006`), a stream activated twice (`0x8AC81005`) or used after deactivation
+  (`0x8AC81003`). A command with no packet keeps the old behaviour: a period of silence, so a
+  mixer that polls stays fed.
+- The packet fixture in the test was encoded with libopus (a 20 ms 440 Hz tone, 307 bytes).
+
 ## Shortcuts
 
 - No SHAPE mixer: contexts are zeroed memory nothing reads. Commands are not interpreted.
-- No XMA or Opus decoding: a Process command writes silence (frames from the command, else the
-  connection's, else 960; limited by the output size) and reports it ready.
-- No sound output.
+- No XMA decoding (the title's streams use Opus; the decoder is `opus-pure`).
+- Object volumes/positions from `AcpHal`/`chad` DSP commands are not applied by the title's mixer
+  here (the DSP gets no commands in observed runs).
+- `IAudioClient` still answers `GetMixFormat` only; the title's engine renders through its
+  spatial audio stream (see below), which is now mixed to the host output.
 
 ## Next chunks
 
-- XMA and Opus decoding into the title's buffers.
-- Output through the host (see "`mmdevapi.rs`" below for the null endpoint that stands in).
+- XMA decode if a title needs it.
+- SHAPE mixer and DSP commands, so the title's own effects/volumes are heard as rendered.
 
-## `chad.dll` (the processor's DSP)
+## ## XAudio2 (`xaudio2_9.dll`)
+
+`crates/nativ64/src/xaudio2_9.rs` now implements the engine, not just the factory: `XAudio2Create`
+returns an `IXAudio2` whose vtable follows the published XAudio2 2.9 order (`Bink2Scarlett.dll`'s
+call sites use `+0x28` CreateSourceVoice, `+0x38` CreateMasteringVoice, `+0x98` Start, `+0xa0`
+Stop, `+0xa8` SubmitSourceBuffer, `+0xc8` GetState, `+0x90` DestroyVoice, and the voice
+interfaces have no `IUnknown` slots). The engine mixes started source voices on its own thread
+(16-bit PCM mono/stereo, linear resampling to the mastering voice's rate), calls
+`IXAudio2VoiceCallback`/`IXAudio2EngineCallback` notifications, and writes float32 to the same
+`audio.rs` host output. `CreateMasteringVoice(0, 0, ...)` means 2 channels at 48 kHz.
+Not implemented: effects, submix voices, output matrices/filters, XWMA.
+
+`chad.dll` (the processor's DSP)
 
 Imports used by the title: `XDspConnectWithMaximumStreamLimit`, `XDspActivate`,
 `XDspSubmitCommand`, `XDspDeactivate`, `XDspDisconnect`. Both references agree: the DSP gets no
@@ -113,6 +139,14 @@ implemented is a named trap (`unimplemented IAudioClient slot N (+0xOFF)`, then 
   value with 3 (Headphones) and 5 (Headset) to choose a downmix; we answer VT_UI4 1 (Speakers).
   Other keys: VT_EMPTY, S_OK.
 - `IAudioClient`: only `GetMixFormat` (float32, 48 kHz, stereo, mask 3, as WAVEFORMATEXTENSIBLE).
+- Output (implemented): `ISpatialAudioObjectRenderStream` keeps every activated audio object (a
+  mono float32 period). `EndUpdatingAudioObjects` mixes each active object into the stereo output
+  — a static object by its speaker bit (front left/right direct, centre, LFE, back, side folded),
+  a dynamic object panned by its last `SetPosition` x — and queues it in `audio.rs`. That module
+  owns one PulseAudio playback stream (`libpulse-simple` through `dlopen`, float32 48 kHz stereo)
+  and a bounded ring; the title's audio thread never waits for the audio server, and a missing
+  server only makes the mix silent. Measured on the title: its render stream carries signal and a
+  capture of the default sink records it (peak 0.58, RMS 0.062 over 9 s).
 - `ISpatialAudioClient`: static position (guessed unit vectors per speaker bit), static mask 3,
   16 dynamic objects, format enumerator (one format, the mix format), `GetMaxFrameCount` 480,
   `IsAudioObjectFormatSupported` (float32 48 kHz only, else `AUDCLNT_E_UNSUPPORTED_FORMAT`),

@@ -55,6 +55,7 @@ pub mod api_ms_win_crt_utility;
 pub mod api_ms_win_eventing_classicprovider;
 pub mod api_ms_win_eventing_provider;
 pub mod apitrace;
+pub mod audio;
 pub mod ext_ms_win_rtcore_ntuser_message;
 pub mod ext_ms_win_rtcore_ntuser_message_ansi;
 pub mod ext_ms_win_rtcore_ntuser_window;
