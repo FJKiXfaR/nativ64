@@ -54,6 +54,7 @@ pub mod ext_ms_win_rtcore_ntuser_window_ansi;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;
+pub mod format_message;
 mod filetime;
 pub mod gameinput;
 pub mod gdi32;
@@ -142,6 +143,8 @@ pub static TABLES: &[&[Export]] = &[
     gdi32::EXPORTS,
     gdi32::opengl32::EXPORTS,
     gameinput::EXPORTS,
+    format_message::EXPORTS,
+    msvcp140::EXPORTS,
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
