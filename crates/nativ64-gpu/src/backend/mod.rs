@@ -105,16 +105,24 @@ fn dump_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The device is never dropped: a title that leaves through `exit` writes its pipeline cache
-/// from here (`_exit` and crashes keep the saver thread's last write).
+/// The device is never dropped: a title that leaves through `exit`, `ExitProcess` or
+/// `TerminateProcess` writes its pipeline cache from here (crashes keep the saver's last write).
 fn save_at_exit(gpu: &'static vk::Gpu) {
     static GPU: OnceLock<&vk::Gpu> = OnceLock::new();
+    fn save_once() {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| {
+            if let Some(gpu) = GPU.get() {
+                gpu.save_pipeline_cache();
+            }
+        });
+    }
     extern "C" fn save() {
-        if let Some(gpu) = GPU.get() {
-            gpu.save_pipeline_cache();
-        }
+        save_once();
     }
     if GPU.set(gpu).is_ok() {
+        // `ExitProcess` / `TerminateProcess` use `_exit`: they run the exit hooks instead.
+        nativ64::api_ms_win_core_processthreads::add_exit_hook(save_once);
         // SAFETY: `save` is a plain function of this library, which is never unloaded.
         unsafe { libc::atexit(save) };
     }

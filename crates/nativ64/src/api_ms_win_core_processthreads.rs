@@ -103,10 +103,30 @@ fn processor_features() -> u64 {
     })
 }
 
+static EXIT_HOOKS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `hook` to run, once, before `ExitProcess` / `TerminateProcess` end the process
+/// (they skip `atexit` callbacks). Hooks must be idempotent: a normal `exit` may run them too.
+pub fn add_exit_hook(hook: fn()) {
+    EXIT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs and clears the registered exit hooks.
+pub fn run_exit_hooks() {
+    let hooks = std::mem::take(&mut *EXIT_HOOKS.lock().unwrap_or_else(|e| e.into_inner()));
+    for h in hooks {
+        h();
+    }
+}
+
 /// Ends the process at once with `code`, without host exit handlers or atexit callbacks (guest
 /// threads may still run): what buffered output nativ64 holds is flushed first.
 pub(crate) fn terminate(code: i32) -> ! {
     use std::io::Write;
+    run_exit_hooks();
     let _ = std::io::stdout().flush();
     // SAFETY: flushes every open C stream, then ends the process.
     unsafe {
@@ -304,6 +324,18 @@ mod tests {
     use super::*;
 
     use crate::api_ms_win_core_errorhandling::GetLastError;
+
+    #[test]
+    fn exit_hooks_run_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        add_exit_hook(|| {
+            N.fetch_add(1, Ordering::SeqCst);
+        });
+        run_exit_hooks();
+        run_exit_hooks();
+        assert_eq!(N.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn processor_features_match_the_host() {
