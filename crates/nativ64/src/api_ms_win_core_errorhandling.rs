@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// The process-wide top-level exception filter (0: none), called by `UnhandledExceptionFilter`.
+/// `SetErrorMode` value (stored, not acted on: a failed access never shows a dialog here).
+static ERROR_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Vectored exception handlers `(handle, handler)` in call order (first-registered `first`
@@ -88,6 +90,8 @@ win32! {
     Native fn SetLastError(code: u32) {
         set_last_error(code)
     }
+    Native fn SetErrorMode(mode: u32) -> u32 { ERROR_MODE.swap(mode, Ordering::AcqRel) }
+    Native fn GetErrorMode() -> u32 { ERROR_MODE.load(Ordering::Acquire) }
     // Installs the filter and returns the previous one (Windows semantics).
     Native fn SetUnhandledExceptionFilter(filter: usize) -> usize {
         UNHANDLED_FILTER.swap(filter, Ordering::AcqRel)
@@ -128,6 +132,15 @@ win32! {
 mod tests {
     use super::*;
     use crate::seh::nativ64_raise_exception as RaiseException;
+
+    #[test]
+    fn error_mode_returns_the_previous_value() {
+        unsafe {
+            let first = SetErrorMode(3);
+            assert_eq!(SetErrorMode(first), 3);
+            assert_eq!(GetErrorMode(), first);
+        }
+    }
 
     unsafe extern "win64" fn no_filter(_: *const crate::seh::ExceptionPointers) -> i32 {
         0

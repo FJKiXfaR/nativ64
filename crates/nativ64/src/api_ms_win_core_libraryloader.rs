@@ -276,6 +276,9 @@ fn load_library(name: String) -> usize {
 
 win32! {
     module "api-ms-win-core-libraryloader" => "kernel32";
+    // The title only restricts where it loads its own plugins from; module lookup keeps its order.
+    Native fn SetDllDirectoryW(_dir: *const u16) -> i32 { 1 }
+    Native fn SetDefaultDllDirectories(_flags: u32) -> i32 { 1 }
     Native fn GetModuleHandleW(name: *const u16) -> usize {
         module_handle((!name.is_null()).then(|| wide_to_string(name)))
     }
@@ -350,6 +353,14 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dll_directory_calls_succeed() {
+        unsafe {
+            assert_eq!(SetDllDirectoryW(std::ptr::null()), 1);
+            assert_eq!(SetDefaultDllDirectories(0x1000), 1);
+        }
+    }
     use crate::api_ms_win_core_errorhandling::GetLastError;
 
     fn w(s: &str) -> Vec<u16> {

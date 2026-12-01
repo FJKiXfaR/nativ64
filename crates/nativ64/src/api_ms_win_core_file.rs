@@ -604,6 +604,22 @@ crate::win32! {
         }
         crate::api_ms_win_core_console::file_type(h)
     }
+    // An anonymous pipe: two stream handles (read and write ends) on a Linux pipe. The size hint
+    // and the security attributes are ignored.
+    Native fn CreatePipe(read: *mut usize, write: *mut usize, _attrs: *const c_void, _size: u32) -> i32 {
+        if read.is_null() || write.is_null() {
+            set_last_error(crate::handles::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut fds = [0i32; 2];
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            set_last_error(8);
+            return 0;
+        }
+        *read = crate::handles::create_stream_handle(OwnedFd::from_raw_fd(fds[0]));
+        *write = crate::handles::create_stream_handle(OwnedFd::from_raw_fd(fds[1]));
+        1
+    }
     Native fn ReadFile(h: usize, buf: *mut u8, n: u32, read: *mut u32, overlapped: *const c_void) -> i32 {
         transfer(h, buf, n, read, overlapped, false)
     }
@@ -822,6 +838,32 @@ crate::win32! {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_pipe_carries_bytes_from_write_end_to_read_end() {
+        unsafe {
+            let (mut r, mut w) = (0usize, 0usize);
+            assert_eq!(CreatePipe(&mut r, &mut w, std::ptr::null(), 0), 1);
+            let mut n = 0u32;
+            assert_eq!(
+                WriteFile(w, b"abc".as_ptr(), 3, &mut n, std::ptr::null()),
+                1
+            );
+            assert_eq!(n, 3);
+            let mut buf = [0u8; 8];
+            assert_eq!(
+                ReadFile(r, buf.as_mut_ptr(), 8, &mut n, std::ptr::null()),
+                1
+            );
+            assert_eq!((n, &buf[..3]), (3, &b"abc"[..]));
+            assert_eq!(
+                CreatePipe(std::ptr::null_mut(), &mut w, std::ptr::null(), 0),
+                0
+            );
+            crate::handles::close_handle(w);
+            crate::handles::close_handle(r);
+        }
+    }
 
     #[test]
     fn local_file_times_shift_by_the_current_offset() {

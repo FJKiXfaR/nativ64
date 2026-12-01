@@ -151,6 +151,14 @@ crate::win32! {
         *instance = std::ptr::null_mut();
         no_class(class)
     }
+}
+
+/// `api-ms-win-core-winrt-error`.
+pub mod error {
+    use super::*;
+
+    crate::win32! {
+    module "api-ms-win-core-winrt-error" => "combase";
     Native fn RoSetErrorReportingFlags(_flags: u32) -> HRESULT {
         S_OK
     }
@@ -170,14 +178,6 @@ crate::win32! {
     Native fn RoTransformError(_old: HRESULT, _new: HRESULT, _message: usize) -> i32 {
         0
     }
-}
-
-/// `api-ms-win-core-winrt-error`.
-pub mod error {
-    use super::*;
-
-    crate::win32! {
-    module "api-ms-win-core-winrt-error" => "combase";
     Native fn GetRestrictedErrorInfo(info: *mut *mut u8) -> HRESULT {
         if info.is_null() {
             return E_POINTER;
@@ -306,6 +306,7 @@ pub mod string {
 
 #[cfg(test)]
 mod tests {
+    use super::error::*;
     use super::string::*;
     use super::*;
 

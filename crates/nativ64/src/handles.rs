@@ -252,6 +252,7 @@ fn abandon(list: Vec<Weak<Object>>) {
     }
 }
 
+mod suspend;
 mod threads;
 pub use threads::*;
 
@@ -584,6 +585,11 @@ pub fn find_next(h: Handle) -> Option<Option<Vec<u8>>> {
             None
         }
     }
+}
+
+/// Whether `h` is a live handle (any kind), without setting an error.
+pub fn with_any(h: Handle) -> bool {
+    h == threads::CURRENT_THREAD || h == usize::MAX || kernel().get(h).is_some()
 }
 
 /// Closes a search handle (`FindClose`); other kinds of handle are refused.
