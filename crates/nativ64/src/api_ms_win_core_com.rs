@@ -70,6 +70,32 @@ win32! {
             if n == 0 { S_OK } else { S_FALSE }
         })
     }
+    // The legacy entry point: single-threaded apartment, same counting.
+    Native fn CoInitialize(_reserved: *mut u8) -> HRESULT {
+        CoInitializeEx(std::ptr::null_mut(), 2)
+    }
+    // APTTYPE_MTA (1) / APTTYPEQUALIFIER_NONE (0) once initialized; CO_E_NOTINITIALIZED before.
+    Native fn CoGetApartmentType(kind: *mut i32, qualifier: *mut i32) -> HRESULT {
+        if kind.is_null() || qualifier.is_null() {
+            return E_INVALIDARG;
+        }
+        if INIT_COUNT.with(|c| c.get()) == 0 {
+            return 0x800401F0u32 as HRESULT;
+        }
+        kind.write_unaligned(1);
+        qualifier.write_unaligned(0);
+        S_OK
+    }
+    // Proxy security is not modelled; objects are in-process.
+    Native fn CoSetProxyBlanket(_proxy: *mut u8, _a: u32, _b: u32, _c: *const u16, _d: u32, _e: u32, _f: *const u8, _g: u32) -> HRESULT {
+        S_OK
+    }
+    Native fn CoCreateFreeThreadedMarshaler(_outer: *mut u8, out: *mut *mut u8) -> HRESULT {
+        if !out.is_null() {
+            *out = std::ptr::null_mut();
+        }
+        0x80004001u32 as HRESULT // E_NOTIMPL
+    }
     Native fn CoUninitialize() {
         INIT_COUNT.with(|c| c.set(c.get().saturating_sub(1)));
     }
@@ -129,6 +155,30 @@ win32! {
         39
     }
 }
+
+/// The same functions under their `ole32` name, which forwards to `combase`.
+macro_rules! ole32_aliases {
+    ($($n:ident),*) => {
+        pub static OLE32: &[crate::Export] = &[
+            $(crate::Export { module: "ole32", name: stringify!($n), addr: $n as *const (),
+                status: crate::Status::Native }),*
+        ];
+    };
+}
+ole32_aliases!(
+    CoInitialize,
+    CoInitializeEx,
+    CoUninitialize,
+    CoCreateGuid,
+    CoCreateInstance,
+    CoTaskMemAlloc,
+    CoTaskMemFree,
+    PropVariantClear,
+    StringFromGUID2,
+    CoGetApartmentType,
+    CoSetProxyBlanket,
+    CoCreateFreeThreadedMarshaler
+);
 
 #[cfg(test)]
 mod tests {
@@ -208,6 +258,34 @@ mod tests {
             assert_eq!(buf[39], 0xFFFF);
             assert_eq!(StringFromGUID2(&g, buf.as_mut_ptr(), 38), 0);
             assert_eq!(StringFromGUID2(null(), buf.as_mut_ptr(), 40), 0);
+        }
+    }
+
+    #[test]
+    fn ole32_names_and_legacy_calls() {
+        for n in [
+            "CoInitialize",
+            "CoCreateGuid",
+            "CoTaskMemAlloc",
+            "CoGetApartmentType",
+            "StringFromGUID2",
+        ] {
+            assert!(crate::lookup("ole32.dll", n).is_some(), "{n}");
+        }
+        unsafe {
+            let (mut kind, mut q) = (9, 9);
+            // This thread has not initialized COM yet.
+            assert_eq!(
+                CoGetApartmentType(&mut kind, &mut q),
+                0x800401F0u32 as HRESULT
+            );
+            assert_eq!(CoInitialize(null_mut()), S_OK);
+            assert_eq!(CoInitialize(null_mut()), S_FALSE);
+            assert_eq!(CoGetApartmentType(&mut kind, &mut q), S_OK);
+            assert_eq!((kind, q), (1, 0));
+            assert_eq!(CoGetApartmentType(null_mut(), &mut q), E_INVALIDARG);
+            CoUninitialize();
+            CoUninitialize();
         }
     }
 }

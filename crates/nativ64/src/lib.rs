@@ -89,6 +89,7 @@ pub static TABLES: &[&[Export]] = &[
     advapi32::EXPORTS,
     acphal::EXPORTS,
     api_ms_win_core_com::EXPORTS,
+    api_ms_win_core_com::OLE32,
     api_ms_win_core_console::EXPORTS,
     api_ms_win_core_debug::EXPORTS,
     api_ms_win_core_errorhandling::EXPORTS,
