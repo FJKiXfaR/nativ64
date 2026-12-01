@@ -105,6 +105,7 @@ enum Object {
     Thread(threads::ThreadObj),
     File(FileObj),
     Find(FindObj),
+    Section(SectionObj),
 }
 
 /// An open file: the descriptor and the current position (for calls without an offset). A file
@@ -115,6 +116,15 @@ pub struct FileObj {
     /// A standard handle: read and written through the descriptor's own offset (`read` /
     /// `write`), never at an explicit one, so a redirected log appends.
     pub stream: bool,
+    waiters: Waiters,
+}
+
+/// A file mapping (`CreateFileMappingW`): the descriptor views map, the section size and the
+/// page protection it was created with. Never signaled.
+pub struct SectionObj {
+    pub fd: std::os::fd::OwnedFd,
+    pub size: u64,
+    pub protect: u32,
     waiters: Waiters,
 }
 
@@ -140,6 +150,7 @@ impl Object {
             Object::Thread(o) => &o.waiters,
             Object::File(o) => &o.waiters,
             Object::Find(o) => &o.waiters,
+            Object::Section(o) => &o.waiters,
         }
     }
 
@@ -157,7 +168,7 @@ impl Object {
             }
             Object::Semaphore(o) => lock(&o.state).count > 0,
             Object::Thread(o) => lock(&o.state).exited,
-            Object::File(_) | Object::Find(_) => false,
+            Object::File(_) | Object::Find(_) | Object::Section(_) => false,
         }
     }
 
@@ -191,7 +202,9 @@ impl Object {
                 Taken::Normal
             }
             // A thread stays signaled for good.
-            Object::Thread(_) | Object::File(_) | Object::Find(_) => Taken::Normal,
+            Object::Thread(_) | Object::File(_) | Object::Find(_) | Object::Section(_) => {
+                Taken::Normal
+            }
         }
     }
 }
@@ -496,6 +509,54 @@ pub fn with_file<R>(h: Handle, f: impl FnOnce(&FileObj) -> R) -> Option<R> {
     let o = kernel().get(h);
     match o.as_deref() {
         Some(Object::File(file)) => Some(f(file)),
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            None
+        }
+    }
+}
+
+/// Creates (or opens, by name) a file mapping over `fd`. Like the other objects, an existing
+/// name returns a handle to the existing section with `ERROR_ALREADY_EXISTS`.
+pub fn create_section(
+    name: Option<String>,
+    fd: std::os::fd::OwnedFd,
+    size: u64,
+    protect: u32,
+) -> Handle {
+    create(name, || {
+        Object::Section(SectionObj {
+            fd,
+            size,
+            protect,
+            waiters: Waiters::default(),
+        })
+    })
+    .0
+}
+
+/// `OpenFileMappingW`: a new handle to the named section; `ERROR_FILE_NOT_FOUND` when no live
+/// section has the name, `ERROR_INVALID_HANDLE` when another kind of object has it.
+pub fn open_section(name: &str) -> Handle {
+    let mut k = kernel();
+    match k.names.get(name).and_then(Weak::upgrade) {
+        Some(o) if matches!(&*o, Object::Section(_)) => k.insert(o),
+        Some(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+        None => {
+            set_last_error(2);
+            0
+        }
+    }
+}
+
+/// Runs `f` on the section behind `h`; `None` (and `ERROR_INVALID_HANDLE`) if `h` is not one.
+pub fn with_section<R>(h: Handle, f: impl FnOnce(&SectionObj) -> R) -> Option<R> {
+    let o = kernel().get(h);
+    match o.as_deref() {
+        Some(Object::Section(s)) => Some(f(s)),
         _ => {
             set_last_error(ERROR_INVALID_HANDLE);
             None
