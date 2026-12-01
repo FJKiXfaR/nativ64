@@ -65,6 +65,7 @@ pub mod printf;
 pub mod process;
 mod scanf;
 pub mod seh;
+pub mod shell32;
 mod slots;
 pub mod stall;
 pub mod user32;
@@ -133,6 +134,7 @@ pub static TABLES: &[&[Export]] = &[
     user32::EXPORTS,
     bcrypt::EXPORTS,
     chad::EXPORTS,
+    shell32::EXPORTS,
     gameinput::EXPORTS,
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
