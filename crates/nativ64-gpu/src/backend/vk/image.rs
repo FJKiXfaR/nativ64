@@ -120,7 +120,7 @@ impl Gpu {
                 )
             };
         };
-        self.submit_once(|d, cb| {
+        self.submit_once_what("an image upload", |d, cb| {
             use vk::{AccessFlags as A, ImageLayout as L};
             barrier(
                 d,

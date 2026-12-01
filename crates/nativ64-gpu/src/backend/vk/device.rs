@@ -566,6 +566,16 @@ impl Gpu {
     /// One pool, one command buffer and one fence are created on first use and reset for each
     /// call; the `submit` mutex is held for the whole call, so threads take turns.
     pub fn submit_once<F: FnOnce(&Device, vk::CommandBuffer)>(&self, record: F) -> Result<()> {
+        self.submit_once_what("a submission", record)
+    }
+
+    /// [`submit_once`](Self::submit_once) with a label the wait logs name (which copy, sync or
+    /// draw submission is stuck when a fence never signals).
+    pub fn submit_once_what<F: FnOnce(&Device, vk::CommandBuffer)>(
+        &self,
+        what: &str,
+        record: F,
+    ) -> Result<()> {
         let d = &self.device;
         let mut slot = self.submit.lock().unwrap();
         // SAFETY: the objects are owned by `self.submit` (destroyed in `Drop`), used only under
@@ -626,7 +636,7 @@ impl Gpu {
                 vk_try("vkQueueSubmit", d.queue_submit(*q, &sub, fence))
             };
             submitted?;
-            let waited = vk_try("vkWaitForFences", wait_fence(d, fence, "a submission"));
+            let waited = vk_try("vkWaitForFences", wait_fence(d, fence, what));
             // The fence is unsignalled again for the next call, even after a failed wait.
             vk_try("vkResetFences", d.reset_fences(&[fence]))?;
             waited

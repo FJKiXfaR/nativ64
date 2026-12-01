@@ -542,7 +542,7 @@ impl<'g> VkBackend<'g> {
                 passes += 1;
                 self.tex.staged = 0;
                 self.tex.more = false;
-                let r = gpu.submit_once(|d, cb| {
+                let r = gpu.submit_once_what("a texture sync", |d, cb| {
                     let t = super::profile::start();
                     self.sync_textures(d, cb);
                     super::profile::stop(super::profile::Phase::SyncRec, t);
@@ -563,7 +563,10 @@ impl<'g> VkBackend<'g> {
         let _step = super::profile::step(super::profile::Step::Record);
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
-        let r = gpu.submit_once(|d, cb| {
+        if let Some(line) = crate::backend::trace::pending_line() {
+            eprintln!("nativ64-gpu: submitting {line}");
+        }
+        let r = gpu.submit_once_what("a draw submission", |d, cb| {
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
@@ -1777,7 +1780,7 @@ impl<'g> VkBackend<'g> {
                     },
                     ..Default::default()
                 }];
-                let done = g.submit_once(|d, cb| {
+                let done = g.submit_once_what("a readback copy", |d, cb| {
                     d.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buffer, &region)
                 });
                 if done.is_ok() {

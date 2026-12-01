@@ -660,7 +660,17 @@ pub extern "win64" fn xasync_begin_guest(
             );
         }
     }
-    E_INVALIDARG
+    // The dispatcher's contract: the runtime invokes it for the block, and the dispatcher in
+    // turn calls the completion function the helper stored for that block. Refusing leaves the
+    // title's async chain (and its loading screen) waiting, so run it here.
+    if block.is_null() || work == 0 || !executable(work) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the caller passes its own block and a dispatcher of its own images.
+    let work: unsafe extern "win64" fn(*mut AsyncBlock) = unsafe { std::mem::transmute(work) };
+    // SAFETY: as above.
+    unsafe { work(block) };
+    S_OK
 }
 
 // Queue functions, as the provider object's methods.
