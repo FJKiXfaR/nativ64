@@ -101,6 +101,8 @@ struct DllSpec {
     /// DllMain return value.
     main_returns: u32,
     tls: bool,
+    /// The value this DLL's static TLS block holds (the TLS reader returns it).
+    tls_value: u32,
     /// An import `(module, function)` this DLL binds and exports as `imported` (a function
     /// returning what the imported function returns).
     import: Option<(&'static str, &'static str)>,
@@ -117,6 +119,7 @@ impl Default for DllSpec {
             first: "answer",
             main_returns: 1,
             tls: false,
+            tls_value: TLS_VALUE,
             import: None,
             main_spawn: false,
             main_loads: None,
@@ -277,7 +280,7 @@ fn build_dll(spec: &DllSpec) -> Vec<u8> {
             put64(t, TLS_DIR, va(TLS_DATA));
             put64(t, TLS_DIR + 8, va(TLS_DATA + 4));
             put64(t, TLS_DIR + 16, va(TLS_INDEX));
-            put32(t, TLS_DATA, TLS_VALUE);
+            put32(t, TLS_DATA, spec.tls_value);
             for (i, off) in [TLS_DIR, TLS_DIR + 8, TLS_DIR + 16].iter().enumerate() {
                 put16(t, RELOC + 8 + i * 2, (10 << 12) | *off as u16);
             }
@@ -831,4 +834,107 @@ fn a_dllmain_may_load_library_another_package_dll() {
     nativ64::process::unregister_module("innerdll.dll");
     nativ64::process::unregister_image_range(base);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+/// Two DLLs with static TLS, the inner one loaded from the outer `DllMain`: each gets its own
+/// index (the outer's context must not hand its unprepared index to the nested load), and each
+/// thread reads both values.
+#[test]
+fn a_nested_load_gets_its_own_static_tls_index() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("nested-tls");
+    std::fs::write(
+        dir.join("outertls.dll"),
+        build_dll(&DllSpec {
+            tls: true,
+            tls_value: 0x1111_2222,
+            main_loads: Some("innertls.dll"),
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("innertls.dll"),
+        build_dll(&DllSpec {
+            tls: true,
+            tls_value: 0x3333_4444,
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    img.run_main().expect("the entry point");
+    nativ64::process::load_module("outertls.dll").expect("mapped on demand");
+    assert!(
+        registered_module("innertls").is_some(),
+        "the outer DllMain's load of the inner DLL succeeded"
+    );
+    let outer = registered_module("outertls").expect("registered");
+    let inner = registered_module("innertls").expect("registered");
+    assert_ne!(outer.base, 0);
+    assert_ne!(inner.base, 0);
+    let index = |m: &nativ64::process::RegisteredModule| unsafe {
+        *((m.base + TEXT_RVA + TLS_INDEX) as *const u32)
+    };
+    assert_ne!(
+        index(&outer),
+        index(&inner),
+        "the nested DLL must not share the outer DLL's static TLS index"
+    );
+    // Both images' static TLS reached a thread created after the load.
+    let outer_ord = outer
+        .export(ExportRef::Ordinal(6))
+        .expect("outer TLS reader");
+    let inner_ord = inner
+        .export(ExportRef::Ordinal(6))
+        .expect("inner TLS reader");
+    let (outer_value, inner_value) = on_guest_thread(move || {
+        let o: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(outer_ord) };
+        let i: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(inner_ord) };
+        (o(), i())
+    });
+    assert_eq!(outer_value, 0x1111_2222, "the outer DLL's TLS value");
+    assert_eq!(inner_value, 0x3333_4444, "the inner DLL's TLS value");
+    nativ64::process::unregister_module("outertls.dll");
+    nativ64::process::unregister_module("innertls.dll");
+    nativ64::process::unregister_image_range(outer.base);
+    nativ64::process::unregister_image_range(inner.base);
+}
+
+/// The outer `DllMain` fails after a nested load succeeded: the whole operation fails, nothing
+/// stays registered or mapped, and a later request starts from scratch.
+#[test]
+fn a_failed_outer_load_undoes_a_successful_nested_load() {
+    let _g = RUN.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("nested-fail");
+    std::fs::write(
+        dir.join("failouter.dll"),
+        build_dll(&DllSpec {
+            main_loads: Some("failinner.dll"),
+            main_returns: 0,
+            ..DllSpec::default()
+        }),
+    )
+    .unwrap();
+    std::fs::write(dir.join("failinner.dll"), build_dll(&DllSpec::default())).unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    img.run_main().expect("the entry point");
+    assert!(
+        nativ64::process::load_module("failouter.dll").is_none(),
+        "the outer DllMain's FALSE fails the load"
+    );
+    assert!(
+        registered_module("failouter").is_none(),
+        "the failing outer DLL is not registered"
+    );
+    assert!(
+        registered_module("failinner").is_none(),
+        "the nested DLL loaded during the failed operation is undone too"
+    );
+    // Not remembered as loaded: a fresh request of the inner DLL maps it as its own load.
+    let inner = nativ64::process::load_module("failinner.dll").expect("the inner DLL loads alone");
+    assert!(registered_module("failinner").is_some());
+    nativ64::process::unregister_module("failinner.dll");
+    nativ64::process::unregister_image_range(inner);
 }

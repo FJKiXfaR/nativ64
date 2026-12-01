@@ -81,9 +81,13 @@ struct Runtime {
     /// The modules live in the process (lowercase file name to base): startup package DLLs and
     /// those this loader maps, so an import of one binds to it rather than mapping a second copy.
     mapped: HashMap<String, u64>,
-    /// The mappings this loader made: they stay for the process lifetime (`FreeLibrary` does
-    /// not unmap), so the images are kept alive here.
+    /// The mappings of successful loads: they stay for the process lifetime (`FreeLibrary`
+    /// does not unmap), so the images are kept alive here.
     images: Vec<Image>,
+    /// The mappings of loads in progress (nested loads too). They stay alive while their DllMains
+    /// run and move to `images` when the outermost load succeeds; a failed outermost load drops
+    /// them (and unmaps them).
+    staged: Vec<Image>,
     /// Registrations made by the loads in progress (nested loads included), oldest first.
     pending: Vec<Pending>,
 }
@@ -111,6 +115,7 @@ pub(crate) fn install(opts: &LoadOptions, next_tls: usize, mapped: &HashMap<Stri
         next_tls,
         mapped: mapped.clone(),
         images: Vec::new(),
+        staged: Vec::new(),
         pending: Vec::new(),
     };
     *RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
@@ -135,7 +140,7 @@ fn request(name: &str) -> Option<usize> {
     CURRENT.with(|c| c.set(std::ptr::null_mut()));
     let out = match result {
         Ok(v) => {
-            runtime.pending.clear();
+            runtime.commit();
             v
         }
         Err(_) => {
@@ -229,6 +234,16 @@ impl Runtime {
                 }
             }
         }
+        // The indices are taken now, before any DllMain runs: a DllMain that loads another DLL
+        // starts its own context above this one instead of handing out the same slots again.
+        self.next_tls = self.next_tls.max(ctx.next_tls);
+        // The new images are live before their DllMains run, so an import a nested load binds
+        // finds them (a second copy would otherwise replace the by-name registration).
+        for d in &new {
+            if !d.name().is_empty() {
+                self.mapped.insert(d.name().to_string(), d.base());
+            }
+        }
         for d in &new {
             d.register_self();
             self.pending.push(Pending {
@@ -275,11 +290,9 @@ impl Runtime {
                 dlls_ok.push(d);
             }
         }
-        self.next_tls = ctx.next_tls;
         for d in &new {
             if !d.name().is_empty() {
                 self.state.insert(d.name().to_string(), d.base() as usize);
-                self.mapped.insert(d.name().to_string(), d.base());
             }
         }
         let base = new.last().expect("the requested DLL").base() as usize;
@@ -287,8 +300,10 @@ impl Runtime {
             "nativ64-loader: mapped {key} on demand at {base:#x} ({} DLLs)",
             new.len()
         );
-        // Keep the mappings alive: the registry and the guest's handles point into them.
-        self.images.extend(new);
+        // The mappings stay alive staged: if an outer DllMain fails, this load is undone with it
+        // (a nested LoadLibrary success cannot leave a module importing unmapped images). The
+        // outermost success moves them to `images`.
+        self.staged.extend(new);
         Some(base)
     }
 
@@ -301,6 +316,13 @@ impl Runtime {
             nativ64::process::unregister_image_range(p.base as usize);
             threads::unregister_runtime_dll(p.base);
             self.state.remove(&p.name);
+            if self.mapped.get(&p.name) == Some(&p.base) {
+                self.mapped.remove(&p.name);
+            }
+            if let Some(pos) = self.staged.iter().position(|d| d.base() == p.base) {
+                // Dropping the staged image frees its mapping.
+                self.staged.remove(pos);
+            }
         }
     }
 
@@ -309,6 +331,15 @@ impl Runtime {
         let mark = 0;
         self.rollback(mark);
         self.state.retain(|_, &mut base| base != 0);
+        self.pending.clear();
+        // Nothing may outlive a panic without a registration: the staged mappings were recorded
+        // in `pending`; a leftover would be a half-mapped image.
+        self.staged.clear();
+    }
+
+    /// The outermost load succeeded: its staged mappings become process-lifetime modules.
+    fn commit(&mut self) {
+        self.images.append(&mut self.staged);
         self.pending.clear();
     }
 }
