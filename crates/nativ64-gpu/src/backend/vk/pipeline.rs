@@ -188,6 +188,13 @@ impl<'g> Pipelines<'g> {
                 injected: injected(pd.serial),
             };
             let built = compile(gpu, &layouts_of(&shared), &job, formats);
+            if t0.elapsed().as_secs() >= 5 {
+                eprintln!(
+                    "nativ64-gpu: pipeline {} built in {} s (the title waits)",
+                    pd.serial,
+                    t0.elapsed().as_secs()
+                );
+            }
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
             let built = built.map(|mut b| {
@@ -243,6 +250,14 @@ impl<'g> Pipelines<'g> {
         let shared = Mutex::new((bindless, samplers));
         let layouts = layouts_of(&shared);
         let built = parallel::map(&jobs, workers, |job| compile(gpu, &layouts, job, &[]));
+        if t0.elapsed().as_secs() >= 5 {
+            eprintln!(
+                "nativ64-gpu: {} pipelines prefetched in {} s (the title waits); first {}",
+                jobs.len(),
+                t0.elapsed().as_secs(),
+                jobs.first().map_or(0, |j| j.pd.serial)
+            );
+        }
         profile::exec_add(profile::Exec::Pipelines, jobs.len() as u64);
         profile::exec_since(profile::Exec::PipelineNs, t0);
         if t0.elapsed() >= profile::SLOW_EXECUTE {
