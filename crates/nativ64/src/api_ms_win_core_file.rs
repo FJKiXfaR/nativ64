@@ -39,7 +39,7 @@ const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 
-fn last_error_of(e: i32) -> u32 {
+pub(crate) fn last_error_of(e: i32) -> u32 {
     match e {
         libc::ENOTDIR => ERROR_PATH_NOT_FOUND,
         libc::EACCES | libc::EPERM | libc::EROFS | libc::EISDIR => ERROR_ACCESS_DENIED,
@@ -49,11 +49,11 @@ fn last_error_of(e: i32) -> u32 {
     }
 }
 
-fn errno() -> i32 {
+pub(crate) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-fn open_path(path: &str, access: u32, disposition: u32) -> Result<(OwnedFd, bool), u32> {
+pub(crate) fn open_path(path: &str, access: u32, disposition: u32) -> Result<(OwnedFd, bool), u32> {
     let write = access & WRITE_ACCESS != 0
         || matches!(
             disposition,
@@ -141,6 +141,12 @@ unsafe fn transfer(
         if got >= 0 && ov.is_null() {
             *f.pos.lock().unwrap_or_else(|e| e.into_inner()) = at + got as u64;
         }
+        if !ov.is_null() {
+            // The I/O is done: Internal = STATUS_SUCCESS (or the error), InternalHigh = bytes.
+            let o = ov as *mut usize;
+            o.write_unaligned(if got >= 0 { 0 } else { 0xC000_0001 });
+            o.add(1).write_unaligned(got.max(0) as usize);
+        }
         (got, errno())
     });
     match r {
@@ -181,12 +187,12 @@ unsafe fn convert_local(ft_in: *const u64, ft_out: *mut u64, direction: i64) -> 
 }
 
 /// FILETIME (100 ns since 1601) of a Unix time.
-fn filetime(sec: i64, nsec: i64) -> u64 {
+pub(crate) fn filetime(sec: i64, nsec: i64) -> u64 {
     const EPOCH_DIFF: i64 = 11_644_473_600;
     ((sec + EPOCH_DIFF).max(0) as u64) * 10_000_000 + nsec as u64 / 100
 }
 
-fn attrs_of(m: &std::fs::Metadata) -> u32 {
+pub(crate) fn attrs_of(m: &std::fs::Metadata) -> u32 {
     let mut a = if m.is_dir() {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -209,7 +215,7 @@ pub(crate) fn stat_path(path: &str) -> std::io::Result<std::fs::Metadata> {
     std::fs::metadata(map_read_path(path))
 }
 
-fn io_error(e: &std::io::Error) -> u32 {
+pub(crate) fn io_error(e: &std::io::Error) -> u32 {
     match e.raw_os_error() {
         Some(libc::ENOTDIR) => ERROR_PATH_NOT_FOUND,
         Some(libc::EACCES) => ERROR_ACCESS_DENIED,
@@ -217,29 +223,30 @@ fn io_error(e: &std::io::Error) -> u32 {
     }
 }
 
-fn exists_in_view(path: &str) -> bool {
+pub(crate) fn exists_in_view(path: &str) -> bool {
     stat_path(path).is_ok()
 }
 
 /// `(parent, last component)` of a title path (separators unified, drive dropped); the parent
 /// is empty for a top-level name and `/` for a host path at the root.
-fn split_path(path: &str) -> (String, String) {
+pub(crate) fn split_path(path: &str) -> (String, String) {
     let u = path.replace('\\', "/");
     let b = u.as_bytes();
-    let rest = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        &u[2..]
+    // The drive stays on the parent (`C:/dir`), or the parent would read as a host path.
+    let (drive, rest) = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        (&u[..2], &u[2..])
     } else {
-        &u[..]
+        ("", &u[..])
     };
     match rest.rfind('/') {
         Some(0) => ("/".to_string(), rest[1..].to_string()),
-        Some(i) => (rest[..i].to_string(), rest[i + 1..].to_string()),
+        Some(i) => (format!("{drive}{}", &rest[..i]), rest[i + 1..].to_string()),
         None => (String::new(), rest.to_string()),
     }
 }
 
 /// The error for a missing target: its parent directory missing is a path error.
-fn missing_error(path: &str) -> u32 {
+pub(crate) fn missing_error(path: &str) -> u32 {
     let (parent, _) = split_path(path);
     if parent.is_empty() || parent == "/" || exists_in_view(&parent) {
         ERROR_FILE_NOT_FOUND
@@ -381,12 +388,12 @@ unsafe fn find_first(path: *const u16, data: *mut u8, level: u32, op: u32) -> us
 }
 
 /// Maps a write target: refuses what is only in the package (never written).
-fn write_target(path: &str) -> Result<std::path::PathBuf, u32> {
+pub(crate) fn write_target(path: &str) -> Result<std::path::PathBuf, u32> {
     crate::paths::map_write_path(path).ok_or(ERROR_PATH_NOT_FOUND)
 }
 
 /// Creates the write-side parent of `path`; the parent must exist in the view.
-fn prepare_parent(path: &str, host: &std::path::Path) -> Result<(), u32> {
+pub(crate) fn prepare_parent(path: &str, host: &std::path::Path) -> Result<(), u32> {
     let (parent, _) = split_path(path);
     if !(parent.is_empty() || parent == "/" || stat_path(&parent).is_ok_and(|m| m.is_dir())) {
         return Err(ERROR_PATH_NOT_FOUND);
@@ -436,7 +443,7 @@ fn remove_directory(path: &str) -> Result<(), u32> {
     }
 }
 
-fn move_file(from: &str, to: &str, flags: u32) -> Result<(), u32> {
+pub(crate) fn move_file(from: &str, to: &str, flags: u32) -> Result<(), u32> {
     let src = write_target(from)?;
     let dst = write_target(to)?;
     if std::fs::symlink_metadata(&src).is_err() {
@@ -498,7 +505,7 @@ fn disk_space(dir: Option<&str>) -> Result<(u64, u64, u64), u32> {
     ))
 }
 
-fn attributes(path: &str) -> u32 {
+pub(crate) fn attributes(path: &str) -> u32 {
     match stat_path(path) {
         Ok(m) => attrs_of(&m),
         Err(e) => {
@@ -785,7 +792,7 @@ crate::win32! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -903,7 +910,7 @@ mod tests {
     }
 
     /// Points the write directory at a fresh temp directory (once per process).
-    fn sandbox() -> std::path::PathBuf {
+    pub(crate) fn sandbox() -> std::path::PathBuf {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         ROOT.get_or_init(|| {
             let r = std::env::temp_dir().join(format!("nativ64-wr-{}", std::process::id()));

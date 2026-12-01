@@ -24,6 +24,43 @@ unsafe fn variable_name<'a>(p: *const c_char) -> Option<&'a [u8]> {
     name
 }
 
+/// The current directory as a title path; `None` until set, meaning the package root.
+static CURRENT_DIR: Mutex<Option<String>> = Mutex::new(None);
+
+/// The current directory: the package root (a host path) until `SetCurrentDirectory`.
+pub(crate) fn current_dir() -> String {
+    CURRENT_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| {
+            let root = crate::paths::package_root();
+            // An absolute host path, whatever the root was given as.
+            std::path::absolute(&root)
+                .unwrap_or(root)
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
+fn set_current_dir(p: &str) -> i32 {
+    let full = crate::api_ms_win_core_file_ext::full_path(p);
+    match crate::api_ms_win_core_file::stat_path(&full) {
+        Ok(m) if m.is_dir() => {
+            *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(full);
+            1
+        }
+        Ok(_) => {
+            set_last_error(267); // ERROR_DIRECTORY
+            0
+        }
+        Err(_) => {
+            set_last_error(crate::api_ms_win_core_file::missing_error(&full));
+            0
+        }
+    }
+}
+
 /// The UTF-16 string at `p` (NUL-terminated) as UTF-8 bytes.
 ///
 /// # Safety
@@ -207,6 +244,34 @@ win32! {
             dst.add(w.len()).write_unaligned(0);
         }
         need
+    }
+    // The length without the NUL when it fits `size`, else the size needed with it.
+    Native fn GetCurrentDirectoryW(size: u32, buf: *mut u16) -> u32 {
+        put_wide(current_dir().as_bytes(), buf, size)
+    }
+    Native fn GetCurrentDirectoryA(size: u32, buf: *mut u8) -> u32 {
+        let d = current_dir();
+        if buf.is_null() || d.len() >= size as usize {
+            return d.len() as u32 + 1;
+        }
+        std::ptr::copy_nonoverlapping(d.as_ptr(), buf, d.len());
+        buf.add(d.len()).write_unaligned(0);
+        d.len() as u32
+    }
+    // The directory must exist (in the write directory or the package).
+    Native fn SetCurrentDirectoryW(path: *const u16) -> i32 {
+        let Some(p) = crate::handles::name_w(path).filter(|p| !p.is_empty()) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        set_current_dir(&p)
+    }
+    Native fn SetCurrentDirectoryA(path: *const u8) -> i32 {
+        let Some(p) = crate::handles::name_a(path).filter(|p| !p.is_empty()) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        set_current_dir(&p)
     }
     // A null value removes the variable.
     Native fn SetEnvironmentVariableA(name: *const c_char, value: *const c_char) -> i32 {

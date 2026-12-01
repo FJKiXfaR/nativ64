@@ -14,6 +14,7 @@ pub mod api_ms_win_core_debug;
 pub mod api_ms_win_core_errorhandling;
 pub mod api_ms_win_core_fibers;
 pub mod api_ms_win_core_file;
+pub mod api_ms_win_core_file_ext;
 pub mod api_ms_win_core_handle;
 pub mod api_ms_win_core_heap;
 pub mod api_ms_win_core_interlocked;
@@ -89,6 +90,8 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_errorhandling::ASM_EXPORTS,
     api_ms_win_core_fibers::EXPORTS,
     api_ms_win_core_file::EXPORTS,
+    api_ms_win_core_file_ext::EXPORTS,
+    api_ms_win_core_file_ext::l2::EXPORTS,
     api_ms_win_core_handle::EXPORTS,
     api_ms_win_core_heap::EXPORTS,
     api_ms_win_core_heap::obsolete::EXPORTS,
