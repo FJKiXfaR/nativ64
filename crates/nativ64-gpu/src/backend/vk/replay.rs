@@ -16,6 +16,7 @@ use super::bindless::buffer_view;
 use super::draw::ClearValue;
 use super::format::{self, FormatInfo};
 use super::imgheap::{ImageHeap, ImageMem};
+use super::rgb9e5;
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
@@ -132,7 +133,7 @@ impl TitleImage {
 /// A host-visible buffer that lives until the submission using it is done.
 pub(super) struct Staging {
     buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    pub(super) memory: vk::DeviceMemory,
 }
 
 fn status_mib(key: &str) -> u64 {
@@ -267,6 +268,8 @@ pub struct Readback {
 
 /// The Vulkan replay of recorded streams, owning the images of the title's resources.
 pub struct VkBackend<'g> {
+    /// The texture to buffer copies of the submission the CPU finishes after it.
+    pub(super) readbacks: Vec<super::readback::Pending>,
     pub(super) gpu: &'g Gpu,
     pub(super) images: HashMap<usize, Option<TitleImage>>,
     /// Images of placed views (memory with a description, no resource), by address and
@@ -440,7 +443,7 @@ pub(super) fn stage_bytes(g: &Gpu, data: &[u8], staging: &mut Vec<Staging>) -> R
             d.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(data.len().max(1) as u64)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
                 None,
             ),
         )?;
@@ -483,6 +486,7 @@ impl<'g> VkBackend<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,
+            readbacks: Vec::new(),
             images: HashMap::default(),
             placed: HashMap::default(),
             tex: TexState::default(),
@@ -641,6 +645,7 @@ impl<'g> VkBackend<'g> {
                 t.end(d, cb);
             }
         });
+        let done = r.is_ok();
         match r {
             Err(e) => log_once(format!("replay submission failed: {e}")),
             Ok(()) => {
@@ -649,6 +654,7 @@ impl<'g> VkBackend<'g> {
                 }
             }
         }
+        self.finish_readbacks(done);
         self.finish_draw_dump();
         self.pass_map_resolve();
         self.draw.end();
@@ -1119,7 +1125,7 @@ impl<'g> VkBackend<'g> {
     }
 
     /// Log (once per kind of command) that a command is not replayed, and count it.
-    fn skip(&mut self, c: &Command, why: &str) {
+    pub(super) fn skip(&mut self, c: &Command, why: &str) {
         self.stats.skipped += 1;
         self.pm.note_skip(why);
         if self.logged.insert(std::mem::discriminant(c)) {
@@ -1482,8 +1488,17 @@ impl<'g> VkBackend<'g> {
         if !covers(rects, mip_size(img.width, mip), mip_size(img.height, mip)) {
             return self.skip(c, "a partial UAV clear");
         }
+        // an integer clear of R9G9B9E5 gives the packed texel
+        let emulated = self
+            .image_desc(res)
+            .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags));
         let color = if float {
             format::clear_color(img.info.format, values.map(f32::from_bits))
+        } else if emulated {
+            let [r, g, b] = rgb9e5::unpack(values[0]);
+            vk::ClearColorValue {
+                float32: [r, g, b, 1.0],
+            }
         } else {
             vk::ClearColorValue { uint32: values }
         };
@@ -1533,7 +1548,9 @@ impl<'g> VkBackend<'g> {
             db.mip_levels,
             db.depth_or_array_size,
         ) && format::lookup(da.format, da.flags).map(|f| f.bytes)
-            == format::lookup(db.format, db.flags).map(|f| f.bytes);
+            == format::lookup(db.format, db.flags).map(|f| f.bytes)
+            && format::emulates_rgb9e5(da.format, da.flags)
+                == format::emulates_rgb9e5(db.format, db.flags);
         if !same {
             return self.skip(c, "different textures");
         }
@@ -1595,7 +1612,11 @@ impl<'g> VkBackend<'g> {
             index: dsub,
         } = dst
         else {
-            return self.skip(c, "texture to buffer");
+            let CopyLocation::Subresource { resource, index } = src else {
+                return self.skip(c, "buffer to buffer through footprints");
+            };
+            let from = (resource, index);
+            return self.copy_to_buffer(d, cb, staging, c, dst, (x, y, z), from, source_box);
         };
         let Some(di) = self.image(d, cb, dres) else {
             return self.skip(c, "the destination has no image");
@@ -1639,7 +1660,11 @@ impl<'g> VkBackend<'g> {
                 let Some((bd, base)) = (unsafe { info_of(resource as *mut _) }) else {
                     return self.skip(c, "the source is not ours");
                 };
-                let bpp = di.info.bytes;
+                // the bytes of a texel in the buffer: half the image's when emulated
+                let emulated = self
+                    .image_desc(dres)
+                    .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags));
+                let bpp = if emulated { 4 } else { di.info.bytes };
                 let (w, h) = source_box.map_or((width, height), |b| (b[3], b[4]));
                 let fits = x + w <= mip_size(di.width, dmip) && y + h <= mip_size(di.height, dmip);
                 if bd.dimension != BUFFER
@@ -1660,14 +1685,27 @@ impl<'g> VkBackend<'g> {
                 // SAFETY: the range is inside a buffer backed by title memory.
                 let bytes =
                     unsafe { std::slice::from_raw_parts((base + boff) as *const u8, len as usize) };
+                let expanded = emulated.then(|| {
+                    let (from, to) = (w as usize * 4, w as usize * 8);
+                    let mut out = vec![0u8; to * h as usize];
+                    for (y, row) in out.chunks_exact_mut(to).enumerate() {
+                        rgb9e5::expand(&bytes[y * row_pitch as usize..][..from], row);
+                    }
+                    out
+                });
+                let (row_length, image_height) = match expanded {
+                    Some(_) => (0, 0),
+                    None => (row_pitch / bpp, height),
+                };
+                let bytes = expanded.as_deref().unwrap_or(bytes);
                 let buffer = match self.staging(bytes, staging) {
                     Ok(b) => b,
                     Err(e) => return log_once(format!("staging failed: {e}")),
                 };
                 let region = [vk::BufferImageCopy {
                     buffer_offset: 0,
-                    buffer_row_length: row_pitch / bpp,
-                    buffer_image_height: height,
+                    buffer_row_length: row_length,
+                    buffer_image_height: image_height,
                     image_subresource: layers(dmip, dlayer),
                     image_offset: offset,
                     image_extent: vk::Extent3D {
@@ -1705,6 +1743,13 @@ impl<'g> VkBackend<'g> {
                     && x + w <= mip_size(di.width, dmip)
                     && y + h <= mip_size(di.height, dmip);
                 let blocks = [x, y, b[0], b[1]].iter().any(|v| v % 4 != 0);
+                let emulated = |r| {
+                    self.image_desc(r)
+                        .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags))
+                };
+                if emulated(sres) != emulated(dres) {
+                    return self.skip(c, "a copy between packed and half float R9G9B9E5 texels");
+                }
                 if slayer >= si.layers
                     || si.depth > 1
                     || (di.info.compressed && blocks)
@@ -2228,6 +2273,7 @@ pub(super) mod tests {
         let mut b = VkBackend::new(&g);
         let wide = texture(8, 4, 17, 1);
         let depth = texture(8, 4, 118, 2);
+        let (bytes, shorts) = (texture(8, 4, 30, 1), texture(8, 4, 36, 1));
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(wide),
@@ -2241,10 +2287,189 @@ pub(super) mod tests {
                 stencil: 1,
                 rects: vec![],
             },
+            Command::ClearRenderTarget {
+                handle: rtv(bytes),
+                color: [1.0, 2.0, 200.0, 255.0],
+                rects: vec![],
+            },
+            Command::ClearRenderTarget {
+                handle: rtv(shorts),
+                color: [300.0, 65535.0, 0.0, 0.0],
+                rects: vec![],
+            },
         ]]);
-        assert_eq!((b.stats.clears, b.stats.skipped), (2, 0));
+        assert_eq!((b.stats.clears, b.stats.skipped), (4, 0));
         let r = b.read_back(wide).unwrap();
         assert!(r.bytes.chunks(8).all(|p| p == [3, 0, 0, 0, 7, 0, 0, 0]));
+        let r = b.read_back(bytes).unwrap();
+        assert!(r.bytes.chunks(4).all(|p| p == [1, 2, 200, 255]));
+        let r = b.read_back(shorts).unwrap();
+        assert!(r.bytes.chunks(4).all(|p| p == [44, 1, 255, 255]));
+    }
+
+    #[test]
+    fn a_written_rgb9e5_texture_is_cleared_uploaded_and_converted() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (target, uploaded) = (texture(8, 4, 67, 5), texture(8, 4, 67, 4));
+        let packed = rgb9e5::pack([1.0, 2.0, 0.5]);
+        let mut mem = vec![0u8; 256 * 4];
+        for row in mem.chunks_mut(256) {
+            row[..32].copy_from_slice(&packed.to_le_bytes().repeat(8));
+        }
+        let src = buffer(&mut mem);
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(target),
+                color: [4.0, 0.25, 8.0, 1.0],
+                rects: vec![],
+            },
+            Command::CopyTextureRegion {
+                dst: CopyLocation::Subresource {
+                    resource: uploaded,
+                    index: 0,
+                },
+                x: 0,
+                y: 0,
+                z: 0,
+                src: CopyLocation::Footprint {
+                    resource: src,
+                    offset: 0,
+                    format: 67,
+                    width: 8,
+                    height: 4,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+                source_box: None,
+                flags: 0,
+            },
+        ]]);
+        assert_eq!((b.stats.clears, b.stats.copies, b.stats.skipped), (1, 1, 0));
+        let packed_of = |r: super::Readback| {
+            let mut out = vec![0u8; r.bytes.len() / 2];
+            rgb9e5::compress(&r.bytes, &mut out);
+            out
+        };
+        let cleared = rgb9e5::pack([4.0, 0.25, 8.0]).to_le_bytes();
+        let r = packed_of(b.read_back(target).unwrap());
+        assert!(r.chunks(4).all(|p| p == cleared));
+        let r = packed_of(b.read_back(uploaded).unwrap());
+        assert_eq!(r, packed.to_le_bytes().repeat(32));
+    }
+
+    #[test]
+    fn textures_are_copied_to_buffer_footprints() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let colour = texture(8, 4, 28, 1);
+        let shared = texture(8, 4, 67, 5);
+        let depth = texture(8, 4, 40, 2);
+        let size = 3 * 1024;
+        // title memory (imported: the GPU writes it) and plain memory (written by the CPU)
+        let title = crate::backend::vk::draw::tests::title_memory(&vec![0xcd; size]);
+        let imported = resource_at(
+            title,
+            ResourceDesc {
+                dimension: BUFFER,
+                width: size as u64,
+                height: 1,
+                format: 0,
+                flags: 0,
+                alignment: 0,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 1,
+            },
+        );
+        let mut plain = vec![0xcdu8; size];
+        let host = buffer(&mut plain);
+        let copy =
+            |dst, offset, format, src, (x, y): (u32, u32), source_box| Command::CopyTextureRegion {
+                dst: CopyLocation::Footprint {
+                    resource: dst,
+                    offset,
+                    format,
+                    width: 8,
+                    height: 4,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+                x,
+                y,
+                z: 0,
+                src: CopyLocation::Subresource {
+                    resource: src,
+                    index: 0,
+                },
+                source_box,
+                flags: 0,
+            };
+        let clear = |res, color| Command::ClearRenderTarget {
+            handle: rtv(res),
+            color,
+            rects: vec![],
+        };
+        let lists = [vec![
+            clear(colour, [1.0, 0.0, 1.0, 0.0]),
+            clear(shared, [1.0, 2.0, 0.5, 1.0]),
+            Command::ClearDepthStencil {
+                handle: dsv(depth),
+                flags: 1,
+                depth: 0.25,
+                stencil: 0,
+                rects: vec![],
+            },
+            copy(imported, 0, 28, colour, (1, 1), Some([2, 0, 0, 5, 2, 1])),
+            copy(imported, 1024, 39, depth, (0, 0), None),
+            copy(host, 0, 67, shared, (0, 0), None),
+            copy(host, 1024, 28, colour, (0, 0), None),
+            // in order: the buffer keeps what the image held at the copy
+            clear(colour, [0.0, 1.0, 0.0, 1.0]),
+        ]];
+        b.execute(&lists);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        assert!(b.readbacks.is_empty());
+        // the colour and depth copies into title memory were the GPU's
+        assert!(b.draw.mem.translate(title, size as u64).is_some());
+        // SAFETY: the committed title memory made above.
+        let out = unsafe { std::slice::from_raw_parts(title as *const u8, size) };
+        for (i, &byte) in out[..1024].iter().enumerate() {
+            let (row, col) = (i / 256, i % 256);
+            let inside = (1..3).contains(&row) && (4..16).contains(&col);
+            let want = if inside {
+                [255, 0, 255, 0][col % 4]
+            } else {
+                0xcd
+            };
+            assert_eq!(byte, want, "row {row} byte {col}");
+        }
+        for row in out[1024..2048].chunks(256) {
+            assert_eq!(row[..32], 0.25f32.to_le_bytes().repeat(8));
+            assert!(row[32..].iter().all(|&b| b == 0xcd));
+        }
+        let packed = rgb9e5::pack([1.0, 2.0, 0.5]).to_le_bytes();
+        for row in plain[..1024].chunks(256) {
+            assert_eq!(row[..32], packed.repeat(8));
+            assert!(row[32..].iter().all(|&b| b == 0xcd));
+        }
+        for row in plain[1024..2048].chunks(256) {
+            assert_eq!(row[..32], [255, 0, 255, 0].repeat(8));
+        }
+        // outside the buffer: refused
+        b.execute(&[vec![copy(
+            host,
+            size as u64 - 256,
+            28,
+            colour,
+            (0, 0),
+            None,
+        )]]);
+        assert_eq!(b.stats.skipped, 1);
     }
 
     #[test]

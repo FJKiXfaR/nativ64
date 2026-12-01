@@ -343,11 +343,12 @@ mod trace {
     }
 }
 
-/// The largest SPIR-V module handed to the driver, in words (4 MiB). The NVIDIA compiler
+/// The largest SPIR-V module handed to the driver, in words (8 MiB). The NVIDIA compiler
 /// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
-/// minutes, holding its execute (and the title) the whole time; the largest modules a scene
-/// builds otherwise are under 1 MB.
-const MAX_MODULE_WORDS: usize = 1 << 20;
+/// minutes, holding its execute (and the title) the whole time; the upscaler's three wave64
+/// passes that write and read its flags are 4.9 to 7.6 MiB and take 40 to 70 seconds
+/// on their first compilation (subsequent runs use the pipeline cache).
+const MAX_MODULE_WORDS: usize = 2 << 20;
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
 fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
@@ -357,7 +358,18 @@ fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
             (w.len() * 4) as f64 / f64::from(1 << 20),
             (MAX_MODULE_WORDS * 4) >> 20
         )),
-        None => Ok(()),
+        None => {
+            let total = modules
+                .iter()
+                .fold(0usize, |n, (_, w)| n.saturating_add(w.len()));
+            if total > MAX_MODULE_WORDS {
+                return Err(format!(
+                    "the pipeline modules total {:.1} MiB of SPIR-V, above the 8 MiB the driver is given",
+                    total as f64 * 4.0 / f64::from(1 << 20)
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -475,8 +487,8 @@ fn a8_blend(b: &Blend) -> Blend {
     a
 }
 
-/// The blend state of an X8 target (B8G8R8X8, DXGI 88 and 93 stand on a format with an alpha
-/// channel that the title never sees): destination alpha is the constant one the title reads
+/// The blend state of a target without alpha held in a format with one (B8G8R8X8, DXGI 88 and
+/// 93, and R9G9B9E5): destination alpha is the constant one the title reads
 /// back, so its factors become ONE / ZERO.
 fn x8_blend(b: &Blend) -> Blend {
     let one = |f: u32| match f {
@@ -500,7 +512,8 @@ fn target_blend(f: &FixedState, slot: usize, format: u32) -> Blend {
         Blend { enable: false, ..b }
     } else if io::a8_target(format) {
         a8_blend(&b)
-    } else if matches!(format, 88 | 92 | 93) {
+    } else if matches!(format, 67 | 88 | 92 | 93) {
+        // no alpha in the title's format (67 is held with one, `rgb9e5`)
         x8_blend(&b)
     } else {
         b
@@ -1381,6 +1394,12 @@ mod a8_tests {
         };
         let x = x8_blend(&b);
         assert_eq!((x.src, x.dst, x.src_alpha, x.dst_alpha), (2, 1, 1, 2));
+        let f = FixedState {
+            targets: [b; 8],
+            ..FixedState::default()
+        };
+        let e = target_blend(&f, 0, 67);
+        assert_eq!((e.src, e.dst), (2, 1));
         assert_eq!(srgb_twin(88), Some(93));
         assert_eq!(srgb_twin(93), Some(88));
     }
@@ -1389,6 +1408,19 @@ mod a8_tests {
 #[cfg(test)]
 mod size_tests {
     use super::*;
+
+    #[test]
+    fn combined_modules_must_fit_the_pipeline_cap() {
+        let half = vec![0u32; MAX_MODULE_WORDS / 2];
+        let extra = [0u32];
+        assert_eq!(
+            fits_the_driver(&[("vertex", &half), ("pixel", &half)]),
+            Ok(())
+        );
+        let e = fits_the_driver(&[("vertex", &half), ("pixel", &half), ("geometry", &extra)])
+            .unwrap_err();
+        assert!(e.starts_with("the pipeline modules total"));
+    }
 
     #[test]
     fn a_module_above_the_cap_is_refused_by_name() {
@@ -1402,7 +1434,7 @@ mod size_tests {
         let e = fits_the_driver(&[("vertex", &small), ("pixel", &big)]).unwrap_err();
         assert_eq!(
             e,
-            "the pixel module is 8.0 MiB of SPIR-V, above the 4 MiB the driver is given"
+            "the pixel module is 16.0 MiB of SPIR-V, above the 8 MiB the driver is given"
         );
     }
 }
