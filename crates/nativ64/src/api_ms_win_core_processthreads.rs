@@ -5,6 +5,11 @@ use crate::slots::{SlotTable, Values};
 use std::cell::RefCell;
 use std::ffi::c_void;
 
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_GEN_FAILURE: u32 = 31;
+const ATTR_LIST_HEADER: usize = 32;
+const ATTR_ENTRY: usize = 24;
+
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -309,6 +314,51 @@ win32! {
     Native fn GetStartupInfoA(info: *mut u8) {
         GetStartupInfoW(info)
     }
+    // PROC_THREAD_ATTRIBUTE_LIST: a 32-byte header (flags, capacity, count, reserved, a pointer)
+    // followed by 24-byte entries (attribute, size, value pointer). No process is ever created
+    // here, so the entries are only recorded.
+    Native fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, _flags: u32, size: *mut usize) -> i32 {
+        if size.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let need = ATTR_LIST_HEADER + ATTR_ENTRY * count as usize;
+        let have = size.read_unaligned();
+        size.write_unaligned(need);
+        if list.is_null() || have < need {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        std::ptr::write_bytes(list, 0, ATTR_LIST_HEADER);
+        (list.add(4) as *mut u32).write_unaligned(count);
+        1
+    }
+    Native fn DeleteProcThreadAttributeList(list: *mut u8) {
+        if !list.is_null() {
+            (list.add(8) as *mut u32).write_unaligned(0);
+        }
+    }
+    Native fn UpdateProcThreadAttribute(
+        list: *mut u8, _flags: u32, attr: usize, value: usize, size: usize,
+        _previous: *mut c_void, _return_size: *mut usize
+    ) -> i32 {
+        if list.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let capacity = (list.add(4) as *const u32).read_unaligned();
+        let used = (list.add(8) as *const u32).read_unaligned();
+        if used >= capacity {
+            set_last_error(ERROR_GEN_FAILURE);
+            return 0;
+        }
+        let e = list.add(ATTR_LIST_HEADER + ATTR_ENTRY * used as usize) as *mut usize;
+        e.write_unaligned(attr);
+        e.add(1).write_unaligned(size);
+        e.add(2).write_unaligned(value);
+        (list.add(8) as *mut u32).write_unaligned(used + 1);
+        1
+    }
     Native fn TlsSetValue(index: u32, value: *mut c_void) -> i32 {
         if TLS.set(index, value as usize, &TLS_VALUES) {
             1
@@ -324,6 +374,39 @@ mod tests {
     use super::*;
 
     use crate::api_ms_win_core_errorhandling::GetLastError;
+
+    #[test]
+    fn proc_thread_attribute_list() {
+        unsafe {
+            let mut size = 0usize;
+            assert_eq!(
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size),
+                0
+            );
+            assert_eq!(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(size, 32 + 2 * 24);
+            let mut buf = vec![0u64; size / 8];
+            let list = buf.as_mut_ptr() as *mut u8;
+            assert_eq!(InitializeProcThreadAttributeList(list, 2, 0, &mut size), 1);
+            let up = |a| {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    a,
+                    0x1000,
+                    8,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!((up(0x20007), up(0x60001)), (1, 1));
+            assert_eq!(up(3), 0);
+            assert_eq!(GetLastError(), ERROR_GEN_FAILURE);
+            assert_eq!(buf[4], 0x20007);
+            assert_eq!(buf[6], 0x1000);
+            DeleteProcThreadAttributeList(list);
+        }
+    }
 
     #[test]
     fn exit_hooks_run_once() {
