@@ -54,6 +54,7 @@ pub mod ext_ms_win_rtcore_ntuser_window_ansi;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;
+pub mod file_mapping;
 mod filetime;
 pub mod format_message;
 pub mod gameinput;
@@ -75,6 +76,7 @@ mod topology;
 pub mod user32;
 pub mod vcruntime140;
 pub mod windowing;
+pub mod winrt;
 pub mod ws2_32;
 pub mod xapu;
 pub mod xasync;
@@ -144,6 +146,10 @@ pub static TABLES: &[&[Export]] = &[
     gdi32::opengl32::EXPORTS,
     shell32::EXPORTS,
     format_message::EXPORTS,
+    file_mapping::EXPORTS,
+    winrt::EXPORTS,
+    winrt::error::EXPORTS,
+    winrt::string::EXPORTS,
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
