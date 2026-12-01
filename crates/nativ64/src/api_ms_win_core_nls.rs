@@ -235,7 +235,13 @@ unsafe fn locale_info(lctype: u32, buf: *mut u16, len: i32, number_out: bool) ->
         return 0;
     };
     if lctype & LOCALE_RETURN_NUMBER != 0 {
-        let v: u32 = text.trim().parse().unwrap_or(0);
+        // `LOCALE_ILANGUAGE` is the language id as four hex digits; the other numbers are decimal.
+        let radix = if lctype & !(LOCALE_RETURN_NUMBER | LOCALE_NOUSEROVERRIDE) == 0x01 {
+            16
+        } else {
+            10
+        };
+        let v = u32::from_str_radix(text.trim(), radix).unwrap_or(0);
         // The number is written as a DWORD: two UTF-16 units of buffer.
         if len == 0 {
             return 2;
@@ -512,6 +518,12 @@ mod tests {
                 2
             );
             assert_eq!(u32::from(cp[0]) | u32::from(cp[1]) << 16, 1252);
+            // The language id is hex text: "0409" is 0x409.
+            assert_eq!(
+                GetLocaleInfoW(0x409, 0x01 | LOCALE_RETURN_NUMBER, cp.as_mut_ptr(), 2),
+                2
+            );
+            assert_eq!(u32::from(cp[0]) | u32::from(cp[1]) << 16, 0x409);
             assert_eq!(GetLocaleInfoW(0x409, 0x7777, b.as_mut_ptr(), 16), 0);
             assert_eq!(GetLastError(), ERROR_INVALID_FLAGS);
             let en = w("en-US\0");
