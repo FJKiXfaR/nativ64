@@ -952,7 +952,10 @@ pub struct DxRender {
     compute: HashMap<ComputeKey, Option<ComputePipe>>,
     /// Zero images by (class: 0 1D, 1 2D, 2 3D; storage).
     dummies: HashMap<(u32, bool), DummyImage>,
-    dummy_buf: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// Buffers bound where the title bound nothing: zeros read by unbound views and constants
+    /// (index 0) and a sink for unbound unordered views (index 1), kept apart so stray writes
+    /// never show up in reads.
+    dummy_bufs: [Option<(vk::Buffer, vk::DeviceMemory)>; 2],
     dummy_sampler: vk::Sampler,
     logged: std::collections::HashSet<String>,
     /// Device-local copies of the stable buffers.
@@ -1049,7 +1052,7 @@ impl DxRender {
                 samplers: HashMap::default(),
                 compute: HashMap::default(),
                 dummies: HashMap::default(),
-                dummy_buf: None,
+                dummy_bufs: [None, None],
                 dummy_sampler,
                 logged: Default::default(),
                 statics: super::dxstatic::Statics::new(),
@@ -3367,7 +3370,7 @@ impl DxRender {
                     }
                 }
                 _ => {
-                    let (bh, off) = self.dummy_buffer()?;
+                    let (bh, off) = self.dummy_buffer(false)?;
                     vk::DescriptorBufferInfo {
                         buffer: bh,
                         offset: off,
@@ -3425,7 +3428,7 @@ impl DxRender {
                     self.texel_binding(set, b, &Bind::None, kind == 6)?;
                 }
                 3 if !bufs.iter().any(|x| x.0 == set && x.1 == b) => {
-                    let info = self.storage_buffer_info(&Bind::None, false)?;
+                    let info = self.storage_buffer_info(&Bind::None, set == 3)?;
                     bufs.push((set, b, info));
                 }
                 1 | 2 | 4 if !imgs.iter().any(|x| x.0 == set && x.1 == b) => {
@@ -3446,7 +3449,7 @@ impl DxRender {
                     imgs.push((set, b, ty, info));
                 }
                 0 if !bufs.iter().any(|x| x.0 == 0 && x.1 == b) => {
-                    let (bh, off) = self.dummy_buffer()?;
+                    let (bh, off) = self.dummy_buffer(false)?;
                     bufs.push((
                         0,
                         b,
@@ -3491,8 +3494,9 @@ impl DxRender {
                 (bh, off, len, s.fmt)
             }
             _ => {
-                let (bh, off) = self.dummy_buffer()?;
-                (bh, off, 65536, 42) // R32_UINT
+                // One texel: the smallest view a typed buffer can have.
+                let (bh, off) = self.dummy_buffer(storage)?;
+                (bh, off, 4, 42) // R32_UINT
             }
         };
         let format =
@@ -3621,11 +3625,13 @@ impl DxRender {
                 })
             }
             _ => {
-                let (bh, off) = self.dummy_buffer()?;
+                // One byte: shorter than any element, so the view reports a length of 0
+                // (`bufinfo`, guarded accesses).
+                let (bh, off) = self.dummy_buffer(uav)?;
                 Ok(vk::DescriptorBufferInfo {
                     buffer: bh,
                     offset: off,
-                    range: 65536,
+                    range: 1,
                 })
             }
         }
@@ -3743,7 +3749,7 @@ impl DxRender {
                     }
                 }
                 _ => {
-                    let (bh, off) = self.dummy_buffer()?;
+                    let (bh, off) = self.dummy_buffer(false)?;
                     vk::DescriptorBufferInfo {
                         buffer: bh,
                         offset: off,
@@ -3809,7 +3815,7 @@ impl DxRender {
                 .collect();
         for (set, b) in declared {
             if !bufs.iter().any(|x| x.0 == set && x.1 == b) {
-                bufs.push((set, b, self.storage_buffer_info(&Bind::None, false)?));
+                bufs.push((set, b, self.storage_buffer_info(&Bind::None, set == 3)?));
             }
         }
         let declared_texels: Vec<(u32, u32, u8)> =
@@ -3956,8 +3962,10 @@ impl DxRender {
         Ok(())
     }
 
-    fn dummy_buffer(&mut self) -> FR<(vk::Buffer, u64)> {
-        if self.dummy_buf.is_none() {
+    /// The zero buffer (`write`: the sink unbound unordered views write into).
+    fn dummy_buffer(&mut self, write: bool) -> FR<(vk::Buffer, u64)> {
+        let slot = &self.dummy_bufs[write as usize];
+        if slot.is_none() {
             // SAFETY: a zeroed host buffer kept for the process.
             let (b, m, p) = unsafe {
                 Self::host_buffer(
@@ -3968,9 +3976,9 @@ impl DxRender {
             };
             // SAFETY: the mapping is 65536 bytes.
             unsafe { std::ptr::write_bytes(p, 0, 65536) };
-            self.dummy_buf = Some((b, m));
+            self.dummy_bufs[write as usize] = Some((b, m));
         }
-        Ok((self.dummy_buf.as_ref().unwrap().0, 0))
+        Ok((self.dummy_bufs[write as usize].as_ref().unwrap().0, 0))
     }
 }
 
@@ -4130,6 +4138,20 @@ mod tests {
         // SAFETY: inside the arena mapping.
         let got = unsafe { std::slice::from_raw_parts(r.s.arena_ptr.add(off as usize), 8) };
         assert_eq!(got, &host[12..20]);
+    }
+
+    #[test]
+    fn unbound_views_read_zeros_apart_from_unbound_writes() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let read = r.storage_buffer_info(&Bind::None, false).ok().unwrap();
+        let write = r.storage_buffer_info(&Bind::None, true).ok().unwrap();
+        // Writes through an unbound unordered view never land where unbound reads look.
+        assert_ne!(read.buffer, write.buffer);
+        // Shorter than any element: the view's length reads as 0.
+        assert_eq!((read.range, write.range), (1, 1));
+        assert_eq!(r.dummy_buffer(false).ok().unwrap().0, read.buffer);
     }
 
     #[test]
