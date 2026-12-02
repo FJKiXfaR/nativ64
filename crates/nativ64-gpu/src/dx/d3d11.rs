@@ -265,7 +265,7 @@ impl Drop for Tex {
 pub struct Buf {
     child: Child,
     /// ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride.
-    desc: [u32; 6],
+    pub(super) desc: [u32; 6],
     pub(super) data: Mutex<Vec<u8>>,
     pub(super) ver: AtomicU64,
 }
@@ -569,6 +569,24 @@ pub unsafe fn backbuffer_rgba(tex: Pv) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     Some((d.width, d.height, to_rgba8(d.format, &px)))
+}
+
+/// The back buffer's device image when the GPU holds its picture (`w`, `h`, image), for a
+/// present without a trip through host memory; None for sRGB formats (the swap chain shows
+/// UNORM bytes) and for pictures only the host has.
+pub unsafe fn backbuffer_image(tex: Pv) -> Option<(u32, u32, ash::vk::Image)> {
+    let t = data_of::<Tex>(tex, D3D11_TEXTURE2D)?;
+    let px = t.pixels.lock().ok()?;
+    if px.is_empty() {
+        return None;
+    }
+    let src = super::render::tex_src(t, &px);
+    let (image, format) = crate::backend::vk::dxrender::existing(|r| r.present_source(&src))??;
+    let srgb = matches!(
+        format,
+        ash::vk::Format::R8G8B8A8_SRGB | ash::vk::Format::B8G8R8A8_SRGB
+    );
+    (!srgb).then_some((src.w, src.h, image))
 }
 
 pub unsafe fn resize_backbuffer(tex: Pv, w: u32, h: u32, format: u32) -> bool {
@@ -943,7 +961,12 @@ fn context_vt() -> &'static [usize] {
                 "ClearDepthStencilView",
                 R::c_clear_dsv as *const () as usize,
             ),
+            ("GenerateMips", R::c_generate_mips as *const () as usize),
             ("ResolveSubresource", c_resolve as *const () as usize),
+            (
+                "CopyStructureCount",
+                R::c_copy_structure_count as *const () as usize,
+            ),
             ("CSSetConstantBuffers", R::cs_set_cb as *const () as usize),
             ("CSSetConstantBuffers1", R::cs_set_cb1 as *const () as usize),
             ("CSSetShaderResources", R::cs_set_srv as *const () as usize),
@@ -1021,10 +1044,8 @@ fn is_dropped_call(name: &str) -> bool {
             "Begin"
                 | "End"
                 | "SetPredication"
-                | "GenerateMips"
                 | "SetResourceMinLOD"
                 | "ResolveSubresource"
-                | "CopyStructureCount"
                 | "ResolveSubresource1"
         )
 }
@@ -1042,12 +1063,13 @@ unsafe extern "win64" fn c_set_rtvs_uavs(
     uav_start: u32,
     n_uavs: u32,
     uavs: *const Pv,
-    _counts: *const u32,
+    counts: *const u32,
 ) {
     if n != u32::MAX {
         c_set_rtvs(t, n, views, dsv);
     }
     super::render::set_om_uavs(t, uav_start, n_uavs, uavs);
+    super::render::set_uav_counts(uavs, n_uavs, counts);
 }
 
 /// `GetData(query, data, size, flags)`: every query is finished at once. An event reads TRUE, a
@@ -1865,6 +1887,11 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
     if std::ptr::eq(dst, src) {
         return;
     }
+    if let (Res::Tex(dt), Res::Tex(st)) = (&d, &s) {
+        if super::render::copy_texture_gpu(dt, st, None) {
+            return;
+        }
+    }
     match &s {
         Res::Tex(t) => super::render::sync_texture(t),
         Res::Buf(b) => super::render::sync_buffer(b),
@@ -1898,7 +1925,7 @@ unsafe extern "win64" fn c_copy_region(
     dst_sub: u32,
     x: u32,
     y: u32,
-    _z: u32,
+    z: u32,
     src: Pv,
     src_sub: u32,
     bx: *const u32,
@@ -1909,6 +1936,16 @@ unsafe extern "win64" fn c_copy_region(
     log_copy("CopySubresourceRegion", &d, &s);
     if std::ptr::eq(dst, src) {
         return;
+    }
+    if let (Res::Tex(dt), Res::Tex(st)) = (&d, &s) {
+        let b = if bx.is_null() {
+            [0, 0, 0, u32::MAX, u32::MAX, u32::MAX]
+        } else {
+            std::array::from_fn(|i| *bx.add(i))
+        };
+        if super::render::copy_texture_gpu(dt, st, Some((src_sub, dst_sub, [x, y, z], b))) {
+            return;
+        }
     }
     let fmt = format_of(&s);
     let (bw, bytes) = block_info(fmt);
@@ -2330,9 +2367,10 @@ mod tests {
             // Dropped calls share one no-op (compared with each other: the address of a function
             // taken in two places may differ once identical functions are merged).
             let noop = slot(ctx, pos("Begin"));
-            for n in ["End", "GenerateMips", "SetPredication"] {
+            for n in ["End", "SetPredication"] {
                 assert_eq!(slot(ctx, pos(n)), noop, "{n}");
             }
+            assert_ne!(slot(ctx, pos("GenerateMips")), noop);
             assert_ne!(slot(ctx, pos("ClearRenderTargetView")), noop);
             assert_ne!(slot(ctx, pos("DrawIndexedInstancedIndirect")), noop);
             let get: unsafe extern "win64" fn(Pv, Pv, *mut u8, u32, u32) -> HRESULT =
@@ -2418,6 +2456,38 @@ mod tests {
                 std::mem::transmute(slot(ctx, 46));
             region(ctx, b, 0, 0, 0, 0, a, 0, [1u32, 1, 0, 2, 2, 1].as_ptr());
             assert_eq!(std::slice::from_raw_parts(p, 4), &px[12..16]);
+            // An append view's counter: set by CSSetUnorderedAccessViews, read by
+            // CopyStructureCount into bytes 4..8 of the first buffer.
+            let ctx_pos = |n: &str| {
+                super::super::names::IFACES[D3D11_CONTEXT]
+                    .slots
+                    .split_ascii_whitespace()
+                    .position(|m| m == n)
+                    .unwrap()
+            };
+            let sdesc = [64u32, 0, 0x88, 0, 0x40, 16];
+            let mut sb = std::ptr::null_mut();
+            assert_eq!(cb(dev, sdesc.as_ptr(), std::ptr::null(), &mut sb), S_OK);
+            let cu: unsafe extern "win64" fn(Pv, Pv, *const u32, *mut Pv) -> HRESULT =
+                std::mem::transmute(slot(dev, 8));
+            let udesc = [0u32, 1, 0, 4, 2];
+            let mut uav = std::ptr::null_mut();
+            assert_eq!(cu(dev, sb, udesc.as_ptr(), &mut uav), S_OK);
+            let set_uavs: unsafe extern "win64" fn(Pv, u32, u32, *const Pv, *const u32) =
+                std::mem::transmute(slot(ctx, ctx_pos("CSSetUnorderedAccessViews")));
+            set_uavs(ctx, 0, 1, &uav, [7u32].as_ptr());
+            let csc: unsafe extern "win64" fn(Pv, Pv, u32, Pv) =
+                std::mem::transmute(slot(ctx, ctx_pos("CopyStructureCount")));
+            csc(ctx, buf, 4, uav);
+            assert_eq!(map(ctx, buf, 0, 1, 0, m.as_mut_ptr()), S_OK);
+            let p = (m.as_ptr() as *const usize).read_unaligned() as *const u8;
+            assert_eq!(std::slice::from_raw_parts(p.add(4), 4), &7u32.to_le_bytes());
+            // u32::MAX keeps the count.
+            set_uavs(ctx, 0, 1, &uav, [u32::MAX].as_ptr());
+            csc(ctx, buf, 0, uav);
+            assert_eq!(std::slice::from_raw_parts(p, 4), &7u32.to_le_bytes());
+            release(uav);
+            release(sb);
             release(buf);
             release(a);
             release(b);

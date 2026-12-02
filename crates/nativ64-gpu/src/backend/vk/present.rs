@@ -103,7 +103,7 @@ fn timed_due(
 }
 
 /// Picks the frame `frame` for a timed dump when the period has passed since the last one.
-fn note_timed_dump(frame: u64) {
+pub fn note_timed_dump(frame: u64) {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let Some(period) = timed_period() else { return };
     let now = std::time::Instant::now();

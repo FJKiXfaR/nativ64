@@ -107,7 +107,7 @@ fn dump_dir() -> Option<PathBuf> {
 
 /// The device is never dropped: a title that leaves through `exit`, `ExitProcess` or
 /// `TerminateProcess` writes its pipeline cache from here (crashes keep the saver's last write).
-fn save_at_exit(gpu: &'static vk::Gpu) {
+pub(crate) fn save_at_exit(gpu: &'static vk::Gpu) {
     static GPU: OnceLock<&vk::Gpu> = OnceLock::new();
     fn save_once() {
         static DONE: std::sync::Once = std::sync::Once::new();

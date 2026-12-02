@@ -463,6 +463,61 @@ impl Swapchain<'_> {
         })
     }
 
+    /// Acquire an image and scale `src` (`w` x `h`, its first mip and layer, in `GENERAL` layout,
+    /// written by earlier submissions on the queue) over all of it. `Ok(false)` as for
+    /// `present_clear`. The source keeps its encoding (UNORM to UNORM): callers hand sRGB
+    /// sources to `present_rgba`.
+    pub fn present_image(&mut self, src: vk::Image, w: u32, h: u32) -> Result<bool> {
+        if w == 0 || h == 0 {
+            return Ok(false);
+        }
+        self.present_with(|d, cb, image, _range, extent| {
+            let layers = vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1);
+            let corner = |x: u32, y: u32| vk::Offset3D {
+                x: x as i32,
+                y: y as i32,
+                z: 1,
+            };
+            let region = vk::ImageBlit::default()
+                .src_subresource(layers)
+                .src_offsets([vk::Offset3D::default(), corner(w, h)])
+                .dst_subresource(layers)
+                .dst_offsets([vk::Offset3D::default(), corner(extent.width, extent.height)]);
+            let filter = if (w, h) == (extent.width, extent.height) {
+                vk::Filter::NEAREST
+            } else {
+                vk::Filter::LINEAR
+            };
+            // SAFETY: `cb` is recording; `image` is in TRANSFER_DST_OPTIMAL; `src` stays alive
+            // until the frame's fence (the caller's renderer retires images at its own waits).
+            unsafe {
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+                d.cmd_blit_image(
+                    cb,
+                    src,
+                    vk::ImageLayout::GENERAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                    filter,
+                );
+            }
+        })
+    }
+
     /// Acquire an image, clear it to `rgba` (each 0..1), present it. `Ok(false)` when nothing
     /// was presented (zero-sized window, or no image became available within 100 ms because
     /// the compositor is not consuming frames).

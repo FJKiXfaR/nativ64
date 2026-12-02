@@ -591,6 +591,10 @@ fn output_vt() -> &'static [usize] {
             ("GetDesc", o_get_desc as *const () as usize),
             ("GetDisplayModeList", o_mode_list as *const () as usize),
             ("FindClosestMatchingMode", o_find_mode as *const () as usize),
+            (
+                "FindClosestMatchingMode1",
+                o_find_mode1 as *const () as usize,
+            ),
             ("GetDesc1", o_get_desc1 as *const () as usize),
             ("WaitForVBlank", ok0 as *const () as usize),
             ("TakeOwnership", o_take as *const () as usize),
@@ -708,6 +712,15 @@ unsafe extern "win64" fn o_find_mode(
         .unwrap_or(MODES[0]);
     fill_mode(out, best.0, best.1, best.2, r32(want, 16));
     S_OK
+}
+/// `IDXGIOutput1::FindClosestMatchingMode1`: as `FindClosestMatchingMode` over
+/// `DXGI_MODE_DESC1` (the mode followed by `Stereo`, never set).
+unsafe extern "win64" fn o_find_mode1(t: Pv, want: *const u8, out: *mut u8, device: Pv) -> HRESULT {
+    let hr = o_find_mode(t, want, out, device);
+    if hr == S_OK {
+        w32(out, 28, 0);
+    }
+    hr
 }
 unsafe extern "win64" fn o_take(_t: Pv, _dev: Pv, _excl: u32) -> HRESULT {
     S_OK
@@ -962,6 +975,14 @@ unsafe fn do_present(t: Pv, flags: u32) -> HRESULT {
     let d = *c.desc.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("NATIV64_D3D11_LOG").is_some() && c.presents.load(Ordering::Relaxed) <= 2 {
         eprintln!("nativ64-gpu: DXGI present of back buffer {:#x}", c.buffer);
+    }
+    // NATIV64_D3D11_HOST_PRESENT: every frame through host memory (the slower path, kept to
+    // compare and to rule the direct copy out).
+    if !show::next_frame_dumped() && std::env::var_os("NATIV64_D3D11_HOST_PRESENT").is_none() {
+        if let Some((w, h, image)) = super::d3d11::backbuffer_image(c.buffer as Pv) {
+            show::present_image(d.hwnd, w, h, image);
+            return S_OK;
+        }
     }
     if let Some((w, h, rgba)) = super::d3d11::backbuffer_rgba(c.buffer as Pv) {
         show::present(d.hwnd, w, h, &rgba);
@@ -1230,6 +1251,29 @@ mod tests {
 
     unsafe fn slot(obj: Pv, i: usize) -> usize {
         *(*(obj as *const *const usize)).add(i)
+    }
+
+    #[test]
+    fn closest_mode1_fills_a_mode_desc1() {
+        let mut want = [0u8; 32];
+        want[..4].copy_from_slice(&1910u32.to_le_bytes());
+        want[4..8].copy_from_slice(&1075u32.to_le_bytes());
+        want[16..20].copy_from_slice(&28u32.to_le_bytes());
+        let mut out = [0xffu8; 32];
+        // SAFETY: both records are 32 bytes; the output object is not used.
+        let hr = unsafe {
+            o_find_mode1(
+                std::ptr::null_mut(),
+                want.as_ptr(),
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(u32::from_le_bytes(out[..4].try_into().unwrap()), 1920);
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 1080);
+        assert_eq!(u32::from_le_bytes(out[16..20].try_into().unwrap()), 28);
+        assert_eq!(&out[28..32], &[0; 4]);
     }
 
     #[test]

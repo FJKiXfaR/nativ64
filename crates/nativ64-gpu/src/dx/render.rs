@@ -52,6 +52,9 @@ pub struct Srv {
     mips: u32,
     layer: u32,
     layers: u32,
+    /// Buffer views: first element and element count (count 0: the whole buffer).
+    first: u32,
+    count: u32,
 }
 impl Drop for Srv {
     fn drop(&mut self) {
@@ -88,9 +91,93 @@ pub struct Uav {
     mip: u32,
     layer: u32,
     layers: u32,
+    /// Buffer views: first element and element count (count 0: the whole buffer).
+    first: u32,
+    count: u32,
+    /// The hidden counter of append, consume and counter views (`IncrementCounter`): its host
+    /// copy (a little-endian u32, padded) and version; the GPU keeps its own between batches.
+    counter: Mutex<Vec<u8>>,
+    counter_ver: std::sync::atomic::AtomicU64,
 }
+impl Uav {
+    fn counter_id(&self) -> usize {
+        &self.counter as *const _ as usize
+    }
+
+    /// The counter as a storage buffer binding.
+    fn counter_bind(&self) -> Bind {
+        let c = self.counter.lock().unwrap_or_else(|e| e.into_inner());
+        Bind::Buf(BufSrc {
+            id: self.counter_id(),
+            ver: self.counter_ver.load(Ordering::Acquire),
+            data: c.as_ptr(),
+            len: c.len(),
+            fmt: 0,
+            view: (0, 0),
+            stable: false,
+        })
+    }
+
+    /// Sets the counter (`CSSetUnorderedAccessViews` / `OMSetRenderTargetsAndUnorderedAccessViews`
+    /// initial counts).
+    fn set_counter(&self, value: u32) {
+        let mut c = self.counter.lock().unwrap_or_else(|e| e.into_inner());
+        c[..4].copy_from_slice(&value.to_le_bytes());
+        self.counter_ver.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The counter's current value (what the GPU counted, brought back first).
+    fn read_counter(&self) -> u32 {
+        let mut c = self.counter.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = self.counter_ver.load(Ordering::Acquire);
+        let id = self.counter_id();
+        dr::existing(|r| r.buffer_to_host(id, ver, &mut c[..]));
+        u32::from_le_bytes(c[..4].try_into().unwrap())
+    }
+}
+
+/// Initial counts for the UAVs `views[..n]`: `u32::MAX` keeps a counter as it is.
+pub unsafe fn set_uav_counts(views: *const Pv, n: u32, counts: *const u32) {
+    set_counts(views, n, counts);
+}
+
+unsafe fn set_counts(views: *const Pv, n: u32, counts: *const u32) {
+    if views.is_null() || counts.is_null() || n == u32::MAX {
+        return;
+    }
+    for i in 0..n as usize {
+        let c = *counts.add(i);
+        if c == u32::MAX {
+            continue;
+        }
+        if let Some(u) = data_of::<Uav>(*views.add(i), D3D11_UNORDEREDACCESSVIEW) {
+            u.set_counter(c);
+        }
+    }
+}
+
+/// `CopyStructureCount(dst, offset, uav)`: the view's counter into 4 bytes of a buffer.
+pub unsafe extern "win64" fn c_copy_structure_count(_t: Pv, dst: Pv, offset: u32, view: Pv) {
+    let Some(u) = data_of::<Uav>(view, D3D11_UNORDEREDACCESSVIEW) else {
+        return;
+    };
+    let Some(b) = data_of::<Buf>(dst, D3D11_BUFFER) else {
+        return;
+    };
+    let value = u.read_counter();
+    sync_buffer(b);
+    let mut d = b.data.lock().unwrap_or_else(|e| e.into_inner());
+    let o = offset as usize;
+    if let Some(w) = d.get_mut(o..o + 4) {
+        w.copy_from_slice(&value.to_le_bytes());
+        b.ver.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 impl Drop for Uav {
     fn drop(&mut self) {
+        let id = self.counter_id();
+        dr::existing(|r| r.forget_buffer(id));
         // SAFETY: the references `create_uav` took.
         unsafe {
             release_ref(self.tex);
@@ -279,6 +366,8 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
         mips: u32::MAX,
         layer: 0,
         layers: u32::MAX,
+        first: 0,
+        count: 0,
     };
     if let Some(tx) = tex {
         add_ref(res);
@@ -357,6 +446,10 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
         s.buf = res as usize;
         if !desc.is_null() {
             s.fmt = rd(desc, 0);
+            // D3D11_SRV_DIMENSION_BUFFER / BUFFEREX: FirstElement, NumElements.
+            if matches!(rd(desc, 4), 1 | 11) {
+                (s.first, s.count) = (rd(desc, 8), rd(desc, 12));
+            }
         }
     }
     let o = Obj::new(D3D11_SHADERRESOURCEVIEW, srv_vt(), &[], s);
@@ -402,6 +495,8 @@ unsafe extern "win64" fn srv_get_desc(t: Pv, out: *mut u8) {
     w(0, v.fmt);
     if v.buf != 0 {
         w(4, 1); // D3D11_SRV_DIMENSION_BUFFER
+        w(8, v.first);
+        w(12, v.count);
         return;
     }
     let (dim, array) = match v.dim {
@@ -439,6 +534,10 @@ pub unsafe extern "win64" fn create_uav(t: Pv, res: Pv, desc: *const u8, out: *m
         mip: 0,
         layer: 0,
         layers: 1,
+        first: 0,
+        count: 0,
+        counter: Mutex::new(vec![0; 16]),
+        counter_ver: std::sync::atomic::AtomicU64::new(1),
     };
     if let Some(tx) = data_of::<Tex>(res, D3D11_TEXTURE2D) {
         add_ref(res);
@@ -487,6 +586,10 @@ pub unsafe extern "win64" fn create_uav(t: Pv, res: Pv, desc: *const u8, out: *m
         u.buf = res as usize;
         if !desc.is_null() {
             u.fmt = rd(desc, 0);
+            // D3D11_UAV_DIMENSION_BUFFER: FirstElement, NumElements, Flags.
+            if rd(desc, 4) == 1 {
+                (u.first, u.count) = (rd(desc, 8), rd(desc, 12));
+            }
         }
     }
     *out = new_obj(t, D3D11_UNORDEREDACCESSVIEW, |_| u) as Pv;
@@ -875,10 +978,11 @@ pub unsafe extern "win64" fn cs_set_shader(t: Pv, sh: Pv, _i: *const Pv, _n: u32
     }
 }
 /// `CSSetUnorderedAccessViews(start, n, views, initialCounts)`
-pub unsafe extern "win64" fn cs_set_uavs(t: Pv, a: u32, n: u32, p: *const Pv, _counts: *const u32) {
+pub unsafe extern "win64" fn cs_set_uavs(t: Pv, a: u32, n: u32, p: *const Pv, counts: *const u32) {
     if let Some(mut s) = st(t) {
         put_run(&mut s.cs_uav, a, n, p);
     }
+    set_counts(p, n, counts);
 }
 
 pub unsafe extern "win64" fn vs_set_shader(t: Pv, sh: Pv, _i: *const Pv, _n: u32) {
@@ -1033,6 +1137,22 @@ pub fn sync_texture(t: &Tex) {
     dr::existing(|r| r.sync_to_host(&src, &mut px[..]));
 }
 
+/// Copies texture `src` into `dst` on the GPU (see `DxRender::copy_texture`); false when the
+/// host copies must do it (the source has no device image, or no GPU is open).
+pub fn copy_texture_gpu(
+    dst: &Tex,
+    src: &Tex,
+    region: Option<(u32, u32, [u32; 3], [u32; 6])>,
+) -> bool {
+    if std::ptr::eq(dst, src) {
+        return false;
+    }
+    let sp = src.pixels.lock().unwrap_or_else(|e| e.into_inner());
+    let dp = dst.pixels.lock().unwrap_or_else(|e| e.into_inner());
+    let (s, d) = (tex_src(src, &sp), tex_src(dst, &dp));
+    dr::existing(|r| r.copy_texture(&s, &d, region)).unwrap_or(false)
+}
+
 /// The textures the last draws rendered into, most recent last (for `NATIV64_DUMP_FRAMES`).
 static LAST_TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -1119,19 +1239,38 @@ fn buf_src(p: usize) -> Option<BufSrc> {
     // SAFETY: a buffer object the state holds a reference on.
     let b = unsafe { data_of::<Buf>(p as Pv, D3D11_BUFFER)? };
     let d = b.data.lock().unwrap_or_else(|e| e.into_inner());
+    // DEFAULT (0) or IMMUTABLE (1), not a constant (4), stream-output (0x10) or
+    // unordered-access (0x80) buffer.
+    let stable = b.desc[1] <= 1 && b.desc[2] & (0x4 | 0x10 | 0x80) == 0;
     Some(BufSrc {
         id: buf_id(b),
         ver: b.ver.load(Ordering::Acquire),
         data: d.as_ptr(),
         len: d.len(),
         fmt: 0,
+        view: (0, 0),
+        stable,
     })
 }
 
-/// A buffer seen through a view of format `fmt` (typed buffers; 0 for raw and structured ones).
-fn view_buf(p: usize, fmt: u32) -> Bind {
+/// A buffer seen through a view of format `fmt` (typed buffers; 0 for raw and structured ones)
+/// over elements `first..first + count` (count 0: all of it). Elements are texels of `fmt`,
+/// else structures of the buffer's stride, else (raw views) 4 bytes.
+fn view_buf(p: usize, fmt: u32, first: u32, count: u32) -> Bind {
     buf_src(p).map_or(Bind::None, |mut s| {
         s.fmt = fmt;
+        if count != 0 {
+            // SAFETY: as in `buf_src`.
+            let stride = unsafe { data_of::<Buf>(p as Pv, D3D11_BUFFER) }.map_or(0, |b| b.desc[5]);
+            let elem = if fmt != 0 {
+                crate::backend::vk::dxrender::texel_bytes(fmt)
+            } else if stride != 0 {
+                stride as u64
+            } else {
+                4
+            };
+            s.view = (first as u64 * elem, count as u64 * elem);
+        }
         Bind::Buf(s)
     })
 }
@@ -1176,6 +1315,28 @@ pub unsafe extern "win64" fn c_clear_dsv(_t: Pv, view: Pv, flags: u32, depth: f3
         return;
     };
     dr::with(Some(gpu), |r| r.clear_depth(&vw, flags, depth, stencil));
+}
+
+/// `GenerateMips(srv)`: the view's mips after its first are filled from it on the GPU.
+pub unsafe extern "win64" fn c_generate_mips(_t: Pv, view: Pv) {
+    let Some(v) = data_of::<Srv>(view, D3D11_SHADERRESOURCEVIEW) else {
+        return;
+    };
+    let Some(gpu) = show::gpu() else { return };
+    if v.tex == 0 {
+        return;
+    }
+    let Some(vw) = view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers) else {
+        return;
+    };
+    if dr::with(Some(gpu), |r| r.generate_mips(&vw)) != Some(true) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!(
+                "nativ64-gpu: D3D11 GenerateMips on a texture without a colour image: skipped"
+            )
+        });
+    }
 }
 
 // ----------------------------------------------------------------------------- draws
@@ -1408,7 +1569,7 @@ unsafe fn issue(t: Pv, call: Call) {
                         view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(v) if v.buf != 0 => view_buf(v.buf, v.fmt),
+                    Some(v) if v.buf != 0 => view_buf(v.buf, v.fmt, v.first, v.count),
                     _ => Bind::None,
                 };
                 srvs.push((b, bind));
@@ -1420,7 +1581,8 @@ unsafe fn issue(t: Pv, call: Call) {
                         view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(u) if u.buf != 0 && b < 64 => view_buf(u.buf, u.fmt),
+                    Some(u) if u.buf != 0 && b < 64 => view_buf(u.buf, u.fmt, u.first, u.count),
+                    Some(u) if b >= 64 => u.counter_bind(),
                     _ => Bind::None,
                 };
                 uavs.push((b, bind));
@@ -1706,7 +1868,7 @@ unsafe fn dispatch(t: Pv, groups: [u32; 3], indirect: Option<(BufSrc, u32)>) {
                         view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(v) if v.buf != 0 => view_buf(v.buf, v.fmt),
+                    Some(v) if v.buf != 0 => view_buf(v.buf, v.fmt, v.first, v.count),
                     _ => Bind::None,
                 };
                 srvs.push((b, bind));
@@ -1724,7 +1886,8 @@ unsafe fn dispatch(t: Pv, groups: [u32; 3], indirect: Option<(BufSrc, u32)>) {
                         view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(u) if u.buf != 0 && b < 64 => view_buf(u.buf, u.fmt),
+                    Some(u) if u.buf != 0 && b < 64 => view_buf(u.buf, u.fmt, u.first, u.count),
+                    Some(u) if b >= 64 => u.counter_bind(),
                     _ => Bind::None,
                 };
                 uavs.push((b, bind));

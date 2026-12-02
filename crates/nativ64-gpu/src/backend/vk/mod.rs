@@ -10,6 +10,7 @@ mod compute;
 mod device;
 mod draw;
 pub mod dxrender;
+mod dxstatic;
 mod fault;
 mod format;
 mod gpumem;
@@ -57,7 +58,7 @@ pub(crate) use device::{entry, loader_lock};
 pub use device::{AdapterInfo, Gpu};
 pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
-pub use present::{dump_wanted, write_png, Window};
+pub use present::{dump_wanted, note_timed_dump, write_png, Window};
 pub use replay::{Readback, ReplayStats, VkBackend};
 pub use swapchain::Swapchain;
 

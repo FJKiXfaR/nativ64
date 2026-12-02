@@ -14,6 +14,58 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 const ARENA: u64 = 128 << 20;
+/// Smaller stable buffers are copied into each batch like the others (cheaper than a copy
+/// command and a range of their own).
+const STATIC_MIN: usize = 4096;
+
+/// Counters of the renderer's work, summed until `take_stats` (for the profile line).
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Batches submitted.
+    pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    /// Time spent waiting for submitted batches, in ns.
+    pub static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static DRAWS: AtomicU64 = AtomicU64::new(0);
+    pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    /// Buffer bytes copied into batch memory (arena, dedicated temporaries, resident updates).
+    pub static BUF_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Texture bytes uploaded.
+    pub static TEX_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Pipelines created, and the time it took (ns).
+    pub static PIPES: AtomicU64 = AtomicU64::new(0);
+    pub static PIPE_NS: AtomicU64 = AtomicU64::new(0);
+    /// GPU-to-host copies (textures and buffers).
+    pub static READBACKS: AtomicU64 = AtomicU64::new(0);
+    /// Stable buffers uploaded to video memory.
+    pub static STATIC_UPLOADS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Every counter, in declaration order, reset to zero.
+    pub fn take() -> [u64; 10] {
+        [
+            &FLUSHES,
+            &WAIT_NS,
+            &DRAWS,
+            &DISPATCHES,
+            &BUF_BYTES,
+            &TEX_BYTES,
+            &PIPES,
+            &PIPE_NS,
+            &READBACKS,
+            &STATIC_UPLOADS,
+        ]
+        .map(|c| c.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// Whether `NATIV64_PROFILE` asks for timing lines.
+pub fn profiling() -> bool {
+    super::profile::enabled()
+}
 const MAX_DRAWS: u32 = 2048;
 /// Bindings per set: vertex stage first, pixel stage after (`dxbc::translate::PS_*_BASE`).
 const N_CB: u32 = 28;
@@ -141,6 +193,12 @@ pub struct BufSrc {
     pub len: usize,
     /// DXGI format of a typed buffer view (`Buffer<T>`, `RWBuffer<T>`); 0 otherwise.
     pub fmt: u32,
+    /// The bytes a view sees: offset and length (length 0: the whole buffer).
+    pub view: (u64, u64),
+    /// The title fills it once and draws from it many times (`DEFAULT` or `IMMUTABLE` usage,
+    /// not a constant, stream-output or unordered-access buffer): it is kept in video memory
+    /// and uploaded again only when its version changes.
+    pub stable: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -534,7 +592,7 @@ fn texel_usage(usage: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
 }
 
 /// Bytes per element of a typed buffer view of DXGI format `f`.
-fn texel_bytes(f: u32) -> u64 {
+pub fn texel_bytes(f: u32) -> u64 {
     match f {
         1..=4 => 16,
         5..=8 => 12,
@@ -655,30 +713,126 @@ struct RKey {
     extent: (u32, u32),
 }
 
-pub struct DxRender {
-    gpu: &'static Gpu,
+/// What one batch records into and keeps alive until the GPU finished it: two of them
+/// alternate, so the CPU records a batch while the GPU runs the one before.
+struct Slot {
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
     fence: vk::Fence,
-    recording: bool,
-    rendering: Option<RKey>,
     arena: vk::Buffer,
     _arena_mem: vk::DeviceMemory,
     arena_ptr: *mut u8,
+    dpool: vk::DescriptorPool,
+    /// Dedicated buffers of the batch and buffers released while it may use them.
+    temps: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    /// Texel buffer views of the batch.
+    bviews: Vec<vk::BufferView>,
+    retired: Retired,
+    /// Static buffer ranges released while the batch may read them.
+    freed: Vec<super::dxstatic::Range>,
+    /// Submitted and not yet waited for.
+    pending: bool,
+}
+
+impl Slot {
+    /// # Safety
+    /// `gpu` outlives the slot.
+    unsafe fn new(gpu: &Gpu) -> Result<Slot> {
+        let d = &gpu.device;
+        let pool = vk_try(
+            "vkCreateCommandPool",
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family),
+                None,
+            ),
+        )?;
+        let cb = vk_try(
+            "vkAllocateCommandBuffers",
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            ),
+        )?[0];
+        let fence = vk_try(
+            "vkCreateFence",
+            d.create_fence(&vk::FenceCreateInfo::default(), None),
+        )?;
+        let (arena, arena_mem, arena_ptr) = DxRender::host_buffer(
+            gpu,
+            ARENA,
+            vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        let dpool = DxRender::make_dpool(gpu)?;
+        Ok(Slot {
+            pool,
+            cb,
+            fence,
+            arena,
+            _arena_mem: arena_mem,
+            arena_ptr,
+            dpool,
+            temps: Vec::new(),
+            bviews: Vec::new(),
+            retired: Retired { images: Vec::new() },
+            freed: Vec::new(),
+            pending: false,
+        })
+    }
+
+    /// Waits for the slot's batch if it is still running, then frees what it kept alive and
+    /// makes its command buffer, arena and descriptors reusable.
+    ///
+    /// # Safety
+    /// The slot is not being recorded into.
+    unsafe fn recycle(&mut self, d: &ash::Device) {
+        if self.pending {
+            let t = std::time::Instant::now();
+            let _ = super::device::wait_fence(d, self.fence, "a D3D11 batch");
+            stats::add(&stats::WAIT_NS, t.elapsed().as_nanos() as u64);
+            let _ = d.reset_fences(&[self.fence]);
+            self.pending = false;
+        }
+        let _ = d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty());
+        let _ = d.reset_descriptor_pool(self.dpool, vk::DescriptorPoolResetFlags::empty());
+        for v in self.bviews.drain(..) {
+            d.destroy_buffer_view(v, None);
+        }
+        for (b, m) in self.temps.drain(..) {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+        for (img, mem, views) in self.retired.images.drain(..) {
+            for v in views {
+                d.destroy_image_view(v, None);
+            }
+            d.destroy_image(img, None);
+            d.free_memory(mem, None);
+        }
+    }
+}
+
+pub struct DxRender {
+    gpu: &'static Gpu,
+    /// The batch being recorded.
+    s: Slot,
+    /// The batch submitted before it (maybe still running on the GPU).
+    spare: Slot,
+    recording: bool,
+    rendering: Option<RKey>,
     arena_used: u64,
     placed: HashMap<(usize, u64), (vk::Buffer, u64)>,
-    temps: Vec<(vk::Buffer, vk::DeviceMemory)>,
-    dpool: vk::DescriptorPool,
     glayouts: HashMap<LayoutKey, ([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
     sets_used: u32,
     draws: u32,
     images: HashMap<usize, GImg>,
     gbufs: HashMap<usize, GBuf>,
-    /// Texel buffer views of the batch (destroyed at the flush).
-    bviews: Vec<vk::BufferView>,
     /// The texel buffer descriptors of the draw or dispatch being recorded.
     texels: Vec<(u32, u32, vk::DescriptorType, vk::BufferView)>,
-    retired: Retired,
     modules: HashMap<u64, vk::ShaderModule>,
     pipes: HashMap<PipeKey, Option<GraphicsPipe>>,
     samplers: HashMap<[u32; 13], vk::Sampler>,
@@ -688,6 +842,11 @@ pub struct DxRender {
     dummy_buf: Option<(vk::Buffer, vk::DeviceMemory)>,
     dummy_sampler: vk::Sampler,
     logged: std::collections::HashSet<String>,
+    /// Device-local copies of the stable buffers.
+    statics: super::dxstatic::Statics,
+    /// Device minimum offset alignments of storage buffer and texel buffer views.
+    storage_align: u64,
+    texel_align: u64,
 }
 
 // SAFETY: the raw pointers (the arena's mapping) are only used under the renderer's mutex.
@@ -739,35 +898,8 @@ impl DxRender {
         let d = &gpu.device;
         // SAFETY: handles are owned by the renderer, which lives for the process.
         unsafe {
-            let pool = vk_try(
-                "vkCreateCommandPool",
-                d.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family),
-                    None,
-                ),
-            )?;
-            let cb = vk_try(
-                "vkAllocateCommandBuffers",
-                d.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .command_buffer_count(1),
-                ),
-            )?[0];
-            let fence = vk_try(
-                "vkCreateFence",
-                d.create_fence(&vk::FenceCreateInfo::default(), None),
-            )?;
-            let (arena, arena_mem, arena_ptr) = Self::host_buffer(
-                gpu,
-                ARENA,
-                vk::BufferUsageFlags::VERTEX_BUFFER
-                    | vk::BufferUsageFlags::INDEX_BUFFER
-                    | vk::BufferUsageFlags::UNIFORM_BUFFER
-                    | vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC,
-            )?;
-            let dpool = Self::make_dpool(gpu)?;
+            let slot = Slot::new(gpu)?;
+            let spare = Slot::new(gpu)?;
             let dummy_sampler = vk_try(
                 "vkCreateSampler",
                 d.create_sampler(
@@ -779,28 +911,22 @@ impl DxRender {
                     None,
                 ),
             )?;
+            // SAFETY: a query on the device's physical device.
+            let limits = gpu.instance.get_physical_device_properties(gpu.phys).limits;
             Ok(DxRender {
                 gpu,
-                pool,
-                cb,
-                fence,
+                s: slot,
+                spare,
                 recording: false,
                 rendering: None,
-                arena,
-                _arena_mem: arena_mem,
-                arena_ptr,
                 arena_used: 0,
                 placed: HashMap::new(),
-                temps: Vec::new(),
-                dpool,
                 glayouts: HashMap::new(),
                 sets_used: 0,
                 draws: 0,
                 images: HashMap::new(),
                 gbufs: HashMap::new(),
-                bviews: Vec::new(),
                 texels: Vec::new(),
-                retired: Retired { images: Vec::new() },
                 modules: HashMap::new(),
                 pipes: HashMap::new(),
                 samplers: HashMap::new(),
@@ -809,6 +935,9 @@ impl DxRender {
                 dummy_buf: None,
                 dummy_sampler,
                 logged: Default::default(),
+                statics: super::dxstatic::Statics::new(),
+                storage_align: limits.min_storage_buffer_offset_alignment.max(1),
+                texel_align: limits.min_texel_buffer_offset_alignment.max(1),
             })
         }
     }
@@ -915,12 +1044,12 @@ impl DxRender {
             return Ok(());
         }
         let d = &self.gpu.device;
-        // SAFETY: the pool's previous work finished (every flush waits).
+        // SAFETY: the pool's previous work finished (slots are recycled after their fence).
         unsafe {
             vk_try(
                 "vkBeginCommandBuffer",
                 d.begin_command_buffer(
-                    self.cb,
+                    self.s.cb,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 ),
@@ -938,21 +1067,24 @@ impl DxRender {
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
         // SAFETY: recording.
         unsafe {
-            self.gpu
-                .device
-                .cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&m));
+            self.gpu.device.cmd_pipeline_barrier2(
+                self.s.cb,
+                &vk::DependencyInfo::default().memory_barriers(&m),
+            );
         }
     }
 
     fn end_render(&mut self) {
         if self.rendering.take().is_some() {
             // SAFETY: rendering was begun on this command buffer.
-            unsafe { self.gpu.device.cmd_end_rendering(self.cb) };
+            unsafe { self.gpu.device.cmd_end_rendering(self.s.cb) };
             self.barrier();
         }
     }
 
-    /// Submits the batch and waits for it; arena, descriptors and temporaries are reusable.
+    /// Submits the batch without waiting for it, then records the next one into the other
+    /// slot (after waiting for the batch that used it before). The GPU runs a batch while the
+    /// CPU records the next; `finish` also waits for the last one.
     pub fn flush(&mut self) {
         // Nothing recorded uses a resident buffer past this point.
         for g in self.gbufs.values_mut() {
@@ -978,18 +1110,21 @@ impl DxRender {
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-            d.cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&m));
-            if let Err(e) = d.end_command_buffer(self.cb) {
+            d.cmd_pipeline_barrier2(
+                self.s.cb,
+                &vk::DependencyInfo::default().memory_barriers(&m),
+            );
+            if let Err(e) = d.end_command_buffer(self.s.cb) {
                 self.note(format!("vkEndCommandBuffer: {e}"));
             } else {
-                let cbs = [self.cb];
+                let cbs = [self.s.cb];
                 let sub = [vk::SubmitInfo::default().command_buffers(&cbs)];
                 let q = self.gpu.queue.lock().unwrap();
-                match d.queue_submit(*q, &sub, self.fence) {
+                match d.queue_submit(*q, &sub, self.s.fence) {
                     Ok(()) => {
                         drop(q);
-                        let _ = super::device::wait_fence(d, self.fence, "a D3D11 batch");
-                        let _ = d.reset_fences(&[self.fence]);
+                        stats::add(&stats::FLUSHES, 1);
+                        self.s.pending = true;
                     }
                     Err(e) => {
                         drop(q);
@@ -997,28 +1132,35 @@ impl DxRender {
                     }
                 }
             }
-            let _ = d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty());
-            let _ = d.reset_descriptor_pool(self.dpool, vk::DescriptorPoolResetFlags::empty());
-            for v in self.bviews.drain(..) {
-                d.destroy_buffer_view(v, None);
-            }
-            for (b, m) in self.temps.drain(..) {
-                d.destroy_buffer(b, None);
-                d.free_memory(m, None);
-            }
-            for (img, mem, views) in self.retired.images.drain(..) {
-                for v in views {
-                    d.destroy_image_view(v, None);
-                }
-                d.destroy_image(img, None);
-                d.free_memory(mem, None);
-            }
+            std::mem::swap(&mut self.s, &mut self.spare);
+            self.s.recycle(d);
+        }
+        for r in self.s.freed.drain(..) {
+            self.statics.release(self.gpu, r);
         }
         self.recording = false;
         self.arena_used = 0;
         self.placed.clear();
         self.sets_used = 0;
         self.draws = 0;
+    }
+
+    /// `flush`, then waits until the GPU finished every batch (before the host reads what
+    /// shaders wrote, or writes memory a batch may still read).
+    pub fn finish(&mut self) {
+        self.flush();
+        self.wait_spare();
+    }
+
+    /// Waits for the batch submitted last, if it is still running.
+    fn wait_spare(&mut self) {
+        if self.spare.pending {
+            // SAFETY: the spare slot is never recorded into.
+            unsafe { self.spare.recycle(&self.gpu.device) };
+            for r in self.spare.freed.drain(..) {
+                self.statics.release(self.gpu, r);
+            }
+        }
     }
 
     /// Makes `b` a resident buffer (it is about to be written by a shader).
@@ -1031,7 +1173,7 @@ impl DxRender {
                 return Ok(());
             }
             let g = self.gbufs.remove(&b.id).unwrap();
-            self.temps.push((g.buffer, g.memory));
+            self.s.temps.push((g.buffer, g.memory));
         }
         // SAFETY: a host-visible buffer owned by the map entry until `forget_buffer`.
         let (buffer, memory, ptr) = unsafe {
@@ -1094,9 +1236,14 @@ impl DxRender {
         if self.gbufs.get(&id).is_some_and(|g| g.used) {
             self.flush();
         }
+        self.wait_spare();
+        stats::add(&stats::READBACKS, 1);
+        if profiling() {
+            self.note(format!("read-back of a {}-byte buffer", dst.len()));
+        }
         let g = self.gbufs.get_mut(&id).unwrap();
         let n = g.len.min(dst.len());
-        // SAFETY: the batch that wrote it finished (flush waits); the mapping holds `len` bytes.
+        // SAFETY: the batch that wrote it finished (wait_spare above); the mapping holds `len` bytes.
         unsafe { std::ptr::copy_nonoverlapping(g.ptr, dst.as_mut_ptr(), n) };
         g.dirty = false;
         g.uploaded = ver;
@@ -1104,11 +1251,15 @@ impl DxRender {
 
     /// Forgets a buffer the title released.
     pub fn forget_buffer(&mut self, id: usize) {
+        if let Some(e) = self.statics.entries.remove(&id) {
+            // Released once the batches that may read it are done.
+            self.s.freed.push(e.range);
+        }
         if let Some(g) = self.gbufs.remove(&id) {
-            if self.recording {
-                self.temps.push((g.buffer, g.memory));
+            if self.recording || self.spare.pending {
+                self.s.temps.push((g.buffer, g.memory));
             } else {
-                // SAFETY: no batch is in flight (every flush waits).
+                // SAFETY: no batch is recorded or in flight.
                 unsafe {
                     self.gpu.device.destroy_buffer(g.buffer, None);
                     self.gpu.device.free_memory(g.memory, None);
@@ -1117,27 +1268,93 @@ impl DxRender {
         }
     }
 
+    /// A stable buffer's device-local copy, uploaded first when the host version changed
+    /// since (staged through the batch's arena, copied by the GPU in command order: draws
+    /// recorded before still read the old bytes).
+    fn place_static(&mut self, b: &BufSrc) -> FR<(vk::Buffer, u64)> {
+        let len = b.len as u64;
+        let have = self.statics.entries.get(&b.id).copied();
+        if let Some(e) = have {
+            if e.ver == b.ver && e.range.len >= len {
+                return Ok((self.statics.buffer(e.range.block), e.range.offset));
+            }
+        }
+        let (src, src_off) = self.place(
+            &BufSrc {
+                stable: false,
+                ..*b
+            },
+            16,
+        )?;
+        let range = match have {
+            Some(e) if e.range.len >= len => e.range,
+            _ => {
+                let r = self
+                    .statics
+                    .alloc(self.gpu, len)
+                    .map_err(|e| Fail::Skip(format!("static buffer: {e}")))?;
+                if let Some(e) = have {
+                    self.s.freed.push(e.range);
+                }
+                r
+            }
+        };
+        self.statics
+            .entries
+            .insert(b.id, super::dxstatic::Entry { range, ver: b.ver });
+        let dst = self.statics.buffer(range.block);
+        self.begin()?;
+        self.end_render();
+        self.barrier();
+        // SAFETY: recording outside rendering; both ranges hold `len` bytes.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer(
+                self.s.cb,
+                src,
+                dst,
+                &[vk::BufferCopy {
+                    src_offset: src_off,
+                    dst_offset: range.offset,
+                    size: len,
+                }],
+            );
+        }
+        self.barrier();
+        stats::add(&stats::STATIC_UPLOADS, 1);
+        Ok((dst, range.offset))
+    }
+
     /// Where a copy of the buffer's bytes sits for this batch (a resident buffer: itself, after
     /// taking in what the host changed since).
     fn place(&mut self, b: &BufSrc, align: u64) -> FR<(vk::Buffer, u64)> {
+        let stale = |g: &GBuf| g.uploaded != b.ver && !b.data.is_null();
+        if self.spare.pending && self.gbufs.get(&b.id).is_some_and(|g| stale(g) && !g.used) {
+            // The host bytes change and the batch submitted last may still read the old ones.
+            self.wait_spare();
+        }
         if let Some(g) = self.gbufs.get_mut(&b.id) {
-            if g.uploaded != b.ver && !b.data.is_null() {
+            if stale(g) {
                 if g.used {
                     // Commands recorded earlier must still see the old bytes.
                     return Err(Fail::Flush);
                 }
                 // SAFETY: no recorded command uses it; both hold at least the copied bytes.
                 unsafe { std::ptr::copy_nonoverlapping(b.data, g.ptr, g.len.min(b.len)) };
+                stats::add(&stats::BUF_BYTES, g.len.min(b.len) as u64);
                 g.uploaded = b.ver;
                 g.dirty = false;
             }
             g.used = true;
             return Ok((g.buffer, 0));
         }
+        if b.stable && !b.data.is_null() && b.len >= STATIC_MIN {
+            return self.place_static(b);
+        }
         if let Some(&p) = self.placed.get(&(b.id, b.ver)) {
             return Ok(p);
         }
         let len = b.len.max(16) as u64;
+        stats::add(&stats::BUF_BYTES, b.len as u64);
         let loc = if len > ARENA / 4 {
             // SAFETY: a dedicated buffer, freed with the batch.
             let (buf, mem, ptr) = unsafe {
@@ -1152,7 +1369,7 @@ impl DxRender {
             };
             // SAFETY: within the new mapping; the source is the title's live storage.
             unsafe { std::ptr::copy_nonoverlapping(b.data, ptr, b.len) };
-            self.temps.push((buf, mem));
+            self.s.temps.push((buf, mem));
             (buf, 0)
         } else {
             let off = self.arena_used.next_multiple_of(align.max(256));
@@ -1161,10 +1378,10 @@ impl DxRender {
             }
             // SAFETY: within the arena mapping.
             unsafe {
-                std::ptr::copy_nonoverlapping(b.data, self.arena_ptr.add(off as usize), b.len)
+                std::ptr::copy_nonoverlapping(b.data, self.s.arena_ptr.add(off as usize), b.len)
             };
             self.arena_used = off + len;
-            (self.arena, off)
+            (self.s.arena, off)
         };
         self.placed.insert((b.id, b.ver), loc);
         Ok(loc)
@@ -1210,7 +1427,8 @@ impl DxRender {
                 return Ok(());
             }
             let g = self.images.remove(&t.id).unwrap();
-            self.retired
+            self.s
+                .retired
                 .images
                 .push((g.image, g.memory, g.views.into_values().collect()));
         }
@@ -1320,7 +1538,7 @@ impl DxRender {
         // SAFETY: recording.
         unsafe {
             d.cmd_pipeline_barrier2(
-                self.cb,
+                self.s.cb,
                 &vk::DependencyInfo::default().image_memory_barriers(&b),
             );
         }
@@ -1364,16 +1582,19 @@ impl DxRender {
                 data: t.data,
                 len: t.len,
                 fmt: 0,
+                view: (0, 0),
+                stable: false,
             },
             texel.max(4) as u64,
         )?;
         self.begin()?;
         self.end_render();
         let regions = t.regions(base, aspect).unwrap_or_default();
+        stats::add(&stats::TEX_BYTES, t.len as u64);
         // SAFETY: recording; the regions lie inside the placed copy.
         unsafe {
             self.gpu.device.cmd_copy_buffer_to_image(
-                self.cb,
+                self.s.cb,
                 buf,
                 image,
                 vk::ImageLayout::GENERAL,
@@ -1508,10 +1729,241 @@ impl DxRender {
     /// Forgets a texture the title released.
     pub fn forget_texture(&mut self, id: usize) {
         if let Some(g) = self.images.remove(&id) {
-            self.retired
+            self.s
+                .retired
                 .images
                 .push((g.image, g.memory, g.views.into_values().collect()));
         }
+    }
+
+    /// `CopyResource` / `CopySubresourceRegion` between two textures, on the GPU, when the
+    /// source has a device image (else the host copies serve and this returns false). `region`:
+    /// source and destination subresources (array slice major, as D3D11 numbers them), the
+    /// destination texel and the source box (`[left, top, front, right, bottom, back]`, clamped);
+    /// None copies every subresource. The destination's host copy is then stale (read back
+    /// when the title reads it).
+    pub fn copy_texture(
+        &mut self,
+        src: &TexSrc,
+        dst: &TexSrc,
+        region: Option<(u32, u32, [u32; 3], [u32; 6])>,
+    ) -> bool {
+        if !self.images.contains_key(&src.id) {
+            return false;
+        }
+        for t in [src, dst] {
+            let mut done = false;
+            for _ in 0..2 {
+                match self.upload(t) {
+                    Ok(()) => {
+                        done = true;
+                        break;
+                    }
+                    Err(Fail::Flush) => self.flush(),
+                    Err(Fail::Skip(_)) => return false,
+                }
+            }
+            if !done {
+                return false;
+            }
+        }
+        let (Some(s), Some(d)) = (self.images.get(&src.id), self.images.get(&dst.id)) else {
+            return false;
+        };
+        if s.aspect != d.aspect || is_compressed(src.format) != is_compressed(dst.format) {
+            return false;
+        }
+        let (si, di, aspect) = (s.image, d.image, s.aspect);
+        let bw = if is_compressed(src.format) { 4 } else { 1 };
+        let layers = |t: &TexSrc, l: u32| {
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(aspect)
+                .mip_level(l % t.mip_count())
+                .base_array_layer(l / t.mip_count())
+                .layer_count(1)
+        };
+        let mut regions = Vec::new();
+        match region {
+            None => {
+                let mips = src.mip_count().min(dst.mip_count());
+                let n = src.image_layers().min(dst.image_layers());
+                for m in 0..mips {
+                    regions.push(
+                        vk::ImageCopy::default()
+                            .src_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(aspect)
+                                    .mip_level(m)
+                                    .layer_count(n),
+                            )
+                            .dst_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(aspect)
+                                    .mip_level(m)
+                                    .layer_count(n),
+                            )
+                            .extent(vk::Extent3D {
+                                width: (src.w >> m).max(1).min((dst.w >> m).max(1)),
+                                height: (src.h >> m).max(1).min((dst.h >> m).max(1)),
+                                depth: src.depth_of(m).min(dst.depth_of(m)),
+                            }),
+                    );
+                }
+            }
+            Some((ss, ds, at, b)) => {
+                let (sl, dl) = (layers(src, ss), layers(dst, ds));
+                if sl.base_array_layer >= src.image_layers()
+                    || dl.base_array_layer >= dst.image_layers()
+                {
+                    return false;
+                }
+                let (sm, dm) = (sl.mip_level, dl.mip_level);
+                let (sw, sh, sd) = ((src.w >> sm).max(1), (src.h >> sm).max(1), src.depth_of(sm));
+                let (dw, dh, dd) = ((dst.w >> dm).max(1), (dst.h >> dm).max(1), dst.depth_of(dm));
+                let (x0, y0, z0) = (b[0].min(sw), b[1].min(sh), b[2].min(sd));
+                let (x1, y1, z1) = (b[3].min(sw), b[4].min(sh), b[5].min(sd));
+                let (dx, dy, dz) = (at[0].min(dw), at[1].min(dh), at[2].min(dd));
+                let w = (x1.saturating_sub(x0)).min(dw - dx);
+                let h = (y1.saturating_sub(y0)).min(dh - dy);
+                let dpt = (z1.saturating_sub(z0)).min(dd - dz);
+                if w == 0 || h == 0 || dpt == 0 || x0 % bw != 0 || y0 % bw != 0 {
+                    return w == 0 || h == 0 || dpt == 0;
+                }
+                regions.push(
+                    vk::ImageCopy::default()
+                        .src_subresource(sl)
+                        .src_offset(vk::Offset3D {
+                            x: x0 as i32,
+                            y: y0 as i32,
+                            z: z0 as i32,
+                        })
+                        .dst_subresource(dl)
+                        .dst_offset(vk::Offset3D {
+                            x: dx as i32,
+                            y: dy as i32,
+                            z: dz as i32,
+                        })
+                        .extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: dpt,
+                        }),
+                );
+            }
+        }
+        if self.begin().is_err() {
+            return false;
+        }
+        self.end_render();
+        self.barrier();
+        // SAFETY: recording outside rendering; both images are in GENERAL layout and the
+        // regions lie inside them.
+        unsafe {
+            self.gpu.device.cmd_copy_image(
+                self.s.cb,
+                si,
+                vk::ImageLayout::GENERAL,
+                di,
+                vk::ImageLayout::GENERAL,
+                &regions,
+            );
+        }
+        self.barrier();
+        if let Some(g) = self.images.get_mut(&dst.id) {
+            g.dirty = true;
+        }
+        true
+    }
+
+    /// `GenerateMips`: each mip of the view after its first becomes a linear downscale of the
+    /// one before, on the GPU (every layer of the view). False when the texture has no
+    /// colour image here.
+    pub fn generate_mips(&mut self, v: &View) -> bool {
+        for _ in 0..2 {
+            match self.upload(&v.tex) {
+                Ok(()) => break,
+                Err(Fail::Flush) => self.flush(),
+                Err(Fail::Skip(_)) => return false,
+            }
+        }
+        let Some(g) = self.images.get(&v.tex.id) else {
+            return false;
+        };
+        let (image, aspect) = (g.image, g.aspect);
+        if aspect != vk::ImageAspectFlags::COLOR || self.begin().is_err() {
+            return false;
+        }
+        let t = &v.tex;
+        let total = t.mip_count();
+        let first = v.mip.min(total);
+        let last = first.saturating_add(v.mips).min(total);
+        let (layer, layers) = if t.dim == 3 {
+            (0, 1)
+        } else {
+            let n = t.image_layers();
+            let l = v.layer.min(n);
+            (l, v.layers.min(n - l))
+        };
+        if last <= first + 1 || layers == 0 {
+            return true;
+        }
+        self.end_render();
+        let size = |m: u32| vk::Offset3D {
+            x: (t.w >> m).max(1) as i32,
+            y: (t.h >> m).max(1) as i32,
+            z: if t.dim == 3 { t.depth_of(m) as i32 } else { 1 },
+        };
+        let sub = |m: u32| {
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(m)
+                .base_array_layer(layer)
+                .layer_count(layers)
+        };
+        for m in first + 1..last {
+            let region = vk::ImageBlit::default()
+                .src_subresource(sub(m - 1))
+                .src_offsets([vk::Offset3D::default(), size(m - 1)])
+                .dst_subresource(sub(m))
+                .dst_offsets([vk::Offset3D::default(), size(m)]);
+            // SAFETY: recording outside rendering; both levels are in GENERAL layout.
+            unsafe {
+                self.gpu.device.cmd_blit_image(
+                    self.s.cb,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &[region],
+                    vk::Filter::LINEAR,
+                );
+            }
+            self.barrier();
+        }
+        if let Some(g) = self.images.get_mut(&t.id) {
+            g.dirty = true;
+        }
+        true
+    }
+
+    /// The device image holding `t`'s current content, with its format, once every batch that
+    /// draws into it is submitted (the swap chain copies it straight to the screen). None when
+    /// it has no device image (the host copy is all there is).
+    pub fn present_source(&mut self, t: &TexSrc) -> Option<(vk::Image, vk::Format)> {
+        for _ in 0..2 {
+            match self.upload(t) {
+                Ok(()) => break,
+                Err(Fail::Flush) => self.flush(),
+                Err(Fail::Skip(_)) => return None,
+            }
+        }
+        let g = self.images.get(&t.id)?;
+        if g.aspect != vk::ImageAspectFlags::COLOR || g.uploaded != t.ver && !g.dirty {
+            return None;
+        }
+        let r = (g.image, g.format);
+        self.flush();
+        Some(r)
     }
 
     pub fn has_gpu_content(&self, id: usize) -> bool {
@@ -1528,7 +1980,13 @@ impl DxRender {
         {
             return false;
         }
-        self.flush();
+        if profiling() {
+            self.note(format!(
+                "read-back of a {}x{} format {} texture (bind {:#x})",
+                t.w, t.h, t.format, t.bind
+            ));
+        }
+        self.finish();
         if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
             eprintln!(
                 "nativ64-gpu: D3D11 read-back of texture {:#x} {}x{}",
@@ -1553,13 +2011,13 @@ impl DxRender {
             };
             self.barrier();
             self.gpu.device.cmd_copy_image_to_buffer(
-                self.cb,
+                self.s.cb,
                 image,
                 vk::ImageLayout::GENERAL,
                 buf,
                 &regions,
             );
-            self.temps.push((buf, mem));
+            self.s.temps.push((buf, mem));
             // Flush destroys the temporaries, so read first: submit by hand.
             let d = &self.gpu.device;
             let m = [vk::MemoryBarrier2::default()
@@ -1567,21 +2025,27 @@ impl DxRender {
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-            d.cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&m));
-            let keep = self.temps.pop().unwrap();
-            let _ = d.end_command_buffer(self.cb);
-            let cbs = [self.cb];
+            d.cmd_pipeline_barrier2(
+                self.s.cb,
+                &vk::DependencyInfo::default().memory_barriers(&m),
+            );
+            let keep = self.s.temps.pop().unwrap();
+            let _ = d.end_command_buffer(self.s.cb);
+            let cbs = [self.s.cb];
             let sub = [vk::SubmitInfo::default().command_buffers(&cbs)];
             let ok = {
                 let q = self.gpu.queue.lock().unwrap();
-                d.queue_submit(*q, &sub, self.fence).is_ok()
+                d.queue_submit(*q, &sub, self.s.fence).is_ok()
             };
             if ok {
-                let _ = super::device::wait_fence(d, self.fence, "a D3D11 read-back");
-                let _ = d.reset_fences(&[self.fence]);
+                stats::add(&stats::READBACKS, 1);
+                let t = std::time::Instant::now();
+                let _ = super::device::wait_fence(d, self.s.fence, "a D3D11 read-back");
+                stats::add(&stats::WAIT_NS, t.elapsed().as_nanos() as u64);
+                let _ = d.reset_fences(&[self.s.fence]);
                 std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len());
             }
-            let _ = d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty());
+            let _ = d.reset_command_pool(self.s.pool, vk::CommandPoolResetFlags::empty());
             self.recording = false;
             // The batch's other state was already flushed above.
             d.destroy_buffer(keep.0, None);
@@ -1622,7 +2086,7 @@ impl DxRender {
             // SAFETY: recording; the image is in GENERAL.
             unsafe {
                 self.gpu.device.cmd_clear_color_image(
-                    self.cb,
+                    self.s.cb,
                     image,
                     vk::ImageLayout::GENERAL,
                     &c,
@@ -1671,7 +2135,7 @@ impl DxRender {
             // SAFETY: recording; the image is in GENERAL.
             unsafe {
                 self.gpu.device.cmd_clear_depth_stencil_image(
-                    self.cb,
+                    self.s.cb,
                     image,
                     vk::ImageLayout::GENERAL,
                     &c,
@@ -1710,7 +2174,13 @@ impl DxRender {
         if let Some(p) = self.pipes.get(&d.key) {
             return *p;
         }
+        let t = std::time::Instant::now();
         let built = self.build_pipeline(d);
+        stats::add(&stats::PIPES, 1);
+        stats::add(&stats::PIPE_NS, t.elapsed().as_nanos() as u64);
+        if built.is_ok() {
+            self.gpu.pipeline_added();
+        }
         let p = match built {
             Ok(p) => Some(p),
             Err(e) => {
@@ -2037,11 +2507,11 @@ impl DxRender {
                     .image(image)
                     .subresource_range(range)];
                 d.cmd_pipeline_barrier2(
-                    self.cb,
+                    self.s.cb,
                     &vk::DependencyInfo::default().image_memory_barriers(&b),
                 );
                 d.cmd_clear_color_image(
-                    self.cb,
+                    self.s.cb,
                     image,
                     vk::ImageLayout::GENERAL,
                     &vk::ClearColorValue { float32: [0.0; 4] },
@@ -2115,6 +2585,7 @@ impl DxRender {
         for _ in 0..3 {
             match self.try_draw(d) {
                 Ok(()) => {
+                    stats::add(&stats::DRAWS, 1);
                     self.debug_probe(d);
                     return true;
                 }
@@ -2213,7 +2684,7 @@ impl DxRender {
                 "vkAllocateDescriptorSets",
                 dev.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.dpool)
+                        .descriptor_pool(self.s.dpool)
                         .set_layouts(&set_layouts),
                 ),
             )?
@@ -2296,7 +2767,7 @@ impl DxRender {
                         info = info.stencil_attachment(&da);
                     }
                 }
-                dev.cmd_begin_rendering(self.cb, &info);
+                dev.cmd_begin_rendering(self.s.cb, &info);
                 self.rendering = Some(rk);
             }
             for id in touched {
@@ -2304,7 +2775,7 @@ impl DxRender {
                     g.dirty = true;
                 }
             }
-            let cb = self.cb;
+            let cb = self.s.cb;
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
             dev.cmd_bind_descriptor_sets(
                 cb,
@@ -2540,7 +3011,8 @@ impl DxRender {
                     self.make_resident(s)?;
                 }
                 let (bh, off) = self.place(s, 256)?;
-                (bh, off, s.len as u64, s.fmt)
+                let (off, len) = self.view_range(s, off, self.texel_align);
+                (bh, off, len, s.fmt)
             }
             _ => {
                 let (bh, off) = self.dummy_buffer()?;
@@ -2565,7 +3037,7 @@ impl DxRender {
                 ),
             )?
         };
-        self.bviews.push(view);
+        self.s.bviews.push(view);
         let ty = if storage {
             vk::DescriptorType::STORAGE_TEXEL_BUFFER
         } else {
@@ -2593,6 +3065,24 @@ impl DxRender {
     }
 
     /// A raw/structured buffer binding; `uav`: the shader may write it (it becomes resident).
+    /// Where the view of `s` starts in its placed copy at `base`, and how many bytes it sees:
+    /// the whole buffer for whole-buffer views, and for views whose start the device cannot
+    /// bind (offset not a multiple of `align`; logged once) or that lie past the end.
+    fn view_range(&mut self, s: &BufSrc, base: u64, align: u64) -> (u64, u64) {
+        let (off, len) = s.view;
+        let total = s.len as u64;
+        if len == 0 || off >= total {
+            return (base, total);
+        }
+        if !(base + off).is_multiple_of(align) {
+            self.note(format!(
+                "buffer view start not aligned to {align} bytes: whole buffer bound"
+            ));
+            return (base, total);
+        }
+        (base + off, len.min(total - off))
+    }
+
     fn storage_buffer_info(&mut self, r: &Bind, uav: bool) -> FR<vk::DescriptorBufferInfo> {
         match r {
             Bind::Buf(s) if s.len > 0 => {
@@ -2600,10 +3090,11 @@ impl DxRender {
                     self.make_resident(s)?;
                 }
                 let (bh, off) = self.place(s, 256)?;
+                let (off, len) = self.view_range(s, off, self.storage_align);
                 Ok(vk::DescriptorBufferInfo {
                     buffer: bh,
                     offset: off,
-                    range: (s.len as u64).next_multiple_of(4),
+                    range: len.next_multiple_of(4),
                 })
             }
             _ => {
@@ -2649,6 +3140,7 @@ impl DxRender {
         if let Some(p) = self.compute.get(&key) {
             return *p;
         }
+        let t = std::time::Instant::now();
         let built = (|| -> std::result::Result<_, String> {
             let module = self.module(cs).map_err(|e| e.to_string())?;
             let (layouts, layout) = self.layouts_for(&sig, vk::ShaderStageFlags::COMPUTE)?;
@@ -2670,6 +3162,11 @@ impl DxRender {
                 Ok((p, layouts, layout))
             }
         })();
+        stats::add(&stats::PIPES, 1);
+        stats::add(&stats::PIPE_NS, t.elapsed().as_nanos() as u64);
+        if built.is_ok() {
+            self.gpu.pipeline_added();
+        }
         let r = match built {
             Ok(r) => Some(r),
             Err(e) => {
@@ -2685,7 +3182,10 @@ impl DxRender {
     pub fn dispatch(&mut self, d: &Dispatch) -> bool {
         for _ in 0..3 {
             match self.try_dispatch(d) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    stats::add(&stats::DISPATCHES, 1);
+                    return true;
+                }
                 Err(Fail::Flush) => self.flush(),
                 Err(Fail::Skip(e)) => {
                     self.note(format!("dispatch dropped: {e}"));
@@ -2867,7 +3367,7 @@ impl DxRender {
                 "vkAllocateDescriptorSets",
                 dev.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.dpool)
+                        .descriptor_pool(self.s.dpool)
                         .set_layouts(&layouts),
                 ),
             )?
@@ -2908,9 +3408,9 @@ impl DxRender {
         // SAFETY: recording; the handles live until the flush.
         unsafe {
             dev.update_descriptor_sets(&writes, &[]);
-            dev.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            dev.cmd_bind_pipeline(self.s.cb, vk::PipelineBindPoint::COMPUTE, pipe);
             dev.cmd_bind_descriptor_sets(
-                self.cb,
+                self.s.cb,
                 vk::PipelineBindPoint::COMPUTE,
                 playout,
                 0,
@@ -2918,8 +3418,8 @@ impl DxRender {
                 &[],
             );
             match indirect {
-                Some((bh, off)) => dev.cmd_dispatch_indirect(self.cb, bh, off),
-                None => dev.cmd_dispatch(self.cb, d.groups[0], d.groups[1], d.groups[2]),
+                Some((bh, off)) => dev.cmd_dispatch_indirect(self.s.cb, bh, off),
+                None => dev.cmd_dispatch(self.s.cb, d.groups[0], d.groups[1], d.groups[2]),
             }
         }
         self.barrier();
@@ -3043,6 +3543,131 @@ mod tests {
     }
 
     #[test]
+    fn buffer_views_see_their_range() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let host = vec![0u8; 1024];
+        let mut s = BufSrc {
+            id: 1,
+            ver: 1,
+            data: host.as_ptr(),
+            len: host.len(),
+            fmt: 0,
+            view: (0, 0),
+            stable: false,
+        };
+        assert_eq!(r.view_range(&s, 512, 16), (512, 1024));
+        s.view = (256, 128);
+        assert_eq!(r.view_range(&s, 512, 16), (768, 128));
+        s.view = (1000, 100);
+        assert_eq!(r.view_range(&s, 0, 8), (1000, 24));
+        // A start the device cannot bind: the whole buffer.
+        s.view = (12, 4);
+        assert_eq!(r.view_range(&s, 0, 16), (0, 1024));
+    }
+
+    #[test]
+    fn textures_copy_on_the_gpu() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        // 4x4 RGBA8 source with distinct texels, an empty destination of the same shape.
+        let px: Vec<u8> = (0..64).collect();
+        let tex = |id, data: &[u8]| TexSrc {
+            id,
+            ver: 1,
+            w: 4,
+            h: 4,
+            depth: 1,
+            dim: 2,
+            mips: 1,
+            layers: 1,
+            format: 28,
+            bind: 0x8,
+            misc: 0,
+            data: data.as_ptr(),
+            len: data.len(),
+            subs: vec![(0, 16, 4)],
+        };
+        let src = tex(21, &px);
+        let zero = vec![0u8; 64];
+        let dst = tex(22, &zero);
+        // Without a device image the host copy is the copy.
+        assert!(!r.copy_texture(&src, &dst, None));
+        assert!(r
+            .view(
+                &View {
+                    tex: src.clone(),
+                    fmt: 28,
+                    dim: 1,
+                    mip: 0,
+                    mips: 1,
+                    layer: 0,
+                    layers: 1
+                },
+                false
+            )
+            .is_ok());
+        assert!(r.copy_texture(&src, &dst, None));
+        let mut back = vec![0u8; 64];
+        assert!(r.sync_to_host(&dst, &mut back));
+        assert_eq!(back, px);
+        // Texel (1, 1) of the source into texel (3, 0) of the destination.
+        assert!(r.copy_texture(&src, &dst, Some((0, 0, [3, 0, 0], [1, 1, 0, 2, 2, 1]))));
+        assert!(r.sync_to_host(&dst, &mut back));
+        assert_eq!(&back[12..16], &px[20..24]);
+        r.forget_texture(21);
+        r.forget_texture(22);
+        r.flush();
+    }
+
+    #[test]
+    fn generate_mips_fills_the_chain() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        // 4x4 RGBA8, 3 mips: the top one a flat colour, the others zero.
+        let mut px = [0u8; 64 + 16 + 4];
+        for p in px[..64].chunks_mut(4) {
+            p.copy_from_slice(&[200, 100, 50, 255]);
+        }
+        let t = TexSrc {
+            id: 12,
+            ver: 1,
+            w: 4,
+            h: 4,
+            depth: 1,
+            dim: 2,
+            mips: 3,
+            layers: 1,
+            format: 28,
+            bind: 0x28,
+            misc: 1,
+            data: px.as_ptr(),
+            len: px.len(),
+            subs: vec![(0, 16, 4), (64, 8, 2), (80, 4, 1)],
+        };
+        let v = View {
+            tex: t.clone(),
+            fmt: 28,
+            dim: 1,
+            mip: 0,
+            mips: u32::MAX,
+            layer: 0,
+            layers: u32::MAX,
+        };
+        assert!(r.generate_mips(&v));
+        assert!(r.has_gpu_content(12));
+        let mut back = vec![0u8; px.len()];
+        assert!(r.sync_to_host(&t, &mut back));
+        assert_eq!(&back[64..68], &[200, 100, 50, 255]);
+        assert_eq!(&back[80..84], &[200, 100, 50, 255]);
+        r.forget_texture(12);
+        r.flush();
+    }
+
+    #[test]
     fn resident_buffers_keep_gpu_writes() {
         let Some(gpu) = gpu_or_skip() else { return };
         let gpu: &'static Gpu = Box::leak(Box::new(gpu));
@@ -3054,6 +3679,8 @@ mod tests {
             data: host.as_ptr(),
             len: host.len(),
             fmt: 0,
+            view: (0, 0),
+            stable: false,
         };
         let b = src(&host, 1);
         let info = r.storage_buffer_info(&Bind::Buf(b), true).ok().unwrap();
@@ -3189,6 +3816,8 @@ mod tests {
                     data: verts.as_ptr() as *const u8,
                     len: 48,
                     fmt: 0,
+                    view: (0, 0),
+                    stable: false,
                 },
                 0,
             )],

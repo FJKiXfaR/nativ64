@@ -9,7 +9,7 @@
 | `names.rs` | Method names of each interface, in published order (used for the log and for building tables) |
 | `dxgi.rs` | Factory (1..7), one adapter (the Vulkan device, VRAM capped at 4 GiB), one 1920x1080@60 output, `IDXGIDevice`, swapchain (1..4) |
 | `d3d11.rs` | `D3D11CreateDevice(AndSwapChain)`, device (1..5), immediate context |
-| `show.rs` | The process's Vulkan device and one Vulkan swapchain per window; frames are shown with `Swapchain::present_rgba` |
+| `show.rs` | The process's Vulkan device (with the run's pipeline cache file) and one Vulkan swapchain per window; frames are blitted from the back buffer's image (`Swapchain::present_image`) or, for dumped frames and sRGB back buffers, shown from host memory (`present_rgba`) |
 
 One vtable serves every revision of an interface; the object answers all their ids.
 
@@ -20,31 +20,53 @@ unordered-access views, input layouts, blend, depth-stencil, rasterizer and samp
 compute shaders (translated from DXBC and cached by a hash of the bytecode), the `IASet*`/`VSSet*`/`PSSet*`/
 `CSSet*`/`OMSet*`/`RSSet*` state, `Draw`, `DrawIndexed` (and their instanced forms), `Dispatch`,
 `ClearRenderTargetView`, `ClearDepthStencilView`, `Copy*`, `ResolveSubresource` (a plain copy),
-`UpdateSubresource(1)`, `Map`/`Unmap`, `Present`/`Present1`, `ResizeBuffers`. A presented back buffer is
-converted to RGBA8 and shown in the window's surface; `NATIV64_DUMP_FRAMES` dumps it as PNG as for the console
-path, plus `target_<frame>_<k>.png`, the last six distinct targets drawn into (k = 0 is the most recent).
+`GenerateMips` (a chain of linear blits on the GPU), `UpdateSubresource(1)`, `Map`/`Unmap`,
+`Present`/`Present1`, `ResizeBuffers`. A presented back buffer is blitted from its device image into the
+window's swapchain image (scaled to the window); a frame `NATIV64_DUMP_FRAMES` keeps, an sRGB back buffer,
+or `NATIV64_D3D11_HOST_PRESENT=1` go through host memory instead (read back, converted to RGBA8). Dumps are
+PNGs as for the console path, plus `target_<frame>_<k>.png`, the last six distinct targets drawn into (k = 0 is the most recent).
 
 Rendering is `backend/vk/dxrender.rs` (the Vulkan side) driven by `dx/render.rs` (the D3D11 state): dynamic
 rendering, every image in `GENERAL`, a host-visible arena per batch that holds the buffers and the texture
-uploads (cached by resource and version), graphics and compute pipelines cached by their state, descriptor pool
-reset per batch. A batch is submitted at 2048 draws, when the arena is full, before a host read-back and at
-present. The host copy of a resource is brought up to date from the GPU lazily (`Map`, copies, present).
+uploads (cached by resource and version), graphics and compute pipelines cached by their state (and kept in the
+pipeline cache file across runs), descriptor pool reset per batch. A batch is submitted at 2048 draws, when the
+arena is full, before a host read-back and at present, without waiting: two batch slots (command buffer,
+arena, descriptor pool, temporaries) alternate, and a slot is reused once its fence signalled, so the CPU
+records a batch while the GPU runs the previous one. Host reads (`Map`, read-backs) and host writes into
+memory a batch may still read wait for the last batch first (`finish`, `wait_spare`).
+Stable buffers (`DEFAULT` or `IMMUTABLE` usage, not constant, stream-output or UAV buffers, 4 KiB or more)
+live in video memory (`dxstatic.rs`: 64 MiB blocks handed out first-fit) and are copied there again only when
+their version changes, staged through the arena and copied by the GPU in command order; the others are copied
+into each batch's arena. The host copy of a resource is brought up to date from the GPU lazily (`Map`,
+copies, present).
 A buffer bound as an unordered access view becomes resident: it gets its own host-visible Vulkan buffer that
 every later binding uses (vertex, index, constant, shader resource), so what a shader wrote reaches the next
 passes and frames; the host copy is refreshed from it when the title maps or copies the buffer, and a host
 change is copied in before the next GPU use (after finishing the batch when that batch already uses it).
 A 3D texture's host layout keeps each mip's depth slices one after the other; a render target view of it
 draws into one slice (a 2D view of the 3D image). Typed buffer views (`Buffer<T>`, `RWBuffer<T>`) are Vulkan
-texel buffers whose format is the view's.
+texel buffers whose format is the view's. Buffer views bind their `FirstElement`/`NumElements` range (elements
+are texels of the view's format, else structures of the buffer's stride, else 4 bytes for raw views); a start
+the device cannot bind at (not a multiple of its minimum storage or texel buffer offset alignment) binds the
+whole buffer instead, logged once.
 A vertex shader and a pixel shader share the descriptor sets: the pixel stage's constant buffers start at
 binding 14, its textures at 128, its samplers at 16 (`PS_*_BASE` in `translate.rs`); UAVs of a pixel shader
 are the storage images of set 3.
 
-Not done: geometry/hull/domain stages, multisampling, `DrawIndirect`, `DispatchIndirect`, streamed output,
-the `FirstElement`/`NumElements` range of buffer views (the whole buffer is bound), UAV counters (a hidden
-counter reads as zero), and layered rendering into several slices of a 3D or array target. `GetData` finishes every query at once
+UAV counters (append, consume and counter views): each view has a 4-byte counter, a resident buffer bound
+at set 3 binding 64 + `u#`, set by the initial counts of `CSSetUnorderedAccessViews` and
+`OMSetRenderTargetsAndUnorderedAccessViews` (`u32::MAX` keeps it); `CopyStructureCount` reads it back to the
+host and writes it into the destination buffer (a wait for the GPU).
+
+Not done: geometry/hull/domain stages, multisampling, streamed output, and layered rendering into several slices of a 3D or array target. `GetData` finishes every query at once
 (event TRUE, timestamp in ns, disjoint at 1 GHz). `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV
 load/store for every format (engines refuse random-write targets otherwise).
+
+`NATIV64_PROFILE=1` prints a `nativ64-profile: d3d11` line every 300 presents: frame rate, average and
+worst frame time, and per frame the batches, the time spent waiting for the GPU, draws, dispatches, bytes
+copied into batches (of which texture uploads), read-backs and static buffer uploads, the pipelines built and
+their time, then the process's resident and peak resident memory. With it, each kind of texture or buffer
+read back is logged once.
 
 Back buffer: the title's last pass draws into the swap chain buffer through an sRGB view, so the present shows
 what the GPU drew (the host copy is brought up to date by `render::sync_texture`). A8 views sample as
