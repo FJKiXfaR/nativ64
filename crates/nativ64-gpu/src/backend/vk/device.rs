@@ -76,6 +76,14 @@ fn compute_derivatives(
     (derivatives.compute_derivative_group_linear != 0).then_some(kind)
 }
 
+/// What `Gpu::adapter_info` reports.
+#[derive(Clone, Copy, Debug)]
+pub struct AdapterInfo {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub vram: u64,
+}
+
 pub struct Gpu {
     pub(super) device: Device,
     pub(super) ext_host: external_memory_host::Device,
@@ -609,6 +617,25 @@ impl Gpu {
             super::fault::install(instance, &device, family, device_fault);
         }
         Ok((device, swapchain))
+    }
+
+    /// Vendor and device ids, and the bytes of the largest device-local heap (what a DXGI
+    /// adapter reports).
+    pub fn adapter_info(&self) -> AdapterInfo {
+        // SAFETY: `phys` belongs to the live instance.
+        let props = unsafe { self.instance.get_physical_device_properties(self.phys) };
+        let m = &self.mem_props;
+        let vram = m.memory_heaps[..m.memory_heap_count as usize]
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0);
+        AdapterInfo {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            vram,
+        }
     }
 
     /// Name of the chosen physical device.

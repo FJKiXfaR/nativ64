@@ -51,12 +51,12 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 pub use compute::DispatchSkips;
-pub use device::Gpu;
 #[cfg(test)]
 pub(crate) use device::{entry, loader_lock};
+pub use device::{AdapterInfo, Gpu};
 pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
-pub use present::Window;
+pub use present::{dump_wanted, write_png, Window};
 pub use replay::{Readback, ReplayStats, VkBackend};
 pub use swapchain::Swapchain;
 

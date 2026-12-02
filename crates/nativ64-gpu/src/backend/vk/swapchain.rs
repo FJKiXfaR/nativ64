@@ -32,6 +32,16 @@ pub struct Swapchain<'g> {
     want: (u32, u32),
     stale: bool,
     source_srgb: bool,
+    /// One host-visible upload buffer per frame in flight (`present_rgba`).
+    stages: Vec<Option<Stage>>,
+}
+
+/// A mapped transfer-source buffer.
+struct Stage {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    cap: usize,
 }
 
 /// Keep the blit's transfer functions balanced: UNORM to UNORM, sRGB to sRGB.
@@ -132,6 +142,7 @@ impl Gpu {
             want: size,
             stale: true,
             source_srgb: super::format::is_srgb(source),
+            stages: (0..FRAMES).map(|_| None).collect(),
         };
         // From here `Drop` cleans up whatever exists.
         // SAFETY: valid handles.
@@ -322,6 +333,136 @@ impl Swapchain<'_> {
         self.format.format
     }
 
+    /// Acquire an image and show `rgba` (`w` x `h`, 4 bytes a pixel, R first, tightly packed)
+    /// in its top-left corner, black elsewhere. `Ok(false)` as for `present_clear`.
+    pub fn present_rgba(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<bool> {
+        let need = (w as usize) * (h as usize) * 4;
+        if w == 0 || h == 0 || rgba.len() < need {
+            return Ok(false);
+        }
+        let g = self.gpu;
+        let fi = self.cur;
+        let d = &g.device;
+        // SAFETY: the frame's fence guards the buffer: nothing reads it once it is signalled.
+        unsafe {
+            vk_try(
+                "vkWaitForFences",
+                super::device::wait_fence(d, self.frames[fi].fence, "a frame"),
+            )?;
+            if self.stages[fi].as_ref().is_none_or(|s| s.cap < need) {
+                if let Some(old) = self.stages[fi].take() {
+                    d.destroy_buffer(old.buffer, None);
+                    d.free_memory(old.memory, None);
+                }
+                let buffer = vk_try(
+                    "vkCreateBuffer",
+                    d.create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(need as u64)
+                            .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                        None,
+                    ),
+                )?;
+                let req = d.get_buffer_memory_requirements(buffer);
+                let flags =
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let Some(ty) = g.memory_type(req.memory_type_bits, flags) else {
+                    d.destroy_buffer(buffer, None);
+                    return Err(VkError::NoMemoryType);
+                };
+                let memory = match d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        d.destroy_buffer(buffer, None);
+                        return Err(VkError::Vk("vkAllocateMemory", e));
+                    }
+                };
+                let mapped = d.bind_buffer_memory(buffer, memory, 0).and_then(|_| {
+                    d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                });
+                match mapped {
+                    Ok(p) => {
+                        self.stages[fi] = Some(Stage {
+                            buffer,
+                            memory,
+                            ptr: p.cast(),
+                            cap: need,
+                        })
+                    }
+                    Err(e) => {
+                        d.destroy_buffer(buffer, None);
+                        d.free_memory(memory, None);
+                        return Err(VkError::Vk("staging", e));
+                    }
+                }
+            }
+        }
+        let st = self.stages[fi].as_ref().expect("stage");
+        let bgra = matches!(
+            self.format.format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        // SAFETY: the mapping holds at least `need` bytes and is not in use (fence waited).
+        let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, need) };
+        if bgra {
+            for k in (0..need).step_by(4) {
+                dst[k..k + 4].copy_from_slice(&[rgba[k + 2], rgba[k + 1], rgba[k], rgba[k + 3]]);
+            }
+        } else {
+            dst.copy_from_slice(&rgba[..need]);
+        }
+        let buffer = st.buffer;
+        self.present_with(|d, cb, image, range, extent| {
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: w.min(extent.width),
+                    height: h.min(extent.height),
+                    depth: 1,
+                })
+                .buffer_row_length(w);
+            // SAFETY: `cb` is recording; `image` is in TRANSFER_DST_OPTIMAL.
+            unsafe {
+                d.cmd_clear_color_image(
+                    cb,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &[range],
+                );
+                let _ = &range;
+                let barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+                d.cmd_copy_buffer_to_image(
+                    cb,
+                    buffer,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+        })
+    }
+
     /// Acquire an image, clear it to `rgba` (each 0..1), present it. `Ok(false)` when nothing
     /// was presented (zero-sized window, or no image became available within 100 ms because
     /// the compositor is not consuming frames).
@@ -491,6 +632,10 @@ impl Drop for Swapchain<'_> {
             let _ = d.device_wait_idle();
             for s in self.render_done.drain(..) {
                 d.destroy_semaphore(s, None);
+            }
+            for s in self.stages.drain(..).flatten() {
+                d.destroy_buffer(s.buffer, None);
+                d.free_memory(s.memory, None);
             }
             for f in self.frames.drain(..) {
                 if f.acquire != vk::Semaphore::null() {
