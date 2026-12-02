@@ -788,7 +788,7 @@ for that submission: compiling its misses one after the other can hold it for te
   it would have every such sleep doubled, and a real stall of a watched thread forgiven for
   as long as it renders. Frames that hold the title up by other means therefore still count
   towards its detector. Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns
-  the stretching off.
+  the stretching off, `=force` (diagnostics) stretches every sleep so no detector fires.
   Compiles and imports now run on the GPU thread (see below): they are marked there, and count
   as a stall only while a title thread is blocked on that thread (a full queue, the frame
   limit, a drain), since the title otherwise runs on and keeps its sleeps.

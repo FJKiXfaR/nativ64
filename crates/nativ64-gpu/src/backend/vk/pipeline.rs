@@ -849,6 +849,8 @@ fn build(
         (StageIo::Vertex(_), None) => (),
         _ => return Err("the producer blob does not match its pipeline stage".into()),
     }
+    let mut task_size = 0u32;
+    let mut mesh_size = 0u32;
     let mut task = match stage(pd, "amplification") {
         Some(bytes) => {
             if !support.is_some_and(|s| s.task) {
@@ -862,9 +864,22 @@ fn build(
             }
             // The current translator has no amplification record/I/O. Keep its refusal
             // explicit; never substitute a compute shader for a TaskEXT entry point.
-            let translated =
-                super::tcache::translate_stage(bytes, &shader, gpu.subgroups.size, gpu.host())
-                    .map_err(|e| format!("amplification translation: {e}"))?;
+            let host = gpu.subgroups.size;
+            let translated = match super::tcache::translate_stage(bytes, &shader, host, gpu.host())
+            {
+                Err(e)
+                    if host != 32
+                        && e.contains("a wave32 program")
+                        && gpu
+                            .subgroups
+                            .can_require(vk::ShaderStageFlags::TASK_EXT, 32) =>
+                {
+                    task_size = 32;
+                    super::tcache::translate_stage(bytes, &shader, 32, gpu.host())
+                }
+                t => t,
+            }
+            .map_err(|e| format!("amplification translation: {e}"))?;
             Some((shader, translated))
         }
         None => None,
@@ -883,16 +898,35 @@ fn build(
                 }))
                 .map_err(|e| e.to_string())?;
             let ps_bytes = stage(pd, "pixel").ok_or("no pixel stage")?;
-            let (a, b) = super::tcache::translate_pair(
-                vs_bytes,
-                ps_bytes,
-                &vs,
-                ps,
-                &g.target_formats,
-                gpu.subgroups.size,
-                gpu.host(),
-                dual_source,
-            )?;
+            let host = gpu.subgroups.size;
+            let pair = |vs_size| {
+                super::tcache::translate_pair(
+                    vs_bytes,
+                    ps_bytes,
+                    &vs,
+                    ps,
+                    &g.target_formats,
+                    vs_size,
+                    host,
+                    gpu.host(),
+                    dual_source,
+                )
+            };
+            let (a, b) = match pair(host) {
+                // a wave32 mesh program on a host that defaults to wider subgroups: run it on 32
+                Err(e)
+                    if mesh
+                        && host != 32
+                        && e.contains("a wave32 program")
+                        && gpu
+                            .subgroups
+                            .can_require(vk::ShaderStageFlags::MESH_EXT, 32) =>
+                {
+                    mesh_size = 32;
+                    pair(32)
+                }
+                r => r,
+            }?;
             (a, Some(b))
         }
         None => (
@@ -1059,14 +1093,22 @@ fn build(
             }
         };
         let entry = c"main";
-        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
+        let mut mesh_req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(mesh_size);
+        let mut task_req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(task_size);
+        let mut first = vk::PipelineShaderStageCreateInfo::default()
             .stage(if mesh {
                 vk::ShaderStageFlags::MESH_EXT
             } else {
                 vk::ShaderStageFlags::VERTEX
             })
             .module(vm)
-            .name(entry)];
+            .name(entry);
+        if mesh_size != 0 {
+            first = first.push_next(&mut mesh_req);
+        }
+        let mut stages = vec![first];
         if let Some(pm) = pm {
             stages.push(
                 vk::PipelineShaderStageCreateInfo::default()
@@ -1085,13 +1127,14 @@ fn build(
             );
         }
         if let Some(tm) = tm {
-            stages.insert(
-                0,
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::TASK_EXT)
-                    .module(tm)
-                    .name(entry),
-            );
+            let mut t = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TASK_EXT)
+                .module(tm)
+                .name(entry);
+            if task_size != 0 {
+                t = t.push_next(&mut task_req);
+            }
+            stages.insert(0, t);
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&input.bindings)
@@ -1266,7 +1309,7 @@ fn build_compute(
                 Err(e)
                     if host != 32
                         && e.contains("a wave32 program")
-                        && gpu.subgroups.compute_can_require(32) =>
+                        && gpu.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 32) =>
                 {
                     required = 32;
                     super::tcache::translate_stage(bytes, &cs, 32, gpu.host())?

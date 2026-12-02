@@ -7,7 +7,7 @@
 //! a whole, e.g. suspended). A host stall is reported to it that way: a one-second `Sleep`
 //! overlapping marked work that lasts half a second or more returns after more than two
 //! seconds, and so does one during which shorter pieces of it took that long in all (traced).
-//! `NATIV64_STALL_SHIM=0` turns this off.
+//! `NATIV64_STALL_SHIM=0` turns this off; `=force` (diagnostics) stretches every sleep.
 //!
 //! Work marked on the GPU thread ([`mark_gpu_thread`]) holds the title up only while a title
 //! thread is blocked on that thread ([`waiting`]): the title otherwise runs on, and its

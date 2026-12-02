@@ -281,12 +281,14 @@ pub(super) fn pair_key(
     vs: &[u8],
     ps: &[u8],
     targets: &[u32],
+    vs_size: u32,
     subgroup: u32,
     host: Host,
     dual_source: bool,
 ) -> Key {
     let mut k = KeyBuilder::new("pair");
     k.options(targets, subgroup, host)
+        .num(u64::from(vs_size))
         .num(u64::from(dual_source))
         .bytes(vs)
         .bytes(ps);
@@ -547,13 +549,14 @@ pub(super) fn translate_pair(
     vs: &ParsedShader,
     ps: &ParsedShader,
     targets: &[u32],
+    vs_size: u32,
     subgroup: u32,
     host: Host,
     dual_source: bool,
 ) -> Result<(Translated, Translated), String> {
-    let key = pair_key(vs_blob, ps_blob, targets, subgroup, host, dual_source);
+    let key = pair_key(vs_blob, ps_blob, targets, vs_size, subgroup, host, dual_source);
     let fresh = || {
-        io::translate_pair_on(vs, ps, targets, subgroup, host, dual_source)
+        io::translate_pair_sized_on(vs, ps, targets, vs_size, subgroup, host, dual_source)
             .map_err(|e| e.to_string())
     };
     match through(key, || match fresh() {
@@ -631,17 +634,22 @@ mod tests {
         let mut other = h;
         other.sample_rate_shading = !h.sample_rate_shading;
         assert_ne!(base, stage_key(b"blob", 64, other));
-        let pair = pair_key(b"vs", b"ps", &[28], 64, h, false);
-        assert_ne!(pair, pair_key(b"vs", b"ps", &[28], 64, h, true));
-        assert_ne!(pair, pair_key(b"vs", b"ps", &[29], 64, h, false));
-        assert_ne!(pair, pair_key(b"vs", b"ps", &[], 64, h, false));
-        assert_ne!(pair, pair_key(b"vs", b"pt", &[28], 64, h, false));
-        assert_ne!(pair, pair_key(b"vs", b"ps", &[28], 32, h, false));
-        assert_ne!(pair, pair_key(b"vsp", b"s", &[28], 64, h, false));
-        assert_ne!(pair, pair_key(b"ps", b"vs", &[28], 64, h, false));
-        assert_ne!(base, pair_key(b"blob", b"", &[], 64, h, false));
+        let pair = pair_key(b"vs", b"ps", &[28], 64, 64, h, false);
+        assert_ne!(pair, pair_key(b"vs", b"ps", &[28], 64, 64, h, true));
+        assert_ne!(pair, pair_key(b"vs", b"ps", &[29], 64, 64, h, false));
+        assert_ne!(pair, pair_key(b"vs", b"ps", &[], 64, 64, h, false));
+        assert_ne!(pair, pair_key(b"vs", b"pt", &[28], 64, 64, h, false));
+        assert_ne!(pair, pair_key(b"vs", b"ps", &[28], 32, 32, h, false));
+        // a mesh stage on 32 with the pixel stage on 64 is another translation than 64/64 or 32/32
+        let mixed = pair_key(b"vs", b"ps", &[28], 32, 64, h, false);
+        assert_ne!(pair, mixed);
+        assert_ne!(mixed, pair_key(b"vs", b"ps", &[28], 64, 32, h, false));
+        assert_ne!(mixed, pair_key(b"vs", b"ps", &[28], 32, 32, h, false));
+        assert_ne!(pair, pair_key(b"vsp", b"s", &[28], 64, 64, h, false));
+        assert_ne!(pair, pair_key(b"ps", b"vs", &[28], 64, 64, h, false));
+        assert_ne!(base, pair_key(b"blob", b"", &[], 64, 64, h, false));
         // the same inputs hash the same
-        assert_eq!(pair, pair_key(b"vs", b"ps", &[28], 64, h, false));
+        assert_eq!(pair, pair_key(b"vs", b"ps", &[28], 64, 64, h, false));
     }
 
     #[test]

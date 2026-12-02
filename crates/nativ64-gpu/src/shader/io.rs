@@ -1020,8 +1020,30 @@ pub fn translate_pair_on(
     host: Host,
     dual_source: bool,
 ) -> Result<(Translated, Translated), StageError> {
+    translate_pair_sized_on(
+        vs,
+        ps,
+        targets,
+        subgroup_size,
+        subgroup_size,
+        host,
+        dual_source,
+    )
+}
+
+/// `translate_pair_on` with a subgroup size of its own for the first stage (a mesh stage can
+/// be asked to run on 32 where the pixel stage cannot).
+pub fn translate_pair_sized_on(
+    vs: &ParsedShader,
+    ps: &ParsedShader,
+    targets: &[u32],
+    vs_size: u32,
+    subgroup_size: u32,
+    host: Host,
+    dual_source: bool,
+) -> Result<(Translated, Translated), StageError> {
     let l = link(vs, ps);
-    let mut v = translate_stage_on(vs, targets, Some(&l), subgroup_size, host)?;
+    let mut v = translate_stage_on(vs, targets, Some(&l), vs_size, host)?;
     let mut p = translate_stage_blend_on(ps, targets, Some(&l), subgroup_size, host, dual_source)?;
     let mut shared = v.samplers.clone();
     let renumber: Vec<u32> = p
