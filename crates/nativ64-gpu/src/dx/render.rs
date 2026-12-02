@@ -335,8 +335,64 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
         add_ref(res);
         s.buf = res as usize;
     }
-    *out = new_obj(t, D3D11_SHADERRESOURCEVIEW, |_| s) as Pv;
+    let o = Obj::new(D3D11_SHADERRESOURCEVIEW, srv_vt(), &[], s);
+    (*o).hdr.answer_any();
+    *out = o as Pv;
     S_OK
+}
+
+fn srv_vt() -> &'static [usize] {
+    static T: Table = Table::new();
+    T.get(|| {
+        let mut o = super::d3d11::child_methods();
+        o.push(("GetResource", srv_get_resource as *const () as usize));
+        o.push(("GetDesc", srv_get_desc as *const () as usize));
+        vtable_n(D3D11_SHADERRESOURCEVIEW, 16, &o)
+    })
+}
+
+unsafe extern "win64" fn srv_get_resource(t: Pv, out: *mut Pv) {
+    if out.is_null() {
+        return;
+    }
+    *out = std::ptr::null_mut();
+    if let Some(v) = data_of::<Srv>(t, D3D11_SHADERRESOURCEVIEW) {
+        let r = if v.tex != 0 { v.tex } else { v.buf };
+        if r != 0 {
+            add_ref(r as Pv);
+            *out = r as Pv;
+        }
+    }
+}
+
+/// `D3D11_SHADER_RESOURCE_VIEW_DESC`: format, dimension, then the dimension's fields.
+unsafe extern "win64" fn srv_get_desc(t: Pv, out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    std::ptr::write_bytes(out, 0, 24);
+    let Some(v) = data_of::<Srv>(t, D3D11_SHADERRESOURCEVIEW) else {
+        return;
+    };
+    let w = |o: usize, x: u32| (out.add(o) as *mut u32).write_unaligned(x);
+    w(0, v.fmt);
+    if v.buf != 0 {
+        w(4, 1); // D3D11_SRV_DIMENSION_BUFFER
+        return;
+    }
+    let (dim, array) = match v.dim {
+        2 => (5, true),
+        3 => (9, false),
+        4 => (10, true),
+        _ => (4, false),
+    };
+    w(4, dim);
+    w(8, v.mip);
+    w(12, v.mips);
+    if array {
+        w(16, v.layer);
+        w(20, if v.dim == 4 { v.layers / 6 } else { v.layers });
+    }
 }
 
 /// `CreateUnorderedAccessView(resource, desc, out)`
@@ -926,30 +982,6 @@ pub fn sync_texture(t: &Tex) {
 /// The textures the last draws rendered into, most recent last (for `NATIV64_DUMP_FRAMES`).
 static LAST_TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// The most recent drawn target of the size and a 8-bit format of a back buffer nothing wrote to:
-/// the title renders into its own screen target and the swap chain is presented without a copy
-/// being seen yet, so show that target rather than black. Stand-in until the missing blit is found.
-pub fn stand_in_frame(w: u32, h: u32) -> Option<Vec<u8>> {
-    let ids = LAST_TARGETS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    for p in ids.iter().rev() {
-        // SAFETY: `forget_texture` removes the pointer before a texture goes away.
-        let t = unsafe { &*(*p as *const Tex) };
-        let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
-        if d.width != w || d.height != h || !matches!(d.format, 27..=29 | 87 | 88 | 91 | 93) {
-            continue;
-        }
-        sync_texture(t);
-        let px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
-        if !px.is_empty() {
-            return Some(super::d3d11::to_rgba8(d.format, &px));
-        }
-    }
-    None
-}
-
 /// Writes the recently drawn targets next to the presented frame (`target_NNNNN_K.png`, K = 0 for
 /// the most recent), so a pass that does not end in the swap chain can still be looked at.
 pub fn dump_last_target(dir: &std::path::Path, frame: u64) {
@@ -1096,6 +1128,22 @@ fn warn_once(msg: String) {
     }
 }
 
+/// The shaders, viewport and first pixel texture bound now (for the `OMSetRenderTargets` log).
+pub unsafe fn state_summary(t: Pv) -> String {
+    let Some(ctx) = data_of::<Ctx>(t, D3D11_CONTEXT) else {
+        return String::new();
+    };
+    let s = ctx.st.lock().unwrap_or_else(|e| e.into_inner());
+    let h = |p: usize, k| data_of::<Shader>(p as Pv, k).map_or(0, |x| x.hash);
+    format!(
+        "vs {:016x} ps {:016x} vp {:?} srv0 {:#x}",
+        h(s.vs, D3D11_VERTEXSHADER),
+        h(s.ps, D3D11_PIXELSHADER),
+        s.viewport,
+        s.srv[1][0]
+    )
+}
+
 unsafe fn issue(t: Pv, call: Call) {
     let Some(ctx) = data_of::<Ctx>(t, D3D11_CONTEXT) else {
         return;
@@ -1111,6 +1159,12 @@ unsafe fn issue(t: Pv, call: Call) {
                 v.tex.w, v.tex.h, v.tex.format, v.tex.bind
             )
         });
+    let target = format!(
+        "{target} rtvs {:?}",
+        rtvs.iter()
+            .map(|&r| data_of::<Rtv>(r as Pv, D3D11_RTV).map_or(0, |v| v.tex))
+            .collect::<Vec<_>>()
+    );
     let Some(vs) = data_of::<Shader>(s.vs as Pv, D3D11_VERTEXSHADER) else {
         return warn_once("no vertex shader".into());
     };

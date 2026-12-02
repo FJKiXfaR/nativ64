@@ -91,15 +91,15 @@ pub static IFACES: &[Iface] = &[
     },
     Iface {
         name: "ID3D11ShaderResourceView",
-        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface GetResource GetDesc GetDesc1",
     },
     Iface {
         name: "ID3D11UnorderedAccessView",
-        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface GetResource GetDesc GetDesc1",
     },
     Iface {
         name: "ID3D11DepthStencilView",
-        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface GetResource GetDesc GetDesc1",
     },
     Iface {
         name: "ID3D11InputLayout",

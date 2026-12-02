@@ -501,11 +501,6 @@ pub unsafe fn backbuffer_rgba(tex: Pv) -> Option<(u32, u32, Vec<u8>)> {
         );
     }
     let d = *t.desc.lock().ok()?;
-    if t.ver.load(Ordering::Relaxed) <= 1 {
-        if let Some(px) = super::render::stand_in_frame(d.width, d.height) {
-            return Some((d.width, d.height, px));
-        }
-    }
     let px = t.pixels.lock().ok()?;
     if px.is_empty() {
         return None;
@@ -572,19 +567,30 @@ unsafe extern "win64" fn get_private(
     }
     DXGI_ERROR_NOT_FOUND
 }
-unsafe extern "win64" fn set_private(
-    _t: Pv,
-    _g: *const Guid,
-    _n: u32,
-    _d: *const c_void,
-) -> HRESULT {
+unsafe extern "win64" fn set_private(t: Pv, g: *const Guid, n: u32, d: *const c_void) -> HRESULT {
+    // `NATIV64_D3D11_LOG=names`: the debug names the title gives its objects (WKPDID_D3DDebugObjectName).
+    if !d.is_null()
+        && n > 0
+        && n < 256
+        && std::env::var("NATIV64_D3D11_LOG").is_ok_and(|v| v == "names" || v == "all")
+    {
+        let b = std::slice::from_raw_parts(d as *const u8, n as usize);
+        if b.iter().all(|c| (0x20..0x7f).contains(c)) {
+            eprintln!(
+                "nativ64-gpu: D3D11 name {:#x}: {}",
+                t as usize,
+                String::from_utf8_lossy(b)
+            );
+        }
+    }
+    let _ = g;
     S_OK
 }
 unsafe extern "win64" fn set_private_if(_t: Pv, _g: *const Guid, _o: Pv) -> HRESULT {
     S_OK
 }
 
-fn child_methods() -> Vec<(&'static str, usize)> {
+pub(super) fn child_methods() -> Vec<(&'static str, usize)> {
     vec![
         ("GetDevice", get_device as *const () as usize),
         ("GetPrivateData", get_private as *const () as usize),
@@ -1268,8 +1274,9 @@ unsafe extern "win64" fn c_set_rtvs(t: Pv, n: u32, views: *const Pv, dsv: Pv) {
                 static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
                 let line =
                     format!(
-                    "OMSetRenderTargets n {n} tex {:#x} {}x{} fmt {} bind {:#x} view fmt {} dsv {}",
-                    v.tex, d.width, d.height, d.format, d.bind, v.format, !dsv.is_null()
+                    "OMSetRenderTargets n {n} tex {:#x} {}x{} fmt {} bind {:#x} view fmt {} dsv {} [{}]",
+                    v.tex, d.width, d.height, d.format, d.bind, v.format, !dsv.is_null(),
+                    super::render::state_summary(t)
                 );
                 if std::env::var("NATIV64_D3D11_LOG").is_ok_and(|v| v == "all")
                     || SEEN

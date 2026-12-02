@@ -1202,7 +1202,7 @@ impl DxRender {
             _ => vk::ImageViewType::TYPE_2D,
         };
         let key = (
-            fmt.as_raw(),
+            fmt.as_raw() + if v.fmt == 65 { 1 << 20 } else { 0 },
             v.dim,
             v.mip,
             mip_n,
@@ -1219,6 +1219,17 @@ impl DxRender {
         } else {
             g.aspect
         };
+        // A8_UNORM samples as (0, 0, 0, a); it is stored as R8.
+        let swizzle = if v.fmt == 65 && !attachment {
+            vk::ComponentMapping {
+                r: vk::ComponentSwizzle::ZERO,
+                g: vk::ComponentSwizzle::ZERO,
+                b: vk::ComponentSwizzle::ZERO,
+                a: vk::ComponentSwizzle::R,
+            }
+        } else {
+            vk::ComponentMapping::default()
+        };
         // SAFETY: a view of this image.
         let iv = unsafe {
             vk_try(
@@ -1228,6 +1239,7 @@ impl DxRender {
                         .image(g.image)
                         .view_type(ty)
                         .format(fmt)
+                        .components(swizzle)
                         .subresource_range(
                             vk::ImageSubresourceRange::default()
                                 .aspect_mask(aspect)

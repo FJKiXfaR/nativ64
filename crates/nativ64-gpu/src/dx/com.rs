@@ -229,7 +229,7 @@ struct Arena {
     next: usize,
     end: usize,
 }
-const THUNK: usize = 32;
+const THUNK: usize = 64;
 static ARENA: Mutex<Arena> = Mutex::new(Arena { next: 0, end: 0 });
 
 /// The address of a thunk that reports slot `slot` of interface `iface` as unimplemented.
@@ -268,6 +268,42 @@ pub fn stub(iface: usize, slot: usize) -> usize {
     at
 }
 
+/// `NATIV64_D3D11_CALLS=1`: every implemented method of the context and the swapchain logs its
+/// name when called (one line per call).
+fn calls_traced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_D3D11_CALLS").is_some())
+}
+
+extern "win64" fn trace_call(id: u32) {
+    let (i, s) = ((id >> 16) as usize, (id & 0xffff) as usize);
+    if iface_of(i).name.contains("DeviceContext") || iface_of(i).name.contains("SwapChain") {
+        eprintln!("nativ64-call {}::{}", iface_of(i).name, slot_name(i, s));
+    }
+}
+
+/// A thunk that logs the call and then continues in `real` with the arguments untouched.
+fn trace_thunk(iface: usize, slot: usize, real: usize) -> usize {
+    let at = stub(iface, slot);
+    let id = ((iface as u32) << 16) | slot as u32;
+    let mut c: Vec<u8> = vec![0x51, 0x52, 0x41, 0x50, 0x41, 0x51]; // push rcx, rdx, r8, r9
+    c.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+    c.push(0xB9);
+    c.extend(id.to_le_bytes()); // mov ecx, id
+    c.extend([0x48, 0xB8]);
+    c.extend((trace_call as *const () as usize as u64).to_le_bytes()); // movabs rax, trace_call
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    c.extend([0x41, 0x59, 0x41, 0x58, 0x5A, 0x59]); // pop r9, r8, rdx, rcx
+    c.extend([0x48, 0xB8]);
+    c.extend((real as u64).to_le_bytes()); // movabs rax, real
+    c.extend([0xFF, 0xE0]); // jmp rax
+    assert!(c.len() <= THUNK);
+    // SAFETY: `at..at+THUNK` is this thunk's own slot in the executable mapping.
+    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), at as *mut u8, c.len()) };
+    at
+}
+
 /// A vtable for interface `iface` (one slot per method name `names` lists): `IUnknown`, then
 /// `over` (method name, function), then thunks for the rest. Built once; the slice lives for
 /// the process. A name `over` gives that the interface lacks panics (a layout mistake).
@@ -296,7 +332,11 @@ pub fn vtable_n(iface: usize, slots: usize, over: &[(&str, usize)]) -> &'static 
             .position(|n| n == name)
             .unwrap_or_else(|| panic!("{} has no method {name}", iface_of(iface).name));
         assert!(s >= 3 && s < slots, "slot {s} outside the table");
-        v[s] = f;
+        v[s] = if calls_traced() {
+            trace_thunk(iface, s, f)
+        } else {
+            f
+        };
     }
     Box::leak(v.into_boxed_slice())
 }
