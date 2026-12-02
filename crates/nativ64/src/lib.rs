@@ -93,10 +93,12 @@ pub mod xaccessibility;
 pub mod xapu;
 pub mod xasync;
 pub mod xaudio2_9;
+pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xnetworking;
 pub mod xpackage;
+pub mod xpls;
 pub mod xstore;
 pub mod xuser;
 

@@ -52,10 +52,18 @@ macro_rules! table {
 pub(crate) use table;
 
 /// Names of the areas a [`slot_trap`] can belong to.
-pub const AREAS: [&str; 3] = ["user", "task queue", "game save"];
+pub const AREAS: [&str; 5] = [
+    "user",
+    "task queue",
+    "game save",
+    "persistent storage",
+    "game",
+];
 pub const AREA_USER: usize = 0;
 pub const AREA_QUEUE: usize = 1;
 pub const AREA_SAVE: usize = 2;
+pub const AREA_PLS: usize = 3;
+pub const AREA_GAME: usize = 4;
 
 static TRAPPED: Mutex<Option<HashSet<(usize, usize)>>> = Mutex::new(None);
 
@@ -260,6 +268,12 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
         crate::xuser::query(api, iid)
             .or_else(|| crate::xasync::query(api, iid))
             .or_else(|| crate::xgamesave::query(api, iid))
+            .or_else(|| crate::xpls::query(api, iid))
+            .or_else(|| crate::xgame::query(api, iid))
+            .or_else(|| crate::xpackage::query(api, iid))
+            .or_else(|| crate::xstore::query(api, iid))
+            .or_else(|| crate::xaccessibility::query(api, iid))
+            .or_else(|| crate::xnetworking::query(api, iid))
     }
 }
 
