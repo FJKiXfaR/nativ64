@@ -356,6 +356,9 @@ impl Gpu {
             log_once("no pipeline cache: neither XDG_CACHE_HOME nor HOME".into());
             return;
         };
+        if let Some(dir) = super::tcache::dir_for(&file) {
+            super::tcache::open(dir);
+        }
         // SAFETY: a query on our physical device.
         let props = unsafe { self.instance.get_physical_device_properties(self.phys) };
         match PipelineCache::open(&self.device, &props, file) {
@@ -366,6 +369,7 @@ impl Gpu {
 
     /// The process is leaving: stops the cache's saver and writes its file now.
     pub fn save_pipeline_cache(&self) {
+        super::tcache::flush();
         if let Some(c) = &self.cache {
             c.save_and_stop();
         }

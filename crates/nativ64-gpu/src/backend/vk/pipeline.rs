@@ -807,7 +807,7 @@ fn build(
             // The current translator has no amplification record/I/O. Keep its refusal
             // explicit; never substitute a compute shader for a TaskEXT entry point.
             let translated =
-                io::translate_stage_on(&shader, &[], None, gpu.subgroups.size, gpu.host())
+                super::tcache::translate_stage(bytes, &shader, gpu.subgroups.size, gpu.host())
                     .map_err(|e| format!("amplification translation: {e}"))?;
             Some((shader, translated))
         }
@@ -826,20 +826,21 @@ fn build(
                     s.varying_locations.min(gpu.caps.varying_locations)
                 }))
                 .map_err(|e| e.to_string())?;
-            let (a, b) = io::translate_pair_on(
+            let ps_bytes = stage(pd, "pixel").ok_or("no pixel stage")?;
+            let (a, b) = super::tcache::translate_pair(
+                vs_bytes,
+                ps_bytes,
                 &vs,
                 ps,
                 &g.target_formats,
                 gpu.subgroups.size,
                 gpu.host(),
                 dual_source,
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             (a, Some(b))
         }
         None => (
-            io::translate_stage_on(&vs, &[], None, gpu.subgroups.size, gpu.host())
-                .map_err(|e| e.to_string())?,
+            super::tcache::translate_stage(vs_bytes, &vs, gpu.subgroups.size, gpu.host())?,
             None,
         ),
     };
@@ -1201,8 +1202,7 @@ fn build_compute(
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t = io::translate_stage_on(&cs, &[], None, gpu.subgroups.size, gpu.host())
-                .map_err(|e| e.to_string())?;
+            let t = super::tcache::translate_stage(bytes, &cs, gpu.subgroups.size, gpu.host())?;
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
             }

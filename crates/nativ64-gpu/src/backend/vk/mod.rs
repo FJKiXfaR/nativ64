@@ -47,6 +47,7 @@ pub(crate) mod skiptally;
 mod staging;
 pub(crate) mod subgroup;
 mod swapchain;
+mod tcache;
 mod textures;
 mod watch;
 
