@@ -8,8 +8,9 @@ use crate::shader::gfx10::Enc;
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::spirv::alu::{Backend, IBin, Unsupported};
 
-/// Inclusive unsigned bounds. Only simple scalar expressions are understood; in particular
-/// loop recurrences and branch-dependent ranges do not establish a proof.
+/// Inclusive unsigned bounds. Only simple scalar expressions are understood; a loop
+/// recurrence is only bounded as a counter (see `counted`), and other branch-dependent ranges
+/// do not establish a proof.
 pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
     if let Src::Const(k) = s {
         return Some((k, k));
@@ -21,6 +22,10 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
     match f.vals[v.0 as usize].def {
         ValDef::Arg => Some((0, u32::MAX)),
         ValDef::Phi { block, index } => {
+            // a phi on a cycle never bounds by recursion: it is a counter or nothing
+            if let Some(counter) = counted(f, v, depth) {
+                return counter;
+            }
             let mut range = None;
             for (_, s) in &f.blocks[block].phis[index].args {
                 let (lo, hi) = bounds(f, *s, depth + 1)?;
@@ -37,6 +42,22 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
             let dst = i.dsts.iter().position(|d| d.1 == v)?;
             if i.instr.name() == "s_mov_b64" {
                 return bounds(f, *i.srcs.first()?.get(dst)?, depth + 1);
+            }
+            // a 64-bit byte offset: a dword index sign-extended (`s_ashr_i32 hi, lo, 31`) and
+            // scaled; the halves are bounded apart, the high one only when nothing reaches it
+            if i.instr.name() == "s_lshl_b64" && dst < 2 {
+                let &[lo, hi] = i.srcs.first()?.as_slice() else {
+                    return None;
+                };
+                let Src::Const(k) = *i.srcs.get(1)?.first()? else {
+                    return None;
+                };
+                let k = k & 63;
+                let (a, b) = bounds(f, lo, depth + 1)?;
+                if k >= 32 || bounds(f, hi, depth + 1)? != (0, 0) || b.checked_shl(k)? >> k != b {
+                    return None;
+                }
+                return Some(if dst == 0 { (a << k, b << k) } else { (0, 0) });
             }
             if dst != 0 {
                 return None;
@@ -60,11 +81,162 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
                     Some((lo.checked_mul(scale)?, hi.checked_mul(scale)?))
                 }
                 "s_lshr_b32" => Some((lo >> (k & 31), hi >> (k & 31))),
+                // a non-negative value shifts like an unsigned one
+                "s_ashr_i32" if hi < 1 << 31 => Some((lo >> (k & 31), hi >> (k & 31))),
                 "s_add_u32" | "s_add_i32" => Some((lo.checked_add(k)?, hi.checked_add(k)?)),
                 _ => None,
             }
         }
     }
+}
+
+/// The bounds of a loop counter, when `v` is a phi on a cycle (`None` when it is on none).
+/// The cycle's values are phis, `s_mov_b32` copies and `+1` adds (`s_add_i32`/`s_add_u32`);
+/// whatever else feeds them is bounded on its own. A copy or phi may read an add only past a
+/// `s_cmp_eq_u32`/`s_cmp_lg_u32` of that add against a constant `n`, on the branch side where
+/// they differ (a phi on that edge, a copy in a block whose only predecessor branches so), the
+/// compare and the add in that predecessor. Then, by induction over the execution, while every
+/// outside input lies in `[lo, n - 1]` the copies and phis do too and the adds in `[lo + 1, n]`:
+/// an add exceeds the copies by one, and the only value it can exceed `n - 1` with is `n`, which
+/// the guard keeps from them.
+fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
+    let add_of = |x: Val| -> Option<Src> {
+        let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+            return None;
+        };
+        let i = &f.blocks[block].insts[index];
+        if !matches!(i.instr.name(), "s_add_i32" | "s_add_u32") || i.dsts.first()?.1 != x {
+            return None;
+        }
+        match (*i.srcs.first()?.first()?, *i.srcs.get(1)?.first()?) {
+            (Src::Const(1), y) | (y, Src::Const(1)) => Some(y),
+            _ => None,
+        }
+    };
+    let copy_of = |x: Val| -> Option<(Src, usize)> {
+        let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+            return None;
+        };
+        let i = &f.blocks[block].insts[index];
+        if i.instr.name() != "s_mov_b32" || i.dsts.first()?.1 != x {
+            return None;
+        }
+        Some((*i.srcs.first()?.first()?, block))
+    };
+    let phi_of = |x: Val| match f.vals[x.0 as usize].def {
+        ValDef::Phi { block, index } => Some((block, index)),
+        _ => None,
+    };
+    let internal = |x: Val| phi_of(x).is_some() || copy_of(x).is_some() || add_of(x).is_some();
+    // the limit `n` when `pred` reaches `succ` only where `add != n`
+    let guard = |add: Val, pred: usize, succ: usize| -> Option<u32> {
+        let ValDef::Inst { block, .. } = f.vals[add.0 as usize].def else {
+            return None;
+        };
+        let Term::Branch {
+            op,
+            cond,
+            taken,
+            fall,
+        } = &f.blocks[pred].term
+        else {
+            return None;
+        };
+        let &[(Reg::Scc, Src::Val(c))] = cond.as_slice() else {
+            return None;
+        };
+        let ValDef::Inst { block: cb, index } = f.vals[c.0 as usize].def else {
+            return None;
+        };
+        let cmp = &f.blocks[cb].insts[index];
+        if block != pred || cb != pred || taken == fall || cmp.dsts.first()?.1 != c {
+            return None;
+        }
+        let n = match (*cmp.srcs.first()?.first()?, *cmp.srcs.get(1)?.first()?) {
+            (Src::Val(x), Src::Const(n)) | (Src::Const(n), Src::Val(x)) if x == add => n,
+            _ => return None,
+        };
+        let differ = match (cmp.instr.name(), *op) {
+            ("s_cmp_eq_u32", "s_cbranch_scc0") | ("s_cmp_lg_u32", "s_cbranch_scc1") => *taken,
+            ("s_cmp_eq_u32", "s_cbranch_scc1") | ("s_cmp_lg_u32", "s_cbranch_scc0") => *fall,
+            _ => return None,
+        };
+        (differ == succ && n > 0).then_some(n)
+    };
+    let mut nodes = vec![v];
+    let mut cyclic = false;
+    let mut leaves = Vec::new();
+    let mut limit: Option<u32> = None;
+    let mut adds = false;
+    let mut k = 0;
+    while let Some(&x) = nodes.get(k) {
+        k += 1;
+        if nodes.len() > 64 {
+            return cyclic.then_some(None);
+        }
+        // (input, the edge it is read on: none for an add)
+        let ins: Vec<(Src, Option<(usize, usize)>)> = if let Some((b, i)) = phi_of(x) {
+            f.blocks[b].phis[i]
+                .args
+                .iter()
+                .map(|&(p, s)| (s, Some((p, b))))
+                .collect()
+        } else if let Some((s, b)) = copy_of(x) {
+            // in the add's own block the copy may follow the add past no guard
+            let edge = match f.blocks[b].preds.as_slice() {
+                &[p] if p != b => Some((p, b)),
+                _ => None,
+            };
+            vec![(s, edge)]
+        } else {
+            adds = true;
+            vec![(add_of(x)?, None)]
+        };
+        for (s, edge) in ins {
+            let Src::Val(y) = s else {
+                leaves.push(s);
+                continue;
+            };
+            if !internal(y) {
+                leaves.push(s);
+                continue;
+            }
+            cyclic |= y == v;
+            if add_of(y).is_some() {
+                // an add reads no add, and a copy or phi reads one only past its guard
+                let n = edge.and_then(|(p, b)| guard(y, p, b));
+                let Some(n) = n.filter(|n| limit.is_none_or(|l| l == *n)) else {
+                    limit = Some(0);
+                    continue;
+                };
+                limit = Some(n);
+            }
+            if !nodes.contains(&y) {
+                nodes.push(y);
+            }
+        }
+    }
+    if !cyclic {
+        return None;
+    }
+    if limit == Some(0) {
+        return Some(None);
+    }
+    let mut range: Option<(u32, u32)> = None;
+    for s in leaves {
+        let Some((lo, hi)) = bounds(f, s, depth + 1) else {
+            return Some(None);
+        };
+        range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+    }
+    let Some((lo, hi)) = range else {
+        return Some(None);
+    };
+    Some(match (adds, limit) {
+        (false, _) => Some((lo, hi)),
+        (true, Some(n)) if hi < n => Some((lo, n - 1)),
+        _ => None,
+    })
 }
 
 /// PC dwords are never ordinary integers. Low halves use a separate register bank
@@ -305,8 +477,10 @@ impl CodeValues {
                     }
                     "s_addc_u32" => {
                         let carry = i.imps.iter().find(|a| a.0 == Reg::Scc)?.1;
-                        if !matches!(self.prove(f, i.srcs[0][0], depth + 1)?, CodeKind::High)
-                            || i.srcs[1] != [Src::Const(0)]
+                        // the other addend is the high half of an offset proved below 2^32
+                        let (high, zero) = high_and_zero(&i.srcs, |s| self.has(s))?;
+                        if !matches!(self.prove(f, high, depth + 1)?, CodeKind::High)
+                            || bounds(f, zero, 0) != Some((0, 0))
                             || !matches!(self.prove(f, carry, depth + 1)?, CodeKind::Carry)
                         {
                             return None;
@@ -410,12 +584,13 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
         return false;
     };
     let (add, carry) = (&f.blocks[lb].insts[li], &f.blocks[hb].insts[hi_i]);
-    if add.instr.name() != "s_add_u32"
-        || carry.instr.name() != "s_addc_u32"
-        || carry.srcs[1] != [Src::Const(0)]
-    {
+    if add.instr.name() != "s_add_u32" || carry.instr.name() != "s_addc_u32" {
         return false;
     }
+    // the high addend that is not zero is the one the base's high half pairs with
+    let Some((high, _)) = high_and_zero(&carry.srcs, |s| bounds(f, s, 0) != Some((0, 0))) else {
+        return false;
+    };
     let scc = add
         .dsts
         .iter()
@@ -424,8 +599,19 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
     if scc.is_none() || carry.imps.iter().find(|a| a.0 == Reg::Scc).map(|a| a.1) != scc {
         return false;
     }
-    paired_in(f, add.srcs[0][0], carry.srcs[0][0], depth + 1, budget)
-        || paired_in(f, add.srcs[1][0], carry.srcs[0][0], depth + 1, budget)
+    paired_in(f, add.srcs[0][0], high, depth + 1, budget)
+        || paired_in(f, add.srcs[1][0], high, depth + 1, budget)
+}
+
+/// The two addends of a `s_addc_u32` as (the one `is_high` holds for, the other), when it holds
+/// for exactly one of them.
+fn high_and_zero(srcs: &[Vec<Src>], is_high: impl Fn(Src) -> bool) -> Option<(Src, Src)> {
+    let (a, b) = (*srcs.first()?.first()?, *srcs.get(1)?.first()?);
+    match (is_high(a), is_high(b)) {
+        (true, false) => Some((a, b)),
+        (false, true) => Some((b, a)),
+        _ => None,
+    }
 }
 
 impl Tr<'_> {

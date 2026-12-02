@@ -1725,3 +1725,24 @@ fa04044a021801ff	v_add_nc_u32_dpp v2, v2, v2 row_shr:8 row_mask:0xf bank_mask:0x
 0c818c81	s_sub_i32 s12, s12, 1
 0c8007bf	s_cmp_lg_u32 s12, 0
 dfff85bf	s_cbranch_scc1 -33
+# Counted loops over a PC-relative table (LLVM gfx1013, wave64).
+800389be	[w64] s_mov_b32 s9, 0
+840389be	[w64] s_mov_b32 s9, 4
+080389be	[w64] s_mov_b32 s9, s8
+800384be	[w64] s_mov_b32 s4, 0
+090386be	[w64] s_mov_b32 s6, s9
+099f0791	[w64] s_ashr_i32 s7, s9, 31
+0682868f	[w64] s_lshl_b64 s[6:7], s[6:7], 2
+06000280	[w64] s_add_u32 s2, s6, s0
+07010382	[w64] s_addc_u32 s3, s7, s1
+410100f4000000fa	[w64] s_load_dword s5, s[2:3], 0
+04050480	[w64] s_add_u32 s4, s4, s5
+09810981	[w64] s_add_i32 s9, s9, 1
+09820981	[w64] s_add_i32 s9, s9, 2
+09810a81	[w64] s_add_i32 s10, s9, 1
+098406bf	[w64] s_cmp_eq_u32 s9, 4
+0a8406bf	[w64] s_cmp_eq_u32 s10, 4
+f5ff84bf	[w64] s_cbranch_scc0 -11
+f5ff85bf	[w64] s_cbranch_scc1 -11
+f4ff84bf	[w64] s_cbranch_scc0 -12
+0a0389be	[w64] s_mov_b32 s9, s10

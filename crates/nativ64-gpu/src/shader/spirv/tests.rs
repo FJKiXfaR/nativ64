@@ -1219,6 +1219,70 @@ fn pc_relative_copies_after_paired_phis() {
     }
 }
 
+/// A loop that reads a table appended to the program, one dword per iteration: the counter
+/// starts at 0 and goes back to the loop while `counter + 1 != 4`, so it indexes words 0 to 3;
+/// the byte offset is the counter sign-extended to 64 bits and shifted, its high half added
+/// to the address's.
+const PC_COUNTED_LOOP: [&str; 13] = [
+    "[w64] s_mov_b32 s9, 0",
+    "[w64] s_mov_b32 s4, 0",
+    "[w64] s_mov_b32 s6, s9",
+    "[w64] s_ashr_i32 s7, s9, 31",
+    "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+    "[w64] s_add_u32 s2, s6, s0",
+    "[w64] s_addc_u32 s3, s7, s1",
+    "[w64] s_load_dword s5, s[2:3], 0",
+    "[w64] s_add_u32 s4, s4, s5",
+    "[w64] s_add_i32 s9, s9, 1",
+    "[w64] s_cmp_eq_u32 s9, 4",
+    "[w64] s_cbranch_scc0 -11",
+    // the console compiler's rotated form: the counter's copy opens the loop, entered past it
+    "[w64] s_branch 1",
+];
+
+#[test]
+fn pc_relative_counted_loops_read_their_table() {
+    let rotated = [
+        &PC_COUNTED_LOOP[..2],
+        &[PC_COUNTED_LOOP[12], "[w64] s_mov_b32 s9, s10"],
+        &PC_COUNTED_LOOP[2..9],
+        &[
+            "[w64] s_add_i32 s10, s9, 1",
+            "[w64] s_cmp_eq_u32 s10, 4",
+            "[w64] s_cbranch_scc0 -12",
+        ],
+    ]
+    .concat();
+    for lines in [&PC_COUNTED_LOOP[..12], &rotated[..]] {
+        let f = pc_func(lines, &[], 4);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        // words 0x80000000 | k for k in 0..4
+        let want = [((Reg::S(4), false), 6)].into();
+        on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), 0)], &want);
+    }
+    let edit = |k: usize, line: &'static str| {
+        let mut lines = PC_COUNTED_LOOP[..12].to_vec();
+        lines[k] = line;
+        lines
+    };
+    for (lines, words) in [
+        // the last iteration reads past a three-word table
+        (PC_COUNTED_LOOP[..12].to_vec(), 3),
+        // back to the loop when the counter reaches the limit: nothing bounds it
+        (edit(11, "[w64] s_cbranch_scc1 -11"), 4),
+        // a step of 2 jumps over the limit
+        (edit(9, "[w64] s_add_i32 s9, s9, 2"), 4),
+        // a start at the limit or at an unknown value
+        (edit(0, "[w64] s_mov_b32 s9, 4"), 8),
+        (edit(0, "[w64] s_mov_b32 s9, s8"), 8),
+    ] {
+        let f = pc_func(&lines, &[], words);
+        let e = module_of(&f).unwrap_err();
+        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+    }
+}
+
 #[test]
 fn pc_relative_jumps_keep_constant_targets_only() {
     let lines = [
