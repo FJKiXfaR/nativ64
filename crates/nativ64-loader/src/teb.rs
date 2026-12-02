@@ -29,6 +29,7 @@ pub const TEB_PEB: usize = 0x60;
 pub const TEB_LAST_ERROR: usize = 0x68;
 // PEB offsets (x64).
 pub const PEB_IMAGE_BASE: usize = 0x10;
+pub const PEB_PROCESS_PARAMETERS: usize = 0x20;
 pub const PEB_PROCESS_HEAP: usize = 0x30;
 
 static PEB: OnceLock<usize> = OnceLock::new();
@@ -61,7 +62,10 @@ pub fn peb() -> Result<*mut u8, LoadError> {
     }
     let p = alloc_zeroed_pages(PEB_SIZE, "mmap(PEB)")?;
     // SAFETY: `p` is a fresh writable page.
-    unsafe { put(p, PEB_PROCESS_HEAP, process_heap()) };
+    unsafe {
+        put(p, PEB_PROCESS_HEAP, process_heap());
+        put(p, PEB_PROCESS_PARAMETERS, process_parameters());
+    }
     match PEB.set(p as usize) {
         Ok(()) => Ok(p),
         Err(_) => {
@@ -70,6 +74,67 @@ pub fn peb() -> Result<*mut u8, LoadError> {
             Ok(PEB.get().copied().unwrap_or(0) as *mut u8)
         }
     }
+}
+
+/// Calls a no-argument win64 export of kernel32 that returns a pointer (0 when absent).
+fn call_ptr(name: &str) -> usize {
+    match nativ64::lookup("kernel32", name) {
+        Some(e) => {
+            // SAFETY: the export is a win64 function taking no argument.
+            let f: extern "win64" fn() -> usize = unsafe { std::mem::transmute(e.addr) };
+            f()
+        }
+        None => 0,
+    }
+}
+
+/// Length in UTF-16 units of the NUL-terminated string at `p`.
+unsafe fn wlen(p: *const u16) -> usize {
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+
+/// An `RTL_USER_PROCESS_PARAMETERS` (normalized, never freed): the command line, the image
+/// path (the command line's first word) and the environment block. Windows code reads
+/// `PEB.ProcessParameters` for these and for the console flags.
+fn process_parameters() -> usize {
+    const SIZE: usize = 0x1000;
+    let Ok(p) = alloc_zeroed_pages(SIZE, "mmap(process parameters)") else {
+        return 0;
+    };
+    let cmd = call_ptr("GetCommandLineW") as *const u16;
+    // SAFETY: `p` is a fresh writable page; `cmd`, when set, is a NUL-terminated string that
+    // lives for the process.
+    unsafe {
+        p.cast::<u32>().write(SIZE as u32); // MaximumLength
+        p.add(4).cast::<u32>().write(0x400); // Length
+        p.add(8).cast::<u32>().write(1); // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
+        let ustr = |at: usize, s: *const u16, units: usize| {
+            p.add(at).cast::<u16>().write((units * 2) as u16);
+            p.add(at + 2).cast::<u16>().write((units * 2 + 2) as u16);
+            p.add(at + 8).cast::<usize>().write(s as usize);
+        };
+        if !cmd.is_null() {
+            let n = wlen(cmd);
+            ustr(0x70, cmd, n); // CommandLine
+            let units = std::slice::from_raw_parts(cmd, n);
+            let end = if units.first() == Some(&(b'"' as u16)) {
+                units[1..]
+                    .iter()
+                    .position(|&c| c == b'"' as u16)
+                    .map_or(n, |i| i + 2)
+            } else {
+                units.iter().position(|&c| c == b' ' as u16).unwrap_or(n)
+            };
+            ustr(0x60, cmd, end); // ImagePathName (the first word, quotes kept)
+        }
+        let env = call_ptr("GetEnvironmentStringsW");
+        p.add(0x80).cast::<usize>().write(env);
+    }
+    p as usize
 }
 
 /// Sets `PEB.ImageBaseAddress` (the main executable's base).
@@ -137,4 +202,22 @@ pub fn install_for_current_thread(stack_base: usize, stack_limit: usize) -> Resu
         return Err(LoadError::Os("arch_prctl(ARCH_SET_GS)", e));
     }
     Ok(Teb { ptr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peb_has_process_parameters() {
+        let peb = peb().unwrap();
+        // SAFETY: the PEB page and the parameters block are ours and live for the process.
+        unsafe {
+            let pp = peb.add(PEB_PROCESS_PARAMETERS).cast::<*const u8>().read();
+            assert!(!pp.is_null());
+            assert_eq!(pp.add(8).cast::<u32>().read(), 1, "normalized flag");
+            let env = pp.add(0x80).cast::<usize>().read();
+            assert_ne!(env, 0, "environment block");
+        }
+    }
 }
