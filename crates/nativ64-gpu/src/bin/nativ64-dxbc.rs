@@ -214,9 +214,16 @@ fn validate(words: &[u32], tmp: &Path) -> Option<Result<(), String>> {
 
 fn spirv_stats(paths: &[PathBuf]) -> ExitCode {
     let tmp = std::env::temp_dir().join(format!("nativ64-dxbc-{}.spv", std::process::id()));
-    let (mut total, mut translated, mut valid, mut invalid, mut skipped) = (0, 0, 0, 0, 0);
-    let mut refusals: BTreeMap<String, usize> = BTreeMap::new();
-    let mut invalids: BTreeMap<String, usize> = BTreeMap::new();
+    #[derive(Default)]
+    struct Stage {
+        parsed: usize,
+        translated: usize,
+        valid: usize,
+        invalid: usize,
+        refusals: BTreeMap<String, usize>,
+        invalids: BTreeMap<String, usize>,
+    }
+    let mut stages: BTreeMap<&str, Stage> = BTreeMap::new();
     let mut have_val = true;
     for p in paths {
         let Ok(bytes) = std::fs::read(p) else {
@@ -228,46 +235,45 @@ fn spirv_stats(paths: &[PathBuf]) -> ExitCode {
         let Some(prog) = c.program().and_then(|d| decode::decode(d).ok()) else {
             continue;
         };
-        if !matches!(
-            prog.kind,
-            decode::ProgramKind::Vertex | decode::ProgramKind::Pixel
-        ) {
-            skipped += 1;
-            continue;
-        }
-        total += 1;
+        let st = stages.entry(prog.kind.name()).or_default();
+        st.parsed += 1;
         match translate::translate(&c, &prog) {
             Ok(words) => {
-                translated += 1;
+                st.translated += 1;
                 match have_val.then(|| validate(&words, &tmp)).flatten() {
-                    Some(Ok(())) => valid += 1,
+                    Some(Ok(())) => st.valid += 1,
                     Some(Err(e)) => {
-                        invalid += 1;
-                        *invalids.entry(e).or_default() += 1;
+                        st.invalid += 1;
+                        *st.invalids.entry(e).or_default() += 1;
                     }
                     None => have_val = false,
                 }
             }
-            Err(e) => *refusals.entry(e.to_string()).or_default() += 1,
+            Err(e) => *st.refusals.entry(e.to_string()).or_default() += 1,
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    println!(
-        "vs/ps blobs {total} (other stages skipped {skipped}): translated {translated}, \
-         spirv-val ok {valid}, invalid {invalid}{}",
-        if have_val {
-            ""
-        } else {
-            " (spirv-val not found)"
+    for (name, st) in stages {
+        println!(
+            "{name}: parsed {}, translated {}, spirv-val ok {}, invalid {}{}",
+            st.parsed,
+            st.translated,
+            st.valid,
+            st.invalid,
+            if have_val {
+                ""
+            } else {
+                " (spirv-val not found)"
+            }
+        );
+        let mut r: Vec<_> = st.refusals.into_iter().collect();
+        r.sort_by_key(|(n, c)| (std::cmp::Reverse(*c), n.clone()));
+        for (n, c) in r {
+            println!("  refused {c:6} {n}");
         }
-    );
-    let mut r: Vec<_> = refusals.into_iter().collect();
-    r.sort_by_key(|(n, c)| (std::cmp::Reverse(*c), n.clone()));
-    for (n, c) in r {
-        println!("refused {c:6} {n}");
-    }
-    for (n, c) in invalids {
-        println!("invalid {c:6} {n}");
+        for (n, c) in st.invalids {
+            println!("  invalid {c:6} {n}");
+        }
     }
     ExitCode::SUCCESS
 }

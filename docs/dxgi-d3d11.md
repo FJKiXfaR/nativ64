@@ -31,21 +31,39 @@ of `shader/spirv` (no vkd3d, no dxil-spirv, no Wine).
 | `container.rs` | Chunks, signatures (`ISGN`/`OSGN`/`PCSG`/`ISG1`/`OSG1`/`OSG5`), `RDEF` bindings and constant buffers, `STAT`; the checksum is ignored |
 | `decode.rs` | Version and length tokens, opcodes, extended opcode tokens, operands (type, mask/swizzle/scalar selection, modifiers, 1 to 3 index dimensions with relative indices, immediates) and declaration payloads; `customdata` |
 | `disasm.rs` | Text listing |
-| `translate.rs` | Vertex and pixel programs, SM4.x and 5.0, to SPIR-V |
+| `translate.rs` | Vertex, pixel and compute programs, SM4.x and 5.0, to SPIR-V |
 | `dump.rs` | `NATIV64_DXBC_DUMP=<dir>`: `Create{Vertex,Pixel,Geometry,Hull,Domain,Compute}Shader` write their bytecode to `<dir>/<hash>.dxbc` |
 
 `nativ64-dxbc --disasm <blob|dir>...` lists blobs, `--stats` counts what parses and decodes (stages, models,
 opcode histogram, unknown opcodes), `--spirv --stats` translates every vertex/pixel blob, validates it with
 `spirv-val` and lists the refusals by reason, `--spirv <blob> -o out.spv` writes one module.
 
-Binding model of the translation: constant buffers `b#` are uniform buffers in set 0, textures `t#` sampled
-images in set 1, samplers `s#` samplers in set 2, binding = register. Registers are `vec4` of float bits in
-Private variables (integer instructions bitcast), inputs and outputs follow the declarations and signatures
-(location = register, system values as built-ins), outputs go through shadow registers copied out before
-each return. Control flow is structured (`if`/`else`, `loop`, `break[c]`, `continue[c]`, `ret[c]`, `discard`).
-Refused with a reason: other stages, SM5.1, `switch`, subroutines, UAVs and raw/structured buffers,
-multisampled textures, clip/cull distances, indexed inputs/outputs, doubles, `resinfo`, bit-manipulation and
-atomics opcodes.
+Binding model of the translation (all with binding = register):
+
+| Set | Contents |
+|-----|----------|
+| 0 | constant buffers `b#`: uniform buffers of `vec4[]` |
+| 1 | `t#`: sampled images (typed textures, MS textures, texel buffers) and raw/structured SRVs (read-only storage buffers, a runtime `uint[]`) |
+| 2 | samplers `s#` |
+| 3 | UAVs `u#`: typed ones are storage images (format unknown, `StorageImageRead/WriteWithoutFormat`; a typed UAV an atomic touches gets `R32ui`/`R32i` instead), raw/structured ones are storage buffers (runtime `uint[]`); the hidden counter of `u#` (`imm_atomic_alloc/consume`) is a one-`uint` storage buffer at binding `64 + #` |
+
+Thread-group shared memory `g#` is a Workgroup `uint[]` (structured: `stride/4 * count` words); the thread
+group size comes from `dcl_thread_group` (`LocalSize`), `vThreadID`, `vThreadGroupID`, `vThreadIDInGroup` and
+`vThreadIDInGroupFlattened` are `GlobalInvocationId`, `WorkgroupId`, `LocalInvocationId` and
+`LocalInvocationIndex`. `sync` becomes `OpControlBarrier` (threads in group) or `OpMemoryBarrier` with the
+workgroup/uniform/image semantics of its flags; atomics use Device scope on UAVs, Workgroup on `g#`.
+Registers are `vec4` of float bits in Private variables (integer instructions bitcast), inputs and outputs
+follow the declarations and signatures (location = register, system values as built-ins), outputs go through
+shadow registers copied out before each return. Control flow is structured (`if`/`else`, `loop`, `switch`
+with fall-through, `break[c]`, `continue[c]`, `ret[c]`, `discard`). Bit operations (`bfi`, `ubfe`, `ibfe`,
+`bfrev`, `countbits`, `firstbit_*`), `f16tof32`/`f32tof16`, `udiv`, `imul`/`umul` high halves, `swapc`,
+`resinfo`, `bufinfo`, `ld_ms` and `samplepos` (standard positions table) are translated.
+Refused with a reason: geometry/hull/domain programs, SM5.1, subroutines, MS sampling other than `ld_ms`,
+clip/cull distances, indexed inputs/outputs, doubles, `gather4_*` variants but `gather4`, `uaddc`/`usubb`,
+`sampleinfo`, `lod`. Out-of-range buffer accesses are left to the device's robust buffer access.
+
+Corpus check (625 carved blobs of one title, 619 compute): parsed 625, translated 625, `spirv-val` clean 625
+(cs 619/619, vs 3/3, ps 3/3).
 
 Next: draws need real buffers, textures and a pipeline cache keyed by (shaders, input layout, states, render
 targets), reusing `backend/vk`.
