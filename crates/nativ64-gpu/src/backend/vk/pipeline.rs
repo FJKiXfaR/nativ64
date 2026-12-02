@@ -284,7 +284,7 @@ mod trace {
     use crate::shader::fnv1a64;
     use std::fmt::Write as _;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     pub fn enabled() -> bool {
         dir().is_some()
@@ -309,10 +309,35 @@ mod trace {
         };
     }
 
+    /// What `CLOCK` holds: when the build began, when its modules reached the driver, their
+    /// size in words, and the resident memory it began with (KiB).
+    type Clock = (Instant, Option<Instant>, usize, u64);
+
+    thread_local! {
+        /// The pipeline being built on this thread: when it began, when its modules were
+        /// handed to the driver, their size in words, and the resident memory it began with.
+        static CLOCK: std::cell::Cell<Option<Clock>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The process's `VmRSS` and `VmHWM` in KiB (zero where unreadable).
+    fn memory() -> (u64, u64) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap_or(0)
+        };
+        (field("VmRSS:"), field("VmHWM:"))
+    }
+
     pub fn begin(pd: &PipelineData, rect: bool, formats: &[u32]) {
         if dir().is_none() {
             return;
         }
+        CLOCK.with(|c| c.set(Some((Instant::now(), None, 0, memory().0))));
         let mut line = format!("pipeline {} rect {rect} formats {formats:?}", pd.serial);
         for s in &pd.stages {
             let _ = write!(line, " {} {:016x}", s.name, fnv1a64(&s.bytes));
@@ -324,6 +349,12 @@ mod trace {
     /// Writes the modules about to be handed to the driver.
     pub fn driver(pd: &PipelineData, modules: &[(&str, &[u32])]) {
         let Some(dir) = dir() else { return };
+        let words_total: usize = modules.iter().map(|(_, w)| w.len()).sum();
+        CLOCK.with(|c| {
+            if let Some((t0, _, _, rss)) = c.get() {
+                c.set(Some((t0, Some(Instant::now()), words_total, rss)));
+            }
+        });
         for (what, words) in modules {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = std::fs::write(dir.join(format!("{}-{what}.spv", pd.serial)), bytes);
@@ -333,6 +364,31 @@ mod trace {
 
     pub fn end(pd: &PipelineData, took: Duration) {
         note(&format!("phase done in {} ms\n", took.as_millis()), true);
+        if let Some((t0, driver, words, rss)) = CLOCK.with(|c| c.take()) {
+            let translated = driver.map_or(took, |d| d.duration_since(t0));
+            let (now, peak) = memory();
+            let mut line = format!(
+                "pipeline {} translate {} ms driver {} ms spirv {} words rss {:+} KiB peak {} KiB",
+                pd.serial,
+                translated.as_millis(),
+                took.saturating_sub(translated).as_millis(),
+                words,
+                now as i64 - rss as i64,
+                peak
+            );
+            for s in &pd.stages {
+                let _ = write!(line, " {} {:016x}", s.name, fnv1a64(&s.bytes));
+            }
+            line.push('\n');
+            if let Some(dir) = dir() {
+                use std::io::Write as _;
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("times.txt"))
+                    .and_then(|mut f| f.write_all(line.as_bytes()));
+            }
+        }
         if took >= Duration::from_secs(1) {
             eprintln!(
                 "nativ64-gpu: slow pipeline {}: {} ms",
