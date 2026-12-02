@@ -720,6 +720,8 @@ const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x4_0000;
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 2;
 /// Mixing period: 10 ms.
 const PERIOD_MS: u32 = 10;
+/// Longest ring a shared client gets, in 100 ns units (two seconds).
+const MAX_BUFFER_DURATION: i64 = 20_000_000;
 
 /// The state of a shared-mode client, shared with its render client, clock, volume and session
 /// objects and with the mixing thread.
@@ -905,7 +907,10 @@ unsafe extern "win64" fn client_initialize(
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     };
     let period = f.rate / 1000 * PERIOD_MS;
-    let frames = (duration.max(0) as u64 * f.rate as u64 / 10_000_000) as u32;
+    // Shared mode: the guest's duration is a wish; a huge one would size the ring from guest
+    // input alone (and overflow), so it is capped at two seconds.
+    let duration = duration.clamp(0, MAX_BUFFER_DURATION) as u64;
+    let frames = (duration * f.rate as u64 / 10_000_000) as u32;
     *c.ring() = Ring::new(frames.max(period * 2), f.block);
     c.event_mode.store(
         flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK != 0,
@@ -1757,6 +1762,34 @@ mod tests {
             assert_eq!(s, DEVICE_STATE_ACTIVE);
             rel(d);
             rel(coll);
+            rel(e);
+        }
+    }
+
+    #[test]
+    fn a_huge_buffer_duration_is_capped() {
+        unsafe {
+            let e = enumerator();
+            let d = default_device(e);
+            let mut c = null_mut();
+            assert_eq!(activate(d, &IID_IAUDIO_CLIENT, &mut c), S_OK);
+            let fmt = mix_format_bytes();
+            let init: unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                u32,
+                i64,
+                i64,
+                *const u8,
+                *const Guid,
+            ) -> HRESULT = slot(c, 3);
+            assert_eq!(init(c, 0, 0, i64::MAX, 0, fmt.as_ptr(), null()), S_OK);
+            let size: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = slot(c, 4);
+            let mut n = 0;
+            assert_eq!(size(c, &mut n), S_OK);
+            assert_eq!(n, 96_000); // 2 s at 48 kHz
+            rel(c);
+            rel(d);
             rel(e);
         }
     }
