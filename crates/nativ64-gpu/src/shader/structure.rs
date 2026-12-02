@@ -863,6 +863,7 @@ pub fn quad_branches(f: &Func, s: &mut Structured) {
         };
         let t = t.clone();
         let j = pdom[d].filter(|&j| j < f.blocks.len());
+        let mut blocker = None;
         let ok = region_blocks(f, d, j).into_iter().all(|b| {
             f.blocks[b].insts.iter().all(|i| {
                 let n = i.instr.name();
@@ -878,13 +879,29 @@ pub fn quad_branches(f: &Func, s: &mut Structured) {
                     Some(u) => !matches!(
                         u,
                         // Uniform or per-lane reads only: a mask word rebuilt from every
-                        // lane would now include the inactive invocations of the region.
-                        LaneUse::MaskDword | LaneUse::Copy | LaneUse::LaneIndex { .. }
+                        // lane would now include the inactive invocations of the region, and
+                        // so would a first active lane. Spill slots ignore EXEC on the console
+                        // too (`v_writelane`/`v_readlane` of a scalar).
+                        LaneUse::MaskDword
+                            | LaneUse::Copy
+                            | LaneUse::LaneIndex { .. }
+                            | LaneUse::SlotWrite { .. }
+                            | LaneUse::SlotRead { .. }
                     ),
                 };
+                if effect || cross {
+                    let why = match s.masks.lanes.get(&i.instr.at) {
+                        Some(u) if cross => format!("{u:?}"),
+                        _ => "side effect".to_string(),
+                    };
+                    blocker = Some(format!("{n} at +{:#x} ({why})", i.instr.at));
+                }
                 !effect && !cross
             })
         });
+        if s.quad_blocker.is_none() {
+            s.quad_blocker = blocker;
+        }
         if ok {
             s.branches[d] = Some(BranchKind::Quad(t));
             any = true;
@@ -1500,6 +1517,9 @@ pub struct Structured {
     /// Thread-id VGPRs and their largest value (the group size on their axis, minus one);
     /// `io::prepare_stage_wave` fills it. They bound workgroup-memory addresses.
     pub thread_ids: Vec<(u16, u32)>,
+    /// The first instruction that kept a lane branch from becoming `BranchKind::Quad`
+    /// (`quad_branches`): its name, offset and why, for the refusal.
+    pub quad_blocker: Option<String>,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -1539,6 +1559,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         cooperative: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),
+        quad_blocker: None,
     })
 }
 

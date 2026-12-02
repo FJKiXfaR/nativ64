@@ -2961,7 +2961,7 @@ impl<'a> Tr<'a> {
                     // were made subgroup-wide (`BranchKind::Quad`) when their region allowed it,
                     // and the result write stays under `active`. Do not invent helper invocations.
                     if self.s.branches.iter().flatten().any(|b| matches!(b, BranchKind::Lane(_))) {
-                        return refuse(&format!("{name} with implicit compute derivatives: a lane branch could not be made subgroup-wide (scalar side effect, barrier or cross-lane operation in its region)"));
+                        return refuse(&format!("{name} with implicit compute derivatives: a lane branch could not be made subgroup-wide (scalar side effect, barrier or cross-lane operation in its region: {})", self.s.quad_blocker.as_deref().unwrap_or("none recorded")));
                     }
                     self.g.m.extension(extension.spirv_extension());
                     self.g.m.capability(Capability::ComputeDerivativeGroupLinearKHR);
