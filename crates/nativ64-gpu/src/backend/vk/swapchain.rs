@@ -466,7 +466,8 @@ impl Swapchain<'_> {
     /// Acquire an image and scale `src` (`w` x `h`, its first mip and layer, in `GENERAL` layout,
     /// written by earlier submissions on the queue) over all of it. `Ok(false)` as for
     /// `present_clear`. The swapchain follows the encoding of `format`, the source's (sRGB to
-    /// sRGB, UNORM to UNORM), so the blit keeps the bytes.
+    /// sRGB, UNORM to UNORM), so the blit keeps the bytes. Submissions after it may write
+    /// `src` again: they wait for the blit's read.
     pub fn present_image(
         &mut self,
         src: vk::Image,
@@ -520,6 +521,19 @@ impl Swapchain<'_> {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[region],
                     filter,
+                );
+                // The renderer's next batch rewrites `src`: its commands wait for this read.
+                let after = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[after],
+                    &[],
+                    &[],
                 );
             }
         })
