@@ -498,6 +498,7 @@ impl<'g> GpuMemory<'g> {
         let (&start, i) = self.imports.range_mut(..=at).next_back()?;
         if at < i.end && end <= i.end {
             i.used = self.epoch;
+            super::capture::note(start as u64, (i.end - start) as u64);
             return Some(Self::mapped(start, i, at));
         }
         None

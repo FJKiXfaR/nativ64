@@ -1045,6 +1045,7 @@ impl<'g> VkBackend<'g> {
                     if q == 0 {
                         return Ok(());
                     }
+                    super::capture::note(iv.address + first * size, n * size);
                     // SAFETY: the whole index view translated above, so its pages are
                     // committed and readable; the range is inside it.
                     let raw = unsafe {

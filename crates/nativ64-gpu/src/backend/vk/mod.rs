@@ -7,6 +7,7 @@
 #[cfg(test)]
 mod bary_tests;
 mod bindless;
+mod capture;
 mod composite;
 mod compute;
 mod device;

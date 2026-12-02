@@ -269,6 +269,11 @@ impl<'g> VkBackend<'g> {
         if planes.is_empty() {
             return;
         }
+        self.present_counted(planes, window);
+        self.capture_present_end(planes);
+    }
+
+    fn present_counted(&mut self, planes: &[(usize, Option<Rect>)], window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
         self.draw.mem.end_frame();
@@ -406,7 +411,7 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    fn write_dump(&self, rb: &Readback, dir: &Path, suffix: &str) {
+    pub(super) fn write_dump(&self, rb: &Readback, dir: &Path, suffix: &str) {
         let Some(rgba) = rgba8(rb) else {
             log_once(format!("the dump does not convert {:?}", rb.format));
             return;

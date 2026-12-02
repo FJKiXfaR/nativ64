@@ -667,6 +667,7 @@ fn upload(
         ));
         return false;
     };
+    super::capture::note(at as u64, size as u64);
     // pages not written since the last look: the hash would be the same
     let watched = super::watch::is_watched((at, at + size))
         || table::committed_run(at).is_some_and(super::watch::watch);

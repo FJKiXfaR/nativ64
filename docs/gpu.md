@@ -884,6 +884,42 @@ in the title run (pool peak, frame time).
   slots read (and outside slots dropped from the set), time of the mark (step 2) and of the
   settle (step 3, under the lock).
 
+#### Frame capture
+
+`NATIV64_CAPTURE_FRAME=<n>` records one frame at the backend boundary (`backend/vk/capture.rs`,
+format in `capture/file.rs`) so that a replay tool can run it again without the title. The window
+opens right after the present that brings the presented-frame count to `n` or more and closes
+after the next present; one capture per run, written then. `NATIV64_CAPTURE_DIR=<dir>` names the
+directory (default `nativ64-capture-<n>` in the working directory). Unset, the cost is a
+thread-local flag read per execute and per read of title memory. A capture is derived from the
+title's memory: keep it out of the repository.
+
+- `capture.bin`: header (magic, format version, frame, device), then each `execute` (its command
+  lists and the ids of the memory granules valid at its start) and the closing `present` (planes
+  and the live `drawn`/skip counters of the window).
+- `memory.bin`: 64 KiB granules of title memory, each with a 16-bit committed-page bitmap (one
+  bit per 4 KiB page; an uncommitted page is never read), deflated; a granule of zeros has no
+  bytes, and one equal to the last copy of the same address is not stored again.
+- `objects.bin`: every live resource and descriptor heap, the pipelines, root signatures, command
+  signatures and query heaps the commands name, each with its address, and the whole view
+  registry.
+- `images.bin`: the GPU-owned images at the start of the window, raw per subresource as
+  `vkCmdCopyImageToBuffer` gives it (depth and stencil apart). Multisampled and block-compressed
+  render images are skipped and logged.
+- `live/frame_NNNNN_pK.png` and `live.txt`: the live planes of the closing present and their
+  hashes, to compare a replay with.
+
+What is copied: every read of title memory the backend makes is noted while the window is open,
+and the first note of a granule in an execute copies it then: the whole import range at each
+`GpuMemory` hit, the memory of each texture the sync looks at, the CPU read sites (index
+buffers, buffer to texture copies, indirect arguments), every `committed()` that holds, and the
+whole memory of every live descriptor heap at the start of each execute. Shortcuts: the copy is
+made while the execute is recorded, so memory the title changes between two reads in one
+execute is seen at its first read; whole import ranges are copied although a draw reads less (a
+larger file, never a missing byte); at the window start the host-owned images last used in the
+previous or current frame, or by no draw (read only by whole-heap shaders), are noted as extra
+textures with the first execute. The capture work is marked busy for the title's watchdog.
+
 ## Milestones and chunks
 
 Each chunk is one Sonnet agent with this spec and tests; Opus reviews after each.

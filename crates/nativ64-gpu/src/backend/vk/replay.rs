@@ -33,7 +33,11 @@ use std::mem::Discriminant;
 
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
 pub(super) fn committed(at: usize, size: usize) -> bool {
-    size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size)
+    let ok = size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size);
+    if ok {
+        super::capture::note(at as u64, size as u64);
+    }
+    ok
 }
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER` and `..._TEXTURE2D`.
@@ -561,6 +565,7 @@ impl<'g> VkBackend<'g> {
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
         let gpu = self.gpu;
         let t0 = std::time::Instant::now();
+        super::capture::execute_begin(lists);
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
@@ -725,6 +730,7 @@ impl<'g> VkBackend<'g> {
                 super::profile::slow_line(total, sync, passes, record, draws, took)
             );
         }
+        super::capture::execute_end(lists);
     }
 
     /// Image of `res`, made (and moved to `GENERAL`) at first use; None when the resource is
@@ -1930,6 +1936,7 @@ impl<'g> VkBackend<'g> {
                 if len < u64::from(row_pitch) * u64::from(h - 1) + u64::from(w * bpp) {
                     return self.skip(c, "footprint outside the buffer");
                 }
+                super::capture::note(base + boff, len);
                 // SAFETY: the range is inside a buffer backed by title memory.
                 let bytes =
                     unsafe { std::slice::from_raw_parts((base + boff) as *const u8, len as usize) };
