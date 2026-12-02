@@ -946,6 +946,15 @@ unsafe fn issue(t: Pv, call: Call) {
     if let Some(p) = pspv {
         uses.extend(p.uses.iter().copied());
     }
+    if let Some(u) = uses.iter().find(|u| u.0 > 2 || u.2 == 255) {
+        return warn_once(format!(
+            "shaders {:016x}/{:016x} use set {} binding {} (storage buffers and UAVs are not bound yet)",
+            vs.hash,
+            ps.map_or(0, |p| p.hash),
+            u.0,
+            u.1
+        ));
+    }
     uses.sort_unstable();
     uses.dedup_by_key(|u| (u.0, u.1));
     let (mut cbs, mut srvs, mut smps) = (Vec::new(), Vec::new(), Vec::new());

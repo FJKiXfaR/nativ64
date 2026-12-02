@@ -130,7 +130,8 @@ pub struct PipeKey {
 pub struct Spv {
     pub id: u64,
     pub words: Vec<u32>,
-    /// (set, binding, image dimension code (spirv Dim), arrayed) of every resource it declares.
+    /// (set, binding, image dimension code (spirv Dim; 255: a storage buffer), arrayed) of every
+    /// resource it declares.
     pub uses: Vec<(u32, u32, u32, bool)>,
 }
 
@@ -413,19 +414,22 @@ pub fn scan_bindings(words: &[u32]) -> Vec<(u32, u32, u32, bool)> {
             32 if n >= 4 => {
                 ptrs.insert(w[1], w[3]);
             }
-            59 if n >= 4 && (w[3] == 0 || w[3] == 2) => vars.push((w[2], w[1])),
+            59 if n >= 4 && matches!(w[3], 0 | 2 | 12) => vars.push((w[2], w[1], w[3])),
             _ => {}
         }
         i += n;
     }
     let mut out = Vec::new();
-    for (var, ty) in vars {
+    for (var, ty, class) in vars {
         if let (Some(&s), Some(&b)) = (set.get(&var), bind.get(&var)) {
-            let (dim, arr) = ptrs
-                .get(&ty)
-                .and_then(|t| images.get(t))
-                .copied()
-                .unwrap_or((1, false));
+            let (dim, arr) = if class == 12 {
+                (255, false)
+            } else {
+                ptrs.get(&ty)
+                    .and_then(|t| images.get(t))
+                    .copied()
+                    .unwrap_or((1, false))
+            };
             out.push((s, b, dim, arr));
         }
     }

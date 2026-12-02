@@ -329,6 +329,11 @@ pub mod ty {
     pub const OUTPUT_DEPTH: u32 = 12;
     pub const NULL: u32 = 13;
     pub const UAV: u32 = 30;
+    pub const TGSM: u32 = 31;
+    pub const THREAD_ID: u32 = 32;
+    pub const GROUP_ID: u32 = 33;
+    pub const ID_IN_GROUP: u32 = 34;
+    pub const ID_IN_GROUP_FLAT: u32 = 36;
 }
 
 const TYPE_NAMES: [&str; 43] = [
