@@ -1278,6 +1278,33 @@ pub fn sync_buffer(b: &Buf) {
     dr::existing(|r| r.buffer_to_host(id, ver, &mut d[..]));
 }
 
+/// Copies bytes of buffer `src` into `dst` on the GPU when shaders wrote `src` (see
+/// `DxRender::copy_buffer`); false when the host copies must do it.
+pub fn copy_buffer_gpu(dst: &Buf, src: &Buf, src_off: u64, dst_off: u64, len: u64) -> bool {
+    if std::ptr::eq(dst, src) {
+        return false;
+    }
+    let sd = src.data.lock().unwrap_or_else(|e| e.into_inner());
+    let dd = dst.data.lock().unwrap_or_else(|e| e.into_inner());
+    let bs = |b: &Buf, d: &[u8]| BufSrc {
+        id: buf_id(b),
+        ver: b.ver.load(Ordering::Acquire),
+        data: d.as_ptr(),
+        len: d.len(),
+        fmt: 0,
+        view: (0, 0),
+        stable: false,
+    };
+    let (s, d) = (bs(src, &sd), bs(dst, &dd));
+    dr::existing(|r| r.copy_buffer(&s, &d, src_off, dst_off, len)).unwrap_or(false)
+}
+
+/// Whether a `Map` of `b` can read it now (no GPU write to it still running).
+pub fn buffer_ready(b: &Buf) -> bool {
+    let id = buf_id(b);
+    dr::existing(|r| r.buffer_ready(id)).unwrap_or(true)
+}
+
 pub fn forget_buffer(b: &Buf) {
     let id = buf_id(b);
     dr::existing(|r| r.forget_buffer(id));

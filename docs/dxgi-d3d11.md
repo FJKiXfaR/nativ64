@@ -37,7 +37,11 @@ memory a batch may still read wait for the last batch first (`finish`, `wait_spa
 Stable buffers (`DEFAULT` or `IMMUTABLE` usage, not constant, stream-output or UAV buffers, 4 KiB or more)
 live in video memory (`dxstatic.rs`: 64 MiB blocks handed out first-fit) and are copied there again only when
 their version changes, staged through the arena and copied by the GPU in command order; the others are copied
-into each batch's arena. The host copy of a resource is brought up to date from the GPU lazily (`Map`,
+into each batch's arena. `CopyResource` and `CopySubresourceRegion` copy on the GPU when the source has a
+device image (textures) or was written by shaders (buffers; the destination becomes resident). A `Map` for
+reading with `D3D11_MAP_FLAG_DO_NOT_WAIT` of a buffer the GPU is still writing answers
+`DXGI_ERROR_WAS_STILL_DRAWING` (the batch is submitted), so polling titles do not stall the pipeline.
+The host copy of a resource is brought up to date from the GPU lazily (`Map`,
 copies, present).
 A buffer bound as an unordered access view becomes resident: it gets its own host-visible Vulkan buffer that
 every later binding uses (vertex, index, constant, shader resource), so what a shader wrote reaches the next

@@ -1218,6 +1218,86 @@ impl DxRender {
         Ok(())
     }
 
+    /// Copies bytes `src_off..src_off + len` of buffer `src` to `dst_off` in `dst` on the GPU
+    /// when shaders wrote `src` since the host last read it (else the host copies serve and
+    /// this returns false). `dst` becomes resident; its host copy is read back when the title
+    /// reads it, so a `Map` with `DO_NOT_WAIT` can see whether the copy finished
+    /// (`buffer_ready`) instead of waiting at the copy.
+    pub fn copy_buffer(
+        &mut self,
+        src: &BufSrc,
+        dst: &BufSrc,
+        src_off: u64,
+        dst_off: u64,
+        len: u64,
+    ) -> bool {
+        if !self.buffer_dirty(src.id) || dst.len == 0 {
+            return false;
+        }
+        let len = len
+            .min((src.len as u64).saturating_sub(src_off))
+            .min((dst.len as u64).saturating_sub(dst_off));
+        if len == 0 {
+            return true;
+        }
+        for _ in 0..3 {
+            let r: FR<_> = (|| {
+                self.make_resident(dst)?;
+                let s = self.place(src, 16)?;
+                let d = self.place(dst, 16)?;
+                Ok((s, d))
+            })();
+            match r {
+                Ok(((sb, so), (db, d0))) => {
+                    if self.begin().is_err() {
+                        return false;
+                    }
+                    self.end_render();
+                    self.barrier();
+                    // SAFETY: recording outside rendering; both ranges lie in their buffers.
+                    unsafe {
+                        self.gpu.device.cmd_copy_buffer(
+                            self.s.cb,
+                            sb,
+                            db,
+                            &[vk::BufferCopy {
+                                src_offset: so + src_off,
+                                dst_offset: d0 + dst_off,
+                                size: len,
+                            }],
+                        );
+                    }
+                    self.barrier();
+                    if let Some(g) = self.gbufs.get_mut(&dst.id) {
+                        g.dirty = true;
+                    }
+                    return true;
+                }
+                Err(Fail::Flush) => self.flush(),
+                Err(Fail::Skip(_)) => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the GPU finished writing buffer `id` (a `Map` may read it without waiting).
+    /// A batch still being recorded that writes it is submitted.
+    pub fn buffer_ready(&mut self, id: usize) -> bool {
+        if !self.buffer_dirty(id) {
+            return true;
+        }
+        if self.gbufs.get(&id).is_some_and(|g| g.used) {
+            self.flush();
+            return false;
+        }
+        if self.spare.pending {
+            // SAFETY: a status query on our fence.
+            let done = unsafe { self.gpu.device.get_fence_status(self.spare.fence) };
+            return done == Ok(true);
+        }
+        true
+    }
+
     /// Marks the resident buffers among `binds` as written by the GPU.
     fn wrote(&mut self, binds: &[(u32, Bind)]) {
         for (_, r) in binds {
@@ -3749,6 +3829,46 @@ mod tests {
         assert!(r.place(&src(&host, 2), 16).is_ok());
         assert_eq!(unsafe { *r.gbufs.get(&21).unwrap().ptr }, 9);
         r.forget_buffer(21);
+        r.flush();
+    }
+
+    #[test]
+    fn gpu_written_buffers_copy_on_the_gpu() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let (a, mut b) = (vec![1u8; 64], vec![0u8; 32]);
+        let src = BufSrc {
+            id: 31,
+            ver: 1,
+            data: a.as_ptr(),
+            len: 64,
+            fmt: 0,
+            view: (0, 0),
+            stable: false,
+        };
+        let dst = BufSrc {
+            id: 32,
+            data: b.as_ptr(),
+            len: 32,
+            ..src
+        };
+        // Host-only bytes: the host copies serve.
+        assert!(!r.copy_buffer(&src, &dst, 0, 0, u64::MAX));
+        assert!(r.storage_buffer_info(&Bind::Buf(src), true).is_ok());
+        unsafe { std::ptr::write_bytes(r.gbufs.get(&31).unwrap().ptr, 5, 64) };
+        r.wrote(&[(0, Bind::Buf(src))]);
+        assert!(r.copy_buffer(&src, &dst, 8, 4, 16));
+        // Recorded, not submitted: not ready, and asking submits it.
+        assert!(!r.buffer_ready(32));
+        r.finish();
+        assert!(r.buffer_ready(32));
+        r.buffer_to_host(32, 1, &mut b);
+        assert_eq!(&b[..4], &[0; 4]);
+        assert!(b[4..20].iter().all(|&x| x == 5));
+        assert_eq!(&b[20..], &[0; 12]);
+        r.forget_buffer(31);
+        r.forget_buffer(32);
         r.flush();
     }
 

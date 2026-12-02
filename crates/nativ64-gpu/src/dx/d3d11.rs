@@ -1730,8 +1730,8 @@ unsafe extern "win64" fn c_map(
     _t: Pv,
     resource: Pv,
     sub: u32,
-    _kind: u32,
-    _flags: u32,
+    kind: u32,
+    flags: u32,
     out: *mut u8,
 ) -> HRESULT {
     if out.is_null() {
@@ -1741,11 +1741,20 @@ unsafe extern "win64" fn c_map(
         note_once("Map (resource kind not stored)");
         return E_FAIL;
     };
+    // D3D11_MAP_FLAG_DO_NOT_WAIT on a read: a buffer the GPU is still writing answers
+    // DXGI_ERROR_WAS_STILL_DRAWING, so the title polls instead of stalling the pipeline.
+    if flags & 0x10_0000 != 0 && matches!(kind, 1 | 3) {
+        if let Res::Buf(b) = &r {
+            if !super::render::buffer_ready(b) {
+                return 0x887A_000A_u32 as HRESULT;
+            }
+        }
+    }
     if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
         if let Res::Tex(t) = &r {
             let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
             if d.width > 512 {
-                eprintln!("nativ64-gpu: D3D11 Map tex {:#x} {}x{} fmt {} usage {} bind {:#x} cpu {:#x} kind {_kind}", *t as *const Tex as usize, d.width, d.height, d.format, d.usage, d.bind, d.cpu);
+                eprintln!("nativ64-gpu: D3D11 Map tex {:#x} {}x{} fmt {} usage {} bind {:#x} cpu {:#x} kind {kind}", *t as *const Tex as usize, d.width, d.height, d.format, d.usage, d.bind, d.cpu);
             }
         }
     }
@@ -1903,6 +1912,11 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
             return;
         }
     }
+    if let (Res::Buf(db), Res::Buf(sb)) = (&d, &s) {
+        if super::render::copy_buffer_gpu(db, sb, 0, 0, u64::MAX) {
+            return;
+        }
+    }
     match &s {
         Res::Tex(t) => super::render::sync_texture(t),
         Res::Buf(b) => super::render::sync_buffer(b),
@@ -1955,6 +1969,16 @@ unsafe extern "win64" fn c_copy_region(
             std::array::from_fn(|i| *bx.add(i))
         };
         if super::render::copy_texture_gpu(dt, st, Some((src_sub, dst_sub, [x, y, z], b))) {
+            return;
+        }
+    }
+    if let (Res::Buf(db), Res::Buf(sb)) = (&d, &s) {
+        let (l, r) = if bx.is_null() {
+            (0, u64::MAX)
+        } else {
+            (*bx as u64, *bx.add(3) as u64)
+        };
+        if super::render::copy_buffer_gpu(db, sb, l, x as u64, r.saturating_sub(l)) {
             return;
         }
     }
