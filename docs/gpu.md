@@ -920,6 +920,59 @@ larger file, never a missing byte); at the window start the host-owned images la
 previous or current frame, or by no draw (read only by whole-heap shaders), are noted as extra
 textures with the first execute. The capture work is marked busy for the title's watchdog.
 
+##### Replay
+
+```
+nativ64-replay <capture dir> [--out <dir>] [--passes all|<n,n,..>] [--draws] [--repeat <k>]
+```
+
+Runs the captured frame again without the title (`bin/nativ64-replay.rs`, logic in
+`capture/replay.rs`, backend side in `backend/vk/restore.rs`). `--out` defaults to
+`<capture dir>/replay`; the replay never captures (it clears `NATIV64_CAPTURE_*`).
+
+1. Before Vulkan or anything heavy, it reads the header and the granule index and takes the
+   addresses the capture used: every granule, every descriptor heap range and the block of every
+   object, reserved in the memory table (`MAP_FIXED_NOREPLACE`, so nothing is replaced) and the
+   committed pages made read-write. A range that is already mapped is a collision: the process
+   runs itself again (`/proc/self/exe`, the same arguments, `NATIV64_REPLAY_TRY` counting) for a
+   new address-space layout, at most 8 runs in all, then fails naming the range.
+2. It restores the view registry (the registry sweep off) and every object in place with the
+   `restore_*` functions, then opens Vulkan headless (the pipeline cache as a title run has it),
+   and puts the GPU-owned images of `images.bin` back.
+3. Each captured execute writes its granules into memory (only the committed pages), puts back
+   the object blocks those granules cover, and runs. The present shows the planes, every frame
+   being dumped under `<out>/frames` (`frame_N_pK.png`, and the `dump frame ... hash` lines on
+   stderr). The frame keeps its live number (the backend counts from the capture's frame).
+
+It prints, per present, the live counters next to the replay's, each plane's hash against
+`live.txt`, then a summary:
+
+```
+present: live drawn=812 skips=pipe:0,mem:3,target:0,state:0 / replay drawn=812 skips=pipe:0,mem:3,target:0,state:0
+plane 0: live 25b39ab65378b225 replay 25b39ab65378b225 MATCH
+replay: 14 events, 812 drawn, planes: p0=25b39ab65378b225 p1=...
+```
+
+The exit code is 0 when everything replayed (a plane that DIFFERs is reported, not an error);
+2 for bad arguments, 1 for an unreadable capture, a collision after all runs, an object or
+image that could not be restored, or no Vulkan device.
+
+Shortcuts and aids:
+
+- `--passes all|12,40`: the pass map of the replayed frame (`NATIV64_PASS_MAP=<out>/passes`,
+  armed before the first execute): `all` keeps every row and writes the images of every pass.
+- `--draws`: `NATIV64_DUMP_TARGETS=<out>/draws` and `NATIV64_DUMP_DRAWS=<frame>` for the replayed
+  frame: one PNG per draw and dispatch (see the dump variables above).
+- `--repeat <k>`: the frame runs `k` times in the same process (granules and GPU-owned images
+  put back each time) and the last line says whether every plane hash was the same each time.
+  Images the GPU first wrote inside the window stay as the previous run left them.
+- Replay mode makes every texture that only a whole-heap shader could read in the first round
+  instead of 32 MiB a frame, so the first replayed frame has them all; the live run may have
+  had fewer (a difference in draws is then visible in the `drawn=` lines).
+- Not captured, so not restored: multisampled and block-compressed render images, memory the
+  backend never noted, anything the title changes between two reads in one execute.
+- Pipelines compile at their first use, so a first replay on a new cache takes the compile time.
+
 ## Milestones and chunks
 
 Each chunk is one Sonnet agent with this spec and tests; Opus reviews after each.

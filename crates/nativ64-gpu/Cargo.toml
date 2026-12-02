@@ -28,3 +28,7 @@ path = "src/bin/nativ64-shader.rs"
 [[bin]]
 name = "nativ64-dxbc"
 path = "src/bin/nativ64-dxbc.rs"
+
+[[bin]]
+name = "nativ64-replay"
+path = "src/bin/nativ64-replay.rs"

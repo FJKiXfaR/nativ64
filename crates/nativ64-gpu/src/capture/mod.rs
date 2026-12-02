@@ -31,6 +31,7 @@
 
 pub mod file;
 pub mod objects;
+pub mod replay;
 pub mod wire;
 
 use std::collections::HashSet;
