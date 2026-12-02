@@ -17,7 +17,7 @@ One vtable serves every revision of an interface; the object answers all their i
 
 Textures (1D, 2D and 3D, arrays and cubes; host memory, mirrored on the GPU), buffers, shader-resource, render-target, depth-stencil and
 unordered-access views, input layouts, blend, depth-stencil, rasterizer and sampler states, vertex, pixel and
-compute shaders (translated from DXBC and cached by a hash of the bytecode), the `IASet*`/`VSSet*`/`PSSet*`/
+compute, hull and domain shaders (translated from DXBC and cached by a hash of the bytecode), the `IASet*`/`VSSet*`/`PSSet*`/
 `CSSet*`/`OMSet*`/`RSSet*` state, `Draw`, `DrawIndexed` (and their instanced forms), `Dispatch`,
 `ClearRenderTargetView`, `ClearDepthStencilView`, `Copy*`, `ResolveSubresource` (a plain copy),
 `GenerateMips` (a chain of linear blits on the GPU), `UpdateSubresource(1)`, `Map`/`Unmap`,
@@ -49,16 +49,21 @@ texel buffers whose format is the view's. Buffer views bind their `FirstElement`
 are texels of the view's format, else structures of the buffer's stride, else 4 bytes for raw views); a start
 the device cannot bind at (not a multiple of its minimum storage or texel buffer offset alignment) binds the
 whole buffer instead, logged once.
-A vertex shader and a pixel shader share the descriptor sets: the pixel stage's constant buffers start at
-binding 14, its textures at 128, its samplers at 16 (`PS_*_BASE` in `translate.rs`); UAVs of a pixel shader
-are the storage images of set 3.
+The stages share the descriptor sets: the pixel stage's constant buffers start at binding 14, its textures at
+128, its samplers at 16 (`PS_*_BASE` in `translate.rs`); the hull stage adds 28 / 256 / 32 and the domain stage
+42 / 384 / 48 (`HS_*_BASE`, `DS_*_BASE`); UAVs of a pixel shader are the storage images of set 3.
+
+Tessellation: with a patch-list topology (`n`-control-point, 33..=64) and a hull and a domain shader bound the
+pipeline gets the two tessellation stages and `patchControlPoints = n - 32` (`tessellationShader` is enabled
+when the device has it); a patch topology without both shaders drops the draw.
 
 UAV counters (append, consume and counter views): each view has a 4-byte counter, a resident buffer bound
 at set 3 binding 64 + `u#`, set by the initial counts of `CSSetUnorderedAccessViews` and
 `OMSetRenderTargetsAndUnorderedAccessViews` (`u32::MAX` keeps it); `CopyStructureCount` reads it back to the
 host and writes it into the destination buffer (a wait for the GPU).
 
-Not done: geometry/hull/domain stages, multisampling, streamed output, and layered rendering into several slices of a 3D or array target. `GetData` finishes every query at once
+Not done: geometry stages, multisampling, streamed output, and layered rendering into several slices of a 3D
+or array target. `GetData` finishes every query at once
 (event TRUE, timestamp in ns, disjoint at 1 GHz). `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV
 load/store for every format (engines refuse random-write targets otherwise).
 
@@ -72,10 +77,11 @@ Back buffer: the title's last pass draws into the swap chain buffer through an s
 what the GPU drew (the host copy is brought up to date by `render::sync_texture`). A8 views sample as
 (0, 0, 0, a) through a component swizzle on an R8 image: SDF font atlases depend on it.
 
-Pixel-stage binding offsets (the shared graphics sets, for the DXBC owner): `PS_CBUFFER_BASE` 14 (set 0),
+Stage binding offsets (the shared graphics sets, for the DXBC owner): `PS_CBUFFER_BASE` 14 (set 0),
 `PS_TEXTURE_BASE` 128 (set 1) and `PS_SAMPLER_BASE` 16 (set 2) are added to the `b#`, `t#` and `s#` registers of
-a pixel shader; vertex shaders use the registers as they are. `render.rs` splits a Vulkan binding back into a
-stage and slot with the same constants.
+a pixel shader (`HS_*` 28 / 256 / 32 and `DS_*` 42 / 384 / 48 for the hull and domain stages); vertex shaders use
+the registers as they are. `render.rs` splits a Vulkan binding back into a stage and slot (each stage has 14
+constant buffers, 128 resources and 16 samplers).
 
 Descriptor set layouts follow each pipeline's declared resources (uniform buffers, sampled and storage
 images, storage buffers, uniform and storage texel buffers, samplers); a binding the title left empty gets a
@@ -98,7 +104,7 @@ of `shader/spirv` (no vkd3d, no dxil-spirv, no Wine).
 | `container.rs` | Chunks, signatures (`ISGN`/`OSGN`/`PCSG`/`ISG1`/`OSG1`/`OSG5`), `RDEF` bindings and constant buffers, `STAT`; the checksum is ignored |
 | `decode.rs` | Version and length tokens, opcodes, extended opcode tokens, operands (type, mask/swizzle/scalar selection, modifiers, 1 to 3 index dimensions with relative indices, immediates) and declaration payloads; `customdata` |
 | `disasm.rs` | Text listing |
-| `translate.rs` | Vertex, pixel and compute programs, SM4.x and 5.0, to SPIR-V |
+| `translate.rs` | Vertex, pixel, compute, hull and domain programs, SM4.x and 5.0, to SPIR-V |
 | `dump.rs` | `NATIV64_DXBC_DUMP=<dir>`: `Create{Vertex,Pixel,Geometry,Hull,Domain,Compute}Shader` write their bytecode to `<dir>/<hash>.dxbc` |
 
 `nativ64-dxbc --disasm <blob|dir>...` lists blobs, `--stats` counts what parses and decodes (stages, models,
@@ -133,7 +139,16 @@ even (`PackHalf2x16` may truncate and clamp), and out-of-range raw/structured bu
 drop their writes and atomics (checked against `OpArrayLength`, so no device robustness is needed).
 Float arithmetic follows the device for denormals; `translate_with(.., true)` asks for `DenormFlushToZero`
 (the RTX 2070 reports no support for it).
-Refused with a reason: geometry/hull/domain programs, SM5.1 (register ranges and spaces need descriptor
+Hull programs become a tessellation control shader: each phase (control point, fork, join) is a SPIR-V
+function; the entry point calls the control point phase (or, without one, copies the input control points to the
+outputs), a barrier, then invocation 0 runs every fork and join instance (`vForkInstanceID`/`vJoinInstanceID` is a
+Private counter) and copies the patch constants out. Patch constant outputs live in a Private `vec4[]` indexed by
+register (the phases index `o#` dynamically) and leave as `TessLevelOuter`/`TessLevelInner` (quad edges 11..14,
+inside 15, 16; triangle edges 17..19, inside 20; isolines: detail 21 -> outer[1], density 22 -> outer[0]) or as
+`Patch` locations. The domain, partitioning (integer and power of two are `SpacingEqual`) and output primitive
+(`VertexOrderCw/Ccw`, `PointMode`) become execution modes; `vicp`, `vocp`, `vpc` and `vDomain` are control-point
+arrays, patch variables and `TessCoord`. Domain programs are tessellation evaluation shaders.
+Refused with a reason: geometry programs, SM5.1 (register ranges and spaces need descriptor
 arrays), subroutines, MS sampling other than `ld_ms`, clip/cull distances, indexed inputs/outputs, doubles.
 
 Execution tests (`dxbc/exec_tests.rs`, `NATIV64_SPIRV_RUN=1 NATIV64_SPIRV_DEVICE=<name>`): hand-assembled
@@ -144,7 +159,8 @@ memory, control flow, constant buffers, textures (`ld`, `sample_*`, gathers, off
 pixel derivatives.
 
 Corpus check (625 carved blobs of one title, 619 compute): parsed 625, translated 625, `spirv-val` clean 625
-(cs 619/619, vs 3/3, ps 3/3).
+(cs 619/619, vs 3/3, ps 3/3). A second title's 274 blobs (no geometry shader): cs 46, vs 116, ps 104, hs 4, ds 4,
+all translated and valid.
 
 Next: draws need real buffers, textures and a pipeline cache keyed by (shaders, input layout, states, render
 targets), reusing `backend/vk`.

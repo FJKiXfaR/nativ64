@@ -505,6 +505,7 @@ impl Gpu {
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
             .geometry_shader(have_f.core.geometry_shader != 0)
+            .tessellation_shader(have_f.core.tessellation_shader != 0)
             .multi_draw_indirect(have_f.core.multi_draw_indirect != 0)
             .draw_indirect_first_instance(have_f.core.draw_indirect_first_instance != 0);
         let core = core

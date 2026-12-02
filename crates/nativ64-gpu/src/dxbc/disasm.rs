@@ -101,6 +101,12 @@ pub fn inst(i: &Inst) -> String {
     if i.opcode == super::decode::OP_CUSTOMDATA {
         parts.push(format!("class {} ({} words)", i.control, i.imm.len()));
     } else {
+        // the tessellator declarations carry their value in the control bits
+        match i.opcode {
+            147 | 148 => parts.push(format!("{}", i.control & 0x3f)),
+            149..=151 => parts.push(format!("{}", i.control & 7)),
+            _ => {}
+        }
         parts.extend(i.imm.iter().map(|w| format!("{w}")));
     }
     if !parts.is_empty() {
