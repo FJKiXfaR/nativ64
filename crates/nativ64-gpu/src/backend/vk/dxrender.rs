@@ -1614,7 +1614,8 @@ impl DxRender {
                     vk::BufferUsageFlags::VERTEX_BUFFER
                         | vk::BufferUsageFlags::INDEX_BUFFER
                         | vk::BufferUsageFlags::STORAGE_BUFFER
-                        | vk::BufferUsageFlags::UNIFORM_BUFFER,
+                        | vk::BufferUsageFlags::UNIFORM_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
                 )?
             };
             // SAFETY: within the new mapping; the source is the title's live storage.
@@ -3486,7 +3487,7 @@ impl DxRender {
                     self.make_resident(s)?;
                 }
                 let (bh, off) = self.place(s, 256)?;
-                let (off, len) = self.view_range(s, off, self.texel_align);
+                let (bh, off, len) = self.view_range(s, bh, off, self.texel_align, storage)?;
                 (bh, off, len, s.fmt)
             }
             _ => {
@@ -3539,25 +3540,72 @@ impl DxRender {
             .collect()
     }
 
-    /// A raw/structured buffer binding; `uav`: the shader may write it (it becomes resident).
-    /// Where the view of `s` starts in its placed copy at `base`, and how many bytes it sees:
-    /// the whole buffer for whole-buffer views, and for views whose start the device cannot
-    /// bind (offset not a multiple of `align`; logged once) or that lie past the end.
-    fn view_range(&mut self, s: &BufSrc, base: u64, align: u64) -> (u64, u64) {
+    /// Where the view of `s` (placed at `bh`, `base`) starts, and how many bytes it sees: the
+    /// whole buffer for whole-buffer views and views past the end. A read-only view whose start
+    /// the device cannot bind (not a multiple of `align`) gets its bytes copied to an aligned
+    /// arena offset; a writable one binds the whole buffer (logged once).
+    fn view_range(
+        &mut self,
+        s: &BufSrc,
+        bh: vk::Buffer,
+        base: u64,
+        align: u64,
+        writable: bool,
+    ) -> FR<(vk::Buffer, u64, u64)> {
         let (off, len) = s.view;
         let total = s.len as u64;
         if len == 0 || off >= total {
-            return (base, total);
+            return Ok((bh, base, total));
         }
-        if !(base + off).is_multiple_of(align) {
+        let len = len.min(total - off);
+        if (base + off).is_multiple_of(align) {
+            return Ok((bh, base + off, len));
+        }
+        if writable || len > ARENA / 4 {
             self.note(format!(
                 "buffer view start not aligned to {align} bytes: whole buffer bound"
             ));
-            return (base, total);
+            return Ok((bh, base, total));
         }
-        (base + off, len.min(total - off))
+        let dst = self.arena_used.next_multiple_of(align.max(256));
+        if dst + len > ARENA {
+            return Err(Fail::Flush);
+        }
+        if bh == self.s.arena {
+            // SAFETY: both ranges lie inside the arena mapping; `dst` is past every byte placed.
+            unsafe {
+                let p = self.s.arena_ptr;
+                std::ptr::copy_nonoverlapping(
+                    p.add((base + off) as usize),
+                    p.add(dst as usize),
+                    len as usize,
+                )
+            };
+        } else {
+            // GPU-side bytes (resident or device-local): copied in command order.
+            self.begin()?;
+            self.end_render();
+            // SAFETY: recording outside a render pass; both ranges lie inside their buffers.
+            unsafe {
+                self.gpu.device.cmd_copy_buffer(
+                    self.s.cb,
+                    bh,
+                    self.s.arena,
+                    &[vk::BufferCopy {
+                        src_offset: base + off,
+                        dst_offset: dst,
+                        size: len,
+                    }],
+                )
+            };
+            self.barrier();
+        }
+        self.arena_used = dst + len;
+        stats::add(&stats::BUF_BYTES, len);
+        Ok((self.s.arena, dst, len))
     }
 
+    /// A raw/structured buffer binding; `uav`: the shader may write it (it becomes resident).
     fn storage_buffer_info(&mut self, r: &Bind, uav: bool) -> FR<vk::DescriptorBufferInfo> {
         match r {
             Bind::Buf(s) if s.len > 0 => {
@@ -3565,7 +3613,7 @@ impl DxRender {
                     self.make_resident(s)?;
                 }
                 let (bh, off) = self.place(s, 256)?;
-                let (off, len) = self.view_range(s, off, self.storage_align);
+                let (bh, off, len) = self.view_range(s, bh, off, self.storage_align, uav)?;
                 Ok(vk::DescriptorBufferInfo {
                     buffer: bh,
                     offset: off,
@@ -4056,14 +4104,32 @@ mod tests {
             view: (0, 0),
             stable: false,
         };
-        assert_eq!(r.view_range(&s, 512, 16), (512, 1024));
+        let b = vk::Buffer::null();
+        let range = |r: &mut DxRender, s: &BufSrc, base, align, w| {
+            r.view_range(s, b, base, align, w).ok().unwrap()
+        };
+        assert_eq!(range(&mut r, &s, 512, 16, false), (b, 512, 1024));
         s.view = (256, 128);
-        assert_eq!(r.view_range(&s, 512, 16), (768, 128));
+        assert_eq!(range(&mut r, &s, 512, 16, false), (b, 768, 128));
         s.view = (1000, 100);
-        assert_eq!(r.view_range(&s, 0, 8), (1000, 24));
-        // A start the device cannot bind: the whole buffer.
+        assert_eq!(range(&mut r, &s, 0, 8, false), (b, 1000, 24));
+        // A writable view the device cannot bind where it starts: the whole buffer.
         s.view = (12, 4);
-        assert_eq!(r.view_range(&s, 0, 16), (0, 1024));
+        assert_eq!(range(&mut r, &s, 0, 16, true), (b, 0, 1024));
+        // A read-only one: its bytes copied to an aligned arena offset.
+        let host: Vec<u8> = (0..=255).cycle().take(1024).collect();
+        let s = BufSrc {
+            data: host.as_ptr(),
+            view: (12, 8),
+            ..s
+        };
+        let (bh, base) = r.place(&s, 256).ok().unwrap();
+        let (vb, off, len) = r.view_range(&s, bh, base, 16, false).ok().unwrap();
+        assert_eq!((vb, len), (r.s.arena, 8));
+        assert!(off.is_multiple_of(16));
+        // SAFETY: inside the arena mapping.
+        let got = unsafe { std::slice::from_raw_parts(r.s.arena_ptr.add(off as usize), 8) };
+        assert_eq!(got, &host[12..20]);
     }
 
     #[test]
