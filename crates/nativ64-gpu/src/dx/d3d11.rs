@@ -109,7 +109,7 @@ static TEXTURE_IIDS: [Guid; 4] = [
         0xdc8e63f3,
         0xd12b,
         0x4952,
-        [0xb4, 0x7b, 0x5e, 0x45, 0x02, 0x6a, 0x86, 0x2b],
+        [0xb4, 0x7b, 0x5e, 0x45, 0x02, 0x6a, 0x86, 0x2d],
     ),
     g(
         0x6f15aaf2,
@@ -347,17 +347,17 @@ fn clear_pixel(format: u32, c: [f32; 4]) -> Option<Vec<u8>> {
 }
 
 /// `src` (`format`, tightly packed) as R, G, B, A bytes with alpha forced opaque.
-fn to_rgba8(format: u32, src: &[u8]) -> Vec<u8> {
+pub(super) fn to_rgba8(format: u32, src: &[u8]) -> Vec<u8> {
     let n = src.len() / bytes_per_pixel(format).max(1);
     let mut out = vec![0u8; n * 4];
     for i in 0..n {
         let o = &mut out[i * 4..i * 4 + 4];
         match format {
-            28..=29 => o.copy_from_slice(&src[i * 4..i * 4 + 4]),
+            27..=29 => o.copy_from_slice(&src[i * 4..i * 4 + 4]),
             87 | 88 | 91 | 93 => {
                 o.copy_from_slice(&[src[i * 4 + 2], src[i * 4 + 1], src[i * 4], 255])
             }
-            24 => {
+            23 | 24 => {
                 let p = u32::from_le_bytes(src[i * 4..i * 4 + 4].try_into().unwrap());
                 o.copy_from_slice(&[
                     (((p & 0x3ff) * 255 + 511) / 1023) as u8,
@@ -366,7 +366,7 @@ fn to_rgba8(format: u32, src: &[u8]) -> Vec<u8> {
                     255,
                 ]);
             }
-            10 => {
+            9 | 10 => {
                 let h = |k: usize| {
                     let b = &src[i * 8 + k * 2..i * 8 + k * 2 + 2];
                     unorm8(srgb_encode(f16_to_f32(u16::from_le_bytes([b[0], b[1]]))))
@@ -475,18 +475,37 @@ pub unsafe fn new_backbuffer(
         format,
         samples: 1,
         usage: 0,
-        bind: 0x20, // render target
+        bind: 0xa8, // render target, also readable and writable by shaders
         cpu: 0,
         misc: 0,
     };
-    Some(make_texture(dev, d, true) as Pv)
+    let tex = make_texture(dev, d, true);
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        eprintln!(
+            "nativ64-gpu: D3D11 back buffer texture {:#x} {width}x{height} fmt {format}",
+            tex as usize
+        );
+    }
+    Some(tex as Pv)
 }
 
 /// The back buffer as R, G, B, A bytes.
 pub unsafe fn backbuffer_rgba(tex: Pv) -> Option<(u32, u32, Vec<u8>)> {
     let t = data_of::<Tex>(tex, D3D11_TEXTURE2D)?;
     super::render::sync_texture(t);
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        eprintln!(
+            "nativ64-gpu: D3D11 back buffer {:#x} synced, version {}",
+            t as *const Tex as usize,
+            t.ver.load(Ordering::Relaxed)
+        );
+    }
     let d = *t.desc.lock().ok()?;
+    if t.ver.load(Ordering::Relaxed) <= 1 {
+        if let Some(px) = super::render::stand_in_frame(d.width, d.height) {
+            return Some((d.width, d.height, px));
+        }
+    }
     let px = t.pixels.lock().ok()?;
     if px.is_empty() {
         return None;
@@ -627,7 +646,6 @@ macro_rules! dummies {
 dummies! {
     CreateTexture1D(d, i) => D3D11_TEXTURE1D;
     CreateTexture3D(d, i) => D3D11_TEXTURE3D;
-    CreateUnorderedAccessView(r, d) => D3D11_UNORDEREDACCESSVIEW;
     CreateClassLinkage() => D3D11_CLASSLINKAGE;
     CreateQuery(d) => D3D11_QUERY;
     CreatePredicate(d) => D3D11_PREDICATE;
@@ -652,7 +670,6 @@ shader_creators! {
     CreateGeometryShader => D3D11_GEOMETRYSHADER;
     CreateHullShader => D3D11_HULLSHADER;
     CreateDomainShader => D3D11_DOMAINSHADER;
-    CreateComputeShader => D3D11_COMPUTESHADER;
 }
 
 // ----------------------------------------------------------------------------- device
@@ -672,14 +689,17 @@ fn device_vt() -> &'static [usize] {
             ),
             (
                 "CreateUnorderedAccessView",
-                CreateUnorderedAccessView as *const () as usize,
+                super::render::create_uav as *const () as usize,
             ),
             ("CreateRenderTargetView", d_create_rtv as *const () as usize),
             (
                 "CreateDepthStencilView",
                 super::render::create_dsv as *const () as usize,
             ),
-            ("CreateInputLayout", super::render::create_input_layout as *const () as usize),
+            (
+                "CreateInputLayout",
+                super::render::create_input_layout as *const () as usize,
+            ),
             (
                 "CreateVertexShader",
                 super::render::create_vertex_shader as *const () as usize,
@@ -688,7 +708,10 @@ fn device_vt() -> &'static [usize] {
                 "CreateGeometryShader",
                 CreateGeometryShader as *const () as usize,
             ),
-            ("CreatePixelShader", super::render::create_pixel_shader as *const () as usize),
+            (
+                "CreatePixelShader",
+                super::render::create_pixel_shader as *const () as usize,
+            ),
             ("CreateHullShader", CreateHullShader as *const () as usize),
             (
                 "CreateDomainShader",
@@ -696,13 +719,16 @@ fn device_vt() -> &'static [usize] {
             ),
             (
                 "CreateComputeShader",
-                CreateComputeShader as *const () as usize,
+                super::render::create_compute_shader as *const () as usize,
             ),
             (
                 "CreateClassLinkage",
                 CreateClassLinkage as *const () as usize,
             ),
-            ("CreateBlendState", super::render::create_blend as *const () as usize),
+            (
+                "CreateBlendState",
+                super::render::create_blend as *const () as usize,
+            ),
             (
                 "CreateDepthStencilState",
                 super::render::create_depth_stencil as *const () as usize,
@@ -737,7 +763,10 @@ fn device_vt() -> &'static [usize] {
             ("SetExceptionMode", d_set_exc as *const () as usize),
             ("GetExceptionMode", d_get_exc as *const () as usize),
             ("GetImmediateContext1", d_immediate as *const () as usize),
-            ("CreateBlendState1", super::render::create_blend1 as *const () as usize),
+            (
+                "CreateBlendState1",
+                super::render::create_blend1 as *const () as usize,
+            ),
             (
                 "CreateRasterizerState1",
                 super::render::create_rasterizer as *const () as usize,
@@ -754,7 +783,7 @@ fn device_vt() -> &'static [usize] {
             ),
             (
                 "CreateUnorderedAccessView1",
-                CreateUnorderedAccessView as *const () as usize,
+                super::render::create_uav as *const () as usize,
             ),
             (
                 "CreateRenderTargetView1",
@@ -807,19 +836,50 @@ fn context_vt() -> &'static [usize] {
             ("VSSetShader", R::vs_set_shader as *const () as usize),
             ("PSSetShader", R::ps_set_shader as *const () as usize),
             ("IASetInputLayout", R::ia_set_layout as *const () as usize),
-            ("IASetPrimitiveTopology", R::ia_set_topology as *const () as usize),
+            (
+                "IASetPrimitiveTopology",
+                R::ia_set_topology as *const () as usize,
+            ),
             ("IASetVertexBuffers", R::ia_set_vb as *const () as usize),
             ("IASetIndexBuffer", R::ia_set_ib as *const () as usize),
             ("OMSetBlendState", R::om_set_blend as *const () as usize),
-            ("OMSetDepthStencilState", R::om_set_depth as *const () as usize),
+            (
+                "OMSetDepthStencilState",
+                R::om_set_depth as *const () as usize,
+            ),
             ("RSSetState", R::rs_set_state as *const () as usize),
             ("RSSetViewports", R::rs_set_viewports as *const () as usize),
-            ("RSSetScissorRects", R::rs_set_scissors as *const () as usize),
-            ("ClearDepthStencilView", R::c_clear_dsv as *const () as usize),
+            (
+                "RSSetScissorRects",
+                R::rs_set_scissors as *const () as usize,
+            ),
+            (
+                "ClearDepthStencilView",
+                R::c_clear_dsv as *const () as usize,
+            ),
+            ("ResolveSubresource", c_resolve as *const () as usize),
+            ("CSSetConstantBuffers", R::cs_set_cb as *const () as usize),
+            ("CSSetConstantBuffers1", R::cs_set_cb1 as *const () as usize),
+            ("CSSetShaderResources", R::cs_set_srv as *const () as usize),
+            ("CSSetSamplers", R::cs_set_smp as *const () as usize),
+            ("CSSetShader", R::cs_set_shader as *const () as usize),
+            (
+                "CSSetUnorderedAccessViews",
+                R::cs_set_uavs as *const () as usize,
+            ),
+            ("Dispatch", R::c_dispatch as *const () as usize),
+            ("UpdateSubresource1", c_update1 as *const () as usize),
+            (
+                "CopySubresourceRegion1",
+                c_copy_region1 as *const () as usize,
+            ),
             ("Draw", R::c_draw as *const () as usize),
             ("DrawIndexed", R::c_draw_indexed as *const () as usize),
             ("DrawInstanced", R::c_draw_instanced as *const () as usize),
-            ("DrawIndexedInstanced", R::c_draw_indexed_instanced as *const () as usize),
+            (
+                "DrawIndexedInstanced",
+                R::c_draw_indexed_instanced as *const () as usize,
+            ),
         ];
         let mut o = o.to_vec();
         // Pipeline state, draws, dispatches and clears the placeholders cannot honour yet (no
@@ -828,7 +888,11 @@ fn context_vt() -> &'static [usize] {
             .slots
             .split_ascii_whitespace()
         {
-            if o.iter().all(|&(n, _)| n != name) && is_dropped_call(name) {
+            // `NATIV64_D3D11_TRACE=1`: the dropped calls log once each instead of being silent.
+            if o.iter().all(|&(n, _)| n != name)
+                && is_dropped_call(name)
+                && std::env::var_os("NATIV64_D3D11_TRACE").is_none()
+            {
                 o.push((name, c_noop as *const () as usize));
             }
         }
@@ -863,7 +927,6 @@ fn is_dropped_call(name: &str) -> bool {
                 | "SetResourceMinLOD"
                 | "ResolveSubresource"
                 | "CopyStructureCount"
-                | "UpdateSubresource1"
                 | "ResolveSubresource1"
         )
 }
@@ -873,10 +936,20 @@ unsafe extern "win64" fn c_noop(_t: Pv) {}
 
 /// `OMSetRenderTargetsAndUnorderedAccessViews(n, rtvs, dsv, ...)`: `n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL`
 /// (`u32::MAX`) leaves the targets alone; the UAV slots are not kept.
-unsafe extern "win64" fn c_set_rtvs_uavs(t: Pv, n: u32, views: *const Pv, dsv: Pv) {
+unsafe extern "win64" fn c_set_rtvs_uavs(
+    t: Pv,
+    n: u32,
+    views: *const Pv,
+    dsv: Pv,
+    uav_start: u32,
+    n_uavs: u32,
+    uavs: *const Pv,
+    _counts: *const u32,
+) {
     if n != u32::MAX {
         c_set_rtvs(t, n, views, dsv);
     }
+    super::render::set_om_uavs(t, uav_start, n_uavs, uavs);
 }
 
 /// `GetData(query, data, size, flags)`: every query is finished at once. An event reads TRUE, a
@@ -989,6 +1062,12 @@ unsafe extern "win64" fn d_create_texture2d(
         note_once("CreateTexture2D (no pixels kept until written)");
     }
     let tex = make_texture(t, d, keep);
+    if d.width >= 1280 && std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        eprintln!(
+            "nativ64-gpu: D3D11 CreateTexture2D {:#x} {}x{} fmt {} usage {} bind {:#x} misc {:#x} samples {}",
+            tex as usize, d.width, d.height, d.format, d.usage, d.bind, d.misc, d.samples
+        );
+    }
     if !init.is_null() {
         let lay = sub_layouts(&d);
         let mut px = (*tex).data.pixels.lock().unwrap_or_else(|e| e.into_inner());
@@ -1182,6 +1261,28 @@ unsafe extern "win64" fn c_set_rtvs(t: Pv, n: u32, views: *const Pv, dsv: Pv) {
         return;
     };
     super::render::set_dsv(t, dsv);
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() && n > 0 && !views.is_null() {
+        if let Some(v) = data_of::<Rtv>(*views, D3D11_RTV) {
+            if let Some(tx) = data_of::<Tex>(v.tex as Pv, D3D11_TEXTURE2D) {
+                let d = *tx.desc.lock().unwrap_or_else(|e| e.into_inner());
+                static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+                let line =
+                    format!(
+                    "OMSetRenderTargets n {n} tex {:#x} {}x{} fmt {} bind {:#x} view fmt {} dsv {}",
+                    v.tex, d.width, d.height, d.format, d.bind, v.format, !dsv.is_null()
+                );
+                if std::env::var("NATIV64_D3D11_LOG").is_ok_and(|v| v == "all")
+                    || SEEN
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(HashSet::new)
+                        .insert(line.clone())
+                {
+                    eprintln!("nativ64-gpu: D3D11 {line}");
+                }
+            }
+        }
+    }
     let mut slots = c.rtvs.lock().unwrap_or_else(|e| e.into_inner());
     let n = (n as usize).min(8);
     let mut next = [0usize; 8];
@@ -1219,6 +1320,19 @@ unsafe extern "win64" fn c_get_rtvs(t: Pv, n: u32, views: *mut Pv, dsv: *mut Pv)
 unsafe extern "win64" fn c_clear_rtv(_t: Pv, view: Pv, color: *const f32) {
     if color.is_null() {
         return;
+    }
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        if let Some(v) = data_of::<Rtv>(view, D3D11_RTV) {
+            if let Some(tx) = data_of::<Tex>(v.tex as Pv, D3D11_TEXTURE2D) {
+                let d = *tx.desc.lock().unwrap_or_else(|e| e.into_inner());
+                if d.width >= 1280 {
+                    eprintln!(
+                        "nativ64-gpu: D3D11 ClearRenderTargetView tex {:#x} {}x{} fmt {} bind {:#x} color {:?}",
+                        v.tex, d.width, d.height, d.format, d.bind, *(color as *const [f32; 4])
+                    );
+                }
+            }
+        }
     }
     if super::render::clear_rtv(view, *(color as *const [f32; 4])) {
         return;
@@ -1404,6 +1518,14 @@ unsafe extern "win64" fn c_map(
         note_once("Map (resource kind not stored)");
         return E_FAIL;
     };
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        if let Res::Tex(t) = &r {
+            let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+            if d.width > 512 {
+                eprintln!("nativ64-gpu: D3D11 Map tex {:#x} {}x{} fmt {} usage {} bind {:#x} cpu {:#x} kind {_kind}", *t as *const Tex as usize, d.width, d.height, d.format, d.usage, d.bind, d.cpu);
+            }
+        }
+    }
     let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
         return E_FAIL;
     };
@@ -1500,10 +1622,38 @@ unsafe extern "win64" fn c_update(
     }
 }
 
+/// `NATIV64_D3D11_LOG`: one line per distinct kind of copy.
+fn log_copy(what: &str, d: &Res, s: &Res) {
+    if std::env::var_os("NATIV64_D3D11_LOG").is_none() {
+        return;
+    }
+    let desc = |r: &Res| match r {
+        Res::Tex(t) => {
+            let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+            format!(
+                "tex {}x{} fmt {} bind {:#x}",
+                d.width, d.height, d.format, d.bind
+            )
+        }
+        Res::Buf(b) => format!("buf {}", b.desc[0]),
+    };
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let line = format!("{what} {} <- {}", desc(d), desc(s));
+    if SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(line.clone())
+    {
+        eprintln!("nativ64-gpu: D3D11 {line}");
+    }
+}
+
 unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
     let (Some(d), Some(s)) = (res(dst), res(src)) else {
         return;
     };
+    log_copy("CopyResource", &d, &s);
     if std::ptr::eq(dst, src) {
         return;
     }
@@ -1547,6 +1697,7 @@ unsafe extern "win64" fn c_copy_region(
     let (Some(d), Some(s)) = (res(dst), res(src)) else {
         return;
     };
+    log_copy("CopySubresourceRegion", &d, &s);
     if std::ptr::eq(dst, src) {
         return;
     }
@@ -1588,6 +1739,42 @@ unsafe extern "win64" fn c_copy_region(
             dpx[dof..dof + n].copy_from_slice(&spx[so..so + n]);
         }
     }
+}
+
+/// `UpdateSubresource1(..., copyFlags)`: the flags only say how the driver may overwrite.
+unsafe extern "win64" fn c_update1(
+    t: Pv,
+    resource: Pv,
+    sub: u32,
+    bx: *const u32,
+    src: *const u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+    _flags: u32,
+) {
+    c_update(t, resource, sub, bx, src, row_pitch, depth_pitch);
+}
+
+/// `CopySubresourceRegion1(dst, dstSub, x, y, z, src, srcSub, box, copyFlags)`
+unsafe extern "win64" fn c_copy_region1(
+    t: Pv,
+    dst: Pv,
+    dst_sub: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: Pv,
+    src_sub: u32,
+    bx: *const u32,
+    _flags: u32,
+) {
+    c_copy_region(t, dst, dst_sub, x, y, z, src, src_sub, bx);
+}
+
+/// `ResolveSubresource(dst, dstSub, src, srcSub, format)`: textures are single-sampled here, so
+/// a resolve is a copy of the subresource.
+unsafe extern "win64" fn c_resolve(t: Pv, dst: Pv, dst_sub: u32, src: Pv, src_sub: u32, _fmt: u32) {
+    c_copy_region(t, dst, dst_sub, 0, 0, 0, src, src_sub, std::ptr::null());
 }
 
 // ----------------------------------------------------------------------------- multithread, fences
@@ -1868,14 +2055,17 @@ mod tests {
             clear(ctx, rtv, [1.0f32, 0.5, 0.0, 1.0].as_ptr());
             let (w, h, px) = backbuffer_rgba(tex).unwrap();
             assert_eq!((w, h), (4, 2));
-            assert_eq!(&px[..4], &[255, 128, 0, 255]);
+            assert!(
+                px[..4] == [255, 128, 0, 255] || px[..4] == [255, 127, 0, 255],
+                "{:?}",
+                &px[..4]
+            );
             assert_eq!(px.len(), 4 * 2 * 4);
-            // a shader is a placeholder that can be released
+            // an empty bytecode is refused
             let mut vs = std::ptr::null_mut();
             let cvs: unsafe extern "win64" fn(Pv, usize, usize, usize, *mut Pv) -> HRESULT =
                 std::mem::transmute(slot(dev, 12));
-            assert_eq!(cvs(dev, 0, 0, 0, &mut vs), S_OK);
-            assert_eq!(release(vs), 0);
+            assert_ne!(cvs(dev, 0, 0, 0, &mut vs), S_OK);
             // the DXGI view of the device
             let mut dxgi = std::ptr::null_mut();
             assert_eq!(
@@ -1928,17 +2118,7 @@ mod tests {
                     .position(|m| m == n)
                     .unwrap()
             };
-            for n in [
-                "RSSetViewports",
-                "VSSetShader",
-                "PSSetConstantBuffers1",
-                "CSSetUnorderedAccessViews",
-                "IASetVertexBuffers",
-                "DrawIndexed",
-                "Dispatch",
-                "ClearDepthStencilView",
-                "Begin",
-            ] {
+            for n in ["Begin", "DrawIndexedInstancedIndirect"] {
                 assert_eq!(slot(ctx, pos(n)), c_noop as *const () as usize, "{n}");
             }
             assert_ne!(

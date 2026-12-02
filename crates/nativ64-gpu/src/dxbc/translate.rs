@@ -5,7 +5,8 @@
 //! uniform buffers in set 0, textures `t#` sampled images in set 1 (raw and structured buffers
 //! `t#` are read-only storage buffers there too), samplers `s#` in set 2, unordered access
 //! views `u#` in set 3 (typed ones storage images, raw and structured ones storage buffers) and
-//! the hidden counter of a UAV in set 3 binding 64 + `u#` (all with binding = register).
+//! the hidden counter of a UAV in set 3 binding 64 + `u#` (binding = register; pixel programs add
+//! `PS_CBUFFER_BASE`, `PS_TEXTURE_BASE` and `PS_SAMPLER_BASE` so both graphics stages share the sets).
 //! Thread-group shared memory `g#` is a Workgroup array of words. Registers are `vec4` of float bits in Private variables; integer
 //! instructions bitcast around their operation. Inputs and outputs follow the signature (vertex
 //! inputs and interstage values are locations = register numbers; system values are built-ins).
@@ -720,7 +721,11 @@ impl Tx<'_> {
             0
         };
         let uav = o.ty == ty::UAV;
-        let base = if self.pixel && !uav { PS_TEXTURE_BASE } else { 0 };
+        let base = if self.pixel && !uav {
+            PS_TEXTURE_BASE
+        } else {
+            0
+        };
         let var = self.storage_buffer(uav, if uav { SET_UAV } else { SET_TEXTURE }, reg + base);
         self.bufs.insert(
             (o.ty, reg),

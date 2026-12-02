@@ -152,7 +152,21 @@ pub unsafe extern "win64" fn query_interface(
             return S_OK;
         }
     }
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        eprintln!(
+            "nativ64-gpu: QueryInterface refused on {} for {:08x}-{:04x}-{:04x}-{:02x?}",
+            slot_name_of_kind((*h).kind),
+            iid.data1,
+            iid.data2,
+            iid.data3,
+            iid.data4
+        );
+    }
     E_NOINTERFACE
+}
+
+fn slot_name_of_kind(kind: usize) -> &'static str {
+    super::names::IFACES.get(kind).map_or("?", |i| i.name)
 }
 
 /// `QueryInterface` as a method the title calls on `this` for an interface it asked by `iid`,

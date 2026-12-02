@@ -15,16 +15,37 @@ One vtable serves every revision of an interface; the object answers all their i
 
 ## What is real
 
-Render-target textures (host memory), render-target views, `OMSetRenderTargets`,
-`ClearRenderTargetView`, `Present`/`Present1`, `ResizeBuffers`. A presented back buffer is converted to
-RGBA8 and shown in the window's surface; `NATIV64_DUMP_FRAMES` dumps it as PNG as for the console path.
-Everything else (buffers, other textures, views, states, shaders, queries) is a placeholder that
-answers every interface, and the other methods log once.
+Textures (host memory, mirrored on the GPU), buffers, shader-resource, render-target, depth-stencil and
+unordered-access views, input layouts, blend, depth-stencil, rasterizer and sampler states, vertex, pixel and
+compute shaders (translated from DXBC and cached by a hash of the bytecode), the `IASet*`/`VSSet*`/`PSSet*`/
+`CSSet*`/`OMSet*`/`RSSet*` state, `Draw`, `DrawIndexed` (and their instanced forms), `Dispatch`,
+`ClearRenderTargetView`, `ClearDepthStencilView`, `Copy*`, `ResolveSubresource` (a plain copy),
+`UpdateSubresource(1)`, `Map`/`Unmap`, `Present`/`Present1`, `ResizeBuffers`. A presented back buffer is
+converted to RGBA8 and shown in the window's surface; `NATIV64_DUMP_FRAMES` dumps it as PNG as for the console
+path, plus `target_<frame>_<k>.png`, the last six distinct targets drawn into (k = 0 is the most recent).
 
-Pipeline state (`*Set*`, `Draw*`, `Dispatch*`, `Clear*` other than the render-target clear, `Begin`/`End`) is
-accepted and dropped, and `GetData` finishes every query at once (event TRUE, timestamp in ns, disjoint at 1 GHz),
-so a title's frame loop runs and presents. `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV load/store
-for every format (engines refuse random-write targets otherwise).
+Rendering is `backend/vk/dxrender.rs` (the Vulkan side) driven by `dx/render.rs` (the D3D11 state): dynamic
+rendering, every image in `GENERAL`, a host-visible arena per batch that holds the buffers and the texture
+uploads (cached by resource and version), graphics and compute pipelines cached by their state, descriptor pool
+reset per batch. A batch is submitted at 2048 draws, when the arena is full, before a host read-back and at
+present. The host copy of a resource is brought up to date from the GPU lazily (`Map`, copies, present).
+A vertex shader and a pixel shader share the descriptor sets: the pixel stage's constant buffers start at
+binding 14, its textures at 128, its samplers at 16 (`PS_*_BASE` in `translate.rs`); UAVs of a pixel shader
+are the storage images of set 3.
+
+Not done: writes to buffer UAVs are not copied back to the host buffer, geometry/hull/domain stages,
+multisampling, 1D and 3D textures, `DrawIndirect`, `DispatchIndirect`, streamed output, and draws that read
+a raw/structured buffer in a graphics stage are skipped (logged once). `GetData` finishes every query at once
+(event TRUE, timestamp in ns, disjoint at 1 GHz). `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV
+load/store for every format (engines refuse random-write targets otherwise).
+
+Stand-in: the title draws into its own screen target and binds the swap chain buffer without any draw or
+copy into it that the front end sees. When nothing wrote to the back buffer, the present shows the most recent
+target of the same size and an 8-bit format (`render::stand_in_frame`). Remove it once the missing blit is found.
+
+Debugging: `NATIV64_D3D11_LOG=1` logs each distinct draw (shaders, target, bindings), dropped draws and the
+first calls of the frame loop; `=all` logs every draw and render-target change; `=probe` reads targets back
+after each batch. `NATIV64_D3D11_TRACE=1` makes the dropped calls log once as unimplemented.
 
 ## Shaders (DXBC SM4/SM5)
 
@@ -43,7 +64,7 @@ of `shader/spirv` (no vkd3d, no dxil-spirv, no Wine).
 opcode histogram, unknown opcodes), `--spirv --stats` translates every vertex/pixel blob, validates it with
 `spirv-val` and lists the refusals by reason, `--spirv <blob> -o out.spv` writes one module.
 
-Binding model of the translation (all with binding = register):
+Binding model of the translation (binding = register, plus the pixel-stage bases described above):
 
 | Set | Contents |
 |-----|----------|

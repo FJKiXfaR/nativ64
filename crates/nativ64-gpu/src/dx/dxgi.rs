@@ -955,6 +955,9 @@ unsafe fn do_present(t: Pv, flags: u32) -> HRESULT {
     }
     c.presents.fetch_add(1, Ordering::Relaxed);
     let d = *c.desc.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() && c.presents.load(Ordering::Relaxed) <= 2 {
+        eprintln!("nativ64-gpu: DXGI present of back buffer {:#x}", c.buffer);
+    }
     if let Some((w, h, rgba)) = super::d3d11::backbuffer_rgba(c.buffer as Pv) {
         show::present(d.hwnd, w, h, &rgba);
     }
@@ -983,6 +986,9 @@ unsafe extern "win64" fn s_get_buffer(t: Pv, i: u32, iid: *const Guid, out: *mut
         return E_INVALIDARG;
     }
     // One image stands for every buffer of the chain (they are only shown through `Present`).
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        eprintln!("nativ64-gpu: DXGI GetBuffer {i} -> {:#x}", c.buffer);
+    }
     query_into(c.buffer as Pv, iid, out)
 }
 

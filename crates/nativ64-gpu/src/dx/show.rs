@@ -93,6 +93,7 @@ pub fn present(hwnd: usize, w: u32, h: u32, rgba: &[u8]) {
             if let Err(e) = crate::backend::vk::write_png(&path, w, h, rgba) {
                 eprintln!("nativ64-gpu: dump {}: {e}", path.display());
             }
+            super::render::dump_last_target(&dir, frame);
         }
     }
     let Some(gpu) = gpu() else { return };

@@ -7,8 +7,8 @@ use super::d3d11::*;
 use super::names::*;
 use super::show;
 use crate::backend::vk::dxrender::{
-    self as dr, BlendKey, BlendRt, BufSrc, Call, DepthKey, Draw, PipeKey, RasterKey, Spv, TexSrc,
-    VAttr, View,
+    self as dr, Bind, BlendKey, BlendRt, BufSrc, Call, DepthKey, Dispatch, Draw, PipeKey,
+    RasterKey, Spv, TexSrc, VAttr, View,
 };
 use crate::dxbc::{container, decode, dump, translate};
 use std::collections::HashMap;
@@ -44,6 +44,8 @@ pub struct Srv {
     _child: Child,
     /// A texture of ours (reference held), or 0.
     tex: usize,
+    /// A buffer of ours (reference held), or 0.
+    buf: usize,
     fmt: u32,
     dim: u32,
     mip: u32,
@@ -53,8 +55,11 @@ pub struct Srv {
 }
 impl Drop for Srv {
     fn drop(&mut self) {
-        // SAFETY: the reference `create_srv` took.
-        unsafe { release_ref(self.tex) };
+        // SAFETY: the references `create_srv` took.
+        unsafe {
+            release_ref(self.tex);
+            release_ref(self.buf);
+        }
     }
 }
 
@@ -71,6 +76,26 @@ impl Drop for Dsv {
     fn drop(&mut self) {
         // SAFETY: the reference `create_dsv` took.
         unsafe { release_ref(self.tex) };
+    }
+}
+
+pub struct Uav {
+    _child: Child,
+    tex: usize,
+    buf: usize,
+    fmt: u32,
+    dim: u32,
+    mip: u32,
+    layer: u32,
+    layers: u32,
+}
+impl Drop for Uav {
+    fn drop(&mut self) {
+        // SAFETY: the references `create_uav` took.
+        unsafe {
+            release_ref(self.tex);
+            release_ref(self.buf);
+        }
     }
 }
 
@@ -174,6 +199,7 @@ macro_rules! real_shader {
 }
 real_shader!(create_vertex_shader, D3D11_VERTEXSHADER, "vertex shader");
 real_shader!(create_pixel_shader, D3D11_PIXELSHADER, "pixel shader");
+real_shader!(create_compute_shader, D3D11_COMPUTESHADER, "compute shader");
 
 // ----------------------------------------------------------------------------- creators
 
@@ -223,7 +249,10 @@ pub unsafe extern "win64" fn create_input_layout(
             instance: class == 1,
         });
     }
-    *out = new_obj(t, D3D11_INPUTLAYOUT, |child| Layout { _child: child, elems }) as Pv;
+    *out = new_obj(t, D3D11_INPUTLAYOUT, |child| Layout {
+        _child: child,
+        elems,
+    }) as Pv;
     S_OK
 }
 
@@ -243,6 +272,7 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
     let mut s = Srv {
         _child: Child::new(t),
         tex: 0,
+        buf: 0,
         fmt: 0,
         dim: 0,
         mip: 0,
@@ -301,7 +331,57 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
             }
         }
     }
+    if tex.is_none() && data_of::<Buf>(res, D3D11_BUFFER).is_some() {
+        add_ref(res);
+        s.buf = res as usize;
+    }
     *out = new_obj(t, D3D11_SHADERRESOURCEVIEW, |_| s) as Pv;
+    S_OK
+}
+
+/// `CreateUnorderedAccessView(resource, desc, out)`
+pub unsafe extern "win64" fn create_uav(t: Pv, res: Pv, desc: *const u8, out: *mut Pv) -> HRESULT {
+    if res.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let mut u = Uav {
+        _child: Child::new(t),
+        tex: 0,
+        buf: 0,
+        fmt: 0,
+        dim: 1,
+        mip: 0,
+        layer: 0,
+        layers: 1,
+    };
+    if let Some(tx) = data_of::<Tex>(res, D3D11_TEXTURE2D) {
+        add_ref(res);
+        u.tex = res as usize;
+        u.fmt = tx.desc.lock().unwrap_or_else(|e| e.into_inner()).format;
+        if !desc.is_null() {
+            let f = rd(desc, 0);
+            if f != 0 {
+                u.fmt = f;
+            }
+            match rd(desc, 4) {
+                4 => u.mip = rd(desc, 8),
+                5 => {
+                    u.dim = 2;
+                    u.mip = rd(desc, 8);
+                    u.layer = rd(desc, 12);
+                    u.layers = rd(desc, 16);
+                }
+                _ => {}
+            }
+        }
+    } else if data_of::<Buf>(res, D3D11_BUFFER).is_some() {
+        add_ref(res);
+        u.buf = res as usize;
+    }
+    *out = new_obj(t, D3D11_UNORDEREDACCESSVIEW, |_| u) as Pv;
     S_OK
 }
 
@@ -358,16 +438,19 @@ pub unsafe extern "win64" fn create_sampler(t: Pv, desc: *const u8, out: *mut Pv
     for (i, w) in words.iter_mut().enumerate() {
         *w = rd(desc, i * 4);
     }
-    *out = new_obj(t, D3D11_SAMPLERSTATE, |child| SamplerS { _child: child, words }) as Pv;
+    *out = new_obj(t, D3D11_SAMPLERSTATE, |child| SamplerS {
+        _child: child,
+        words,
+    }) as Pv;
     S_OK
 }
 
 unsafe fn blend_key(desc: *const u8, rt_size: usize) -> BlendKey {
     let indep = rd(desc, 4) != 0;
     let mut key = BlendKey::default();
-    for i in 0..8 {
+    for (i, rt) in key.rts.iter_mut().enumerate() {
         let o = 8 + if indep { i * rt_size } else { 0 };
-        key.rts[i] = BlendRt {
+        *rt = BlendRt {
             enable: rd(desc, o) != 0,
             src: rd(desc, o + 4),
             dst: rd(desc, o + 8),
@@ -404,9 +487,9 @@ pub unsafe extern "win64" fn create_blend1(t: Pv, desc: *const u8, out: *mut Pv)
     }
     let mut key = BlendKey::default();
     let indep = rd(desc, 4) != 0;
-    for i in 0..8 {
+    for (i, rt) in key.rts.iter_mut().enumerate() {
         let o = 8 + (if indep { i } else { 0 }) * 40;
-        key.rts[i] = BlendRt {
+        *rt = BlendRt {
             enable: rd(desc, o) != 0,
             src: rd(desc, o + 8),
             dst: rd(desc, o + 12),
@@ -428,7 +511,14 @@ pub unsafe extern "win64" fn create_depth_stencil(t: Pv, desc: *const u8, out: *
     if out.is_null() {
         return S_FALSE;
     }
-    let face = |o: usize| [rd(desc, o), rd(desc, o + 4), rd(desc, o + 8), rd(desc, o + 12)];
+    let face = |o: usize| {
+        [
+            rd(desc, o),
+            rd(desc, o + 4),
+            rd(desc, o + 8),
+            rd(desc, o + 12),
+        ]
+    };
     let key = DepthKey {
         enable: rd(desc, 0) != 0,
         write: rd(desc, 4) != 0,
@@ -439,7 +529,10 @@ pub unsafe extern "win64" fn create_depth_stencil(t: Pv, desc: *const u8, out: *
         front: face(20),
         back: face(36),
     };
-    *out = new_obj(t, D3D11_DEPTHSTENCILSTATE, |child| DepthS { _child: child, key }) as Pv;
+    *out = new_obj(t, D3D11_DEPTHSTENCILSTATE, |child| DepthS {
+        _child: child,
+        key,
+    }) as Pv;
     S_OK
 }
 
@@ -481,6 +574,12 @@ pub struct State {
     srv: [[usize; 128]; 2],
     smp: [[usize; 16]; 2],
     pub dsv: usize,
+    om_uav: [usize; 8],
+    cs: usize,
+    cs_cb: [usize; 14],
+    cs_srv: [usize; 128],
+    cs_smp: [usize; 16],
+    cs_uav: [usize; 8],
     blend: usize,
     blend_factor: [f32; 4],
     ds: usize,
@@ -488,6 +587,12 @@ pub struct State {
     rs: usize,
     viewport: Option<[f32; 6]>,
     scissor: Option<[i32; 4]>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl State {
@@ -503,6 +608,12 @@ impl State {
             srv: [[0; 128]; 2],
             smp: [[0; 16]; 2],
             dsv: 0,
+            om_uav: [0; 8],
+            cs: 0,
+            cs_cb: [0; 14],
+            cs_srv: [0; 128],
+            cs_smp: [0; 16],
+            cs_uav: [0; 8],
             blend: 0,
             blend_factor: [1.0; 4],
             ds: 0,
@@ -522,7 +633,18 @@ impl State {
             &mut self.blend,
             &mut self.ds,
             &mut self.rs,
+            &mut self.cs,
         ];
+        for s in self
+            .cs_cb
+            .iter_mut()
+            .chain(self.cs_srv.iter_mut())
+            .chain(self.cs_smp.iter_mut())
+            .chain(self.cs_uav.iter_mut())
+            .chain(self.om_uav.iter_mut())
+        {
+            all.push(s);
+        }
         for s in self.vb.iter_mut() {
             all.push(&mut s.0);
         }
@@ -596,6 +718,9 @@ macro_rules! setters {
     )* };
 }
 setters! {
+    cs_set_cb => |s, a, n, p| put_run(&mut s.cs_cb, a, n, p);
+    cs_set_srv => |s, a, n, p| put_run(&mut s.cs_srv, a, n, p);
+    cs_set_smp => |s, a, n, p| put_run(&mut s.cs_smp, a, n, p);
     vs_set_cb => |s, a, n, p| put_run(&mut s.cb[0], a, n, p);
     ps_set_cb => |s, a, n, p| put_run(&mut s.cb[1], a, n, p);
     vs_set_srv => |s, a, n, p| put_run(&mut s.srv[0], a, n, p);
@@ -605,11 +730,47 @@ setters! {
 }
 
 /// `VSSetConstantBuffers1(start, n, buffers, firstConstant, numConstants)`
-pub unsafe extern "win64" fn vs_set_cb1(t: Pv, a: u32, n: u32, p: *const Pv, _f: *const u32, _c: *const u32) {
+pub unsafe extern "win64" fn vs_set_cb1(
+    t: Pv,
+    a: u32,
+    n: u32,
+    p: *const Pv,
+    _f: *const u32,
+    _c: *const u32,
+) {
     vs_set_cb(t, a, n, p)
 }
-pub unsafe extern "win64" fn ps_set_cb1(t: Pv, a: u32, n: u32, p: *const Pv, _f: *const u32, _c: *const u32) {
+pub unsafe extern "win64" fn ps_set_cb1(
+    t: Pv,
+    a: u32,
+    n: u32,
+    p: *const Pv,
+    _f: *const u32,
+    _c: *const u32,
+) {
     ps_set_cb(t, a, n, p)
+}
+
+pub unsafe extern "win64" fn cs_set_cb1(
+    t: Pv,
+    a: u32,
+    n: u32,
+    p: *const Pv,
+    _f: *const u32,
+    _c: *const u32,
+) {
+    cs_set_cb(t, a, n, p)
+}
+pub unsafe extern "win64" fn cs_set_shader(t: Pv, sh: Pv, _i: *const Pv, _n: u32) {
+    if let Some(mut s) = st(t) {
+        put(&mut s.cs, sh);
+    }
+}
+/// `CSSetUnorderedAccessViews(start, n, views, initialCounts)`
+pub unsafe extern "win64" fn cs_set_uavs(t: Pv, a: u32, n: u32, p: *const Pv, _counts: *const u32) {
+    if let Some(mut s) = st(t) {
+        put_run(&mut s.cs_uav, a, n, p);
+    }
 }
 
 pub unsafe extern "win64" fn vs_set_shader(t: Pv, sh: Pv, _i: *const Pv, _n: u32) {
@@ -633,7 +794,14 @@ pub unsafe extern "win64" fn ia_set_topology(t: Pv, topo: u32) {
     }
 }
 /// `IASetVertexBuffers(start, n, buffers, strides, offsets)`
-pub unsafe extern "win64" fn ia_set_vb(t: Pv, a: u32, n: u32, b: *const Pv, strides: *const u32, offs: *const u32) {
+pub unsafe extern "win64" fn ia_set_vb(
+    t: Pv,
+    a: u32,
+    n: u32,
+    b: *const Pv,
+    strides: *const u32,
+    offs: *const u32,
+) {
     let Some(mut s) = st(t) else { return };
     for i in 0..n as usize {
         let Some(slot) = s.vb.get_mut(a as usize + i) else {
@@ -644,7 +812,11 @@ pub unsafe extern "win64" fn ia_set_vb(t: Pv, a: u32, n: u32, b: *const Pv, stri
         } else {
             put(&mut slot.0, *b.add(i));
         }
-        slot.1 = if strides.is_null() { 0 } else { *strides.add(i) };
+        slot.1 = if strides.is_null() {
+            0
+        } else {
+            *strides.add(i)
+        };
         slot.2 = if offs.is_null() { 0 } else { *offs.add(i) };
     }
 }
@@ -697,6 +869,16 @@ pub unsafe extern "win64" fn rs_set_scissors(t: Pv, n: u32, r: *const i32) {
         };
     }
 }
+/// `OMSetRenderTargetsAndUnorderedAccessViews`'s UAV half.
+pub unsafe fn set_om_uavs(t: Pv, start: u32, n: u32, p: *const Pv) {
+    if n == u32::MAX {
+        return;
+    }
+    if let Some(mut s) = st(t) {
+        put_run(&mut s.om_uav, start, n, p);
+    }
+}
+
 /// Recorded by `OMSetRenderTargets`.
 pub unsafe fn set_dsv(t: Pv, dsv: Pv) {
     if let Some(mut s) = st(t) {
@@ -741,12 +923,78 @@ pub fn sync_texture(t: &Tex) {
     dr::existing(|r| r.sync_to_host(&src, &mut px[..]));
 }
 
+/// The textures the last draws rendered into, most recent last (for `NATIV64_DUMP_FRAMES`).
+static LAST_TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The most recent drawn target of the size and a 8-bit format of a back buffer nothing wrote to:
+/// the title renders into its own screen target and the swap chain is presented without a copy
+/// being seen yet, so show that target rather than black. Stand-in until the missing blit is found.
+pub fn stand_in_frame(w: u32, h: u32) -> Option<Vec<u8>> {
+    let ids = LAST_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for p in ids.iter().rev() {
+        // SAFETY: `forget_texture` removes the pointer before a texture goes away.
+        let t = unsafe { &*(*p as *const Tex) };
+        let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+        if d.width != w || d.height != h || !matches!(d.format, 27..=29 | 87 | 88 | 91 | 93) {
+            continue;
+        }
+        sync_texture(t);
+        let px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
+        if !px.is_empty() {
+            return Some(super::d3d11::to_rgba8(d.format, &px));
+        }
+    }
+    None
+}
+
+/// Writes the recently drawn targets next to the presented frame (`target_NNNNN_K.png`, K = 0 for
+/// the most recent), so a pass that does not end in the swap chain can still be looked at.
+pub fn dump_last_target(dir: &std::path::Path, frame: u64) {
+    let ids = LAST_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for (k, p) in ids.iter().rev().enumerate() {
+        // SAFETY: `forget_texture` removes the pointer before a texture goes away.
+        let t = unsafe { &*(*p as *const Tex) };
+        sync_texture(t);
+        let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+        let px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
+        if px.is_empty() {
+            continue;
+        }
+        let rgba = to_rgba8(d.format, &px);
+        let _ = std::fs::create_dir_all(dir);
+        let _ = crate::backend::vk::write_png(
+            &dir.join(format!("target_{frame:05}_{k}.png")),
+            d.width,
+            d.height,
+            &rgba,
+        );
+    }
+}
+
 pub fn forget_texture(t: &Tex) {
     let id = tex_id(t);
+    LAST_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&x| x != id);
     dr::existing(|r| r.forget_texture(id));
 }
 
-fn view_of(tex: usize, fmt: u32, dim: u32, mip: u32, mips: u32, layer: u32, layers: u32) -> Option<View> {
+fn view_of(
+    tex: usize,
+    fmt: u32,
+    dim: u32,
+    mip: u32,
+    mips: u32,
+    layer: u32,
+    layers: u32,
+) -> Option<View> {
     // SAFETY: `tex` is a texture object the state holds a reference on.
     let t = unsafe { data_of::<Tex>(tex as Pv, D3D11_TEXTURE2D)? };
     let px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
@@ -789,7 +1037,15 @@ pub unsafe fn clear_rtv(view: Pv, color: [f32; 4]) -> bool {
             None => return false,
         }
     };
-    let Some(view) = view_of(v.tex, fmt, if v.layers > 1 { 2 } else { 1 }, v.mip, 1, v.layer, v.layers) else {
+    let Some(view) = view_of(
+        v.tex,
+        fmt,
+        if v.layers > 1 { 2 } else { 1 },
+        v.mip,
+        1,
+        v.layer,
+        v.layers,
+    ) else {
         return false;
     };
     dr::with(Some(gpu), |r| r.clear_color(&view, color)).is_some()
@@ -813,8 +1069,17 @@ fn log_draw(what: &str) {
     if std::env::var_os("NATIV64_D3D11_LOG").is_none() {
         return;
     }
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) < 400 {
+    // One line per distinct (shaders, target) pair, then only the first of each.
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let key: String = what.split(" call ").next().unwrap_or(what).into();
+    let all = std::env::var("NATIV64_D3D11_LOG").is_ok_and(|v| v == "all");
+    let new = all
+        || SEEN
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    if new {
         eprintln!("nativ64-gpu: D3D11 draw {what}");
     }
 }
@@ -822,7 +1087,11 @@ fn log_draw(what: &str) {
 fn warn_once(msg: String) {
     static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
-    if seen.lock().unwrap_or_else(|e| e.into_inner()).insert(msg.clone()) {
+    if seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(msg.clone())
+    {
         eprintln!("nativ64-gpu: D3D11 draw dropped: {msg}");
     }
 }
@@ -837,19 +1106,30 @@ unsafe fn issue(t: Pv, call: Call) {
     let target = data_of::<Rtv>(rtvs[0] as Pv, D3D11_RTV)
         .and_then(|v| view_of(v.tex, 0, 1, 0, 1, 0, 1))
         .map_or(String::from("none"), |v| {
-            format!("{}x{} fmt {} bind {:#x}", v.tex.w, v.tex.h, v.tex.format, v.tex.bind)
+            format!(
+                "{}x{} fmt {} bind {:#x}",
+                v.tex.w, v.tex.h, v.tex.format, v.tex.bind
+            )
         });
     let Some(vs) = data_of::<Shader>(s.vs as Pv, D3D11_VERTEXSHADER) else {
         return warn_once("no vertex shader".into());
     };
     let Some(vspv) = vs.spv.as_deref() else {
-        return warn_once(format!("vertex shader {:016x} not translated (target {target})", vs.hash));
+        return warn_once(format!(
+            "vertex shader {:016x} not translated (target {target})",
+            vs.hash
+        ));
     };
     let ps = data_of::<Shader>(s.ps as Pv, D3D11_PIXELSHADER);
     let pspv = match ps {
         Some(p) => match p.spv.as_deref() {
             Some(x) => Some(x),
-            None => return warn_once(format!("pixel shader {:016x} not translated (target {target})", p.hash)),
+            None => {
+                return warn_once(format!(
+                    "pixel shader {:016x} not translated (target {target})",
+                    p.hash
+                ))
+            }
         },
         None => None,
     };
@@ -870,8 +1150,17 @@ unsafe fn issue(t: Pv, call: Call) {
                 None => 0,
             }
         };
-        let view = view_of(v.tex, fmt, if v.layers > 1 { 2 } else { 1 }, v.mip, 1, v.layer, v.layers);
-        colors.push(crate::backend::vk::dxrender::vk_format(fmt).map_or(0, |f| ash::vk::Format::as_raw(f)));
+        let view = view_of(
+            v.tex,
+            fmt,
+            if v.layers > 1 { 2 } else { 1 },
+            v.mip,
+            1,
+            v.layer,
+            v.layers,
+        );
+        colors
+            .push(crate::backend::vk::dxrender::vk_format(fmt).map_or(0, ash::vk::Format::as_raw));
         views.push(view);
     }
     while views.last().is_some_and(|v| v.is_none()) {
@@ -891,8 +1180,14 @@ unsafe fn issue(t: Pv, call: Call) {
         .flatten()
         .next()
         .map(|v| ((v.tex.w >> v.mip).max(1), (v.tex.h >> v.mip).max(1)))
-        .or_else(|| dsv.as_ref().map(|v| ((v.tex.w >> v.mip).max(1), (v.tex.h >> v.mip).max(1))));
-    let Some((rw, rh)) = rt_dims else {
+        .or_else(|| {
+            dsv.as_ref()
+                .map(|v| ((v.tex.w >> v.mip).max(1), (v.tex.h >> v.mip).max(1)))
+        });
+    let vp_dims = s
+        .viewport
+        .map(|v| (v[2].max(1.0) as u32, v[3].max(1.0) as u32));
+    let Some((rw, rh)) = rt_dims.or(vp_dims) else {
         return warn_once("no render target bound".into());
     };
     // Vertex input.
@@ -916,7 +1211,9 @@ unsafe fn issue(t: Pv, call: Call) {
                 instance: e.instance,
             });
         } else {
-            warn_once(format!("vertex input {name}{index} not in the input layout"));
+            warn_once(format!(
+                "vertex input {name}{index} not in the input layout"
+            ));
         }
     }
     let mut strides: Vec<(u32, u32)> = Vec::new();
@@ -946,7 +1243,10 @@ unsafe fn issue(t: Pv, call: Call) {
     if let Some(p) = pspv {
         uses.extend(p.uses.iter().copied());
     }
-    if let Some(u) = uses.iter().find(|u| u.0 > 2 || u.2 == 255) {
+    if let Some(u) = uses
+        .iter()
+        .find(|u| u.0 > 3 || u.2 == 255 || (u.0 < 3 && u.2 >= 100))
+    {
         return warn_once(format!(
             "shaders {:016x}/{:016x} use set {} binding {} (storage buffers and UAVs are not bound yet)",
             vs.hash,
@@ -957,7 +1257,7 @@ unsafe fn issue(t: Pv, call: Call) {
     }
     uses.sort_unstable();
     uses.dedup_by_key(|u| (u.0, u.1));
-    let (mut cbs, mut srvs, mut smps) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut cbs, mut srvs, mut smps, mut uavs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for &(set, b, _, _) in &uses {
         match set {
             0 => {
@@ -970,9 +1270,19 @@ unsafe fn issue(t: Pv, call: Call) {
                     .and_then(|v| view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers));
                 srvs.push((b, v));
             }
+            3 => {
+                let v = data_of::<Uav>(
+                    s.om_uav[(b as usize).min(7)] as Pv,
+                    D3D11_UNORDEREDACCESSVIEW,
+                )
+                .filter(|u| u.tex != 0)
+                .and_then(|u| view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers));
+                uavs.push((b, v));
+            }
             2 => {
                 let (stage, slot) = if b < 16 { (0, b) } else { (1, b - 16) };
-                let w = data_of::<SamplerS>(s.smp[stage][slot as usize] as Pv, D3D11_SAMPLERSTATE).map(|x| x.words);
+                let w = data_of::<SamplerS>(s.smp[stage][slot as usize] as Pv, D3D11_SAMPLERSTATE)
+                    .map(|x| x.words);
                 smps.push((b, w));
             }
             _ => {}
@@ -1018,9 +1328,7 @@ unsafe fn issue(t: Pv, call: Call) {
     } else {
         depth
     };
-    let scissor = rast
-        .filter(|r| r.scissor)
-        .and_then(|_| s.scissor);
+    let scissor = rast.filter(|r| r.scissor).and_then(|_| s.scissor);
     let key = PipeKey {
         vs: vs.hash,
         ps: ps.map_or(0, |p| p.hash),
@@ -1033,9 +1341,11 @@ unsafe fn issue(t: Pv, call: Call) {
         colors,
         depth_fmt,
     };
-    let vp = s.viewport.unwrap_or([0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0]);
+    let vp = s
+        .viewport
+        .unwrap_or([0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0]);
     log_draw(&format!(
-        "vs {:016x} ps {:016x} topo {} target {rw}x{rh} fmt {:?} depth {} call {} vp {:?} sc {:?} vbs {:?} cbs {:?} srvs {:?} blend0 {:?} ds {:?} raster {:?}",
+        "vs {:016x} ps {:016x} topo {} target {target} (view {rw}x{rh}) fmt {:?} depth {} call {} vp {:?} sc {:?} vbs {:?} cbs {:?} srvs {:?} blend0 {:?} ds {:?} raster {:?} uavs {:?}",
         key.vs,
         key.ps,
         key.topo,
@@ -1052,8 +1362,61 @@ unsafe fn issue(t: Pv, call: Call) {
         srvs.iter().map(|c| (c.0, c.1.as_ref().map(|v| (v.tex.w, v.tex.h, v.tex.format)))).collect::<Vec<_>>(),
         key.blend.rts[0],
         key.depth,
-        key.raster
+        key.raster,
+        uavs.iter().map(|u| (u.0, u.1.as_ref().map(|v| (v.tex.id, v.tex.w, v.tex.h, v.tex.format)))).collect::<Vec<_>>()
     ));
+    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 6 {
+            let hex = |p: *const u8, n: usize| -> String {
+                (0..n)
+                    .map(|i| format!("{:02x}", unsafe { *p.add(i) }))
+                    .collect()
+            };
+            for c in cbs.iter().flat_map(|c| c.1) {
+                eprintln!(
+                    "nativ64-gpu: D3D11   cbuffer {:#x}: {}",
+                    c.id,
+                    hex(c.data, c.len.min(48))
+                );
+            }
+            for v in &vbs {
+                eprintln!(
+                    "nativ64-gpu: D3D11   vb slot {}: {}",
+                    v.0,
+                    hex(v.1.data, v.1.len.min(48))
+                );
+            }
+            if let Some(i) = &ib {
+                eprintln!(
+                    "nativ64-gpu: D3D11   ib: {}",
+                    hex(i.0.data, i.0.len.min(24))
+                );
+            }
+            for (b, v) in &srvs {
+                if let Some(v) = v {
+                    let n = v.tex.len;
+                    let mid = if n > 64 { n / 2 } else { 0 };
+                    eprintln!(
+                        "nativ64-gpu: D3D11   srv {b}: {}x{} fmt {} len {} head {} mid {}",
+                        v.tex.w,
+                        v.tex.h,
+                        v.tex.format,
+                        n,
+                        hex(v.tex.data, n.min(16)),
+                        if n > 0 {
+                            hex(
+                                unsafe { v.tex.data.add(mid) },
+                                n.saturating_sub(mid).min(16),
+                            )
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }
+        }
+    }
     let d = Draw {
         key,
         vs: vspv,
@@ -1063,6 +1426,7 @@ unsafe fn issue(t: Pv, call: Call) {
         cbs,
         srvs,
         smps,
+        uavs,
         rtvs: views,
         dsv,
         viewport: vp,
@@ -1072,7 +1436,17 @@ unsafe fn issue(t: Pv, call: Call) {
         call,
     };
     drop(s);
-    dr::with(Some(gpu), |r| r.draw(&d));
+    let first = d.rtvs.iter().flatten().next().map(|v| v.tex.id);
+    if dr::with(Some(gpu), |r| r.draw(&d)) == Some(true) {
+        if let Some(id) = first {
+            let mut l = LAST_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+            l.retain(|&x| x != id);
+            l.push(id);
+            if l.len() > 6 {
+                l.remove(0);
+            }
+        }
+    }
 }
 
 pub unsafe extern "win64" fn c_draw(t: Pv, n: u32, first: u32) {
@@ -1098,7 +1472,13 @@ pub unsafe extern "win64" fn c_draw_indexed(t: Pv, n: u32, first: u32, base: i32
         },
     )
 }
-pub unsafe extern "win64" fn c_draw_instanced(t: Pv, n: u32, inst: u32, first: u32, first_inst: u32) {
+pub unsafe extern "win64" fn c_draw_instanced(
+    t: Pv,
+    n: u32,
+    inst: u32,
+    first: u32,
+    first_inst: u32,
+) {
     issue(
         t,
         Call::Draw {
@@ -1127,4 +1507,83 @@ pub unsafe extern "win64" fn c_draw_indexed_instanced(
             first_instance: first_inst,
         },
     )
+}
+
+pub unsafe extern "win64" fn c_dispatch(t: Pv, x: u32, y: u32, z: u32) {
+    let Some(ctx) = data_of::<Ctx>(t, D3D11_CONTEXT) else {
+        return;
+    };
+    let Some(gpu) = show::gpu() else { return };
+    let s = ctx.st.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cs) = data_of::<Shader>(s.cs as Pv, D3D11_COMPUTESHADER) else {
+        return warn_once("no compute shader".into());
+    };
+    let Some(spv) = cs.spv.as_deref() else {
+        return warn_once(format!("compute shader {:016x} not translated", cs.hash));
+    };
+    let (mut cbs, mut srvs, mut smps, mut uavs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &(set, b, _, _) in &spv.uses {
+        match set {
+            0 => cbs.push((b, buf_src(s.cs_cb[(b as usize).min(13)]))),
+            1 => {
+                let bind = match data_of::<Srv>(
+                    s.cs_srv[(b as usize).min(127)] as Pv,
+                    D3D11_SHADERRESOURCEVIEW,
+                ) {
+                    Some(v) if v.tex != 0 => {
+                        view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers)
+                            .map_or(Bind::None, Bind::Tex)
+                    }
+                    Some(v) if v.buf != 0 => buf_src(v.buf).map_or(Bind::None, Bind::Buf),
+                    _ => Bind::None,
+                };
+                srvs.push((b, bind));
+            }
+            2 => {
+                let w =
+                    data_of::<SamplerS>(s.cs_smp[(b as usize).min(15)] as Pv, D3D11_SAMPLERSTATE)
+                        .map(|x| x.words);
+                smps.push((b, w));
+            }
+            _ => {
+                let slot = (if b >= 64 { b - 64 } else { b } as usize).min(7);
+                let bind = match data_of::<Uav>(s.cs_uav[slot] as Pv, D3D11_UNORDEREDACCESSVIEW) {
+                    Some(u) if u.tex != 0 && b < 64 => {
+                        view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers)
+                            .map_or(Bind::None, Bind::Tex)
+                    }
+                    Some(u) if u.buf != 0 && b < 64 => buf_src(u.buf).map_or(Bind::None, Bind::Buf),
+                    _ => Bind::None,
+                };
+                uavs.push((b, bind));
+            }
+        }
+    }
+    log_draw(&format!(
+        "compute {:016x} groups {x}x{y}x{z} uses {:?} uavs {:?} srvs {:?}",
+        cs.hash,
+        spv.uses,
+        uavs.iter()
+            .map(|u: &(u32, Bind)| match &u.1 {
+                Bind::Tex(v) => (u.0, v.tex.id, v.tex.w, v.tex.h, v.tex.format, v.dim),
+                _ => (u.0, 0, 0, 0, 0, 0),
+            })
+            .collect::<Vec<_>>(),
+        srvs.iter()
+            .map(|u: &(u32, Bind)| match &u.1 {
+                Bind::Tex(v) => (u.0, v.tex.id, v.tex.w, v.tex.h, v.tex.format, v.dim),
+                _ => (u.0, 0, 0, 0, 0, 0),
+            })
+            .collect::<Vec<_>>()
+    ));
+    drop(s);
+    let d = Dispatch {
+        cs: spv,
+        cbs,
+        srvs,
+        smps,
+        uavs,
+        groups: [x, y, z],
+    };
+    dr::with(Some(gpu), |r| r.dispatch(&d));
 }
