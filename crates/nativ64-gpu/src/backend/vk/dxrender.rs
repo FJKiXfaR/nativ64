@@ -27,6 +27,10 @@ pub struct TexSrc {
     pub ver: u64,
     pub w: u32,
     pub h: u32,
+    /// Depth of a 3D texture (1 otherwise).
+    pub depth: u32,
+    /// Resource dimension: 1, 2 or 3.
+    pub dim: u32,
     pub mips: u32,
     pub layers: u32,
     /// DXGI format of the resource.
@@ -40,7 +44,83 @@ pub struct TexSrc {
     pub subs: Vec<(usize, u32, u32)>,
 }
 
-/// A view of a texture: format (DXGI), kind (1 2D, 2 2D array, 3 cube, 4 cube array), range.
+impl TexSrc {
+    /// The mip count (0 in the description: the full chain).
+    pub fn mip_count(&self) -> u32 {
+        if self.mips == 0 {
+            32 - self.w.max(self.h).max(self.depth).max(1).leading_zeros()
+        } else {
+            self.mips
+        }
+    }
+    /// Array layers of the image (a 3D texture has one).
+    fn image_layers(&self) -> u32 {
+        if self.dim == 3 {
+            1
+        } else {
+            self.layers.max(1)
+        }
+    }
+    /// Depth slices of mip `m`.
+    fn depth_of(&self, m: u32) -> u32 {
+        if self.dim == 3 {
+            (self.depth >> m).max(1)
+        } else {
+            1
+        }
+    }
+    fn key(&self) -> ImageKey {
+        (
+            self.w,
+            self.h,
+            self.depth,
+            self.dim,
+            self.mips,
+            self.layers,
+            self.format,
+            self.bind,
+            self.misc,
+        )
+    }
+    /// Buffer-image copy regions for every subresource, the host layout starting at `base`.
+    fn regions(&self, base: u64, aspect: vk::ImageAspectFlags) -> Option<Vec<vk::BufferImageCopy>> {
+        let bw = if is_compressed(self.format) { 4 } else { 1 };
+        let &(_, p0, _) = self.subs.first()?;
+        // bytes per texel (block) from the first row: pitch / blocks per row
+        let texel = (p0 / self.w.div_ceil(bw).max(1)).max(1);
+        let mips = self.mip_count();
+        let mut regions = Vec::new();
+        for (i, &(off, pitch, rows)) in self.subs.iter().enumerate() {
+            let (layer, mip) = (i as u32 / mips, i as u32 % mips);
+            if layer >= self.image_layers() {
+                break;
+            }
+            let depth = self.depth_of(mip);
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(base + off as u64)
+                    .buffer_row_length((pitch / texel) * bw)
+                    .buffer_image_height(rows / depth * bw)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(aspect)
+                            .mip_level(mip)
+                            .base_array_layer(layer)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: (self.w >> mip).max(1),
+                        height: (self.h >> mip).max(1),
+                        depth,
+                    }),
+            );
+        }
+        Some(regions)
+    }
+}
+
+/// A view of a texture: format (DXGI), kind (1 2D, 2 2D array, 3 cube, 4 cube array, 5 3D,
+/// 6 1D, 7 1D array), range. A 2D kind on a 3D texture views its depth slices as layers.
 #[derive(Clone)]
 pub struct View {
     pub tex: TexSrc,
@@ -59,6 +139,8 @@ pub struct BufSrc {
     pub ver: u64,
     pub data: *const u8,
     pub len: usize,
+    /// DXGI format of a typed buffer view (`Buffer<T>`, `RWBuffer<T>`); 0 otherwise.
+    pub fmt: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -149,6 +231,10 @@ pub enum Call {
         base_vertex: i32,
         first_instance: u32,
     },
+    /// `DrawInstancedIndirect`: the arguments are read by the GPU from `args` at `offset`.
+    Indirect { args: BufSrc, offset: u32 },
+    /// `DrawIndexedInstancedIndirect`.
+    IndexedIndirect { args: BufSrc, offset: u32 },
 }
 
 /// What a compute shader's slot holds.
@@ -165,6 +251,8 @@ pub struct Dispatch<'a> {
     pub smps: Vec<(u32, Option<[u32; 13]>)>,
     pub uavs: Vec<(u32, Bind)>,
     pub groups: [u32; 3],
+    /// `DispatchIndirect`: the group counts are read by the GPU from this buffer and offset.
+    pub indirect: Option<(BufSrc, u32)>,
 }
 
 pub struct Draw<'a> {
@@ -426,6 +514,37 @@ fn sampler_info(
     s
 }
 
+fn index_type(wide: bool) -> vk::IndexType {
+    if wide {
+        vk::IndexType::UINT32
+    } else {
+        vk::IndexType::UINT16
+    }
+}
+
+/// Buffers that shaders read as storage can also be typed (texel) buffers or indirect arguments.
+fn texel_usage(usage: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
+    if usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
+        vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+    } else {
+        vk::BufferUsageFlags::empty()
+    }
+}
+
+/// Bytes per element of a typed buffer view of DXGI format `f`.
+fn texel_bytes(f: u32) -> u64 {
+    match f {
+        1..=4 => 16,
+        5..=8 => 12,
+        9..=22 => 8,
+        48..=58 | 85 | 86 => 2,
+        60..=65 => 1,
+        _ => 4,
+    }
+}
+
 // ------------------------------------------------------------------------------ SPIR-V scan
 
 /// (set, binding, Dim, arrayed) of the resources a module declares.
@@ -480,8 +599,10 @@ pub fn scan_bindings(words: &[u32]) -> Vec<(u32, u32, u32, bool)> {
 
 // ------------------------------------------------------------------------------ renderer
 
+type ImageKey = (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+
 struct GImg {
-    key: (u32, u32, u32, u32, u32, u32, u32),
+    key: ImageKey,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,
@@ -506,6 +627,22 @@ type DummyImage = (
     vk::DeviceMemory,
     HashMap<(u32, bool), vk::ImageView>,
 );
+
+/// A buffer the GPU writes (an unordered access view was bound on it): it lives in its own
+/// memory across batches, so later passes and frames read what the shaders wrote. The host copy
+/// is brought up to date only when the title touches it (`buffer_to_host`).
+struct GBuf {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    len: usize,
+    /// Host version last copied in.
+    uploaded: u64,
+    /// Written by the GPU since the host copy was taken.
+    dirty: bool,
+    /// Referenced by the batch being recorded.
+    used: bool,
+}
 
 struct Retired {
     images: Vec<RetiredImage>,
@@ -536,13 +673,18 @@ pub struct DxRender {
     sets_used: u32,
     draws: u32,
     images: HashMap<usize, GImg>,
+    gbufs: HashMap<usize, GBuf>,
+    /// Texel buffer views of the batch (destroyed at the flush).
+    bviews: Vec<vk::BufferView>,
+    /// The texel buffer descriptors of the draw or dispatch being recorded.
+    texels: Vec<(u32, u32, vk::DescriptorType, vk::BufferView)>,
     retired: Retired,
     modules: HashMap<u64, vk::ShaderModule>,
     pipes: HashMap<PipeKey, Option<GraphicsPipe>>,
     samplers: HashMap<[u32; 13], vk::Sampler>,
     compute: HashMap<ComputeKey, Option<ComputePipe>>,
-    dummy_storage: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
-    dummy: Option<DummyImage>,
+    /// Zero images by (class: 0 1D, 1 2D, 2 3D; storage).
+    dummies: HashMap<(u32, bool), DummyImage>,
     dummy_buf: Option<(vk::Buffer, vk::DeviceMemory)>,
     dummy_sampler: vk::Sampler,
     logged: std::collections::HashSet<String>,
@@ -655,13 +797,15 @@ impl DxRender {
                 sets_used: 0,
                 draws: 0,
                 images: HashMap::new(),
+                gbufs: HashMap::new(),
+                bviews: Vec::new(),
+                texels: Vec::new(),
                 retired: Retired { images: Vec::new() },
                 modules: HashMap::new(),
                 pipes: HashMap::new(),
                 samplers: HashMap::new(),
                 compute: HashMap::new(),
-                dummy_storage: None,
-                dummy: None,
+                dummies: HashMap::new(),
                 dummy_buf: None,
                 dummy_sampler,
                 logged: Default::default(),
@@ -691,6 +835,14 @@ impl DxRender {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
                 descriptor_count: MAX_DRAWS * 144,
             },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                descriptor_count: MAX_DRAWS * 16,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                descriptor_count: MAX_DRAWS * 8,
+            },
         ];
         vk_try(
             "vkCreateDescriptorPool",
@@ -714,7 +866,7 @@ impl DxRender {
             d.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size)
-                    .usage(usage | vk::BufferUsageFlags::TRANSFER_DST),
+                    .usage(usage | vk::BufferUsageFlags::TRANSFER_DST | texel_usage(usage)),
                 None,
             ),
         )?;
@@ -802,6 +954,10 @@ impl DxRender {
 
     /// Submits the batch and waits for it; arena, descriptors and temporaries are reusable.
     pub fn flush(&mut self) {
+        // Nothing recorded uses a resident buffer past this point.
+        for g in self.gbufs.values_mut() {
+            g.used = false;
+        }
         if !self.recording {
             return;
         }
@@ -816,6 +972,13 @@ impl DxRender {
         let d = &self.gpu.device;
         // SAFETY: the command buffer is recording; the fence is unsignalled.
         unsafe {
+            // What the shaders wrote into resident buffers becomes visible to host reads.
+            let m = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            d.cmd_pipeline_barrier2(self.cb, &vk::DependencyInfo::default().memory_barriers(&m));
             if let Err(e) = d.end_command_buffer(self.cb) {
                 self.note(format!("vkEndCommandBuffer: {e}"));
             } else {
@@ -836,6 +999,9 @@ impl DxRender {
             }
             let _ = d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty());
             let _ = d.reset_descriptor_pool(self.dpool, vk::DescriptorPoolResetFlags::empty());
+            for v in self.bviews.drain(..) {
+                d.destroy_buffer_view(v, None);
+            }
             for (b, m) in self.temps.drain(..) {
                 d.destroy_buffer(b, None);
                 d.free_memory(m, None);
@@ -855,8 +1021,119 @@ impl DxRender {
         self.draws = 0;
     }
 
-    /// Where a copy of the buffer's bytes sits for this batch.
+    /// Makes `b` a resident buffer (it is about to be written by a shader).
+    fn make_resident(&mut self, b: &BufSrc) -> FR<()> {
+        if b.len == 0 {
+            return Ok(());
+        }
+        if let Some(g) = self.gbufs.get(&b.id) {
+            if g.len == b.len {
+                return Ok(());
+            }
+            let g = self.gbufs.remove(&b.id).unwrap();
+            self.temps.push((g.buffer, g.memory));
+        }
+        // SAFETY: a host-visible buffer owned by the map entry until `forget_buffer`.
+        let (buffer, memory, ptr) = unsafe {
+            Self::host_buffer(
+                self.gpu,
+                b.len.next_multiple_of(16) as u64,
+                vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )?
+        };
+        // SAFETY: the mapping holds `len` bytes; the source is the title's live storage.
+        unsafe {
+            if b.data.is_null() {
+                std::ptr::write_bytes(ptr, 0, b.len);
+            } else {
+                std::ptr::copy_nonoverlapping(b.data, ptr, b.len);
+            }
+        }
+        self.gbufs.insert(
+            b.id,
+            GBuf {
+                buffer,
+                memory,
+                ptr,
+                len: b.len,
+                uploaded: b.ver,
+                dirty: false,
+                used: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Marks the resident buffers among `binds` as written by the GPU.
+    fn wrote(&mut self, binds: &[(u32, Bind)]) {
+        for (_, r) in binds {
+            if let Bind::Buf(s) = r {
+                if let Some(g) = self.gbufs.get_mut(&s.id) {
+                    g.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Whether the GPU wrote the buffer since the host copy was taken.
+    pub fn buffer_dirty(&self, id: usize) -> bool {
+        self.gbufs.get(&id).is_some_and(|g| g.dirty)
+    }
+
+    /// Copies what the GPU wrote into the host copy `dst` (after finishing the batch that wrote
+    /// it); the host copy is then current, `ver` its version.
+    pub fn buffer_to_host(&mut self, id: usize, ver: u64, dst: &mut [u8]) {
+        if !self.buffer_dirty(id) {
+            return;
+        }
+        if self.gbufs.get(&id).is_some_and(|g| g.used) {
+            self.flush();
+        }
+        let g = self.gbufs.get_mut(&id).unwrap();
+        let n = g.len.min(dst.len());
+        // SAFETY: the batch that wrote it finished (flush waits); the mapping holds `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(g.ptr, dst.as_mut_ptr(), n) };
+        g.dirty = false;
+        g.uploaded = ver;
+    }
+
+    /// Forgets a buffer the title released.
+    pub fn forget_buffer(&mut self, id: usize) {
+        if let Some(g) = self.gbufs.remove(&id) {
+            if self.recording {
+                self.temps.push((g.buffer, g.memory));
+            } else {
+                // SAFETY: no batch is in flight (every flush waits).
+                unsafe {
+                    self.gpu.device.destroy_buffer(g.buffer, None);
+                    self.gpu.device.free_memory(g.memory, None);
+                }
+            }
+        }
+    }
+
+    /// Where a copy of the buffer's bytes sits for this batch (a resident buffer: itself, after
+    /// taking in what the host changed since).
     fn place(&mut self, b: &BufSrc, align: u64) -> FR<(vk::Buffer, u64)> {
+        if let Some(g) = self.gbufs.get_mut(&b.id) {
+            if g.uploaded != b.ver && !b.data.is_null() {
+                if g.used {
+                    // Commands recorded earlier must still see the old bytes.
+                    return Err(Fail::Flush);
+                }
+                // SAFETY: no recorded command uses it; both hold at least the copied bytes.
+                unsafe { std::ptr::copy_nonoverlapping(b.data, g.ptr, g.len.min(b.len)) };
+                g.uploaded = b.ver;
+                g.dirty = false;
+            }
+            g.used = true;
+            return Ok((g.buffer, 0));
+        }
         if let Some(&p) = self.placed.get(&(b.id, b.ver)) {
             return Ok(p);
         }
@@ -927,7 +1204,7 @@ impl DxRender {
 
     fn ensure_image(&mut self, t: &TexSrc) -> FR<()> {
         let depth = t.bind & 0x40 != 0 && is_depth_format(t.format);
-        let key = (t.w, t.h, t.mips, t.layers, t.format, t.bind, t.misc);
+        let key = t.key();
         if let Some(g) = self.images.get(&t.id) {
             if g.key == key {
                 return Ok(());
@@ -961,14 +1238,19 @@ impl DxRender {
         if !depth {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
         }
-        if t.misc & 4 != 0 {
+        let image_type = match t.dim {
+            1 => vk::ImageType::TYPE_1D,
+            3 => vk::ImageType::TYPE_3D,
+            _ => vk::ImageType::TYPE_2D,
+        };
+        if t.misc & 4 != 0 && t.dim == 2 {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
-        let mips = if t.mips == 0 {
-            32 - t.w.max(t.h).max(1).leading_zeros()
-        } else {
-            t.mips
-        };
+        if t.dim == 3 && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+            // Render target views draw into depth slices as 2D layers.
+            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
+        let mips = t.mip_count();
         let d = &self.gpu.device;
         // SAFETY: the objects are owned by `GImg`, destroyed on every error path here.
         let (image, memory) = unsafe {
@@ -977,15 +1259,15 @@ impl DxRender {
                 d.create_image(
                     &vk::ImageCreateInfo::default()
                         .flags(flags)
-                        .image_type(vk::ImageType::TYPE_2D)
+                        .image_type(image_type)
                         .format(format)
                         .extent(vk::Extent3D {
                             width: t.w,
-                            height: t.h,
-                            depth: 1,
+                            height: if t.dim == 1 { 1 } else { t.h },
+                            depth: t.depth_of(0),
                         })
                         .mip_levels(mips)
-                        .array_layers(t.layers.max(1))
+                        .array_layers(t.image_layers())
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage)
@@ -1033,7 +1315,7 @@ impl DxRender {
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(aspect)
                     .level_count(mips)
-                    .layer_count(t.layers.max(1)),
+                    .layer_count(t.image_layers()),
             )];
         // SAFETY: recording.
         unsafe {
@@ -1069,14 +1351,11 @@ impl DxRender {
         {
             return Ok(());
         }
-        let bw = if is_compressed(t.format) { 4 } else { 1 };
-        let texel = if let Some(&(_, p, _)) = t.subs.first() {
-            // bytes per texel (block) from the first row: pitch / blocks per row
-            let blocks = t.w.div_ceil(bw);
-            (p / blocks.max(1)).max(1)
-        } else {
+        let Some(first) = t.subs.first() else {
             return Ok(());
         };
+        let bw = if is_compressed(t.format) { 4 } else { 1 };
+        let texel = (first.1 / t.w.div_ceil(bw).max(1)).max(1);
         let (image, aspect) = (g.image, g.aspect);
         let (buf, base) = self.place(
             &BufSrc {
@@ -1084,40 +1363,13 @@ impl DxRender {
                 ver: t.ver,
                 data: t.data,
                 len: t.len,
+                fmt: 0,
             },
             texel.max(4) as u64,
         )?;
         self.begin()?;
         self.end_render();
-        let mips = if t.mips == 0 {
-            32 - t.w.max(t.h).max(1).leading_zeros()
-        } else {
-            t.mips
-        };
-        let mut regions = Vec::new();
-        for (i, &(off, pitch, _rows)) in t.subs.iter().enumerate() {
-            let (layer, mip) = (i as u32 / mips, i as u32 % mips);
-            if layer >= t.layers.max(1) {
-                break;
-            }
-            regions.push(
-                vk::BufferImageCopy::default()
-                    .buffer_offset(base + off as u64)
-                    .buffer_row_length((pitch / texel) * bw)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(aspect)
-                            .mip_level(mip)
-                            .base_array_layer(layer)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D {
-                        width: (t.w >> mip).max(1),
-                        height: (t.h >> mip).max(1),
-                        depth: 1,
-                    }),
-            );
-        }
+        let regions = t.regions(base, aspect).unwrap_or_default();
         // SAFETY: recording; the regions lie inside the placed copy.
         unsafe {
             self.gpu.device.cmd_copy_buffer_to_image(
@@ -1144,33 +1396,56 @@ impl DxRender {
         } else {
             vk_format(v.fmt).ok_or_else(|| Fail::Skip(format!("view format {}", v.fmt)))?
         };
-        let mips = if v.tex.mips == 0 {
-            32 - v.tex.w.max(v.tex.h).max(1).leading_zeros()
-        } else {
-            v.tex.mips
-        };
+        let mips = v.tex.mip_count();
         let mip_n = if v.mips == 0 || v.mips == u32::MAX {
             mips - v.mip.min(mips - 1)
         } else {
             v.mips
         };
-        let layer_n = if v.layers == 0 || v.layers == u32::MAX {
-            v.tex.layers.max(1) - v.layer.min(v.tex.layers.max(1) - 1)
+        // A 2D view of a 3D texture (a render target) sees the slices of its mip as layers.
+        let slices_as_layers = v.tex.dim == 3 && matches!(v.dim, 1 | 2);
+        let all_layers = if slices_as_layers {
+            v.tex.depth_of(v.mip)
+        } else {
+            v.tex.image_layers()
+        };
+        let mut layer_n = if v.layers == 0 || v.layers == u32::MAX {
+            all_layers - v.layer.min(all_layers - 1)
         } else {
             v.layers
         };
+        let mut mip_n = mip_n;
+        let mut base_layer = v.layer;
         let ty = match v.dim {
+            _ if slices_as_layers => {
+                mip_n = 1;
+                if layer_n > 1 {
+                    vk::ImageViewType::TYPE_2D_ARRAY
+                } else {
+                    vk::ImageViewType::TYPE_2D
+                }
+            }
             2 => vk::ImageViewType::TYPE_2D_ARRAY,
             3 => vk::ImageViewType::CUBE,
             4 => vk::ImageViewType::CUBE_ARRAY,
+            5 => {
+                (base_layer, layer_n) = (0, 1);
+                vk::ImageViewType::TYPE_3D
+            }
+            6 => vk::ImageViewType::TYPE_1D,
+            7 => vk::ImageViewType::TYPE_1D_ARRAY,
             _ => vk::ImageViewType::TYPE_2D,
         };
+        // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT: the stencil of a depth-stencil texture.
+        let stencil = depth && !attachment && matches!(v.fmt, 22 | 47);
         let key = (
-            fmt.as_raw() + if v.fmt == 65 { 1 << 20 } else { 0 },
+            fmt.as_raw()
+                + if v.fmt == 65 { 1 << 20 } else { 0 }
+                + if stencil { 2 << 20 } else { 0 },
             v.dim,
             v.mip,
             mip_n,
-            v.layer,
+            base_layer,
             layer_n,
             attachment,
         );
@@ -1178,7 +1453,9 @@ impl DxRender {
         if let Some(&iv) = g.views.get(&key) {
             return Ok((iv, g.image, w, h));
         }
-        let aspect = if depth && !attachment {
+        let aspect = if stencil && g.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+            vk::ImageAspectFlags::STENCIL
+        } else if depth && !attachment {
             vk::ImageAspectFlags::DEPTH
         } else {
             g.aspect
@@ -1190,6 +1467,14 @@ impl DxRender {
                 g: vk::ComponentSwizzle::ZERO,
                 b: vk::ComponentSwizzle::ZERO,
                 a: vk::ComponentSwizzle::R,
+            }
+        } else if aspect == vk::ImageAspectFlags::STENCIL {
+            // Direct3D reads the stencil in G; a Vulkan stencil view gives it in R.
+            vk::ComponentMapping {
+                r: vk::ComponentSwizzle::ZERO,
+                g: vk::ComponentSwizzle::R,
+                b: vk::ComponentSwizzle::ZERO,
+                a: vk::ComponentSwizzle::ONE,
             }
         } else {
             vk::ComponentMapping::default()
@@ -1209,7 +1494,7 @@ impl DxRender {
                                 .aspect_mask(aspect)
                                 .base_mip_level(v.mip)
                                 .level_count(mip_n)
-                                .base_array_layer(v.layer)
+                                .base_array_layer(base_layer)
                                 .layer_count(layer_n),
                         ),
                     None,
@@ -1239,10 +1524,7 @@ impl DxRender {
         let Some(g) = self.images.get(&t.id) else {
             return false;
         };
-        if !g.dirty
-            || g.aspect != vk::ImageAspectFlags::COLOR
-            || dst.is_empty()
-            || g.key != (t.w, t.h, t.mips, t.layers, t.format, t.bind, t.misc)
+        if !g.dirty || g.aspect != vk::ImageAspectFlags::COLOR || dst.is_empty() || g.key != t.key()
         {
             return false;
         }
@@ -1258,15 +1540,8 @@ impl DxRender {
         }
         let g = self.images.get(&t.id).unwrap();
         let (image, aspect) = (g.image, g.aspect);
-        let bw = if is_compressed(t.format) { 4 } else { 1 };
-        let Some(&(_, p0, _)) = t.subs.first() else {
+        let Some(regions) = t.regions(0, aspect) else {
             return false;
-        };
-        let texel = (p0 / t.w.div_ceil(bw).max(1)).max(1);
-        let mips = if t.mips == 0 {
-            32 - t.w.max(t.h).max(1).leading_zeros()
-        } else {
-            t.mips
         };
         let size = dst.len() as u64;
         // SAFETY: a transient host buffer, freed below; the copy completes before the read.
@@ -1276,30 +1551,6 @@ impl DxRender {
             else {
                 return false;
             };
-            let mut regions = Vec::new();
-            for (i, &(off, pitch, _)) in t.subs.iter().enumerate() {
-                let (layer, mip) = (i as u32 / mips, i as u32 % mips);
-                if layer >= t.layers.max(1) {
-                    break;
-                }
-                regions.push(
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(off as u64)
-                        .buffer_row_length((pitch / texel) * bw)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(aspect)
-                                .mip_level(mip)
-                                .base_array_layer(layer)
-                                .layer_count(1),
-                        )
-                        .image_extent(vk::Extent3D {
-                            width: (t.w >> mip).max(1),
-                            height: (t.h >> mip).max(1),
-                            depth: 1,
-                        }),
-                );
-            }
             self.barrier();
             self.gpu.device.cmd_copy_image_to_buffer(
                 self.cb,
@@ -1499,6 +1750,8 @@ impl DxRender {
                             1 => vk::DescriptorType::SAMPLED_IMAGE,
                             2 => vk::DescriptorType::STORAGE_IMAGE,
                             3 => vk::DescriptorType::STORAGE_BUFFER,
+                            5 => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                            6 => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
                             _ => vk::DescriptorType::SAMPLER,
                         })
                         .descriptor_count(1)
@@ -1701,17 +1954,43 @@ impl DxRender {
 
     // -------------------------------------------------------------------------- dummies, samplers
 
+    /// A zero image's view for a binding the title left empty: `dim` is the SPIR-V dimension the
+    /// shader declares (100 + it for a storage image), so the view type matches the declaration.
+    /// Sampled and storage dummies are distinct images (a shader's writes never reach the reads).
     fn dummy_view(&mut self, dim: u32, arrayed: bool) -> Result<vk::ImageView> {
+        let storage = dim >= 100;
+        let dim = dim % 100;
+        // 0 1D, 1 2D (cube compatible, 6 layers), 2 3D
+        let class = match dim {
+            0 => 0,
+            2 => 2,
+            _ => 1,
+        };
         let d = &self.gpu.device;
-        if self.dummy.is_none() {
-            // SAFETY: a 1x1x6 zero image kept for the process.
+        if !self.dummies.contains_key(&(class, storage)) {
+            let (ty, layers, flags) = match class {
+                0 => (vk::ImageType::TYPE_1D, 1, vk::ImageCreateFlags::empty()),
+                2 => (vk::ImageType::TYPE_3D, 1, vk::ImageCreateFlags::empty()),
+                _ => (
+                    vk::ImageType::TYPE_2D,
+                    6,
+                    vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                ),
+            };
+            let usage = vk::ImageUsageFlags::TRANSFER_DST
+                | if storage {
+                    vk::ImageUsageFlags::STORAGE
+                } else {
+                    vk::ImageUsageFlags::SAMPLED
+                };
+            // SAFETY: a 1x1(x1) zero image kept for the process.
             unsafe {
                 let image = vk_try(
                     "vkCreateImage",
                     d.create_image(
                         &vk::ImageCreateInfo::default()
-                            .flags(vk::ImageCreateFlags::CUBE_COMPATIBLE)
-                            .image_type(vk::ImageType::TYPE_2D)
+                            .flags(flags)
+                            .image_type(ty)
                             .format(vk::Format::R8G8B8A8_UNORM)
                             .extent(vk::Extent3D {
                                 width: 1,
@@ -1719,11 +1998,9 @@ impl DxRender {
                                 depth: 1,
                             })
                             .mip_levels(1)
-                            .array_layers(6)
+                            .array_layers(layers)
                             .samples(vk::SampleCountFlags::TYPE_1)
-                            .usage(
-                                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                            ),
+                            .usage(usage),
                         None,
                     ),
                 )?;
@@ -1742,14 +2019,15 @@ impl DxRender {
                     ),
                 )?;
                 vk_try("vkBindImageMemory", d.bind_image_memory(image, mem, 0))?;
-                self.dummy = Some((image, mem, HashMap::new()));
+                self.dummies
+                    .insert((class, storage), (image, mem, HashMap::new()));
                 // Zero it and move it to GENERAL once.
                 self.begin()?;
                 self.end_render();
                 let range = vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .level_count(1)
-                    .layer_count(6);
+                    .layer_count(layers);
                 let b = [vk::ImageMemoryBarrier2::default()
                     .old_layout(vk::ImageLayout::UNDEFINED)
                     .new_layout(vk::ImageLayout::GENERAL)
@@ -1772,8 +2050,11 @@ impl DxRender {
                 self.barrier();
             }
         }
-        let (image, _, views) = self.dummy.as_mut().unwrap();
+        let (image, _, views) = self.dummies.get_mut(&(class, storage)).unwrap();
         let ty = match (dim, arrayed) {
+            (0, false) => vk::ImageViewType::TYPE_1D,
+            (0, true) => vk::ImageViewType::TYPE_1D_ARRAY,
+            (2, _) => vk::ImageViewType::TYPE_3D,
             (3, false) => vk::ImageViewType::CUBE,
             (3, true) => vk::ImageViewType::CUBE_ARRAY,
             (_, true) => vk::ImageViewType::TYPE_2D_ARRAY,
@@ -1875,6 +2156,7 @@ impl DxRender {
     }
 
     fn try_draw(&mut self, d: &Draw) -> FR<()> {
+        self.texels.clear();
         if self.draws >= MAX_DRAWS || self.sets_used + 4 > MAX_DRAWS * 4 {
             self.flush();
         }
@@ -1918,6 +2200,13 @@ impl DxRender {
         // Resources.
         let (bufs, imgs, vbufs, ibuf, touched_uav) = self.draw_resources(d, &uses)?;
         touched.extend(touched_uav);
+        let indirect = match &d.call {
+            Call::Indirect { args, offset } | Call::IndexedIndirect { args, offset } => {
+                let (bh, o) = self.place(args, 4)?;
+                Some((bh, o + *offset as u64))
+            }
+            _ => None,
+        };
         // Descriptor sets.
         let sets = unsafe {
             vk_try(
@@ -1932,7 +2221,12 @@ impl DxRender {
         self.sets_used += 4;
         let bi: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|b| [b.2]).collect();
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = imgs.iter().map(|b| [b.3]).collect();
-        let mut writes = Vec::new();
+        let tv: Vec<_> = self
+            .texels
+            .drain(..)
+            .map(|t| (t.0, t.1, t.2, [t.3]))
+            .collect();
+        let mut writes = Self::texel_writes(&sets, &tv);
         for (i, b) in bufs.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -2071,16 +2365,7 @@ impl DxRender {
                     first_instance,
                 } => {
                     let (bh, off, wide) = ibuf.unwrap();
-                    dev.cmd_bind_index_buffer(
-                        cb,
-                        bh,
-                        off,
-                        if wide {
-                            vk::IndexType::UINT32
-                        } else {
-                            vk::IndexType::UINT16
-                        },
-                    );
+                    dev.cmd_bind_index_buffer(cb, bh, off, index_type(wide));
                     dev.cmd_draw_indexed(
                         cb,
                         indices,
@@ -2090,8 +2375,19 @@ impl DxRender {
                         first_instance,
                     );
                 }
+                Call::Indirect { .. } => {
+                    let (bh, off) = indirect.unwrap();
+                    dev.cmd_draw_indirect(cb, bh, off, 1, 0);
+                }
+                Call::IndexedIndirect { .. } => {
+                    let (ih, ioff, wide) = ibuf.unwrap();
+                    dev.cmd_bind_index_buffer(cb, ih, ioff, index_type(wide));
+                    let (bh, off) = indirect.unwrap();
+                    dev.cmd_draw_indexed_indirect(cb, bh, off, 1, 0);
+                }
             }
         }
+        self.wrote(&d.uavs);
         self.draws += 1;
         Ok(())
     }
@@ -2140,8 +2436,9 @@ impl DxRender {
                     continue;
                 };
                 match Self::kind_of(u) {
+                    k @ (5 | 6) => self.texel_binding(set, *b, r, k == 6)?,
                     3 => {
-                        let info = self.storage_buffer_info(r)?;
+                        let info = self.storage_buffer_info(r, set == 3)?;
                         bufs.push((set, *b, info));
                     }
                     2 => {
@@ -2151,14 +2448,14 @@ impl DxRender {
                                 touched.push(v.tex.id);
                                 iv
                             }
-                            _ => self.dummy_storage_view()?,
+                            _ => self.dummy_view(u.2, u.3)?,
                         };
                         imgs.push((set, *b, vk::DescriptorType::STORAGE_IMAGE, general(view)));
                     }
                     _ => {
                         let iv = match r {
                             Bind::Tex(v) => self.view(v, false)?.0,
-                            _ => self.dummy_view(if u.2 == 3 { 3 } else { 1 }, u.3)?,
+                            _ => self.dummy_view(u.2, u.3)?,
                         };
                         imgs.push((set, *b, vk::DescriptorType::SAMPLED_IMAGE, general(iv)));
                     }
@@ -2177,19 +2474,22 @@ impl DxRender {
             let kind = Self::kind_of(u);
             let (set, b) = (u.0, u.1);
             match kind {
+                5 | 6 if !self.texels.iter().any(|x| x.0 == set && x.1 == b) => {
+                    self.texel_binding(set, b, &Bind::None, kind == 6)?;
+                }
                 3 if !bufs.iter().any(|x| x.0 == set && x.1 == b) => {
-                    let info = self.storage_buffer_info(&Bind::None)?;
+                    let info = self.storage_buffer_info(&Bind::None, false)?;
                     bufs.push((set, b, info));
                 }
                 1 | 2 | 4 if !imgs.iter().any(|x| x.0 == set && x.1 == b) => {
                     let (ty, info) = match kind {
                         2 => (
                             vk::DescriptorType::STORAGE_IMAGE,
-                            general(self.dummy_storage_view()?),
+                            general(self.dummy_view(u.2, u.3)?),
                         ),
                         1 => (
                             vk::DescriptorType::SAMPLED_IMAGE,
-                            general(self.dummy_view(if u.2 == 3 { 3 } else { 1 }, u.3)?),
+                            general(self.dummy_view(u.2, u.3)?),
                         ),
                         _ => (
                             vk::DescriptorType::SAMPLER,
@@ -2225,15 +2525,80 @@ impl DxRender {
             }
             None => None,
         };
-        if matches!(d.call, Call::Indexed { .. }) && ibuf.is_none() {
+        if matches!(d.call, Call::Indexed { .. } | Call::IndexedIndirect { .. }) && ibuf.is_none() {
             return Err(Fail::Skip("indexed draw without an index buffer".into()));
         }
         Ok((bufs, imgs, vbufs, ibuf, touched))
     }
 
-    fn storage_buffer_info(&mut self, r: &Bind) -> FR<vk::DescriptorBufferInfo> {
+    /// A typed buffer binding (`Buffer<T>`; `storage`: `RWBuffer<T>`, which becomes resident),
+    /// queued in `texels`.
+    fn texel_binding(&mut self, set: u32, b: u32, r: &Bind, storage: bool) -> FR<()> {
+        let (buffer, offset, len, fmt) = match r {
+            Bind::Buf(s) if s.len > 0 && s.fmt != 0 => {
+                if storage {
+                    self.make_resident(s)?;
+                }
+                let (bh, off) = self.place(s, 256)?;
+                (bh, off, s.len as u64, s.fmt)
+            }
+            _ => {
+                let (bh, off) = self.dummy_buffer()?;
+                (bh, off, 65536, 42) // R32_UINT
+            }
+        };
+        let format =
+            vk_format(fmt).ok_or_else(|| Fail::Skip(format!("typed buffer format {fmt}")))?;
+        let unit = texel_bytes(fmt);
+        let range = (len / unit).max(1) * unit;
+        // SAFETY: a view of a live buffer, destroyed at the flush.
+        let view = unsafe {
+            vk_try(
+                "vkCreateBufferView",
+                self.gpu.device.create_buffer_view(
+                    &vk::BufferViewCreateInfo::default()
+                        .buffer(buffer)
+                        .format(format)
+                        .offset(offset)
+                        .range(range),
+                    None,
+                ),
+            )?
+        };
+        self.bviews.push(view);
+        let ty = if storage {
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER
+        } else {
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+        };
+        self.texels.push((set, b, ty, view));
+        Ok(())
+    }
+
+    /// Writes for the queued texel buffer descriptors into `sets`.
+    fn texel_writes<'a>(
+        sets: &[vk::DescriptorSet],
+        texels: &'a [(u32, u32, vk::DescriptorType, [vk::BufferView; 1])],
+    ) -> Vec<vk::WriteDescriptorSet<'a>> {
+        texels
+            .iter()
+            .map(|t| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[t.0 as usize])
+                    .dst_binding(t.1)
+                    .descriptor_type(t.2)
+                    .texel_buffer_view(&t.3)
+            })
+            .collect()
+    }
+
+    /// A raw/structured buffer binding; `uav`: the shader may write it (it becomes resident).
+    fn storage_buffer_info(&mut self, r: &Bind, uav: bool) -> FR<vk::DescriptorBufferInfo> {
         match r {
             Bind::Buf(s) if s.len > 0 => {
+                if uav {
+                    self.make_resident(s)?;
+                }
                 let (bh, off) = self.place(s, 256)?;
                 Ok(vk::DescriptorBufferInfo {
                     buffer: bh,
@@ -2254,97 +2619,14 @@ impl DxRender {
 
     // -------------------------------------------------------------------------- compute
 
-    fn dummy_storage_view(&mut self) -> FR<vk::ImageView> {
-        if let Some(d) = &self.dummy_storage {
-            return Ok(d.2);
-        }
-        let gpu: &'static Gpu = self.gpu;
-        let d = &gpu.device;
-        // SAFETY: a 1x1 storage image kept for the process.
-        let (image, mem, view) = unsafe {
-            let image = vk_try(
-                "vkCreateImage",
-                d.create_image(
-                    &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
-                        .extent(vk::Extent3D {
-                            width: 1,
-                            height: 1,
-                            depth: 1,
-                        })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED)
-                        .initial_layout(vk::ImageLayout::UNDEFINED),
-                    None,
-                ),
-            )?;
-            let req = d.get_image_memory_requirements(image);
-            let ty = gpu
-                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .ok_or(VkError::NoMemoryType)?;
-            let mem = vk_try(
-                "vkAllocateMemory",
-                d.allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(req.size)
-                        .memory_type_index(ty),
-                    None,
-                ),
-            )?;
-            vk_try("vkBindImageMemory", d.bind_image_memory(image, mem, 0))?;
-            let view = vk_try(
-                "vkCreateImageView",
-                d.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
-                        .subresource_range(
-                            vk::ImageSubresourceRange::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .level_count(1)
-                                .layer_count(1),
-                        ),
-                    None,
-                ),
-            )?;
-            (image, mem, view)
-        };
-        self.begin()?;
-        self.end_render();
-        let b = [vk::ImageMemoryBarrier2::default()
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .image(image)
-            .subresource_range(
-                vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1),
-            )];
-        // SAFETY: recording.
-        unsafe {
-            d.cmd_pipeline_barrier2(
-                self.cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&b),
-            );
-        }
-        self.dummy_storage = Some((image, mem, view));
-        Ok(view)
-    }
-
     /// 0 uniform buffer, 1 sampled image, 2 storage image, 3 storage buffer, 4 sampler.
     fn kind_of(u: &(u32, u32, u32, bool)) -> u8 {
         match (u.0, u.2) {
             (0, _) => 0,
             (2, _) => 4,
             (_, 255) => 3,
+            (_, 5) => 5,
+            (_, 105) => 6,
             (_, d) if d >= 100 => 2,
             _ => 1,
         }
@@ -2415,6 +2697,7 @@ impl DxRender {
     }
 
     fn try_dispatch(&mut self, d: &Dispatch) -> FR<()> {
+        self.texels.clear();
         if self.draws >= MAX_DRAWS || self.sets_used + 4 > MAX_DRAWS * 4 {
             self.flush();
         }
@@ -2447,33 +2730,14 @@ impl DxRender {
             };
             bufs.push((0, *b, info));
         }
-        let storage_buf = |this: &mut Self, r: &Bind| -> FR<vk::DescriptorBufferInfo> {
-            match r {
-                Bind::Buf(s) if s.len > 0 => {
-                    let (bh, off) = this.place(s, 256)?;
-                    Ok(vk::DescriptorBufferInfo {
-                        buffer: bh,
-                        offset: off,
-                        range: (s.len as u64).next_multiple_of(4),
-                    })
-                }
-                _ => {
-                    let (bh, off) = this.dummy_buffer()?;
-                    Ok(vk::DescriptorBufferInfo {
-                        buffer: bh,
-                        offset: off,
-                        range: 65536,
-                    })
-                }
-            }
-        };
         for (set, list) in [(1u32, &d.srvs), (3u32, &d.uavs)] {
             for (b, r) in list.iter() {
                 let Some(u) = d.cs.uses.iter().find(|u| u.0 == set && u.1 == *b) else {
                     continue;
                 };
                 match Self::kind_of(u) {
-                    3 => bufs.push((set, *b, storage_buf(self, r)?)),
+                    k @ (5 | 6) => self.texel_binding(set, *b, r, k == 6)?,
+                    3 => bufs.push((set, *b, self.storage_buffer_info(r, set == 3)?)),
                     2 => {
                         let view = match r {
                             Bind::Tex(v) => {
@@ -2481,7 +2745,7 @@ impl DxRender {
                                 touched.push(v.tex.id);
                                 iv
                             }
-                            _ => self.dummy_storage_view()?,
+                            _ => self.dummy_view(u.2, u.3)?,
                         };
                         imgs.push((
                             set,
@@ -2497,7 +2761,7 @@ impl DxRender {
                     _ => {
                         let iv = match r {
                             Bind::Tex(v) => self.view(v, false)?.0,
-                            _ => self.dummy_view(if u.2 == 3 { 3 } else { 1 }, u.3)?,
+                            _ => self.dummy_view(u.2, u.3)?,
                         };
                         imgs.push((
                             set,
@@ -2522,7 +2786,18 @@ impl DxRender {
                 .collect();
         for (set, b) in declared {
             if !bufs.iter().any(|x| x.0 == set && x.1 == b) {
-                bufs.push((set, b, storage_buf(self, &Bind::None)?));
+                bufs.push((set, b, self.storage_buffer_info(&Bind::None, false)?));
+            }
+        }
+        let declared_texels: Vec<(u32, u32, u8)> =
+            d.cs.uses
+                .iter()
+                .map(|u| (u.0, u.1, Self::kind_of(u)))
+                .filter(|u| matches!(u.2, 5 | 6))
+                .collect();
+        for (set, b, kind) in declared_texels {
+            if !self.texels.iter().any(|x| x.0 == set && x.1 == b) {
+                self.texel_binding(set, b, &Bind::None, kind == 6)?;
             }
         }
         for (b, s) in &d.smps {
@@ -2542,13 +2817,13 @@ impl DxRender {
             ));
         }
         // Samplers and images the shader declares but the title did not bind.
-        let declared_img: Vec<(u32, u32, u8)> =
+        let declared_img: Vec<(u32, u32, u8, u32, bool)> =
             d.cs.uses
                 .iter()
-                .map(|u| (u.0, u.1, Self::kind_of(u)))
+                .map(|u| (u.0, u.1, Self::kind_of(u), u.2, u.3))
                 .filter(|u| matches!(u.2, 1 | 2 | 4))
                 .collect();
-        for (set, b, kind) in declared_img {
+        for (set, b, kind, dim, arrayed) in declared_img {
             if imgs.iter().any(|x| x.0 == set && x.1 == b) {
                 continue;
             }
@@ -2557,7 +2832,7 @@ impl DxRender {
                     vk::DescriptorType::STORAGE_IMAGE,
                     vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
-                        image_view: self.dummy_storage_view()?,
+                        image_view: self.dummy_view(dim, arrayed)?,
                         image_layout: vk::ImageLayout::GENERAL,
                     },
                 ),
@@ -2565,7 +2840,7 @@ impl DxRender {
                     vk::DescriptorType::SAMPLED_IMAGE,
                     vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
-                        image_view: self.dummy_view(1, false)?,
+                        image_view: self.dummy_view(dim, arrayed)?,
                         image_layout: vk::ImageLayout::GENERAL,
                     },
                 ),
@@ -2580,6 +2855,13 @@ impl DxRender {
             };
             imgs.push((set, b, info.0, info.1));
         }
+        let indirect = match &d.indirect {
+            Some((args, offset)) => {
+                let (bh, o) = self.place(args, 4)?;
+                Some((bh, o + *offset as u64))
+            }
+            None => None,
+        };
         let set_handles = unsafe {
             vk_try(
                 "vkAllocateDescriptorSets",
@@ -2593,7 +2875,12 @@ impl DxRender {
         self.sets_used += 4;
         let bi: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|b| [b.2]).collect();
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = imgs.iter().map(|b| [b.3]).collect();
-        let mut writes = Vec::new();
+        let tv: Vec<_> = self
+            .texels
+            .drain(..)
+            .map(|t| (t.0, t.1, t.2, [t.3]))
+            .collect();
+        let mut writes = Self::texel_writes(&set_handles, &tv);
         for (i, b) in bufs.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -2630,7 +2917,10 @@ impl DxRender {
                 &set_handles,
                 &[],
             );
-            dev.cmd_dispatch(self.cb, d.groups[0], d.groups[1], d.groups[2]);
+            match indirect {
+                Some((bh, off)) => dev.cmd_dispatch_indirect(self.cb, bh, off),
+                None => dev.cmd_dispatch(self.cb, d.groups[0], d.groups[1], d.groups[2]),
+            }
         }
         self.barrier();
         for id in touched {
@@ -2638,6 +2928,7 @@ impl DxRender {
                 g.dirty = true;
             }
         }
+        self.wrote(&d.uavs);
         self.draws += 1;
         Ok(())
     }
@@ -2671,6 +2962,8 @@ mod tests {
             ver,
             w,
             h,
+            depth: 1,
+            dim: 2,
             mips: 1,
             layers: 1,
             format: 28,
@@ -2708,6 +3001,88 @@ mod tests {
 
     /// A pass-through vertex program and a constant red pixel program, through the real
     /// translator, drawn as one oversized triangle.
+    #[test]
+    fn volume_texture_uploads_and_reads_back() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        // 2x2x3 RGBA8: slices one after the other, 8-byte rows.
+        let px: Vec<u8> = (0..48).collect();
+        let t = TexSrc {
+            id: 11,
+            ver: 1,
+            w: 2,
+            h: 2,
+            depth: 3,
+            dim: 3,
+            mips: 1,
+            layers: 1,
+            format: 28,
+            bind: 0x8,
+            misc: 0,
+            data: px.as_ptr(),
+            len: px.len(),
+            subs: vec![(0, 8, 6)],
+        };
+        let v = View {
+            tex: t.clone(),
+            fmt: 28,
+            dim: 5,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+        };
+        assert!(r.view(&v, false).is_ok());
+        r.images.get_mut(&11).unwrap().dirty = true;
+        let mut back = vec![0u8; 48];
+        assert!(r.sync_to_host(&t, &mut back));
+        assert_eq!(back, px);
+        r.forget_texture(11);
+        r.flush();
+    }
+
+    #[test]
+    fn resident_buffers_keep_gpu_writes() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let mut host = vec![1u8; 64];
+        let src = |host: &Vec<u8>, ver| BufSrc {
+            id: 21,
+            ver,
+            data: host.as_ptr(),
+            len: host.len(),
+            fmt: 0,
+        };
+        let b = src(&host, 1);
+        let info = r.storage_buffer_info(&Bind::Buf(b), true).ok().unwrap();
+        assert_eq!(info.offset, 0);
+        // A shader write (the mapping stands for it), then the batch ends.
+        let g = r.gbufs.get(&21).unwrap();
+        unsafe { std::ptr::write_bytes(g.ptr, 7, 64) };
+        r.wrote(&[(0, Bind::Buf(b))]);
+        assert!(r.buffer_dirty(21));
+        r.flush();
+        // A later batch reads the GPU's bytes, not the stale host copy.
+        assert_eq!(r.place(&b, 16).ok().unwrap().0, info.buffer);
+        let g = r.gbufs.get(&21).unwrap();
+        assert_eq!(unsafe { *g.ptr }, 7);
+        // The host copy catches up on demand.
+        r.buffer_to_host(21, 1, &mut host);
+        assert!(host.iter().all(|&x| x == 7));
+        assert!(!r.buffer_dirty(21));
+        // A host change while the batch uses the buffer asks for a flush first.
+        assert!(r.place(&src(&host, 1), 16).is_ok());
+        host[0] = 9;
+        assert!(matches!(r.place(&src(&host, 2), 16), Err(Fail::Flush)));
+        r.flush();
+        assert!(r.place(&src(&host, 2), 16).is_ok());
+        assert_eq!(unsafe { *r.gbufs.get(&21).unwrap().ptr }, 9);
+        r.forget_buffer(21);
+        r.flush();
+    }
+
     #[test]
     fn draws_a_triangle() {
         use crate::dxbc::container::{build, parse};
@@ -2813,6 +3188,7 @@ mod tests {
                     ver: 1,
                     data: verts.as_ptr() as *const u8,
                     len: 48,
+                    fmt: 0,
                 },
                 0,
             )],

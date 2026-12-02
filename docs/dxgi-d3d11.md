@@ -15,7 +15,7 @@ One vtable serves every revision of an interface; the object answers all their i
 
 ## What is real
 
-Textures (host memory, mirrored on the GPU), buffers, shader-resource, render-target, depth-stencil and
+Textures (1D, 2D and 3D, arrays and cubes; host memory, mirrored on the GPU), buffers, shader-resource, render-target, depth-stencil and
 unordered-access views, input layouts, blend, depth-stencil, rasterizer and sampler states, vertex, pixel and
 compute shaders (translated from DXBC and cached by a hash of the bytecode), the `IASet*`/`VSSet*`/`PSSet*`/
 `CSSet*`/`OMSet*`/`RSSet*` state, `Draw`, `DrawIndexed` (and their instanced forms), `Dispatch`,
@@ -29,13 +29,20 @@ rendering, every image in `GENERAL`, a host-visible arena per batch that holds t
 uploads (cached by resource and version), graphics and compute pipelines cached by their state, descriptor pool
 reset per batch. A batch is submitted at 2048 draws, when the arena is full, before a host read-back and at
 present. The host copy of a resource is brought up to date from the GPU lazily (`Map`, copies, present).
+A buffer bound as an unordered access view becomes resident: it gets its own host-visible Vulkan buffer that
+every later binding uses (vertex, index, constant, shader resource), so what a shader wrote reaches the next
+passes and frames; the host copy is refreshed from it when the title maps or copies the buffer, and a host
+change is copied in before the next GPU use (after finishing the batch when that batch already uses it).
+A 3D texture's host layout keeps each mip's depth slices one after the other; a render target view of it
+draws into one slice (a 2D view of the 3D image). Typed buffer views (`Buffer<T>`, `RWBuffer<T>`) are Vulkan
+texel buffers whose format is the view's.
 A vertex shader and a pixel shader share the descriptor sets: the pixel stage's constant buffers start at
 binding 14, its textures at 128, its samplers at 16 (`PS_*_BASE` in `translate.rs`); UAVs of a pixel shader
 are the storage images of set 3.
 
-Not done: writes to buffer UAVs are not copied back to the host buffer, geometry/hull/domain stages,
-multisampling, 1D and 3D textures, `DrawIndirect`, `DispatchIndirect`, streamed output, and draws that read
-a raw/structured buffer in a graphics stage are skipped (logged once). `GetData` finishes every query at once
+Not done: geometry/hull/domain stages, multisampling, `DrawIndirect`, `DispatchIndirect`, streamed output,
+the `FirstElement`/`NumElements` range of buffer views (the whole buffer is bound), UAV counters (a hidden
+counter reads as zero), and layered rendering into several slices of a 3D or array target. `GetData` finishes every query at once
 (event TRUE, timestamp in ns, disjoint at 1 GHz). `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV
 load/store for every format (engines refuse random-write targets otherwise).
 
@@ -48,10 +55,10 @@ Pixel-stage binding offsets (the shared graphics sets, for the DXBC owner): `PS_
 a pixel shader; vertex shaders use the registers as they are. `render.rs` splits a Vulkan binding back into a
 stage and slot with the same constants.
 
-Known gap: a draw whose shaders read a raw or structured buffer in a graphics stage (the set 1 bindings the
-translator marks as storage buffers, UAV writes included) is dropped. The second title's main menu 3D scene
-(batched instance data) is the first case: it renders black behind the menu. The graphics path uses fixed
-descriptor set layouts with sampled images only; binding buffers needs per-shader layouts like `dispatch`.
+Descriptor set layouts follow each pipeline's declared resources (uniform buffers, sampled and storage
+images, storage buffers, uniform and storage texel buffers, samplers); a binding the title left empty gets a
+zero resource of the declared kind and dimension (1D, 2D, 3D, cube; sampled and storage zero images are
+distinct, so shader writes never reach the reads).
 
 Debugging: `NATIV64_D3D11_LOG=1` logs each distinct draw (shaders, target, bindings), dropped draws and the
 first calls of the frame loop; `=all` logs every draw and render-target change; `=probe` reads targets back

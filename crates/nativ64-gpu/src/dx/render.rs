@@ -285,12 +285,13 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
         s.tex = res as usize;
         let d = *tx.desc.lock().unwrap_or_else(|e| e.into_inner());
         s.fmt = d.format;
-        s.dim = if d.misc & 4 != 0 {
-            3
-        } else if d.array > 1 {
-            2
-        } else {
-            1
+        s.dim = match d.dim {
+            3 => 5,
+            1 if d.array > 1 => 7,
+            1 => 6,
+            _ if d.misc & 4 != 0 => 3,
+            _ if d.array > 1 => 2,
+            _ => 1,
         };
         if !desc.is_null() {
             let (f, vd) = (rd(desc, 0), rd(desc, 4));
@@ -298,6 +299,26 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
                 s.fmt = f;
             }
             match vd {
+                // TEXTURE1D, TEXTURE1DARRAY, TEXTURE3D
+                2 => {
+                    s.dim = 6;
+                    s.mip = rd(desc, 8);
+                    s.mips = rd(desc, 12);
+                    s.layers = 1;
+                }
+                3 => {
+                    s.dim = 7;
+                    s.mip = rd(desc, 8);
+                    s.mips = rd(desc, 12);
+                    s.layer = rd(desc, 16);
+                    s.layers = rd(desc, 20);
+                }
+                8 => {
+                    s.dim = 5;
+                    s.mip = rd(desc, 8);
+                    s.mips = rd(desc, 12);
+                    s.layers = 1;
+                }
                 4 => {
                     s.dim = 1;
                     s.mip = rd(desc, 8);
@@ -334,6 +355,9 @@ pub unsafe extern "win64" fn create_srv(t: Pv, res: Pv, desc: *const u8, out: *m
     if tex.is_none() && data_of::<Buf>(res, D3D11_BUFFER).is_some() {
         add_ref(res);
         s.buf = res as usize;
+        if !desc.is_null() {
+            s.fmt = rd(desc, 0);
+        }
     }
     let o = Obj::new(D3D11_SHADERRESOURCEVIEW, srv_vt(), &[], s);
     (*o).hdr.answer_any();
@@ -384,6 +408,9 @@ unsafe extern "win64" fn srv_get_desc(t: Pv, out: *mut u8) {
         2 => (5, true),
         3 => (9, false),
         4 => (10, true),
+        5 => (8, false),
+        6 => (2, false),
+        7 => (3, true),
         _ => (4, false),
     };
     w(4, dim);
@@ -416,13 +443,31 @@ pub unsafe extern "win64" fn create_uav(t: Pv, res: Pv, desc: *const u8, out: *m
     if let Some(tx) = data_of::<Tex>(res, D3D11_TEXTURE2D) {
         add_ref(res);
         u.tex = res as usize;
-        u.fmt = tx.desc.lock().unwrap_or_else(|e| e.into_inner()).format;
+        let d = *tx.desc.lock().unwrap_or_else(|e| e.into_inner());
+        u.fmt = d.format;
+        // Without a description: the whole resource (a 3D one with all its slices).
+        match d.dim {
+            3 => u.dim = 5,
+            1 => u.dim = 6,
+            _ => {}
+        }
         if !desc.is_null() {
             let f = rd(desc, 0);
             if f != 0 {
                 u.fmt = f;
             }
+            // D3D11_UAV_DIMENSION: 2 1D, 3 1D array, 4 2D, 5 2D array, 8 3D (mip, first W, W size)
             match rd(desc, 4) {
+                2 => {
+                    u.dim = 6;
+                    u.mip = rd(desc, 8);
+                }
+                3 => {
+                    u.dim = 7;
+                    u.mip = rd(desc, 8);
+                    u.layer = rd(desc, 12);
+                    u.layers = rd(desc, 16);
+                }
                 4 => u.mip = rd(desc, 8),
                 5 => {
                     u.dim = 2;
@@ -430,12 +475,19 @@ pub unsafe extern "win64" fn create_uav(t: Pv, res: Pv, desc: *const u8, out: *m
                     u.layer = rd(desc, 12);
                     u.layers = rd(desc, 16);
                 }
+                8 => {
+                    u.dim = 5;
+                    u.mip = rd(desc, 8);
+                }
                 _ => {}
             }
         }
     } else if data_of::<Buf>(res, D3D11_BUFFER).is_some() {
         add_ref(res);
         u.buf = res as usize;
+        if !desc.is_null() {
+            u.fmt = rd(desc, 0);
+        }
     }
     *out = new_obj(t, D3D11_UNORDEREDACCESSVIEW, |_| u) as Pv;
     S_OK
@@ -956,6 +1008,8 @@ pub fn tex_src(t: &Tex, px: &[u8]) -> TexSrc {
         ver: t.ver.load(Ordering::Acquire),
         w: d.width,
         h: d.height,
+        depth: d.depth.max(1),
+        dim: if d.dim == 0 { 2 } else { d.dim },
         mips: d.mips,
         layers: d.array.max(1),
         format: d.format,
@@ -1041,15 +1095,44 @@ fn view_of(
     })
 }
 
+fn buf_id(b: &Buf) -> usize {
+    b as *const Buf as usize
+}
+
+/// Brings the host copy of `b` up to date with what shaders wrote into it (before any host access).
+pub fn sync_buffer(b: &Buf) {
+    let id = buf_id(b);
+    if !dr::existing(|r| r.buffer_dirty(id)).unwrap_or(false) {
+        return;
+    }
+    let mut d = b.data.lock().unwrap_or_else(|e| e.into_inner());
+    let ver = b.ver.load(Ordering::Acquire);
+    dr::existing(|r| r.buffer_to_host(id, ver, &mut d[..]));
+}
+
+pub fn forget_buffer(b: &Buf) {
+    let id = buf_id(b);
+    dr::existing(|r| r.forget_buffer(id));
+}
+
 fn buf_src(p: usize) -> Option<BufSrc> {
     // SAFETY: a buffer object the state holds a reference on.
     let b = unsafe { data_of::<Buf>(p as Pv, D3D11_BUFFER)? };
     let d = b.data.lock().unwrap_or_else(|e| e.into_inner());
     Some(BufSrc {
-        id: p,
+        id: buf_id(b),
         ver: b.ver.load(Ordering::Acquire),
         data: d.as_ptr(),
         len: d.len(),
+        fmt: 0,
+    })
+}
+
+/// A buffer seen through a view of format `fmt` (typed buffers; 0 for raw and structured ones).
+fn view_buf(p: usize, fmt: u32) -> Bind {
+    buf_src(p).map_or(Bind::None, |mut s| {
+        s.fmt = fmt;
+        Bind::Buf(s)
     })
 }
 
@@ -1284,7 +1367,7 @@ unsafe fn issue(t: Pv, call: Call) {
         vbs.push((a.slot, src, off));
     }
     let ib = match &call {
-        Call::Indexed { .. } => {
+        Call::Indexed { .. } | Call::IndexedIndirect { .. } => {
             let Some(src) = buf_src(s.ib.0).filter(|x| x.len > 0) else {
                 return warn_once("no index buffer".into());
             };
@@ -1325,7 +1408,7 @@ unsafe fn issue(t: Pv, call: Call) {
                         view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(v) if v.buf != 0 => buf_src(v.buf).map_or(Bind::None, Bind::Buf),
+                    Some(v) if v.buf != 0 => view_buf(v.buf, v.fmt),
                     _ => Bind::None,
                 };
                 srvs.push((b, bind));
@@ -1337,7 +1420,7 @@ unsafe fn issue(t: Pv, call: Call) {
                         view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(u) if u.buf != 0 && b < 64 => buf_src(u.buf).map_or(Bind::None, Bind::Buf),
+                    Some(u) if u.buf != 0 && b < 64 => view_buf(u.buf, u.fmt),
                     _ => Bind::None,
                 };
                 uavs.push((b, bind));
@@ -1417,6 +1500,8 @@ unsafe fn issue(t: Pv, call: Call) {
         match &call {
             Call::Draw { vertices, instances, .. } => format!("draw {vertices}x{instances}"),
             Call::Indexed { indices, instances, .. } => format!("indexed {indices}x{instances}"),
+            Call::Indirect { offset, .. } => format!("indirect at {offset}"),
+            Call::IndexedIndirect { offset, .. } => format!("indexed indirect at {offset}"),
         },
         vp,
         scissor,
@@ -1572,7 +1657,31 @@ pub unsafe extern "win64" fn c_draw_indexed_instanced(
     )
 }
 
+/// `DrawIndexedInstancedIndirect(args, offset)`
+pub unsafe extern "win64" fn c_draw_indexed_indirect(t: Pv, args: Pv, offset: u32) {
+    if let Some(a) = buf_src(args as usize) {
+        issue(t, Call::IndexedIndirect { args: a, offset });
+    }
+}
+/// `DrawInstancedIndirect(args, offset)`
+pub unsafe extern "win64" fn c_draw_indirect(t: Pv, args: Pv, offset: u32) {
+    if let Some(a) = buf_src(args as usize) {
+        issue(t, Call::Indirect { args: a, offset });
+    }
+}
+/// `DispatchIndirect(args, offset)`
+pub unsafe extern "win64" fn c_dispatch_indirect(t: Pv, args: Pv, offset: u32) {
+    if let Some(a) = buf_src(args as usize) {
+        dispatch(t, [0; 3], Some((a, offset)));
+    }
+}
+
 pub unsafe extern "win64" fn c_dispatch(t: Pv, x: u32, y: u32, z: u32) {
+    dispatch(t, [x, y, z], None);
+}
+
+unsafe fn dispatch(t: Pv, groups: [u32; 3], indirect: Option<(BufSrc, u32)>) {
+    let [x, y, z] = groups;
     let Some(ctx) = data_of::<Ctx>(t, D3D11_CONTEXT) else {
         return;
     };
@@ -1597,7 +1706,7 @@ pub unsafe extern "win64" fn c_dispatch(t: Pv, x: u32, y: u32, z: u32) {
                         view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(v) if v.buf != 0 => buf_src(v.buf).map_or(Bind::None, Bind::Buf),
+                    Some(v) if v.buf != 0 => view_buf(v.buf, v.fmt),
                     _ => Bind::None,
                 };
                 srvs.push((b, bind));
@@ -1615,7 +1724,7 @@ pub unsafe extern "win64" fn c_dispatch(t: Pv, x: u32, y: u32, z: u32) {
                         view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers)
                             .map_or(Bind::None, Bind::Tex)
                     }
-                    Some(u) if u.buf != 0 && b < 64 => buf_src(u.buf).map_or(Bind::None, Bind::Buf),
+                    Some(u) if u.buf != 0 && b < 64 => view_buf(u.buf, u.fmt),
                     _ => Bind::None,
                 };
                 uavs.push((b, bind));
@@ -1646,7 +1755,8 @@ pub unsafe extern "win64" fn c_dispatch(t: Pv, x: u32, y: u32, z: u32) {
         srvs,
         smps,
         uavs,
-        groups: [x, y, z],
+        groups,
+        indirect,
     };
     dr::with(Some(gpu), |r| r.dispatch(&d));
 }

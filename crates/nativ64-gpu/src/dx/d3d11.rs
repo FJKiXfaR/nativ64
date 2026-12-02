@@ -124,6 +124,34 @@ static TEXTURE_IIDS: [Guid; 4] = [
         [0x9c, 0xcb, 0x4d, 0x3a, 0x43, 0x67, 0xe7, 0xbb],
     ),
 ];
+/// `ID3D11DeviceChild`, `ID3D11Resource`, `ID3D11Texture1D`.
+static TEXTURE1D_IIDS: [Guid; 3] = [
+    IID_CHILD,
+    TEXTURE_IIDS[1],
+    g(
+        0xf8fb5c27,
+        0xc6b3,
+        0x4f75,
+        [0xa4, 0xc8, 0x43, 0x9a, 0xf2, 0xef, 0x56, 0x4c],
+    ),
+];
+/// `ID3D11DeviceChild`, `ID3D11Resource`, `ID3D11Texture3D`, `ID3D11Texture3D1`.
+static TEXTURE3D_IIDS: [Guid; 4] = [
+    IID_CHILD,
+    TEXTURE_IIDS[1],
+    g(
+        0x037e866e,
+        0xf56d,
+        0x4357,
+        [0xa8, 0xaf, 0x9d, 0xab, 0xbe, 0x6e, 0x25, 0x0e],
+    ),
+    g(
+        0x0c711683,
+        0x2853,
+        0x4846,
+        [0x9b, 0xb0, 0xf3, 0xe6, 0x06, 0x39, 0xe4, 0x6a],
+    ),
+];
 /// `ID3D11DeviceChild`, `ID3D11View`, `ID3D11RenderTargetView`, `ID3D11RenderTargetView1`.
 static RTV_IIDS: [Guid; 4] = [
     IID_CHILD,
@@ -204,6 +232,10 @@ unsafe fn release_nonnull(p: usize) {
 pub struct TexDesc {
     pub width: u32,
     pub height: u32,
+    /// Depth of a 3D texture (0 or 1 otherwise).
+    pub depth: u32,
+    /// Resource dimension: 1, 2 or 3 (0 reads as 2).
+    pub dim: u32,
     pub mips: u32,
     pub array: u32,
     pub format: u32,
@@ -236,6 +268,11 @@ pub struct Buf {
     desc: [u32; 6],
     pub(super) data: Mutex<Vec<u8>>,
     pub(super) ver: AtomicU64,
+}
+impl Drop for Buf {
+    fn drop(&mut self) {
+        super::render::forget_buffer(self);
+    }
 }
 
 #[repr(C)]
@@ -393,20 +430,37 @@ fn block_info(format: u32) -> (u32, usize) {
     }
 }
 
-/// Offset, row pitch and row count of each subresource (mip within array slice), in memory order.
-pub(super) fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
-    let mips = if d.mips == 0 {
-        32 - d.width.max(d.height).max(1).leading_zeros()
+/// The mip count of a texture (a 0 in the description means the full chain).
+pub(super) fn mip_count(d: &TexDesc) -> u32 {
+    if d.mips == 0 {
+        32 - d.width.max(d.height).max(d.depth).max(1).leading_zeros()
     } else {
         d.mips
-    };
+    }
+}
+
+/// Depth slices of mip `m` (1 unless the texture is 3D).
+pub(super) fn slices(d: &TexDesc, m: u32) -> u32 {
+    if d.dim == 3 {
+        (d.depth >> m).max(1)
+    } else {
+        1
+    }
+}
+
+/// Offset, row pitch and row count of each subresource (mip within array slice), in memory order.
+/// A 3D subresource holds its depth slices one after the other: its rows are the rows of every
+/// slice (`slices` gives how many).
+pub(super) fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
+    let mips = mip_count(d);
     let (bw, bytes) = block_info(d.format);
     let mut out = Vec::new();
     let mut off = 0usize;
-    for _ in 0..d.array.max(1) {
+    let layers = if d.dim == 3 { 1 } else { d.array.max(1) };
+    for _ in 0..layers {
         for m in 0..mips {
             let w = (d.width >> m).max(1).div_ceil(bw);
-            let h = (d.height >> m).max(1).div_ceil(bw);
+            let h = (d.height >> m).max(1).div_ceil(bw) * slices(d, m);
             let pitch = w * bytes as u32;
             out.push((off, pitch, h));
             off += pitch as usize * h as usize;
@@ -445,11 +499,18 @@ fn texture_vt() -> &'static [usize] {
     })
 }
 
+/// Every texture is a `D3D11_TEXTURE2D` object here (one storage, one vtable); the description's
+/// `dim` picks the interfaces it answers and what `GetType`/`GetDesc` report.
 unsafe fn make_texture(dev: Pv, d: TexDesc, render: bool) -> *mut Obj<Tex> {
+    let iids: &'static [Guid] = match d.dim {
+        1 => &TEXTURE1D_IIDS,
+        3 => &TEXTURE3D_IIDS,
+        _ => &TEXTURE_IIDS,
+    };
     Obj::new(
         D3D11_TEXTURE2D,
         texture_vt(),
-        &TEXTURE_IIDS,
+        iids,
         Tex {
             child: Child::new(dev),
             pixels: Mutex::new(new_pixels(&d, render)),
@@ -470,6 +531,8 @@ pub unsafe fn new_backbuffer(
     let d = TexDesc {
         width,
         height,
+        depth: 1,
+        dim: 2,
         mips: 1,
         array: 1,
         format,
@@ -520,10 +583,18 @@ pub unsafe fn resize_backbuffer(tex: Pv, w: u32, h: u32, format: u32) -> bool {
     true
 }
 
-unsafe extern "win64" fn t_get_type(_t: Pv, out: *mut u32) {
-    if !out.is_null() {
-        *out = 3; // D3D11_RESOURCE_DIMENSION_TEXTURE2D
+unsafe extern "win64" fn t_get_type(t: Pv, out: *mut u32) {
+    if out.is_null() {
+        return;
     }
+    let dim = data_of::<Tex>(t, D3D11_TEXTURE2D)
+        .map_or(2, |x| x.desc.lock().unwrap_or_else(|e| e.into_inner()).dim);
+    // D3D11_RESOURCE_DIMENSION_TEXTURE1D / 2D / 3D
+    *out = match dim {
+        1 => 2,
+        3 => 4,
+        _ => 3,
+    };
 }
 unsafe extern "win64" fn t_set_prio(_t: Pv, _p: u32) {}
 unsafe extern "win64" fn t_get_prio(_t: Pv) -> u32 {
@@ -537,9 +608,19 @@ unsafe extern "win64" fn t_get_desc(t: Pv, out: *mut u8) {
         return;
     }
     let d = *tex.desc.lock().unwrap_or_else(|e| e.into_inner());
-    let f = [
-        d.width, d.height, d.mips, d.array, d.format, d.samples, 0, d.usage, d.bind, d.cpu, d.misc,
-    ];
+    let f: &[u32] = match d.dim {
+        // D3D11_TEXTURE1D_DESC, D3D11_TEXTURE3D_DESC
+        1 => &[
+            d.width, d.mips, d.array, d.format, d.usage, d.bind, d.cpu, d.misc,
+        ],
+        3 => &[
+            d.width, d.height, d.depth, d.mips, d.format, d.usage, d.bind, d.cpu, d.misc,
+        ],
+        _ => &[
+            d.width, d.height, d.mips, d.array, d.format, d.samples, 0, d.usage, d.bind, d.cpu,
+            d.misc,
+        ],
+    };
     for (i, v) in f.iter().enumerate() {
         (out.add(i * 4) as *mut u32).write_unaligned(*v);
     }
@@ -650,8 +731,6 @@ macro_rules! dummies {
 }
 
 dummies! {
-    CreateTexture1D(d, i) => D3D11_TEXTURE1D;
-    CreateTexture3D(d, i) => D3D11_TEXTURE3D;
     CreateClassLinkage() => D3D11_CLASSLINKAGE;
     CreateQuery(d) => D3D11_QUERY;
     CreatePredicate(d) => D3D11_PREDICATE;
@@ -686,9 +765,9 @@ fn device_vt() -> &'static [usize] {
     DEVICE_VT.get(|| {
         let o = [
             ("CreateBuffer", d_create_buffer as *const () as usize),
-            ("CreateTexture1D", CreateTexture1D as *const () as usize),
+            ("CreateTexture1D", d_create_texture1d as *const () as usize),
             ("CreateTexture2D", d_create_texture2d as *const () as usize),
-            ("CreateTexture3D", CreateTexture3D as *const () as usize),
+            ("CreateTexture3D", d_create_texture3d as *const () as usize),
             (
                 "CreateShaderResourceView",
                 super::render::create_srv as *const () as usize,
@@ -779,6 +858,7 @@ fn device_vt() -> &'static [usize] {
             ),
             ("GetImmediateContext2", d_immediate as *const () as usize),
             ("CreateTexture2D1", d_create_texture2d as *const () as usize),
+            ("CreateTexture3D1", d_create_texture3d as *const () as usize),
             (
                 "CreateRasterizerState2",
                 super::render::create_rasterizer as *const () as usize,
@@ -885,6 +965,18 @@ fn context_vt() -> &'static [usize] {
             (
                 "DrawIndexedInstanced",
                 R::c_draw_indexed_instanced as *const () as usize,
+            ),
+            (
+                "DrawIndexedInstancedIndirect",
+                R::c_draw_indexed_indirect as *const () as usize,
+            ),
+            (
+                "DrawInstancedIndirect",
+                R::c_draw_indirect as *const () as usize,
+            ),
+            (
+                "DispatchIndirect",
+                R::c_dispatch_indirect as *const () as usize,
             ),
         ];
         let mut o = o.to_vec();
@@ -1047,6 +1139,8 @@ unsafe extern "win64" fn d_create_texture2d(
     let d = TexDesc {
         width: r(0),
         height: r(4),
+        depth: 1,
+        dim: 2,
         mips: r(8),
         array: r(12),
         format: r(16),
@@ -1056,6 +1150,70 @@ unsafe extern "win64" fn d_create_texture2d(
         cpu: r(36),
         misc: r(40),
     };
+    create_texture(t, d, init, out)
+}
+
+/// `CreateTexture1D(const D3D11_TEXTURE1D_DESC *, const D3D11_SUBRESOURCE_DATA *, ID3D11Texture1D **)`
+unsafe extern "win64" fn d_create_texture1d(
+    t: Pv,
+    desc: *const u8,
+    init: *const u8,
+    out: *mut Pv,
+) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let r = |o: usize| (desc.add(o) as *const u32).read_unaligned();
+    let d = TexDesc {
+        width: r(0),
+        height: 1,
+        depth: 1,
+        dim: 1,
+        mips: r(4),
+        array: r(8),
+        format: r(12),
+        samples: 1,
+        usage: r(16),
+        bind: r(20),
+        cpu: r(24),
+        misc: r(28),
+    };
+    create_texture(t, d, init, out)
+}
+
+/// `CreateTexture3D(const D3D11_TEXTURE3D_DESC *, const D3D11_SUBRESOURCE_DATA *, ID3D11Texture3D **)`
+/// (also `CreateTexture3D1`: its description only adds a layout field after these).
+unsafe extern "win64" fn d_create_texture3d(
+    t: Pv,
+    desc: *const u8,
+    init: *const u8,
+    out: *mut Pv,
+) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let r = |o: usize| (desc.add(o) as *const u32).read_unaligned();
+    let d = TexDesc {
+        width: r(0),
+        height: r(4),
+        depth: r(8),
+        dim: 3,
+        mips: r(12),
+        array: 1,
+        format: r(16),
+        samples: 1,
+        usage: r(20),
+        bind: r(24),
+        cpu: r(28),
+        misc: r(32),
+    };
+    if d.depth == 0 {
+        return E_INVALIDARG;
+    }
+    create_texture(t, d, init, out)
+}
+
+unsafe fn create_texture(t: Pv, d: TexDesc, init: *const u8, out: *mut Pv) -> HRESULT {
     if d.width == 0 || d.height == 0 || d.format == 0 {
         return E_INVALIDARG;
     }
@@ -1065,30 +1223,42 @@ unsafe extern "win64" fn d_create_texture2d(
     // Pixels are kept for what is drawn into, read back, or given data.
     let keep = d.bind & 0x20 != 0 || d.cpu != 0 || !init.is_null();
     if !keep {
-        note_once("CreateTexture2D (no pixels kept until written)");
+        note_once("CreateTexture (no pixels kept until written)");
     }
     let tex = make_texture(t, d, keep);
-    if d.width >= 1280 && std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    if (d.width >= 1280 || d.dim != 2) && std::env::var_os("NATIV64_D3D11_LOG").is_some() {
         eprintln!(
-            "nativ64-gpu: D3D11 CreateTexture2D {:#x} {}x{} fmt {} usage {} bind {:#x} misc {:#x} samples {}",
-            tex as usize, d.width, d.height, d.format, d.usage, d.bind, d.misc, d.samples
+            "nativ64-gpu: D3D11 CreateTexture{}D {:#x} {}x{}x{} fmt {} usage {} bind {:#x} misc {:#x} samples {}",
+            d.dim, tex as usize, d.width, d.height, d.depth, d.format, d.usage, d.bind, d.misc, d.samples
         );
     }
     if !init.is_null() {
         let lay = sub_layouts(&d);
+        let mips = mip_count(&d);
         let mut px = (*tex).data.pixels.lock().unwrap_or_else(|e| e.into_inner());
         for (i, &(off, pitch, rows)) in lay.iter().enumerate() {
             // D3D11_SUBRESOURCE_DATA: pSysMem, SysMemPitch, SysMemSlicePitch (16 bytes)
             let sd = init.add(i * 16);
             let src = (sd as *const usize).read_unaligned() as *const u8;
             let sp = (sd.add(8) as *const u32).read_unaligned();
+            let zp = (sd.add(12) as *const u32).read_unaligned();
             if src.is_null() || off + pitch as usize * rows as usize > px.len() {
                 continue;
             }
+            let n = slices(&d, i as u32 % mips);
+            let per = rows / n;
             let sp = if sp == 0 { pitch } else { sp } as usize;
-            for r in 0..rows as usize {
-                let row = std::slice::from_raw_parts(src.add(r * sp), pitch as usize);
-                px[off + r * pitch as usize..][..pitch as usize].copy_from_slice(row);
+            let zp = if zp == 0 {
+                sp * per as usize
+            } else {
+                zp as usize
+            };
+            for z in 0..n as usize {
+                for r in 0..per as usize {
+                    let row = std::slice::from_raw_parts(src.add(z * zp + r * sp), pitch as usize);
+                    let at = off + (z * per as usize + r) * pitch as usize;
+                    px[at..][..pitch as usize].copy_from_slice(row);
+                }
             }
         }
     }
@@ -1121,7 +1291,8 @@ unsafe extern "win64" fn d_create_rtv(t: Pv, res: Pv, desc: *const u8, out: *mut
         let r = |o: usize| (desc.add(o) as *const u32).read_unaligned();
         match r(4) {
             4 => mip = r(8),
-            5 => {
+            // TEXTURE2DARRAY (mip, first slice, size), TEXTURE3D (mip, first W slice, W size)
+            5 | 8 => {
                 mip = r(8);
                 layer = r(12);
                 layers = r(16);
@@ -1493,12 +1664,24 @@ fn locate<'a>(
             Some((px, off, pitch, rows))
         }
         Res::Buf(b) if sub == 0 => {
+            super::render::sync_buffer(b);
             b.ver.fetch_add(1, Ordering::AcqRel);
             let px = b.data.lock().unwrap_or_else(|e| e.into_inner());
             let n = px.len() as u32;
             Some((px, 0, n, 1))
         }
         Res::Buf(_) => None,
+    }
+}
+
+/// Depth slices of subresource `sub` (1 but for a 3D texture).
+fn slices_of(r: &Res, sub: u32) -> u32 {
+    match r {
+        Res::Tex(t) => {
+            let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+            slices(&d, sub % mip_count(&d))
+        }
+        Res::Buf(_) => 1,
     }
 }
 
@@ -1533,6 +1716,7 @@ unsafe extern "win64" fn c_map(
             }
         }
     }
+    let n = slices_of(&r, sub);
     let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
         return E_FAIL;
     };
@@ -1542,7 +1726,7 @@ unsafe extern "win64" fn c_map(
     // The storage never moves while the resource lives and is not resized.
     (out as *mut usize).write_unaligned(px.as_mut_ptr().add(off) as usize);
     (out.add(8) as *mut u32).write_unaligned(pitch);
-    (out.add(12) as *mut u32).write_unaligned(pitch.saturating_mul(rows));
+    (out.add(12) as *mut u32).write_unaligned(pitch.saturating_mul(rows / n));
     S_OK
 }
 unsafe extern "win64" fn c_unmap(_t: Pv, resource: Pv, _sub: u32) {
@@ -1580,23 +1764,31 @@ unsafe extern "win64" fn c_update(
     bx: *const u32,
     src: *const u8,
     row_pitch: u32,
-    _depth_pitch: u32,
+    depth_pitch: u32,
 ) {
     let Some(r) = res(resource) else { return };
     if src.is_null() {
         return;
     }
     let fmt = format_of(&r);
+    let n_slices = slices_of(&r, sub);
     let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
         return;
     };
     let (bw, bytes) = block_info(fmt);
     let is_buf = matches!(r, Res::Buf(_));
     // box: left, top, front, right, bottom, back (texels, or bytes for a buffer)
-    let (l, t, rgt, bot) = if bx.is_null() {
-        (0, 0, u32::MAX, u32::MAX)
+    let (l, t, front, rgt, bot, back) = if bx.is_null() {
+        (0, 0, 0, u32::MAX, u32::MAX, u32::MAX)
     } else {
-        (*bx, *bx.add(1), *bx.add(3), *bx.add(4))
+        (
+            *bx,
+            *bx.add(1),
+            *bx.add(2),
+            *bx.add(3),
+            *bx.add(4),
+            *bx.add(5),
+        )
     };
     if is_buf {
         let end = (rgt as usize).min(px.len());
@@ -1604,10 +1796,12 @@ unsafe extern "win64" fn c_update(
         std::ptr::copy_nonoverlapping(src, px.as_mut_ptr().add(start), end - start);
         return;
     }
+    let per = rows / n_slices;
     let (x0, y0) = (l / bw, t / bw);
     let x1 = rgt.div_ceil(bw).min(pitch / bytes as u32);
-    let y1 = bot.div_ceil(bw).min(rows);
-    if x1 <= x0 || y1 <= y0 {
+    let y1 = bot.div_ceil(bw).min(per);
+    let (z0, z1) = (front.min(n_slices), back.min(n_slices));
+    if x1 <= x0 || y1 <= y0 || z1 <= z0 {
         return;
     }
     let n = ((x1 - x0) as usize) * bytes;
@@ -1616,16 +1810,23 @@ unsafe extern "win64" fn c_update(
     } else {
         row_pitch as usize
     };
-    let dst = off + y0 as usize * pitch as usize + x0 as usize * bytes;
-    if dst + (y1 - y0 - 1) as usize * pitch as usize + n <= px.len() {
-        copy_rows(
-            px.as_mut_ptr().add(dst),
-            pitch as usize,
-            src,
-            sp,
-            n,
-            (y1 - y0) as usize,
-        );
+    let zp = if depth_pitch == 0 {
+        sp * (y1 - y0) as usize
+    } else {
+        depth_pitch as usize
+    };
+    for z in z0..z1 {
+        let dst = off + (z * per + y0) as usize * pitch as usize + x0 as usize * bytes;
+        if dst + (y1 - y0 - 1) as usize * pitch as usize + n <= px.len() {
+            copy_rows(
+                px.as_mut_ptr().add(dst),
+                pitch as usize,
+                src.add((z - z0) as usize * zp),
+                sp,
+                n,
+                (y1 - y0) as usize,
+            );
+        }
     }
 }
 
@@ -1664,8 +1865,9 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
     if std::ptr::eq(dst, src) {
         return;
     }
-    if let Res::Tex(t) = &s {
-        super::render::sync_texture(t);
+    match &s {
+        Res::Tex(t) => super::render::sync_texture(t),
+        Res::Buf(b) => super::render::sync_buffer(b),
     }
     let bytes: Vec<u8> = match &s {
         Res::Tex(t) => t.pixels.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -2125,13 +2327,14 @@ mod tests {
                     .position(|m| m == n)
                     .unwrap()
             };
-            for n in ["Begin", "DrawIndexedInstancedIndirect"] {
-                assert_eq!(slot(ctx, pos(n)), c_noop as *const () as usize, "{n}");
+            // Dropped calls share one no-op (compared with each other: the address of a function
+            // taken in two places may differ once identical functions are merged).
+            let noop = slot(ctx, pos("Begin"));
+            for n in ["End", "GenerateMips", "SetPredication"] {
+                assert_eq!(slot(ctx, pos(n)), noop, "{n}");
             }
-            assert_ne!(
-                slot(ctx, pos("ClearRenderTargetView")),
-                c_noop as *const () as usize
-            );
+            assert_ne!(slot(ctx, pos("ClearRenderTargetView")), noop);
+            assert_ne!(slot(ctx, pos("DrawIndexedInstancedIndirect")), noop);
             let get: unsafe extern "win64" fn(Pv, Pv, *mut u8, u32, u32) -> HRESULT =
                 std::mem::transmute(slot(ctx, pos("GetData")));
             let mut event = [0u8; 4];
@@ -2218,6 +2421,108 @@ mod tests {
             release(buf);
             release(a);
             release(b);
+        }
+    }
+
+    #[test]
+    fn textures_1d_and_3d() {
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    7,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx
+                ),
+                S_OK
+            );
+            type Create = unsafe extern "win64" fn(Pv, *const u32, *const u8, *mut Pv) -> HRESULT;
+            let (ct1, ct3) = (
+                std::mem::transmute::<usize, Create>(slot(dev, 4)),
+                std::mem::transmute::<usize, Create>(slot(dev, 6)),
+            );
+            // 2x2x3 R8_UNORM (61), two mips; initial data for mip 0 with padded rows and slices.
+            let src: Vec<u8> = (0..3 * 2 * 4).map(|i| i as u8).collect(); // pitch 4, slice 8
+            let mip1 = [77u8];
+            let sd = [
+                src.as_ptr() as usize,
+                4 | (8 << 32),
+                mip1.as_ptr() as usize,
+                1 | (1 << 32),
+            ];
+            let desc3 = [2u32, 2, 3, 2, 61, 0, 0x8, 0, 0];
+            let mut t3 = std::ptr::null_mut();
+            assert_eq!(
+                ct3(dev, desc3.as_ptr(), sd.as_ptr() as *const u8, &mut t3),
+                S_OK
+            );
+            let get_type: unsafe extern "win64" fn(Pv, *mut u32) = std::mem::transmute(slot(t3, 7));
+            let mut ty = 0;
+            get_type(t3, &mut ty);
+            assert_eq!(ty, 4); // D3D11_RESOURCE_DIMENSION_TEXTURE3D
+            let get_desc: unsafe extern "win64" fn(Pv, *mut u8) = std::mem::transmute(slot(t3, 10));
+            let mut back = [0u32; 9];
+            get_desc(t3, back.as_mut_ptr() as *mut u8);
+            assert_eq!(back, desc3);
+            // Map: rows of 2 bytes, slices of 4, the padding dropped.
+            let map: unsafe extern "win64" fn(Pv, Pv, u32, u32, u32, *mut u8) -> HRESULT =
+                std::mem::transmute(slot(ctx, 14));
+            let mut m = [0u8; 16];
+            assert_eq!(map(ctx, t3, 0, 1, 0, m.as_mut_ptr()), S_OK);
+            let r = |m: &[u8; 16], o: usize| (m.as_ptr().add(o) as *const u32).read_unaligned();
+            assert_eq!((r(&m, 8), r(&m, 12)), (2, 4));
+            let p = (m.as_ptr() as *const usize).read_unaligned() as *const u8;
+            assert_eq!(
+                std::slice::from_raw_parts(p, 12),
+                &[0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21]
+            );
+            // Mip 1 is 1x1x1 and follows mip 0.
+            assert_eq!(map(ctx, t3, 1, 1, 0, m.as_mut_ptr()), S_OK);
+            let p1 = (m.as_ptr() as *const usize).read_unaligned() as *const u8;
+            assert_eq!(*p1, 77);
+            // UpdateSubresource of texel (1, 0) in slices 1..3 (box front 1, back 3).
+            let upd: unsafe extern "win64" fn(Pv, Pv, u32, *const u32, *const u8, u32, u32) =
+                std::mem::transmute(slot(ctx, 48));
+            upd(
+                ctx,
+                t3,
+                0,
+                [1u32, 0, 1, 2, 1, 3].as_ptr(),
+                [90u8, 0, 91].as_ptr(),
+                1,
+                2,
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(p, 12),
+                &[0, 1, 4, 5, 8, 90, 12, 13, 16, 91, 20, 21]
+            );
+            // A 1D array texture: 4 texels, 2 slices, RGBA8.
+            let desc1 = [4u32, 1, 2, 28, 0, 0x8, 0, 0];
+            let mut t1 = std::ptr::null_mut();
+            assert_eq!(ct1(dev, desc1.as_ptr(), std::ptr::null(), &mut t1), S_OK);
+            get_type(t1, &mut ty);
+            assert_eq!(ty, 2); // D3D11_RESOURCE_DIMENSION_TEXTURE1D
+            let mut back1 = [0u32; 8];
+            get_desc(t1, back1.as_mut_ptr() as *mut u8);
+            assert_eq!(back1, desc1);
+            assert_eq!(map(ctx, t1, 1, 1, 0, m.as_mut_ptr()), S_OK);
+            assert_eq!(r(&m, 8), 16);
+            // The interfaces answered follow the dimension.
+            let mut o = std::ptr::null_mut();
+            assert_eq!(query_interface(t3, &TEXTURE3D_IIDS[2], &mut o), S_OK);
+            release(o);
+            assert_ne!(query_interface(t3, &TEXTURE_IIDS[2], &mut o), S_OK);
+            assert_eq!(query_interface(t1, &TEXTURE1D_IIDS[2], &mut o), S_OK);
+            release(o);
+            release(t1);
+            release(t3);
         }
     }
 
