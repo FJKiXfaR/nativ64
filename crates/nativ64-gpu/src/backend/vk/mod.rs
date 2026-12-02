@@ -276,6 +276,7 @@ pub fn precompile_shaders(
         std::env::set_var("NATIV64_SHADER_CACHE", "1");
     }
     let began = std::time::Instant::now();
+    let mut next_report = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut w = ShaderWarm::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -285,6 +286,13 @@ pub fn precompile_shaders(
         for entry in rd.flatten() {
             if limit.is_some_and(|l| began.elapsed() >= l) {
                 return Ok(w);
+            }
+            if std::time::Instant::now() >= next_report {
+                next_report = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                eprintln!(
+                    "nativ64-precompile: {} file(s), {} container(s) ({} FSPX), {} translated, {} cached, {} failed after {:.0} s",
+                    w.files, w.containers, w.fspx, w.translated, w.cached, w.failed, began.elapsed().as_secs_f32()
+                );
             }
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };

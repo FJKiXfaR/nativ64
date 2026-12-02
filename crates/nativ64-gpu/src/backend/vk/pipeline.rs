@@ -338,6 +338,9 @@ impl<'g> Pipelines<'g> {
             if let Ok(b) = &built {
                 code_reading += u64::from(b.code.iter().any(|&a| a != 0));
             }
+            if let Some(dir) = Self::pipeline_library() {
+                super::pdump::dump(&dir, job.pd, job.rect, &[]);
+            }
             self.map
                 .insert(key(job.pd, job.rect), outcome(job.pd, job.rect, built));
         }
