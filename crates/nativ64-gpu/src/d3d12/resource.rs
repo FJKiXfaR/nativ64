@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 
+use crate::capture::objects::ResourceCapture;
 use crate::d3d12::device::{E_INVALIDARG, E_OUTOFMEMORY};
 use crate::d3d12::info::HeapProperties;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
@@ -58,6 +59,9 @@ pub struct ResourceData {
     owned: u64,
 }
 
+/// The resource objects alive (by address), for the frame capture.
+pub(crate) static LIVE: crate::capture::LiveSet = crate::capture::LiveSet::new();
+
 /// The objects released since the last [`take_released`] (their addresses): the backend frees
 /// what it made for them. Drained every submission, so it stays short. (Tests run in parallel
 /// threads, each with its own backend: the list is per thread there.)
@@ -98,6 +102,7 @@ impl Drop for ResourceData {
         unsafe {
             if obj.read() == std::ptr::addr_of!(TABLE) as usize {
                 obj.write(0);
+                LIVE.remove(obj as usize);
                 push_released(obj as usize);
             }
         }
@@ -179,7 +184,7 @@ pub unsafe extern "win64" fn create_at_address(
         return E_INVALIDARG;
     }
     let desc = desc.read_unaligned();
-    hand_out(
+    let hr = hand_out(
         &TABLE,
         Iface::Resource,
         &RESOURCE_IIDS,
@@ -193,7 +198,56 @@ pub unsafe extern "win64" fn create_at_address(
         },
         iid,
         out,
-    )
+    );
+    if hr == S_OK {
+        LIVE.insert(*out as usize);
+    }
+    hr
+}
+
+/// The data of the resource `obj`, if it is one of ours (and readable).
+pub fn snapshot_resource(obj: usize) -> Option<ResourceCapture> {
+    if !crate::capture::has_vtbl(obj, std::ptr::addr_of!(TABLE) as usize) {
+        return None;
+    }
+    // SAFETY: the vtable word matches, so `obj` is one of our live resources.
+    let d = unsafe { XObject::<ResourceData>::data(obj as *mut c_void) };
+    Some(ResourceCapture {
+        obj,
+        address: d.address,
+        desc: d.desc,
+        layout: d.layout,
+    })
+}
+
+/// Recreates a resource at its captured address (see [`XObject::create_at`]); it owns no
+/// memory and is never released. NULL when the address cannot hold an object.
+///
+/// # Safety
+/// The memory around `c.obj` is writable and unused ([`XObject::create_at`]).
+pub unsafe fn restore_resource(c: &ResourceCapture) -> *mut c_void {
+    // `ResourceData`'s destructor expects to sit in an object: never build one for nothing
+    if !XObject::<ResourceData>::placeable(c.obj) {
+        return std::ptr::null_mut();
+    }
+    let obj = XObject::create_at(
+        c.obj,
+        &TABLE,
+        Iface::Resource,
+        &RESOURCE_IIDS,
+        ResourceData {
+            bits: 0,
+            console_refs: 0,
+            address: c.address,
+            desc: c.desc,
+            layout: c.layout,
+            owned: 0,
+        },
+    );
+    if !obj.is_null() {
+        LIVE.insert(obj as usize);
+    }
+    obj
 }
 
 /// Shared by the committed creation slots: zeroed memory sized and aligned by `footprint`, at
@@ -263,7 +317,9 @@ unsafe fn create_committed(
         iid,
         out,
     );
-    if hr != S_OK {
+    if hr == S_OK {
+        LIVE.insert(*out as usize);
+    } else {
         crate::xmem::free(address, attributes);
     }
     hr
@@ -948,6 +1004,64 @@ mod tests {
             assert_eq!(infos[1].offset, 4 << 20);
             assert_eq!(total.alignment, 4 << 20);
             assert_eq!(total.size, infos[1].offset + infos[1].size);
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_snapshot_and_live_set() {
+        use crate::capture::{live_resources, Region};
+        unsafe {
+            let n = std::ptr::null_mut();
+            let desc = buffer(0x1000);
+            let mut r = n;
+            assert_eq!(
+                create_at_address(
+                    n,
+                    0x10b0_1000,
+                    &desc,
+                    7,
+                    std::ptr::null(),
+                    &RESOURCE_IIDS[0],
+                    &mut r
+                ),
+                S_OK
+            );
+            assert!(live_resources().contains(&(r as usize)));
+            let a = snapshot_resource(r as usize).unwrap();
+            assert_eq!(
+                (a.address, a.desc, a.layout, a.obj),
+                (0x10b0_1000, desc, 7, r as usize)
+            );
+            let region = Region::new(8192);
+            let at = region.object(0);
+            let restored = restore_resource(&ResourceCapture {
+                obj: at,
+                ..a.clone()
+            });
+            assert_eq!(restored as usize, at);
+            assert_eq!(info_of(restored), Some((desc, 0x10b0_1000)));
+            assert_eq!(info_of_checked(restored), Some((desc, 0x10b0_1000)));
+            assert_eq!(get_gpu_virtual_address(restored), 0x10b0_1000);
+            assert_eq!(
+                snapshot_resource(at).unwrap(),
+                ResourceCapture { obj: at, ..a }
+            );
+            assert!(live_resources().contains(&at));
+            // garbage and misplacement are refused
+            assert_eq!(desc_of(region.object(1) as *mut c_void), None);
+            assert!(snapshot_resource(region.object(1)).is_none());
+            assert!(snapshot_resource(0).is_none());
+            assert!(restore_resource(&ResourceCapture {
+                obj: at + 1,
+                ..snapshot_resource(at).unwrap()
+            })
+            .is_null());
+            // a stray release never frees it
+            assert!(XObject::<ResourceData>::release(restored) > 0);
+            // the live set follows release
+            assert_eq!(XObject::<ResourceData>::release(r), 0);
+            assert!(!live_resources().contains(&(r as usize)));
+            assert!(snapshot_resource(r as usize).is_none());
         }
     }
 }

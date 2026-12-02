@@ -11,10 +11,11 @@
 use std::alloc::Layout;
 use std::ffi::c_void;
 
+use crate::capture::objects::HeapCapture;
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::info::get_descriptor_increment_size;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
-use crate::xobj::{Guid, Iface, SlotTable, XObject, HRESULT};
+use crate::xobj::{Guid, Iface, SlotTable, XObject, HRESULT, S_OK};
 
 pub static DESCRIPTOR_HEAP_IIDS: [Guid; 4] = [
     guid(
@@ -108,6 +109,8 @@ pub struct DescriptorHeapData {
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub start: u64,
     memory: Option<Memory>,
+    /// A restored heap: the memory range it was captured with.
+    restored_range: Option<(u64, u64)>,
 }
 
 // SAFETY: the raw pointer is memory this object owns.
@@ -155,7 +158,7 @@ pub unsafe extern "win64" fn create_descriptor_heap(
         (m.at as u64, Some(m))
     };
     let mut memory = memory;
-    hand_out(
+    let hr = hand_out(
         &TABLE,
         Iface::DescriptorHeap,
         &DESCRIPTOR_HEAP_IIDS,
@@ -169,11 +172,77 @@ pub unsafe extern "win64" fn create_descriptor_heap(
                 desc: plain,
                 start,
                 memory: memory.take(),
+                restored_range: None,
             }
         },
         iid,
         out,
-    )
+    );
+    if hr == S_OK {
+        LIVE_HEAPS.insert(*out as usize);
+    }
+    hr
+}
+
+/// The descriptor heap objects alive (by address), for the frame capture.
+pub(crate) static LIVE_HEAPS: crate::capture::LiveSet = crate::capture::LiveSet::new();
+
+/// The data of the heap `obj`, if it is one of ours (and readable): its memory range is the
+/// one it owns, else `start` over its descriptors.
+pub fn snapshot_heap(obj: usize) -> Option<HeapCapture> {
+    if !crate::capture::has_vtbl(obj, std::ptr::addr_of!(TABLE) as usize) {
+        return None;
+    }
+    // SAFETY: the vtable word matches, so `obj` is one of our live heaps.
+    let d = unsafe { XObject::<DescriptorHeapData>::data(obj as *mut c_void) };
+    let memory = match (&d.memory, d.restored_range) {
+        (Some(m), _) => (m.at as u64, m.layout.size() as u64),
+        (None, Some(range)) => range,
+        (None, None) => (d.start, step(d.desc.kind) * u64::from(d.desc.count.max(1))),
+    };
+    Some(HeapCapture {
+        obj,
+        desc: d.desc,
+        start: d.start,
+        memory,
+    })
+}
+
+/// Recreates a descriptor heap at its captured address, over memory it does not own: `start`
+/// unchanged (the replay has mapped it), registered in [`heap_ranges`] with its captured
+/// memory range, and, for views and samplers, as a root of the sweep. Never released. NULL
+/// when the address cannot hold an object.
+///
+/// # Safety
+/// The memory around `c.obj` is writable and unused ([`XObject::create_at`]).
+pub unsafe fn restore_heap(c: &HeapCapture) -> *mut c_void {
+    if !XObject::<DescriptorHeapData>::placeable(c.obj) {
+        return std::ptr::null_mut();
+    }
+    let size = step(c.desc.kind) * u64::from(c.desc.count.max(1));
+    if c.desc.kind <= 1 {
+        VIEWS.add_heap(root(c.desc.kind, c.start, size, false));
+    }
+    HEAP_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((c.memory.0 as usize, c.memory.1 as usize));
+    let obj = XObject::create_at(
+        c.obj,
+        &TABLE,
+        Iface::DescriptorHeap,
+        &DESCRIPTOR_HEAP_IIDS,
+        DescriptorHeapData {
+            bits: 0,
+            console_refs: 0,
+            desc: c.desc,
+            start: c.start,
+            memory: None,
+            restored_range: Some(c.memory),
+        },
+    );
+    LIVE_HEAPS.insert(obj as usize);
+    obj
 }
 
 /// The root a heap of views (kind 0) or samplers (kind 1) is to the sweep.
@@ -193,6 +262,8 @@ fn step(kind: u32) -> u64 {
 
 impl Drop for DescriptorHeapData {
     fn drop(&mut self) {
+        // The console fields sit at `+8` of the object (see `ResourceData`'s destructor).
+        LIVE_HEAPS.remove((self as *mut Self as usize).wrapping_sub(8));
         if self.desc.kind <= 1 {
             let size = step(self.desc.kind) * u64::from(self.desc.count.max(1));
             VIEWS.remove_heap(root(
@@ -284,6 +355,8 @@ struct Views {
     /// Between the first and the last step of a sweep: `record` and copies note in
     /// `Registry::touched` the indices they hand out. Set and cleared under the registry lock.
     sweeping: std::sync::atomic::AtomicBool,
+    /// The sweep never runs (a replay: the registry is restored whole and nothing writes slots).
+    sweep_off: std::sync::atomic::AtomicBool,
     /// Threads waiting for `reg`: the sweep lets them in between its batches (the mutex is not
     /// fair, so unlocking and locking again at once would keep them waiting for every batch).
     waiting: std::sync::atomic::AtomicUsize,
@@ -510,6 +583,58 @@ impl Registry {
         }
     }
 
+    /// Every index in use with its view, lowest first.
+    fn snapshot(&self) -> Vec<(u32, View)> {
+        self.views
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some((i as u32, v.clone()?)))
+            .collect()
+    }
+
+    /// Makes the registry hold exactly `views` at their indices (index `NULL_VIEW` is never
+    /// a view and is skipped; a repeated index keeps its last view), logging every index that
+    /// was or is in use as changed. The sweep state starts over.
+    fn restore(&mut self, views: Vec<(u32, View)>) {
+        let old_len = self.views.len();
+        let len = views
+            .iter()
+            .map(|(i, _)| *i as usize + 1)
+            .max()
+            .unwrap_or(0);
+        self.views = vec![None; len];
+        self.hashes = vec![0; len];
+        self.next = vec![NONE; len];
+        self.in_use = vec![0; len.div_ceil(64)];
+        self.heads.clear();
+        self.free.clear();
+        self.live = 0;
+        self.quarantine = Vec::new();
+        self.touched = Vec::new();
+        self.added = 0;
+        self.held = 0;
+        for (i, view) in views {
+            let i = i as usize;
+            if i == NULL_VIEW as usize || self.views[i].is_some() {
+                continue;
+            }
+            let key = key(&view);
+            self.next[i] = self.heads.insert(key, i as u32).unwrap_or(NONE);
+            self.hashes[i] = key;
+            self.views[i] = Some(view);
+            set_bit(&mut self.in_use, i);
+            self.live += 1;
+        }
+        for i in 1..len {
+            if self.views[i].is_none() {
+                self.free.push(std::cmp::Reverse(i as u32));
+            }
+        }
+        for i in 0..old_len.max(len) {
+            self.note(i);
+        }
+    }
+
     /// Drops the log entries every consumer has read.
     fn trim(&mut self) {
         let end = self.log_base + self.log.len() as u64;
@@ -615,6 +740,7 @@ impl Views {
                 std::hash::BuildHasherDefault::new(),
             )),
             sweeping: std::sync::atomic::AtomicBool::new(false),
+            sweep_off: std::sync::atomic::AtomicBool::new(false),
             waiting: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -718,6 +844,9 @@ impl Views {
 
     /// Step 1 (`force`: even if not due).
     fn begin(&self, force: bool) -> Option<Sweep> {
+        if self.sweep_off.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let mut reg = self.reg();
         if !force && reg.added < 65_536.max(reg.held / 2) {
             return None;
@@ -1036,6 +1165,26 @@ mod stats {
             NEW_KIND.each_ref().map(|n| n.swap(0, Relaxed)),
         );
     }
+}
+
+/// Every view the registry holds, with its index (lowest first): what a capture stores so the
+/// descriptor slots it copies keep meaning something.
+pub fn snapshot_views() -> Vec<(u32, View)> {
+    VIEWS.reg().snapshot()
+}
+
+/// Makes the registry hold exactly `views` at the same indices (a replay's start). Consumers
+/// see every changed index in [`Consumer::changes`]. Call [`set_sweep_enabled`]`(false)` too:
+/// a sweep would free what no restored slot holds yet.
+pub fn restore_views(views: Vec<(u32, View)>) {
+    VIEWS.reg().restore(views);
+}
+
+/// Turns the registry sweep on (the default) or off. Off, no index is ever freed.
+pub fn set_sweep_enabled(on: bool) {
+    VIEWS
+        .sweep_off
+        .store(!on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The length of the registry: every index is below it (some may be free).
@@ -1947,5 +2096,129 @@ mod tests {
             .expect("the stress took over 120 s");
         assert!(sweeps > 2 && freed > 0, "{sweeps} sweeps freed {freed}");
         assert!(live <= 8 * SLOTS + 2 * 8192, "{live} live");
+    }
+
+    #[test]
+    fn restored_views_sit_at_their_indices() {
+        static V: Views = Views::new();
+        let s = title_slots(4096);
+        // some history, a consumer that has read it
+        V.record(s, constant(1));
+        V.record(s + 32, constant(2));
+        let c = Consumer::of(&V);
+        c.changes();
+        let want = vec![
+            (3, constant(30)),
+            (5, View::Sampler([7; 13])),
+            (9, View::Shader(0x1000, Some([2; 10]))),
+        ];
+        V.reg().restore(want.clone());
+        assert_eq!(V.reg().snapshot(), want);
+        assert_eq!(V.reg().live, 3);
+        assert_eq!(V.view_at(NULL_VIEW as usize), None);
+        assert_eq!(V.view_at(1), None);
+        // a slot tagged with the index reads the view
+        // SAFETY: a slot of the test's.
+        unsafe { (s as *mut [u32; 2]).write_unaligned([VIEW_TAG, 5]) };
+        // SAFETY: the same slot.
+        let i = unsafe { tagged(s) }.unwrap();
+        assert_eq!(V.view_at(i as usize), Some(View::Sampler([7; 13])));
+        // the consumer sees the old and the new indices
+        let changed: Vec<u32> = c.changes().iter().map(|(i, _)| *i).collect();
+        assert!(changed.contains(&1) && changed.contains(&2), "{changed:?}");
+        assert!(changed.contains(&3) && changed.contains(&9), "{changed:?}");
+        let got: Vec<_> = c.changes();
+        assert!(got.is_empty());
+        // dedup finds restored views, new ones take the lowest free index
+        assert_eq!(V.reg().index(constant(30)), (3, false));
+        assert_eq!(V.reg().index(constant(99)), (1, true));
+        assert_eq!(V.reg().index(constant(98)), (2, true));
+        // a sweep off: nothing runs, even forced
+        V.sweep_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(V.sweep(true).is_none());
+        V.sweep_off
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(V.sweep(true).is_some());
+        table::release(s as usize).unwrap();
+    }
+
+    #[test]
+    fn heap_snapshot_restore_snapshot() {
+        // An owned heap and a placed one, snapshotted, restored in a block of memory of the
+        // test's at the same offsets, snapshotted again.
+        unsafe {
+            let n = std::ptr::null_mut();
+            let mk = |d: HeapDesc, p: Placement| {
+                let e = Extended(d, p);
+                let mut h = n;
+                assert_eq!(
+                    create_descriptor_heap(n, &e.0, &DESCRIPTOR_HEAP_IIDS[0], &mut h),
+                    S_OK
+                );
+                h
+            };
+            let owned = mk(
+                HeapDesc {
+                    kind: 0,
+                    count: 100,
+                    flags: 1,
+                    node_mask: 0,
+                },
+                Placement {
+                    address: 0,
+                    size: 0,
+                },
+            );
+            let placed = mk(
+                HeapDesc {
+                    kind: 1,
+                    count: 8,
+                    ..Default::default()
+                },
+                Placement {
+                    address: 0x4000_0000,
+                    size: 8 * 16,
+                },
+            );
+            assert!(crate::capture::live_heaps().contains(&(owned as usize)));
+            let region = table::alloc(0, 8192, table::MEM_RESERVE | table::MEM_COMMIT, 0x04, None)
+                .unwrap() as usize;
+            for (k, h) in [owned, placed].into_iter().enumerate() {
+                let a = snapshot_heap(h as usize).unwrap();
+                assert_eq!(a.memory.0, a.start);
+                assert!(a.memory.1 >= u64::from(a.desc.count) * 16);
+                let at = region + 1024 * k + 64;
+                let restored = restore_heap(&HeapCapture {
+                    obj: at,
+                    ..a.clone()
+                });
+                assert_eq!(restored as usize, at);
+                let b = snapshot_heap(at).unwrap();
+                assert_eq!(
+                    b,
+                    HeapCapture {
+                        obj: at,
+                        ..a.clone()
+                    }
+                );
+                assert_eq!(get_start(restored), a.start);
+                assert!(heap_ranges().contains(&(a.memory.0 as usize, a.memory.1 as usize)));
+                assert!(crate::capture::live_heaps().contains(&at));
+                // the test's own entry out again: other tests read the shared list
+                let mut g = HEAP_RANGES.lock().unwrap();
+                let r = (a.memory.0 as usize, a.memory.1 as usize);
+                let at = g.iter().rposition(|x| *x == r).unwrap();
+                g.remove(at);
+                let size = step(a.desc.kind) * u64::from(a.desc.count);
+                VIEWS.remove_heap(root(a.desc.kind, a.start, size, false));
+            }
+            assert!(snapshot_heap(region + 4000).is_none());
+            assert!(snapshot_heap(0).is_none());
+            XObject::<DescriptorHeapData>::release(owned);
+            XObject::<DescriptorHeapData>::release(placed);
+            assert!(!crate::capture::live_heaps().contains(&(owned as usize)));
+            table::release(region).unwrap();
+        }
     }
 }

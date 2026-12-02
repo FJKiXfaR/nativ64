@@ -4,9 +4,10 @@
 
 use std::ffi::c_void;
 
+use crate::capture::objects::QueryHeapCapture;
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
-use crate::xobj::{Guid, Iface, SlotTable, HRESULT};
+use crate::xobj::{Guid, Iface, SlotTable, XObject, HRESULT};
 
 pub static QUERY_HEAP_IIDS: [Guid; 4] = [
     guid(
@@ -22,7 +23,7 @@ pub static QUERY_HEAP_IIDS: [Guid; 4] = [
 
 /// `D3D12_QUERY_HEAP_DESC`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryHeapDesc {
     pub kind: u32,
     pub count: u32,
@@ -69,6 +70,35 @@ pub unsafe extern "win64" fn create_query_heap(
     )
 }
 
+/// The data of the query heap `obj`, if it is one of ours (and readable).
+pub fn snapshot_query_heap(obj: usize) -> Option<QueryHeapCapture> {
+    if !crate::capture::has_vtbl(obj, std::ptr::addr_of!(TABLE) as usize) {
+        return None;
+    }
+    // SAFETY: the vtable word matches, so `obj` is one of our live query heaps.
+    let d = unsafe { XObject::<QueryHeapData>::data(obj as *mut c_void) };
+    Some(QueryHeapCapture { obj, desc: d.desc })
+}
+
+/// Recreates a query heap at its captured address; never released. NULL when the address
+/// cannot hold an object.
+///
+/// # Safety
+/// The memory around `c.obj` is writable and unused ([`XObject::create_at`]).
+pub unsafe fn restore_query_heap(c: &QueryHeapCapture) -> *mut c_void {
+    XObject::create_at(
+        c.obj,
+        &TABLE,
+        Iface::QueryHeap,
+        &QUERY_HEAP_IIDS,
+        QueryHeapData {
+            bits: 0,
+            console_refs: 0,
+            desc: c.desc,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +137,33 @@ mod tests {
             );
             let other = guid(1, 2, 3, [4; 8]);
             assert_eq!(create_query_heap(n, &desc, &other, &mut h), E_NOINTERFACE);
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_snapshot() {
+        use crate::capture::Region;
+        unsafe {
+            let n = std::ptr::null_mut();
+            let desc = QueryHeapDesc {
+                kind: 1,
+                count: 64,
+                node_mask: 0,
+            };
+            let mut h = n;
+            assert_eq!(
+                create_query_heap(n, &desc, &QUERY_HEAP_IIDS[0], &mut h),
+                S_OK
+            );
+            let a = snapshot_query_heap(h as usize).unwrap();
+            assert_eq!(a.desc, desc);
+            let region = Region::new(4096);
+            let at = region.object(0);
+            let c = QueryHeapCapture { obj: at, ..a };
+            assert_eq!(restore_query_heap(&c) as usize, at);
+            assert_eq!(snapshot_query_heap(at), Some(c));
+            assert!(snapshot_query_heap(region.object(1)).is_none());
+            XObject::<QueryHeapData>::release(h);
         }
     }
 }
