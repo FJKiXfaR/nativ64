@@ -356,6 +356,7 @@ fn reads_of(f: &Func, slots: &HashSet<u16>) -> Reads {
 fn section(
     f: &Func,
     reads: &Reads,
+    spans: &[(BlockId, usize, usize)],
     (b, a, end): (BlockId, usize, usize),
 ) -> Option<HashMap<usize, LaneUse>> {
     let n = if f.wave32 { 32 } else { 64 };
@@ -402,6 +403,23 @@ fn section(
             || name.starts_with("v_readfirstlane")
             || name.starts_with("v_writelane");
         let touches = sim.touches_state(i);
+        // a full-EXEC copy of a lane-local value is that value in every lane (a prefix sum
+        // works on a copy of its input and subtracts the input at the end); the move itself
+        // stays an ordinary instruction
+        if !cross && !touches && name.starts_with("v_mov_b32") && plain_mods(i) {
+            if let (Some(&(Reg::V(_), d)), Some(&Src::Val(x))) =
+                (i.dsts.first(), i.srcs.first().and_then(|s| s.first()))
+            {
+                // the section's input must stay a value the section defines (`WaveOut` leaf)
+                let inside = matches!(f.vals[x.0 as usize].def,
+                    ValDef::Inst { block, index } if block == b && index > a && index < idx);
+                if inside && sim.exec_of(i) == Some(sim.full()) {
+                    let copy = (0..n).map(|k| sim.sym(Src::Val(x), k)).collect();
+                    sim.st.insert(d, copy);
+                    continue;
+                }
+            }
+        }
         if !cross && !touches {
             // lane-local on lane-local values; under a partial EXEC the lanes it skips keep an
             // old value that may not be
@@ -450,6 +468,10 @@ fn section(
                 let c = if l & 15 < 8 { c1 } else { c2 };
                 (c >> (4 * (l & 7)) & 15) as usize
             };
+            // op_sel[0] is FI: the source lane is read even when EXEC leaves it out (a wave64
+            // prefix sum moves row 15's total across rows under EXEC 0xffff0000); op_sel[1]
+            // (BOUND_CTRL) never applies, as every selector names a lane of the wave
+            let fetch_inactive = i.instr.mods.opsel & 1 != 0;
             for (k, o) in out.iter_mut().enumerate() {
                 let row = if name == "v_permlanex16_b32" {
                     (k >> 4) ^ 1
@@ -458,7 +480,7 @@ fn section(
                 };
                 let j = row * 16 + sel(k);
                 let old_k = old.map_or(Sym::Unknown, |s| at(&sim, s, k));
-                *o = if j >= n || exec >> k & 1 == 0 || exec >> j & 1 == 0 {
+                *o = if j >= n || exec >> k & 1 == 0 || (exec >> j & 1 == 0 && !fetch_inactive) {
                     old_k
                 } else {
                     at(&sim, *i.srcs.first()?.first()?, j)
@@ -483,7 +505,8 @@ fn section(
                     *o = match (at(&sim, x, k), at(&sim, y, k)) {
                         (
                             Sym::Acc {
-                                op: Some(WaveOp::IAdd),
+                                // lane 0 of an inclusive prefix is its own value alone
+                                op: Some(WaveOp::IAdd) | None,
                                 v,
                                 set,
                             },
@@ -562,7 +585,12 @@ fn section(
         let v = i.dsts.first()?.1;
         let outside: Vec<(BlockId, usize)> = reads
             .get(&v)
-            .map(|r| r.iter().filter(|x| !inside(x)).copied().collect())
+            .map(|r| {
+                r.iter()
+                    .filter(|x| !inside(x) && !only_old_value(f, reads, spans, v, x))
+                    .copied()
+                    .collect()
+            })
             .unwrap_or_default();
         let u = if !outside.is_empty() {
             let (op, scan, leaf) =
@@ -580,6 +608,78 @@ fn section(
         uses.insert(i.instr.at, u);
     }
     Some(uses)
+}
+
+/// True when `read` of `v` (outside the section) is a phi that carries `v` around a loop and
+/// whose value only whole-wave sections read, as the old destination of one of their instructions (a
+/// `v_permlanex16` under a partial EXEC keeps the previous iteration's temporary in the lanes
+/// it skips). Those lanes are never data: the section's instructions are skipped, so nothing
+/// materialises them, and every lane the section does read is rewritten before it is read.
+fn only_old_value(
+    f: &Func,
+    reads: &Reads,
+    spans: &[(BlockId, usize, usize)],
+    v: Val,
+    read: &(BlockId, usize),
+) -> bool {
+    let &(bi, k) = read;
+    if k != usize::MAX {
+        return false;
+    }
+    let blk = &f.blocks[bi];
+    // a branch condition reads every lane
+    if let Term::Branch { cond, .. } = &blk.term {
+        if cond.iter().any(|(_, s)| *s == Src::Val(v)) {
+            return false;
+        }
+    }
+    let mut seen: HashSet<Val> = HashSet::default();
+    let mut todo: Vec<Val> = blk
+        .phis
+        .iter()
+        .filter(|p| p.args.iter().any(|(_, s)| *s == Src::Val(v)))
+        .map(|p| p.dst)
+        .collect();
+    if todo.is_empty() {
+        return false;
+    }
+    while let Some(p) = todo.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        for &(rb, rk) in reads.get(&p).map(Vec::as_slice).unwrap_or_default() {
+            if rk == usize::MAX {
+                // forwarded through another phi
+                let rblk = &f.blocks[rb];
+                if matches!(&rblk.term, Term::Branch { cond, .. }
+                    if cond.iter().any(|(_, s)| *s == Src::Val(p)))
+                {
+                    return false;
+                }
+                todo.extend(
+                    rblk.phis
+                        .iter()
+                        .filter(|q| q.args.iter().any(|(_, s)| *s == Src::Val(p)))
+                        .map(|q| q.dst),
+                );
+                continue;
+            }
+            if !spans
+                .iter()
+                .any(|&(sb, sa, se)| sb == rb && rk > sa && rk < se)
+            {
+                return false;
+            }
+            let i = &f.blocks[rb].insts[rk];
+            let as_old = i.imps.iter().any(|(r, s)| {
+                matches!(r, Reg::V(_)) && *s == Src::Val(p) && i.dsts.iter().any(|d| d.0 == *r)
+            });
+            if !as_old || i.srcs.iter().flatten().any(|s| *s == Src::Val(p)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// A value only some lanes hold the reduction of (the others hold a partial one: the last
@@ -680,7 +780,7 @@ pub(super) fn sections(
     }
     let reads = reads_of(f, slots);
     for &span in spans {
-        if let Some(u) = section(f, &reads, span) {
+        if let Some(u) = section(f, &reads, spans, span) {
             out.extend(u);
         }
     }
