@@ -9943,6 +9943,31 @@ fn dpp_row_shifts_under_partial_exec_or_divergence_stay_refused() {
 }
 
 #[test]
+fn a_mask_and_with_a_restored_exec_keeps_its_half() {
+    // the title's library pattern: the entry EXEC is copied, saved, restored through a copy
+    // and ANDed with the restored EXEC, and the first set bit of that mask is read
+    let lines = [
+        "[w64] s_mov_b64 s[2:3], exec",
+        "[w64] s_or_saveexec_b64 s[0:1], -1",
+        "[w64] s_mov_b64 exec, s[0:1]",
+        "[w64] s_and_b64 s[0:1], s[2:3], exec",
+        "[w64] s_ff1_i32_b64 s9, s[0:1]",
+        // the value feeds a compare, not a readlane: its meaning is MaskFirst (a console
+        // lane index), not FirstSet (a host lane)
+        "[w64] v_mbcnt_lo_u32_b32 v5, -1, 0",
+        "[w64] v_cmpx_eq_i32 v5, s9",
+    ];
+    let _ = first_cross_lane(&lines);
+    let (fun, _st) = wave_ok(&lines);
+    let m = crate::shader::structure::type_masks(&fun);
+    assert!(
+        m.cross_lane.is_empty(),
+        "{:?}",
+        m.cross_lane.first().map(|c| c.name.clone())
+    );
+}
+
+#[test]
 fn unproved_dpp_modes_stay_refused_by_name() {
     // A partial row mask is not a whole-row operation (the row and bank masks must be all
     // on for a row form to be a permutation of source 0 the emitter can write).

@@ -146,6 +146,13 @@ fn mask_operand(m: &Masks, inst: &Inst, k: usize) -> bool {
             .all(|s| is_mask(s) || matches!(s, Src::Const(0) | Src::Undef))
 }
 
+/// Whether `v` is the EXEC register's own value (an argument or written by a copy): its
+/// provenance is the console wave's mask, which `mask_values` leaves out of `masks` when the
+/// writing instruction also writes EXEC.
+fn is_exec_value(f: &Func, v: Val) -> bool {
+    matches!(f.vals[v.0 as usize].reg, Reg::ExecLo | Reg::ExecHi)
+}
+
 /// The console half represented by a mask dword. Do not reinterpret a high half as a
 /// low half, or accept a phi whose halves have been mixed. Cycles remain unproved.
 fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8> {
@@ -182,10 +189,15 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
             let half = (k % if f.wave32 { 1 } else { 2 }) as u8;
             if i.instr.name().starts_with("v_cmp") {
                 Some(half)
-            } else if super::mask_op_of(i).is_some_and(|o| o.copy) {
-                // a copy of one dword denotes the console half its source does
-                match i.srcs.first().and_then(|d| d.first()) {
-                    Some(Src::Val(x)) if m.masks.contains(x) => mask_half(f, m, *x, seen),
+            } else if super::mask_op(&i.instr).is_some_and(|o| o.copy) {
+                // A copy of one dword denotes the console half of the dword it copies. EXEC
+                // itself is copied too (`s_mov_b64 exec, s[0:1]`), which `mask_op_of` leaves
+                // out because it writes EXEC: its provenance is still the source dword's.
+                match i.srcs.first().and_then(|d| d.get(k)) {
+                    Some(Src::Val(x)) if m.masks.contains(x) || is_exec_value(f, *x) => {
+                        mask_half(f, m, *x, seen)
+                    }
+                    Some(Src::Const(c)) if *c == 0 || *c == u32::MAX => None,
                     _ => None,
                 }
             } else if super::mask_op_of(i).is_some() {
@@ -193,7 +205,7 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
                 for src in i.srcs.iter().filter_map(|d| d.get(half as usize)) {
                     valid &= match src {
                         Src::Const(c) => *c == 0 || *c == u32::MAX,
-                        Src::Val(x) if m.masks.contains(x) => {
+                        Src::Val(x) if m.masks.contains(x) || is_exec_value(f, *x) => {
                             m.uniform.get(x) == Some(&None)
                                 || mask_half(f, m, *x, seen) == Some(half)
                         }
@@ -440,6 +452,7 @@ pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize
                 Src::Const(0) => true,
                 Src::Val(v) => {
                     m.uniform.get(v) == Some(&None)
+                        || is_exec_value(f, *v)
                         || mask_half(f, m, *v, &mut HashSet::default()) == Some(k as u8)
                 }
                 _ => false,
