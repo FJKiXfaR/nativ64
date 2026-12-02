@@ -22,6 +22,8 @@ const UNW_FLAG_CHAININFO: u8 = 4;
 
 pub const CONTEXT_SIZE: usize = 0x4d0;
 pub const CONTEXT_FLAGS_OFF: usize = 0x30;
+/// `CONTEXT.ContextFlags` bit set on a context that `RtlVirtualUnwind` moved to a caller.
+pub const CONTEXT_UNWOUND_TO_CALL: u32 = 0x2000_0000;
 pub const CONTEXT_MXCSR_OFF: usize = 0x34;
 pub const CONTEXT_SEGCS_OFF: usize = 0x38;
 pub const CONTEXT_EFLAGS_OFF: usize = 0x44;
@@ -918,7 +920,11 @@ struct Frame {
 unsafe fn step(c: *mut u8, handler_type: u32) -> Option<Frame> {
     let pc = Ctx(c).get(CONTEXT_RIP_OFF) as usize;
     let rsp = Ctx(c).rsp();
-    let (base, entry) = lookup_function_entry(pc);
+    // A context unwound to a call holds the return address: the function is the one that made
+    // the call, which a call ending the function (a throw that never returns) would miss.
+    let flags_at = c.add(CONTEXT_FLAGS_OFF).cast::<u32>();
+    let unwound = flags_at.read_unaligned() & CONTEXT_UNWOUND_TO_CALL != 0;
+    let (base, entry) = lookup_function_entry(if unwound { pc - 1 } else { pc });
     if base == 0 || (entry == 0 && !mapped(rsp as usize, 8)) {
         return None;
     }
@@ -934,6 +940,10 @@ unsafe fn step(c: *mut u8, handler_type: u32) -> Option<Frame> {
     if Ctx(c).rsp() <= rsp {
         return None;
     }
+    // Like RtlVirtualUnwind: the caller's context is flagged, so that a language handler (the
+    // C++ one reads it) looks up the call (`pc - 1`) and not the instruction after it, which
+    // can be outside the `try` the call ends.
+    flags_at.write_unaligned(flags_at.read_unaligned() | CONTEXT_UNWOUND_TO_CALL);
     Some(Frame { pc, base, entry, u })
 }
 
@@ -1128,7 +1138,14 @@ unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
         if fault_trace_on() {
             trace_handler(rec, h, 0);
         }
-        if f(&mut ptrs) == -1 {
+        let verdict = f(&mut ptrs);
+        if crate::log::on(crate::log::SEH) {
+            eprintln!(
+                "nativ64:   vectored handler {} -> {verdict}",
+                crate::log::At(h)
+            );
+        }
+        if verdict == -1 {
             return resume(rec, ctx);
         }
     }
@@ -1146,7 +1163,19 @@ unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
                 trace_handler(rec, f.u.handler, f.pc);
             }
             let h: FrameHandler = std::mem::transmute(f.u.handler);
-            match h(rec, f.u.establisher, fc, &mut d) {
+            if crate::log::on(crate::log::SEH) {
+                use crate::log::At;
+                eprintln!(
+                    "nativ64:   handler {} for frame {}",
+                    At(f.u.handler),
+                    At(f.pc)
+                );
+            }
+            let verdict = h(rec, f.u.establisher, fc, &mut d);
+            if crate::log::on(crate::log::SEH) {
+                eprintln!("nativ64:     -> {verdict}");
+            }
+            match verdict {
                 0 => return resume(rec, ctx),
                 1 => {}
                 // The handler raised and survived an exception of its own: keep searching,
@@ -1481,6 +1510,13 @@ pub unsafe fn unwind_ex(
             }
             // The dispatches this unwind abandons are those whose context is below the target.
             let sp = fc.rsp() as usize;
+            if crate::log::on(crate::log::SEH) {
+                eprintln!(
+                    "nativ64:   unwind resumes at {} (frame {})",
+                    crate::log::At(fc.get(CONTEXT_RIP_OFF) as usize),
+                    crate::log::At(f.pc)
+                );
+            }
             ACTIVE.with(|a| a.borrow_mut().retain(|&p| p >= sp));
             if fault_trace_on() {
                 trace_unwind(fc.get(CONTEXT_RIP_OFF) as usize, sp);
@@ -1511,6 +1547,13 @@ unsafe extern "win64" fn rtl_unwind_ex_impl(
     ctx: *mut u8,
     _caller_stack: *const usize,
 ) {
+    if crate::log::on(crate::log::SEH) {
+        eprintln!(
+            "nativ64:   RtlUnwindEx frame {target_frame:#x} ip {} retval {retval:#x} from {}",
+            crate::log::At(target_ip),
+            crate::log::At(Ctx(ctx).get(CONTEXT_RIP_OFF) as usize)
+        );
+    }
     unwind_ex(target_frame, target_ip, record, retval, ctx, false);
 }
 
@@ -2357,6 +2400,7 @@ mod tests {
         thread_local! {
             static LOG: RefCell<Log> = const { RefCell::new(Vec::new()) };
             static MODE: Cell<i32> = const { Cell::new(0) };
+            static CTX_FLAGS: RefCell<Vec<(&'static str, u32)>> = const { RefCell::new(Vec::new()) };
             static FILTER: Cell<i32> = const { Cell::new(0) };
         }
 
@@ -2472,12 +2516,16 @@ mod tests {
         unsafe extern "win64" fn h_inner(
             rec: *mut ExceptionRecord,
             _frame: usize,
-            _ctx: *mut u8,
+            ctx: *mut u8,
             _d: *mut DispatcherContext,
         ) -> i32 {
             let code = (*rec).code;
             if code != 0xe002_0001 && code != STATUS_UNWIND {
                 return 1;
+            }
+            if (*rec).flags & EXCEPTION_UNWINDING == 0 {
+                let f = ctx.add(CONTEXT_FLAGS_OFF).cast::<u32>().read_unaligned();
+                CTX_FLAGS.with(|v| v.borrow_mut().push(("inner", f)));
             }
             log("inner", (*rec).flags, code);
             if MODE.get() == 4 && (*rec).flags & EXCEPTION_UNWINDING != 0 {
@@ -2497,6 +2545,10 @@ mod tests {
                 return 1;
             }
             let flags = (*rec).flags;
+            if flags & EXCEPTION_UNWINDING == 0 {
+                let f = ctx.add(CONTEXT_FLAGS_OFF).cast::<u32>().read_unaligned();
+                CTX_FLAGS.with(|v| v.borrow_mut().push(("outer", f)));
+            }
             log("outer", flags, code);
             if flags & EXCEPTION_UNWINDING == 0 {
                 let begin = (*((*d).function_entry as *const RuntimeFunction)).begin as usize;
@@ -2611,6 +2663,17 @@ mod tests {
                 ]
             );
             assert!(take_stopped().is_empty());
+        }
+
+        #[test]
+        fn caller_frames_get_a_context_flagged_as_unwound_to_a_call() {
+            CTX_FLAGS.with(|v| v.borrow_mut().clear());
+            chain(0);
+            let seen = CTX_FLAGS.with(|v| v.borrow().clone());
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            // the first frame is where the exception was raised; the next one is a caller
+            assert_eq!(seen[0].1 & CONTEXT_UNWOUND_TO_CALL, 0, "{seen:?}");
+            assert_ne!(seen[1].1 & CONTEXT_UNWOUND_TO_CALL, 0, "{seen:?}");
         }
 
         #[test]
