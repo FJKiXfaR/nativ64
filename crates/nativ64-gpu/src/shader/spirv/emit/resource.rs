@@ -48,8 +48,9 @@ pub(in crate::shader::spirv) struct Analysis {
     loaded: HashSet<Val>,
     /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
-    /// Four-word table loads of a V# the program uses as numbers (and only as a buffer): they
-    /// yield the whole V# of the view record (base, stride, `num_records`, selectors, format)
+    /// Four-word table loads of a V# the program uses as numbers, proven by a buffer operand
+    /// or an exact four-dword SRV/UAV used row. They yield the whole V# of the view record
+    /// (base, stride, `num_records`, selectors, format)
     /// instead of the registry index, so the program's own arithmetic and its use as a built
     /// buffer agree.
     numeric_buffers: HashSet<(usize, usize)>,
@@ -723,11 +724,16 @@ fn numeric_demand(
 
 pub(in crate::shader::spirv) fn analyze(
     f: &Func,
-    tables: &BTreeSet<u16>,
-    spill: bool,
+    io: &StageIo,
     lanes: &HashMap<usize, LaneUse>,
     code: &super::code_data::CodeValues,
 ) -> Result<Analysis, SpirvError> {
+    let (tables, spill) = (io.tables(), io.spill());
+    let used = match io {
+        StageIo::Compute(c) => c.used.as_slice(),
+        StageIo::Mesh(m) => m.used.as_slice(),
+        _ => &[],
+    };
     let spill_loads = super::user_data::loads(f, spill)?;
     let spilled = spill_loads
         .keys()
@@ -898,8 +904,9 @@ pub(in crate::shader::spirv) fn analyze(
     // Numeric demand follows copies, phis and scalar spills even when they also carry
     // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
     // symbolic identity, so a mixed phi must not silently become a built descriptor.
-    // A V# that is only ever a buffer and whose opaque words are read is not symbolic: its
-    // load gives the whole V# of the view record (a device address, not a title one), the
+    // A V# proven by a buffer operand or an exact four-dword SRV/UAV row, and whose opaque
+    // words are read, is not symbolic: its load gives the whole V# of the view record
+    // (a device address, not a title one), the
     // loads it joins with go the same way, and the program's arithmetic and its use as a
     // built buffer then agree. Loop until no further load switches.
     let mut seeds = a.loaded.clone();
@@ -920,8 +927,21 @@ pub(in crate::shader::spirv) fn analyze(
                 if !a.table_loads.contains_key(&(b, k))
                     || a.numeric_buffers.contains(&(b, k))
                     || i.dsts.len() != 4
-                    || roles.get(&i.dsts[0].1) != Some(&1)
                 {
+                    continue;
+                }
+                let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
+                let view_address = role == 0
+                    && a.origin.get(&i.dsts[0].1).is_some_and(|&(sgpr, offset)| {
+                        offset % 32 == 0
+                            && used.iter().any(|u| {
+                                u.sgpr == sgpr
+                                    && u.offset == offset
+                                    && matches!(u.kind, 0 | 3)
+                                    && u.dwords == 4
+                            })
+                    });
+                if role != 1 && !view_address {
                     continue;
                 }
                 let opaque = i.dsts.iter().enumerate().any(|(word, (_, v))| {
@@ -1288,7 +1308,7 @@ impl<'a> Tr<'a> {
     }
 
     /// The four words of the V# of the view the registry index names, as the console would
-    /// hold it, for a program that uses them as numbers and as a buffer: the base address
+    /// hold it, for a program that uses them as numbers: the base address
     /// (the device address of the record, which is what a built V# or a root descriptor
     /// holds here), the stride, `num_records`, the component selectors and the element
     /// format. Everything else (swizzling, tid, cache bits) is 0. A record that is not a

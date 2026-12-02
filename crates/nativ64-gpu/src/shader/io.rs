@@ -177,6 +177,8 @@ pub struct CsUsed {
     pub sgpr: u16,
     pub offset: u32,
     pub kind: u8,
+    /// Descriptor width from the used-resource row.
+    pub dwords: u8,
 }
 
 /// A compute program's entry (`docs/shaders.md`, chunk 10c): the user SGPRs from s0, the
@@ -652,6 +654,7 @@ fn used_rows(rec: &Record, first: u16) -> Vec<CsUsed> {
             sgpr: first + u16::from(u.first_user_dword),
             offset: u.table_offset.wrapping_mul(4),
             kind: u.kind,
+            dwords: u.descriptor_dwords,
         })
         .collect()
 }

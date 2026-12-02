@@ -83,6 +83,101 @@ fn translate_words(lines: &[&str]) -> Vec<u32> {
     translate_full(&vs_with(lines, one_table), None).words
 }
 
+/// A compute program that uses a table descriptor only for its address. The output buffer
+/// is built separately from user dwords 0/1, before the table load overwrites them.
+fn address_only(kind: u8, dwords: u8, dynamic: bool) -> ParsedShader {
+    let mut bytes = vec![0; 24];
+    bytes.extend(CS_BUFFER.iter().flat_map(|line| encoding(line)));
+    bytes.extend(encoding("s_mov_b32 s9, 0"));
+    if dynamic {
+        bytes.extend(encoding("s_lshl_b32 s10, s4, 5"));
+    }
+    let mut load = encoding("s_load_dwordx4 s[0:3], s[8:9], 0x0");
+    // Keep the fixture's registers and width; read entry 0x20, with an optional SGPR offset.
+    let offset = 0x20u32 | ((if dynamic { 10 } else { 125 }) << 25);
+    load[4..8].copy_from_slice(&offset.to_le_bytes());
+    bytes.extend(load);
+    bytes.extend(code(&[
+        "[w64] s_add_u32 s0, s0, 16",
+        "[w64] s_addc_u32 s1, s1, 0",
+        "[w64] s_load_dword s4, s[0:1], 0",
+        "v_mov_b32 v8, s4",
+        "buffer_store_dword v8, off, s[12:15], 0",
+    ]));
+    let mut spec = CsSpec::new(10 << 1, [1, 1, 1]);
+    spec.table = Some(8);
+    spec.used = vec![(kind, 8, 8)];
+    let mut p = cs_program(&bytes, &spec);
+    p.native.cs.as_mut().unwrap().used[0].descriptor_dwords = dwords;
+    p
+}
+
+#[test]
+fn a_four_dword_used_view_supplies_a_numeric_base_without_a_buffer_operand() {
+    const OUTPUT: u64 = 0x4_0000_0000;
+    for kind in [0, 3] {
+        let t = translate_full(&address_only(kind, 4, false), None);
+        assert!(!t.memory_addresses);
+        for (lo, hi, data) in [
+            (0x1234_5678, 0x12, 0x7fc0_1234),
+            // Carry into the high half, and a canonical upper-half device address.
+            (0xffff_fff8, 0x8001, 0xdead_beef),
+        ] {
+            let record = Record::buffer(lo, hi, 0x400, 16);
+            let mut vm = machine(0, &[(0x20, 3)], &[(3, record)]);
+            vm.out_base = Some(OUTPUT);
+            vm.root.insert((0, 0), OUTPUT as u32 as u64);
+            vm.root.insert((0, 1), OUTPUT >> 32);
+            let high = if hi & 0x8000 != 0 {
+                hi | 0xffff_0000
+            } else {
+                hi
+            };
+            let base = u64::from(lo) | (u64::from(high) << 32);
+            vm.mem.insert(base + 0x10, data);
+            assert_eq!(vm.run(&t.words), [data, 0, 0, 0], "kind {kind}, {base:#x}");
+        }
+    }
+}
+
+#[test]
+fn an_eight_dword_used_view_does_not_supply_a_numeric_base() {
+    for kind in [0, 3] {
+        let p = address_only(kind, 8, false);
+        let (chunk, op) = refused(&p);
+        assert_eq!(chunk, 9);
+        for text in [
+            "word 0 (BASE_ADDRESS)",
+            "table s8+0x20",
+            "descriptor kind not proven",
+        ] {
+            assert!(op.contains(text), "{op}");
+        }
+        let mut without_row = p;
+        without_row.native.cs.as_mut().unwrap().used.clear();
+        assert_eq!(refused(&without_row), (chunk, op));
+    }
+}
+
+#[test]
+fn a_dynamic_table_index_does_not_supply_a_numeric_base() {
+    for kind in [0, 3] {
+        let p = address_only(kind, 4, true);
+        let (chunk, op) = refused(&p);
+        assert_eq!(chunk, 9);
+        for text in [
+            "word 0 (BASE_ADDRESS)",
+            "a dynamic or merged table slot",
+            "descriptor kind not proven",
+        ] {
+            assert!(op.contains(text), "{op}");
+        }
+        let mut without_row = p;
+        without_row.native.cs.as_mut().unwrap().used.clear();
+        assert_eq!(refused(&without_row), (chunk, op));
+    }
+}
+
 #[test]
 fn the_numeric_v_sharp_words_are_the_console_words_of_the_record() {
     let words: Vec<Vec<u32>> = [
