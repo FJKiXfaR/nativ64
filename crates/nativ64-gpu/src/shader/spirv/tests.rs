@@ -5798,6 +5798,82 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn image_get_resinfo_queries_the_size_and_levels_of_the_sampled_image() {
+        const OP_SIZE_LOD: u32 = 103;
+        const OP_SIZE: u32 = 104;
+        const OP_LEVELS: u32 = 106;
+        // (form, components the size query returns): the extents past the dimension's own read 1
+        for (line, comps) in [
+            ("image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_1D", 1),
+            ("image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D", 2),
+            ("image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_3D", 3),
+            ("image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_CUBE", 2),
+            ("image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY", 3),
+            ("image_get_resinfo v[4:6], v1, s[0:7] dmask:0xb dim:SQ_RSRC_IMG_2D", 2),
+            ("image_get_resinfo v4, v1, s[0:7] dmask:0x8 dim:SQ_RSRC_IMG_2D", 2),
+        ] {
+            let t = translate_full(&ps_tables(&ps_after(&TEX_CONST_SAMPLER[..2], &[line])), None);
+            let all = insts(&t.words);
+            // one size at the (clamped) level, one level count, no level-less size
+            assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1, "{line}");
+            assert_eq!(count_op(&t.words, OP_LEVELS), 1, "{line}");
+            assert_eq!(count_op(&t.words, OP_SIZE), 0, "{line}");
+            let ty = all.iter().find(|(op, _)| *op == OP_SIZE_LOD).unwrap().1[0];
+            let vec = all
+                .iter()
+                .find(|(op, o)| *op == 23 && o[0] == ty)
+                .map(|(_, o)| o[2])
+                .unwrap_or(1);
+            assert_eq!(vec, comps, "{line}");
+            // the level is clamped to the image's last one
+            assert!(
+                all.iter().any(|(op, o)| *op == 12 && o.get(3) == Some(&45)),
+                "{line}: no SClamp"
+            );
+        }
+    }
+
+    #[test]
+    fn image_get_resinfo_on_a_slot_of_unknown_kind_reads_the_record() {
+        const OP_SIZE_LOD: u32 = 103;
+        const OP_SIZE: u32 = 104;
+        let pre = [
+            "v_mov_b32 v0, 0",
+            "s_mov_b32 s9, 0",
+            "s_lshl_b32 s10, s8, 5",
+            "s_add_u32 s8, s8, s10",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x0",
+        ];
+        let load = "image_load v[8:11], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
+        let query = "image_get_resinfo v[4:5], v1, s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D";
+        // no write in the program: the slot is an SRV
+        let t = translate_full(
+            &ps_tables(&ps_after(&[], &[&pre[..], &[query]].concat())),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1);
+        assert_eq!(count_op(&t.words, OP_SIZE), 0);
+        // a write somewhere: the slot may be the UAV, so both are queried by the record's tag
+        let mut with_store = pre.to_vec();
+        with_store.extend([
+            "s_add_u32 s2, s8, s10",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+        ]);
+        let store =
+            "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm";
+        let t = translate_full(
+            &ps_tables(&ps_after(
+                &[],
+                &[&with_store[..], &[load, query, store]].concat(),
+            )),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1);
+        assert_eq!(count_op(&t.words, OP_SIZE), 1);
+    }
+
+    #[test]
     fn image_sample_with_a_loaded_texture_and_a_constant_sampler() {
         let t = translate_full(
             &ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[SAMPLE_2D])),

@@ -1964,6 +1964,7 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
+            Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_resinfo(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
             _ => Ok(None),
@@ -2666,6 +2667,157 @@ impl<'a> Tr<'a> {
         Ok(out)
     }
 
+    /// `image_get_resinfo`: the size of the image at the level the address holds, in the
+    /// console's layout: width, height, depth (a 3D image's, an array's layers, or a cube's six
+    /// faces), then the number of levels; a channel the dimension has no such extent for reads 1
+    /// (a 1D image's height and depth, a 2D image's depth).
+    ///
+    /// shortcuts: a level past the last one reads the last one's size; a cube is six faces
+    /// [by extension of the cube array's 6 x cubes, unverified for a plain cube]; a UAV's view
+    /// holds one level, which the query reads whatever the address says, and counts 1 level.
+    fn image_resinfo(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let m = c.inst.instr.img;
+        if m.tfe || m.lwe || m.d16 {
+            return refuse("image_get_resinfo with d16, tfe or lwe");
+        }
+        let dim = match m.dim {
+            0 | 1 | 2 | 3 | 5 => m.dim,
+            d => return refuse(&format!("image_get_resinfo on dimension {d}")),
+        };
+        let ns = c.srcs.len();
+        if ns != 2 || c.srcs[0].len() != 1 || c.srcs[1].len() < 8 {
+            return bad("an image size query whose operands do not match its form");
+        }
+        let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
+        if chans.len() != c.inst.dsts.len() {
+            return bad("an image size query whose results do not match its dmask");
+        }
+        let (_, kind) = self.image_slot_kind(&c.inst.srcs[1], false)?;
+        if kind.is_some_and(|k| !matches!(k, 0 | 3)) {
+            return refuse(&format!(
+                "image_get_resinfo on a resource of kind {}",
+                kind.unwrap_or(0)
+            ));
+        }
+        // an a16 address carries the level in its low half
+        let mut mip = self.bits_of(c.srcs[0][0]);
+        if m.a16 {
+            let mask = self.g.k(0xffff);
+            let tu = self.g.t_u32();
+            mip = self.g.op(Op::BitwiseAnd, tu, &[mip, mask]);
+        }
+        let index = self.bits_of(c.srcs[1][0]);
+        self.non_uniform(index);
+        self.g.m.capability(Capability::ImageQuery);
+        let (tf, tu) = (self.g.t_f32(), self.g.t_u32());
+        let v4 = self.vec4(Class::Float);
+        // the four dwords [width, height, depth, levels] as the bits of a float vector
+        let res = if let Some(kind) = kind {
+            self.image_size_at(dim, index, mip, kind == 3)
+        } else {
+            // a slot the program indexes at run time, or that no row names: the registry's tag
+            // says whether it is an SRV (2) or a UAV (3); the other kinds read zero
+            let rec = self.record(index);
+            let tag = match c.active {
+                Some(active) => self.guarded_load(rec, active)?,
+                None => self.bda_u32(rec),
+            };
+            let tmp = if let Some(tmp) = self.res().tmp_image {
+                tmp
+            } else {
+                let ptr = self.g.t_ptr(StorageClass::Function, v4);
+                let tmp = self.g.m.id();
+                self.g.locals.extend(inst(
+                    Op::Variable,
+                    &[ptr, tmp, StorageClass::Function as u32],
+                ));
+                self.res().tmp_image = Some(tmp);
+                tmp
+            };
+            let zero = self.g.m.global(Op::ConstantNull, Some(v4), &[]);
+            self.g.store(tmp, zero);
+            for (value, storage) in [(2, false), (3, true)] {
+                let tb = self.g.t_bool();
+                let value = self.g.k(value);
+                let matches = self.g.op(Op::IEqual, tb, &[tag, value]);
+                let active = self.and(matches, c.active);
+                self.guarded(Some(active), |t| {
+                    let size = t.image_size_at(dim, index, mip, storage);
+                    t.g.store(tmp, size);
+                    Ok(())
+                })?;
+            }
+            self.g.load(v4, tmp)
+        };
+        let mut out = Vec::new();
+        for (j, &ch) in chans.iter().enumerate() {
+            let f = self.g.op(Op::CompositeExtract, tf, &[res, ch]);
+            let bits = self.g.op(Op::Bitcast, tu, &[f]);
+            out.push(self.lane_result(c, j, bits));
+        }
+        Ok(Some(out))
+    }
+
+    /// The size query of one image of the table: a float vector holding the bits of
+    /// `[width, height, depth, levels]`.
+    fn image_size_at(&mut self, dim: u8, index: u32, mip: u32, storage: bool) -> u32 {
+        let tu = self.g.t_u32();
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let (var, img) = if storage {
+            self.storage_array(dim)
+        } else {
+            self.texture_array(dim)
+        };
+        let image = self.array_element(var, img, index);
+        // the extents the query returns: width, then height or layers, then depth or layers
+        let n = match dim {
+            0 => 1,
+            1 | 3 => 2,
+            _ => 3,
+        };
+        let tiv = if n == 1 {
+            ti
+        } else {
+            self.g.m.global(Op::TypeVector, None, &[ti, n])
+        };
+        let one = self.g.m.global(Op::Constant, Some(ti), &[1]);
+        let (size, levels) = if storage {
+            (self.g.op(Op::ImageQuerySize, tiv, &[image]), one)
+        } else {
+            let levels = self.g.op(Op::ImageQueryLevels, ti, &[image]);
+            let last = self.g.op(Op::ISub, ti, &[levels, one]);
+            let zero = self.g.m.global(Op::Constant, Some(ti), &[0]);
+            let mip = self.g.op(Op::Bitcast, ti, &[mip]);
+            let level = self.g.ext(ti, GL::SClamp, &[mip, zero, last]);
+            (self.g.op(Op::ImageQuerySizeLod, tiv, &[image, level]), levels)
+        };
+        let part = |t: &mut Self, k: u32| {
+            if n == 1 {
+                size
+            } else {
+                t.g.op(Op::CompositeExtract, ti, &[size, k])
+            }
+        };
+        let width = part(self, 0);
+        let six = self.g.m.global(Op::Constant, Some(ti), &[6]);
+        let extents = match dim {
+            0 => [width, one, one],
+            1 => [width, part(self, 1), one],
+            2 | 5 => [width, part(self, 1), part(self, 2)],
+            _ => [width, part(self, 1), six],
+        };
+        let v4 = self.vec4(Class::Float);
+        let words: Vec<u32> = extents
+            .into_iter()
+            .chain([levels])
+            .map(|v| {
+                let bits = self.g.op(Op::Bitcast, tu, &[v]);
+                self.g.as_f32(bits)
+            })
+            .collect();
+        self.g.op(Op::CompositeConstruct, v4, &words)
+    }
+
     fn image_sample(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
@@ -3136,6 +3288,48 @@ impl<'a> Tr<'a> {
         (var, img)
     }
 
+    /// The table slot an image descriptor was loaded from and its kind (0 an SRV, 3 a UAV), when
+    /// the program's used-resource rows or its shape say: `None` when they leave it open.
+    /// `write` is whether the access writes the image.
+    #[allow(clippy::type_complexity)]
+    fn image_slot_kind(
+        &mut self,
+        rsrc: &[Src],
+        write: bool,
+    ) -> R<(Option<(u16, u32)>, Option<u8>)> {
+        // the slot's kind: the used-resource row at the offset the descriptor was loaded from
+        let first = match rsrc.first() {
+            Some(Src::Val(v)) => Some(*v),
+            _ => None,
+        };
+        let origin = first.and_then(|v| self.res().analysis.origin.get(&v).copied());
+        let loaded = first.is_some_and(|v| self.res().analysis.loaded.contains(&v));
+        if origin.is_none() && !loaded {
+            return refuse("an image that is not loaded from a table slot at a constant offset");
+        }
+        // Only compute and mesh programs carry used-resource rows. A load in a vertex or pixel
+        // program is taken as a read of an SRV (a typed texture fetch) [unverified: a UAV
+        // load in a graphics stage would be read through the wrong binding].
+        let kind = match origin {
+            Some((sgpr, offset)) => self.io().descriptor_kind(sgpr, offset).or_else(|| {
+                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+                (!write && graphics).then_some(0)
+            }),
+            // a slot the program indexes at run time: a read is an SRV's when no row of the
+            // program is a UAV (the rows do not say which slot is which)
+            None => {
+                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+                // a graphics stage has no rows to say the slot is an SRV: with an image write in
+                // the program it may be the UAV that is written, which a fetch would misread
+                (!write
+                    && !self.io().has_uav_rows()
+                    && !(graphics && self.res().analysis.image_writes))
+                    .then_some(0)
+            }
+        };
+        Ok((origin, kind))
+    }
+
     /// `image_load*` / `image_store*` on a table slot: an SRV is fetched (`OpImageFetch`) and a
     /// UAV read (`OpImageRead`) or written (`OpImageWrite`), by the registry index in the slot.
     fn image_ls(&mut self, c: &Ctx<Gen>, store: bool) -> R<Option<Vec<Opd<Gen>>>> {
@@ -3171,37 +3365,7 @@ impl<'a> Tr<'a> {
         if addr.len() != words {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
-        // the slot's kind: the used-resource row at the offset the descriptor was loaded from
-        let rsrc = &c.inst.srcs[ns - 1];
-        let first = match rsrc.first() {
-            Some(Src::Val(v)) => Some(*v),
-            _ => None,
-        };
-        let origin = first.and_then(|v| self.res().analysis.origin.get(&v).copied());
-        let loaded = first.is_some_and(|v| self.res().analysis.loaded.contains(&v));
-        if origin.is_none() && !loaded {
-            return refuse("an image that is not loaded from a table slot at a constant offset");
-        }
-        // Only compute and mesh programs carry used-resource rows. A load in a vertex or pixel
-        // program is taken as a read of an SRV (a typed texture fetch) [unverified: a UAV
-        // load in a graphics stage would be read through the wrong binding].
-        let kind = match origin {
-            Some((sgpr, offset)) => self.io().descriptor_kind(sgpr, offset).or_else(|| {
-                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
-                (!store && graphics).then_some(0)
-            }),
-            // a slot the program indexes at run time: a read is an SRV's when no row of the
-            // program is a UAV (the rows do not say which slot is which)
-            None => {
-                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
-                // a graphics stage has no rows to say the slot is an SRV: with an image write in
-                // the program it may be the UAV that is written, which a fetch would misread
-                (!store
-                    && !self.io().has_uav_rows()
-                    && !(graphics && self.res().analysis.image_writes))
-                    .then_some(0)
-            }
-        };
+        let (origin, kind) = self.image_slot_kind(&c.inst.srcs[ns - 1], store)?;
         // A storage view exposes just one mip. Until explicit mip access on that binding
         // is implemented, a run-time tag cannot make an ambiguous *_mip access safe.
         if kind.is_none() && mip {
