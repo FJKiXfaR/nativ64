@@ -200,6 +200,8 @@ macro_rules! real_shader {
 real_shader!(create_vertex_shader, D3D11_VERTEXSHADER, "vertex shader");
 real_shader!(create_pixel_shader, D3D11_PIXELSHADER, "pixel shader");
 real_shader!(create_compute_shader, D3D11_COMPUTESHADER, "compute shader");
+real_shader!(create_hull_shader, D3D11_HULLSHADER, "hull shader");
+real_shader!(create_domain_shader, D3D11_DOMAINSHADER, "domain shader");
 
 // ----------------------------------------------------------------------------- creators
 
@@ -674,13 +676,17 @@ pub unsafe extern "win64" fn create_rasterizer(t: Pv, desc: *const u8, out: *mut
 pub struct State {
     vs: usize,
     ps: usize,
+    /// Hull and domain shaders.
+    hs: usize,
+    ds_shader: usize,
     layout: usize,
     vb: [(usize, u32, u32); 16],
     ib: (usize, u32, u32),
     topo: u32,
-    cb: [[usize; 14]; 2],
-    srv: [[usize; 128]; 2],
-    smp: [[usize; 16]; 2],
+    /// By stage: vertex, pixel, hull, domain.
+    cb: [[usize; 14]; 4],
+    srv: [[usize; 128]; 4],
+    smp: [[usize; 16]; 4],
     pub dsv: usize,
     om_uav: [usize; 8],
     cs: usize,
@@ -708,13 +714,15 @@ impl State {
         State {
             vs: 0,
             ps: 0,
+            hs: 0,
+            ds_shader: 0,
             layout: 0,
             vb: [(0, 0, 0); 16],
             ib: (0, 0, 0),
             topo: 0,
-            cb: [[0; 14]; 2],
-            srv: [[0; 128]; 2],
-            smp: [[0; 16]; 2],
+            cb: [[0; 14]; 4],
+            srv: [[0; 128]; 4],
+            smp: [[0; 16]; 4],
             dsv: 0,
             om_uav: [0; 8],
             cs: 0,
@@ -735,6 +743,8 @@ impl State {
         let mut all: Vec<*mut usize> = vec![
             &mut self.vs,
             &mut self.ps,
+            &mut self.hs,
+            &mut self.ds_shader,
             &mut self.layout,
             &mut self.ib.0,
             &mut self.dsv,
@@ -756,7 +766,7 @@ impl State {
         for s in self.vb.iter_mut() {
             all.push(&mut s.0);
         }
-        for st in 0..2 {
+        for st in 0..4 {
             for s in self.cb[st].iter_mut() {
                 all.push(s);
             }
@@ -835,6 +845,44 @@ setters! {
     ps_set_srv => |s, a, n, p| put_run(&mut s.srv[1], a, n, p);
     vs_set_smp => |s, a, n, p| put_run(&mut s.smp[0], a, n, p);
     ps_set_smp => |s, a, n, p| put_run(&mut s.smp[1], a, n, p);
+    hs_set_cb => |s, a, n, p| put_run(&mut s.cb[2], a, n, p);
+    ds_set_cb => |s, a, n, p| put_run(&mut s.cb[3], a, n, p);
+    hs_set_srv => |s, a, n, p| put_run(&mut s.srv[2], a, n, p);
+    ds_set_srv => |s, a, n, p| put_run(&mut s.srv[3], a, n, p);
+    hs_set_smp => |s, a, n, p| put_run(&mut s.smp[2], a, n, p);
+    ds_set_smp => |s, a, n, p| put_run(&mut s.smp[3], a, n, p);
+}
+
+/// `HSSetConstantBuffers1` and `DSSetConstantBuffers1`.
+pub unsafe extern "win64" fn hs_set_cb1(
+    t: Pv,
+    a: u32,
+    n: u32,
+    p: *const Pv,
+    _f: *const u32,
+    _c: *const u32,
+) {
+    hs_set_cb(t, a, n, p)
+}
+pub unsafe extern "win64" fn ds_set_cb1(
+    t: Pv,
+    a: u32,
+    n: u32,
+    p: *const Pv,
+    _f: *const u32,
+    _c: *const u32,
+) {
+    ds_set_cb(t, a, n, p)
+}
+pub unsafe extern "win64" fn hs_set_shader(t: Pv, sh: Pv, _i: *const Pv, _n: u32) {
+    if let Some(mut s) = st(t) {
+        put(&mut s.hs, sh);
+    }
+}
+pub unsafe extern "win64" fn ds_set_shader(t: Pv, sh: Pv, _i: *const Pv, _n: u32) {
+    if let Some(mut s) = st(t) {
+        put(&mut s.ds_shader, sh);
+    }
 }
 
 /// `VSSetConstantBuffers1(start, n, buffers, firstConstant, numConstants)`
@@ -1270,6 +1318,34 @@ unsafe fn issue(t: Pv, call: Call) {
         },
         None => None,
     };
+    // Hull and domain shaders go together with a patch-list topology.
+    let patch = (33..=64).contains(&s.topo);
+    let (hs, ds_sh) = if patch {
+        (
+            data_of::<Shader>(s.hs as Pv, D3D11_HULLSHADER),
+            data_of::<Shader>(s.ds_shader as Pv, D3D11_DOMAINSHADER),
+        )
+    } else {
+        (None, None)
+    };
+    if patch && (hs.is_none() || ds_sh.is_none()) {
+        return warn_once(format!(
+            "patch list topology {} without a hull and a domain shader (target {target})",
+            s.topo
+        ));
+    }
+    let (hspv, dspv) = match (hs, ds_sh) {
+        (Some(h), Some(d)) => match (h.spv.as_deref(), d.spv.as_deref()) {
+            (Some(a), Some(b)) => (Some(a), Some(b)),
+            _ => {
+                return warn_once(format!(
+                    "hull {:016x} or domain shader {:016x} not translated (target {target})",
+                    h.hash, d.hash
+                ))
+            }
+        },
+        _ => (None, None),
+    };
     // Attachments.
     let mut views: Vec<Option<View>> = Vec::new();
     let mut colors: Vec<i32> = Vec::new();
@@ -1380,6 +1456,9 @@ unsafe fn issue(t: Pv, call: Call) {
     if let Some(p) = pspv {
         uses.extend(p.uses.iter().copied());
     }
+    for p in [hspv, dspv].into_iter().flatten() {
+        uses.extend(p.uses.iter().copied());
+    }
     if let Some(u) = uses.iter().find(|u| u.0 > 3) {
         return warn_once(format!(
             "shaders {:016x}/{:016x} use set {} binding {} (not a D3D11 resource set)",
@@ -1395,11 +1474,16 @@ unsafe fn issue(t: Pv, call: Call) {
     for &(set, b, _, _) in &uses {
         match set {
             0 => {
-                let (stage, slot) = if b < 14 { (0, b) } else { (1, b - 14) };
+                // vertex 0..14, pixel 14..28, hull 28..42, domain 42..56
+                let (stage, slot) = if b < 14 {
+                    (0, b)
+                } else {
+                    (((b / 14) as usize).min(3), b % 14)
+                };
                 cbs.push((b, buf_src(s.cb[stage][slot as usize])));
             }
             1 => {
-                let (stage, slot) = if b < 128 { (0, b) } else { (1, b - 128) };
+                let (stage, slot) = (((b / 128) as usize).min(3), b % 128);
                 let bind = match data_of::<Srv>(
                     s.srv[stage][slot as usize] as Pv,
                     D3D11_SHADERRESOURCEVIEW,
@@ -1426,7 +1510,7 @@ unsafe fn issue(t: Pv, call: Call) {
                 uavs.push((b, bind));
             }
             2 => {
-                let (stage, slot) = if b < 16 { (0, b) } else { (1, b - 16) };
+                let (stage, slot) = (((b / 16) as usize).min(3), b % 16);
                 let w = data_of::<SamplerS>(s.smp[stage][slot as usize] as Pv, D3D11_SAMPLERSTATE)
                     .map(|x| x.words);
                 smps.push((b, w));
@@ -1478,6 +1562,8 @@ unsafe fn issue(t: Pv, call: Call) {
     let key = PipeKey {
         vs: vs.hash,
         ps: ps.map_or(0, |p| p.hash),
+        hs: hs.map_or(0, |p| p.hash),
+        ds: ds_sh.map_or(0, |p| p.hash),
         attrs,
         strides,
         topo: s.topo,
@@ -1569,6 +1655,8 @@ unsafe fn issue(t: Pv, call: Call) {
         key,
         vs: vspv,
         ps: pspv,
+        hs: hspv,
+        ds: dspv,
         vbs,
         ib,
         cbs,

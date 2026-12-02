@@ -753,8 +753,6 @@ macro_rules! shader_creators {
 
 shader_creators! {
     CreateGeometryShader => D3D11_GEOMETRYSHADER;
-    CreateHullShader => D3D11_HULLSHADER;
-    CreateDomainShader => D3D11_DOMAINSHADER;
 }
 
 // ----------------------------------------------------------------------------- device
@@ -797,10 +795,13 @@ fn device_vt() -> &'static [usize] {
                 "CreatePixelShader",
                 super::render::create_pixel_shader as *const () as usize,
             ),
-            ("CreateHullShader", CreateHullShader as *const () as usize),
+            (
+                "CreateHullShader",
+                super::render::create_hull_shader as *const () as usize,
+            ),
             (
                 "CreateDomainShader",
-                CreateDomainShader as *const () as usize,
+                super::render::create_domain_shader as *const () as usize,
             ),
             (
                 "CreateComputeShader",
@@ -919,6 +920,16 @@ fn context_vt() -> &'static [usize] {
             ("PSSetShaderResources", R::ps_set_srv as *const () as usize),
             ("VSSetSamplers", R::vs_set_smp as *const () as usize),
             ("PSSetSamplers", R::ps_set_smp as *const () as usize),
+            ("HSSetConstantBuffers", R::hs_set_cb as *const () as usize),
+            ("DSSetConstantBuffers", R::ds_set_cb as *const () as usize),
+            ("HSSetConstantBuffers1", R::hs_set_cb1 as *const () as usize),
+            ("DSSetConstantBuffers1", R::ds_set_cb1 as *const () as usize),
+            ("HSSetShaderResources", R::hs_set_srv as *const () as usize),
+            ("DSSetShaderResources", R::ds_set_srv as *const () as usize),
+            ("HSSetSamplers", R::hs_set_smp as *const () as usize),
+            ("DSSetSamplers", R::ds_set_smp as *const () as usize),
+            ("HSSetShader", R::hs_set_shader as *const () as usize),
+            ("DSSetShader", R::ds_set_shader as *const () as usize),
             ("VSSetShader", R::vs_set_shader as *const () as usize),
             ("PSSetShader", R::ps_set_shader as *const () as usize),
             ("IASetInputLayout", R::ia_set_layout as *const () as usize),

@@ -197,6 +197,9 @@ pub struct DepthKey {
 pub struct PipeKey {
     pub vs: u64,
     pub ps: u64,
+    /// Hull and domain programs (0: none); the topology is then a patch list.
+    pub hs: u64,
+    pub ds: u64,
     pub attrs: Vec<VAttr>,
     pub strides: Vec<(u32, u32)>,
     pub topo: u32,
@@ -259,6 +262,8 @@ pub struct Draw<'a> {
     pub key: PipeKey,
     pub vs: &'a Spv,
     pub ps: Option<&'a Spv>,
+    pub hs: Option<&'a Spv>,
+    pub ds: Option<&'a Spv>,
     pub vbs: Vec<(u32, BufSrc, u32)>,
     pub ib: Option<(BufSrc, u32, bool)>,
     /// By Vulkan binding.
@@ -442,6 +447,8 @@ fn topology(t: u32) -> Option<vk::PrimitiveTopology> {
         3 => vk::PrimitiveTopology::LINE_STRIP,
         4 => vk::PrimitiveTopology::TRIANGLE_LIST,
         5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        // D3D11_PRIMITIVE_TOPOLOGY_{1..32}_CONTROL_POINT_PATCHLIST
+        33..=64 => vk::PrimitiveTopology::PATCH_LIST,
         _ => return None,
     })
 }
@@ -1782,11 +1789,17 @@ impl DxRender {
     fn build_pipeline(&mut self, d: &Draw) -> std::result::Result<GraphicsPipe, String> {
         let k = &d.key;
         let sig = Self::graphics_sig(d);
-        let (layouts, playout) = self.layouts_for(
-            &sig,
-            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-        )?;
+        let tess = d.hs.is_some() && d.ds.is_some();
+        let mut stage_flags = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        if tess {
+            stage_flags |= vk::ShaderStageFlags::TESSELLATION_CONTROL
+                | vk::ShaderStageFlags::TESSELLATION_EVALUATION;
+        }
+        let (layouts, playout) = self.layouts_for(&sig, stage_flags)?;
         let topo = topology(k.topo).ok_or("topology")?;
+        if (topo == vk::PrimitiveTopology::PATCH_LIST) != tess {
+            return Err("patch topology and tessellation shaders disagree".into());
+        }
         let vs = self.module(d.vs).map_err(|e| e.to_string())?;
         let ps = match d.ps {
             Some(p) => Some(self.module(p).map_err(|e| e.to_string())?),
@@ -1802,6 +1815,24 @@ impl DxRender {
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::FRAGMENT)
                     .module(ps)
+                    .name(main),
+            );
+        }
+        if let (true, Some(hs), Some(ds)) = (tess, d.hs, d.ds) {
+            let hs = self.module(hs).map_err(|e| e.to_string())?;
+            let ds = self.module(ds).map_err(|e| e.to_string())?;
+            stages.insert(
+                1,
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::TESSELLATION_CONTROL)
+                    .module(hs)
+                    .name(main),
+            );
+            stages.insert(
+                2,
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION)
+                    .module(ds)
                     .name(main),
             );
         }
@@ -1914,7 +1945,9 @@ impl DxRender {
                 ri = ri.stencil_attachment_format(dfmt);
             }
         }
-        let info = vk::GraphicsPipelineCreateInfo::default()
+        let ts = vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(k.topo.saturating_sub(32).max(1));
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vi)
             .input_assembly_state(&ia)
@@ -1926,6 +1959,9 @@ impl DxRender {
             .dynamic_state(&dy)
             .layout(playout)
             .push_next(&mut ri);
+        if tess {
+            info = info.tessellation_state(&ts);
+        }
         // SAFETY: every borrowed array outlives the call.
         unsafe {
             self.gpu
@@ -1938,7 +1974,11 @@ impl DxRender {
 
     /// The (set, binding, kind) signature of the resources both stages of a draw declare.
     fn graphics_sig(d: &Draw) -> Vec<(u32, u32, u8)> {
-        Self::sig_of(&d.vs.uses, d.ps.map_or(&[][..], |p| &p.uses[..]))
+        let mut later: Vec<(u32, u32, u32, bool)> = Vec::new();
+        for s in [d.ps, d.hs, d.ds].into_iter().flatten() {
+            later.extend(s.uses.iter().copied());
+        }
+        Self::sig_of(&d.vs.uses, &later)
     }
 
     fn sig_of(vs: &[(u32, u32, u32, bool)], ps: &[(u32, u32, u32, bool)]) -> Vec<(u32, u32, u8)> {
@@ -2195,6 +2235,8 @@ impl DxRender {
             d.vs.uses
                 .iter()
                 .chain(d.ps.iter().flat_map(|p| p.uses.iter()))
+                .chain(d.hs.iter().flat_map(|p| p.uses.iter()))
+                .chain(d.ds.iter().flat_map(|p| p.uses.iter()))
                 .copied()
                 .collect();
         // Resources.
@@ -3151,6 +3193,8 @@ mod tests {
             key: PipeKey {
                 vs: 1,
                 ps: 2,
+                hs: 0,
+                ds: 0,
                 attrs: vec![VAttr {
                     loc: 0,
                     fmt: 2,
@@ -3181,6 +3225,226 @@ mod tests {
             },
             vs: &vs,
             ps: Some(&ps),
+            hs: None,
+            ds: None,
+            vbs: vec![(
+                0,
+                BufSrc {
+                    id: 9,
+                    ver: 1,
+                    data: verts.as_ptr() as *const u8,
+                    len: 48,
+                    fmt: 0,
+                },
+                0,
+            )],
+            ib: None,
+            cbs: vec![],
+            srvs: vec![],
+            smps: vec![],
+            uavs: vec![],
+            rtvs: vec![Some(view)],
+            dsv: None,
+            viewport: [0.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+            scissor: None,
+            blend_factor: [1.0; 4],
+            stencil_ref: 0,
+            call: Call::Draw {
+                vertices: 3,
+                instances: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+        };
+        assert!(r.draw(&draw));
+        let mut px = vec![0u8; 8 * 8 * 4];
+        assert!(r.sync_to_host(&t, &mut px));
+        assert_eq!(
+            &px[(4 * 8 + 4) * 4..][..4],
+            &[255, 0, 0, 255],
+            "pixel at the centre"
+        );
+    }
+
+    #[test]
+    fn draws_a_tessellated_triangle() {
+        use crate::dxbc::container::{build, parse};
+        use crate::dxbc::decode::{build::*, decode};
+        let spv = |kind: u32, insts: &[Vec<u32>], id: u64| {
+            let blob = build(&[(b"SHEX", shex(kind, 5, insts))]);
+            let c = parse(&blob).unwrap();
+            let p = decode(c.program().unwrap()).unwrap();
+            let words = crate::dxbc::translate::translate(&c, &p).unwrap();
+            let uses = scan_bindings(&words);
+            Spv { id, words, uses }
+        };
+        // vs: o0 = v0 (a plain location output, not a position)
+        let vs = spv(
+            1,
+            &[
+                op(95, 0, &[&mask(1, 0xf, &[0])], &[]),
+                op(101, 0, &[&mask(2, 0xf, &[0])], &[]),
+                op(
+                    54,
+                    0,
+                    &[&mask(2, 0xf, &[0]), &swz(1, [0, 1, 2, 3], &[0])],
+                    &[],
+                ),
+                op(62, 0, &[], &[]),
+            ],
+            1,
+        );
+        let imm4 = |v: [f32; 4]| {
+            let mut t = vec![2 | (4 << 12)];
+            t.extend(v.iter().map(|f| f.to_bits()));
+            t
+        };
+        // hull: a control point phase copying vicp[vOutputControlPointID][0], one fork phase per
+        // edge and inside level (all 1.0: the patch itself)
+        let by_invocation = {
+            let s = 1u32 << 2 | 2 << 4 | 3 << 6;
+            // 4-component swizzle operand of vicp, first index relative, second the register
+            vec![
+                2 | 1 << 2 | s << 4 | 25 << 12 | 2 << 20 | 2 << 22,
+                1 | 22 << 12,
+                0,
+            ]
+        };
+        let mut hs = vec![
+            op(113, 0, &[], &[]),
+            op(147, 3, &[], &[]),
+            op(148, 3, &[], &[]),
+            op(149, 2, &[], &[]),
+            op(150, 1, &[], &[]),
+            op(151, 4, &[], &[]),
+            op(114, 0, &[], &[]),
+            op(95, 0, &[&mask(25, 0xf, &[3, 0])], &[]),
+            op(101, 0, &[&mask(2, 0xf, &[0])], &[]),
+            op(54, 0, &[&mask(2, 0xf, &[0]), &by_invocation], &[]),
+            op(62, 0, &[], &[]),
+            op(115, 0, &[], &[]),
+        ];
+        for (reg, sv) in [(0, 17), (1, 18), (2, 19), (3, 20)] {
+            hs.push(op(103, 0, &[&mask(2, 1, &[reg])], &[sv]));
+        }
+        for reg in 0..4 {
+            hs.push(op(54, 0, &[&mask(2, 1, &[reg]), &imm4([1.0; 4])], &[]));
+        }
+        hs.push(op(62, 0, &[], &[]));
+        let hs = spv(3, &hs, 3);
+        // domain: o0 = sum of the control points weighted by the barycentric coordinates
+        let cp = |k: u32| swz(25, [0, 1, 2, 3], &[k, 0]);
+        let ds = spv(
+            4,
+            &[
+                op(149, 2, &[], &[]),
+                op(147, 3, &[], &[]),
+                op(95, 0, &[&mask(28, 7, &[])], &[]),
+                op(95, 0, &[&mask(25, 0xf, &[3, 0])], &[]),
+                op(103, 0, &[&mask(2, 0xf, &[0])], &[1]),
+                op(104, 0, &[], &[1]),
+                op(
+                    56,
+                    0,
+                    &[&mask(0, 0xf, &[0]), &cp(1), &swz(28, [1; 4], &[])],
+                    &[],
+                ),
+                op(
+                    50,
+                    0,
+                    &[
+                        &mask(0, 0xf, &[0]),
+                        &cp(0),
+                        &swz(28, [0; 4], &[]),
+                        &swz(0, [0, 1, 2, 3], &[0]),
+                    ],
+                    &[],
+                ),
+                op(
+                    50,
+                    0,
+                    &[
+                        &mask(2, 0xf, &[0]),
+                        &cp(2),
+                        &swz(28, [2; 4], &[]),
+                        &swz(0, [0, 1, 2, 3], &[0]),
+                    ],
+                    &[],
+                ),
+                op(62, 0, &[], &[]),
+            ],
+            4,
+        );
+        let ps = spv(
+            0,
+            &[
+                op(101, 0, &[&mask(2, 0xf, &[0])], &[]),
+                op(
+                    54,
+                    0,
+                    &[&mask(2, 0xf, &[0]), &imm4([1.0, 0.0, 0.0, 1.0])],
+                    &[],
+                ),
+                op(62, 0, &[], &[]),
+            ],
+            2,
+        );
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let t = rt(8, 8, 8, 1);
+        let view = View {
+            tex: t.clone(),
+            fmt: 28,
+            dim: 1,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+        };
+        r.clear_color(&view, [0.0, 1.0, 0.0, 1.0]);
+        let verts: [f32; 12] = [
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ];
+        let draw = Draw {
+            key: PipeKey {
+                vs: 1,
+                ps: 2,
+                hs: 3,
+                ds: 4,
+                attrs: vec![VAttr {
+                    loc: 0,
+                    fmt: 2,
+                    offset: 0,
+                    slot: 0,
+                    instance: false,
+                }],
+                strides: vec![(0, 16)],
+                // a patch list of three control points
+                topo: 35,
+                raster: RasterKey {
+                    fill: 3,
+                    cull: 1,
+                    ccw: false,
+                    bias: 0,
+                    bias_clamp: 0,
+                    slope: 0,
+                    clip: true,
+                },
+                blend: BlendKey {
+                    rts: [BlendRt {
+                        mask: 15,
+                        ..Default::default()
+                    }; 8],
+                },
+                depth: DepthKey::default(),
+                colors: vec![vk::Format::R8G8B8A8_UNORM.as_raw()],
+                depth_fmt: 0,
+            },
+            vs: &vs,
+            ps: Some(&ps),
+            hs: Some(&hs),
+            ds: Some(&ds),
             vbs: vec![(
                 0,
                 BufSrc {
