@@ -987,6 +987,15 @@ enum Fail {
     Skip(String),
 }
 
+/// Whether an allocation from a descriptor pool failed because the pool is full (a fresh
+/// batch, with its own reset pool, has room).
+fn pool_full(e: vk::Result) -> bool {
+    matches!(
+        e,
+        vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL
+    )
+}
+
 impl From<VkError> for Fail {
     fn from(e: VkError) -> Fail {
         Fail::Skip(e.to_string())
@@ -3136,16 +3145,7 @@ impl DxRender {
             _ => None,
         };
         // Descriptor sets.
-        let sets = unsafe {
-            vk_try(
-                "vkAllocateDescriptorSets",
-                dev.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.s.dpool)
-                        .set_layouts(&set_layouts),
-                ),
-            )?
-        };
+        let sets = self.alloc_sets(&set_layouts)?;
         self.sets_used += 4;
         let bi: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|b| [b.2]).collect();
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = imgs.iter().map(|b| [b.3]).collect();
@@ -3911,16 +3911,7 @@ impl DxRender {
             }
             None => None,
         };
-        let set_handles = unsafe {
-            vk_try(
-                "vkAllocateDescriptorSets",
-                dev.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.s.dpool)
-                        .set_layouts(&layouts),
-                ),
-            )?
-        };
+        let set_handles = self.alloc_sets(&layouts)?;
         self.sets_used += 4;
         let bi: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|b| [b.2]).collect();
         let ii: Vec<[vk::DescriptorImageInfo; 1]> = imgs.iter().map(|b| [b.3]).collect();
@@ -3980,6 +3971,23 @@ impl DxRender {
         self.wrote(&d.uavs);
         self.draws += 1;
         Ok(())
+    }
+
+    /// Descriptor sets of `layouts` from the batch's pool; a full pool asks for a flush (the
+    /// draw or dispatch is then recorded again into the next batch).
+    fn alloc_sets(&self, layouts: &[vk::DescriptorSetLayout]) -> FR<Vec<vk::DescriptorSet>> {
+        // SAFETY: the pool belongs to the batch being recorded; the layouts live.
+        let r = unsafe {
+            self.gpu.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.s.dpool)
+                    .set_layouts(layouts),
+            )
+        };
+        match r {
+            Err(e) if pool_full(e) => Err(Fail::Flush),
+            r => Ok(vk_try("vkAllocateDescriptorSets", r)?),
+        }
     }
 
     /// The zero buffer (`write`: the sink unbound unordered views write into).
@@ -4172,6 +4180,36 @@ mod tests {
         // Shorter than any element: the view's length reads as 0.
         assert_eq!((read.range, write.range), (1, 1));
         assert_eq!(r.dummy_buffer(false).ok().unwrap().0, read.buffer);
+    }
+
+    #[test]
+    fn full_descriptor_pool_asks_for_a_flush() {
+        assert!(pool_full(vk::Result::ERROR_OUT_OF_POOL_MEMORY));
+        assert!(pool_full(vk::Result::ERROR_FRAGMENTED_POOL));
+        assert!(!pool_full(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        // Exhaust the batch's pool with a one-binding layout, then expect a flush request;
+        // the next batch's pool serves again.
+        let (layouts, _) = r
+            .layouts_for(&[(1, 0, 3)], vk::ShaderStageFlags::COMPUTE)
+            .unwrap();
+        let mut full = false;
+        for _ in 0..1_000_000 {
+            match r.alloc_sets(&layouts) {
+                Ok(_) => {}
+                Err(Fail::Flush) => {
+                    full = true;
+                    break;
+                }
+                Err(Fail::Skip(e)) => panic!("{e}"),
+            }
+        }
+        assert!(full);
+        r.begin().unwrap();
+        r.flush();
+        assert!(r.alloc_sets(&layouts).is_ok());
     }
 
     #[test]
