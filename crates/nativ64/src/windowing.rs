@@ -213,6 +213,9 @@ pub fn expand_host_event(m: Msg) -> Vec<Msg> {
     match m.message {
         WM_ACTIVATE => {
             let active = m.wparam & 0xffff != 0;
+            if crate::log::on(crate::log::LIFE) {
+                eprintln!("nativ64: host activation {active}");
+            }
             if FOCUSED.swap(active, Ordering::Relaxed) == active {
                 return vec![m];
             }

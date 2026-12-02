@@ -132,6 +132,9 @@ pub fn run_exit_hooks() {
 /// threads may still run): what buffered output nativ64 holds is flushed first.
 pub(crate) fn terminate(code: i32) -> ! {
     use std::io::Write;
+    if crate::log::on(crate::log::LIFE) {
+        eprintln!("nativ64: process ends with code {code}");
+    }
     run_exit_hooks();
     let _ = std::io::stdout().flush();
     // SAFETY: flushes every open C stream, then ends the process.
