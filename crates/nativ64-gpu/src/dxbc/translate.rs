@@ -12,8 +12,8 @@
 //! Outputs are written through shadow registers copied out before every return.
 //!
 //! Not translated (refused with the first reason): geometry/hull/domain programs, shader model
-//! 5.1, subroutines, multisampled sampling, clip/cull distances, indexed inputs and outputs,
-//! doubles, and the opcodes not listed in `alu`.
+//! 5.1, subroutines, multisampled sampling other than `ld_ms`, clip/cull distances, indexed
+//! inputs and outputs, doubles, and the opcodes not listed in `alu`.
 
 use super::container::{Container, SigElement};
 use super::decode::{ty, Index, Inst, Modifier, Operand, Program, ProgramKind, Select};
@@ -138,7 +138,6 @@ const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_SABS: u32 = 5;
-const GLSL_PACK_HALF: u32 = 58;
 const GLSL_UNPACK_HALF: u32 = 62;
 const GLSL_FIND_ILSB: u32 = 73;
 const GLSL_FIND_SMSB: u32 = 74;
@@ -183,9 +182,23 @@ struct Tx<'a> {
     ssbo: [Option<u32>; 3],
     /// The standard sample positions table (Private `vec2[31]`).
     sample_pos: Option<u32>,
+    flush_denorms: bool,
+    rast_samples: Option<u32>,
 }
 
+/// Float arithmetic follows the device's default for denormals (the GPUs this runs on
+/// preserve them).
 pub fn translate(c: &Container, p: &Program) -> Result<Vec<u32>, Unsupported> {
+    translate_with(c, p, false)
+}
+
+/// With `flush_denorms` the module asks for `DenormFlushToZero` on 32-bit floats, which D3D11
+/// arithmetic does; only for a device reporting `shaderDenormFlushToZeroFloat32`.
+pub fn translate_with(
+    c: &Container,
+    p: &Program,
+    flush_denorms: bool,
+) -> Result<Vec<u32>, Unsupported> {
     let (pixel, compute) = match p.kind {
         ProgramKind::Vertex => (false, false),
         ProgramKind::Pixel => (true, false),
@@ -200,8 +213,16 @@ pub fn translate(c: &Container, p: &Program) -> Result<Vec<u32>, Unsupported> {
     let glsl = m.ext_import("GLSL.std.450");
     let mut shadow_tex = HashSet::default();
     for i in &p.insts {
-        if matches!(i.name(), Some("sample_c" | "sample_c_lz" | "gather4_c")) {
-            if let Some(r) = i.operands.get(2).and_then(|o| o.reg()) {
+        if matches!(
+            i.name(),
+            Some("sample_c" | "sample_c_lz" | "gather4_c" | "gather4_po_c")
+        ) {
+            let at = if i.name() == Some("gather4_po_c") {
+                3
+            } else {
+                2
+            };
+            if let Some(r) = i.operands.get(at).and_then(|o| o.reg()) {
                 shadow_tex.insert(r);
             }
         }
@@ -260,6 +281,8 @@ pub fn translate(c: &Container, p: &Program) -> Result<Vec<u32>, Unsupported> {
         counters: HashMap::default(),
         ssbo: [None; 3],
         sample_pos: None,
+        flush_denorms,
+        rast_samples: None,
     };
     t.run()
 }
@@ -1439,13 +1462,16 @@ impl Tx<'_> {
     fn sample(&mut self, i: &Inst) -> R<()> {
         let name = i.name().unwrap_or("");
         let o = &i.operands;
+        // gather4_po[_c] carries its offset before the texture
+        let po = name.starts_with("gather4_po");
+        let ti = if po { 3 } else { 2 };
         let extra = match name {
-            "sample" | "gather4" => 0,
+            "sample" | "gather4" | "gather4_po" => 0,
             "sample_d" => 2,
             _ => 1,
         };
-        Self::ops(i, 4 + extra)?;
-        let (Some(treg), Some(sreg)) = (o[2].reg(), o[3].reg()) else {
+        Self::ops(i, 4 + po as usize + extra)?;
+        let (Some(treg), Some(sreg)) = (o[ti].reg(), o[ti + 1].reg()) else {
             return un("sample resource");
         };
         let Some(tex) = self.texs.get(&treg) else {
@@ -1483,11 +1509,12 @@ impl Tx<'_> {
             6 | 10 => 0,
             _ => 2,
         };
-        let off = if off_comps > 0 {
+        let off = if off_comps > 0 && !po {
             self.offset(i, off_comps)
         } else {
             None
         };
+        let gather = name.starts_with("gather4");
         let mut args = vec![si, coord];
         let mut mask = 0u32;
         let mut tail: Vec<u32> = Vec::new();
@@ -1526,6 +1553,9 @@ impl Tx<'_> {
                 mask |= 4;
                 explicit = true;
             }
+            "gather4_c" | "gather4_po_c" => {
+                dref = Some(self.src_scalar(&o[4 + po as usize], K::F)?);
+            }
             "sample_c" | "sample_c_lz" => {
                 dref = Some(self.src_scalar(&o[4], K::F)?);
                 if name == "sample_c_lz" {
@@ -1534,7 +1564,7 @@ impl Tx<'_> {
             }
             _ => {}
         }
-        if explicit && mask & 6 == 0 && name != "gather4" {
+        if explicit && mask & 6 == 0 && !gather {
             // a vertex shader or `_lz`: base level
             tail.insert(0, zero);
             mask |= 2;
@@ -1544,21 +1574,33 @@ impl Tx<'_> {
             tail.push(c);
             mask |= 8;
         }
-        if name == "gather4" {
-            self.m.capability(Capability::Shader);
-            let comp = match o[3].select {
-                Select::Scalar(c) => c as u32,
-                _ => 0,
+        if gather {
+            if po {
+                // a computed offset: the `Offset` operand follows `ConstOffset`
+                self.m.capability(Capability::ImageGatherExtended);
+                let oc = self.src(&o[2], K::I)?;
+                tail.push(self.shuffle(oc, oc, K::I, &[0, 1]));
+                mask |= 0x10;
+            }
+            let mut v = vec![si, coord];
+            let op = if let Some(d) = dref {
+                v.push(d);
+                Op::ImageDrefGather
+            } else {
+                // the channel is the sampler operand's component
+                let comp = match o[ti + 1].select {
+                    Select::Scalar(c) => c as u32,
+                    _ => 0,
+                };
+                v.push(self.cu(comp));
+                Op::ImageGather
             };
-            let cc = self.cu(comp);
-            let mut v = vec![si, coord, cc];
             if mask != 0 {
                 v.push(mask);
                 v.extend(tail);
             }
-            let r = self.def(Op::ImageGather, tf, &v);
-            let r = self.bitcast(r, K::F, K::F, 4);
-            let r = self.swizzle_result(r, &o[2]);
+            let r = self.def(op, tf, &v);
+            let r = self.swizzle_result(r, &o[ti]);
             return self.write(&o[0], r, i.saturate());
         }
         let r = if let Some(d) = dref {
@@ -1589,8 +1631,89 @@ impl Tx<'_> {
             // integer textures return integer bits
             self.bitcast(r, ret, K::F, 4)
         };
-        let r = self.swizzle_result(r, &o[2]);
+        let r = self.swizzle_result(r, &o[ti]);
         self.write(&o[0], r, i.saturate())
+    }
+
+    /// `lod`: `(clamped level, unclamped level, 0, 0)`, picked by the texture's swizzle.
+    fn lod(&mut self, i: &Inst) -> R<()> {
+        let o = Self::ops(i, 4)?;
+        let (Some(treg), Some(sreg)) = (o[2].reg(), o[3].reg()) else {
+            return un("lod resource");
+        };
+        let Some(tex) = self.texs.get(&treg) else {
+            return un("undeclared texture");
+        };
+        let (tvar, dim, arrayed) = (tex.var, tex.dim, tex.arrayed);
+        let Some(&svar) = self.samplers.get(&sreg) else {
+            return un("undeclared sampler");
+        };
+        if dim == 1 || !self.pixel {
+            return un("lod outside a pixel shader or of a buffer");
+        }
+        self.m.capability(Capability::ImageQuery);
+        let n = Self::coord_comps(dim, arrayed) - arrayed as u32;
+        let ac = self.src(&o[1], K::F)?;
+        let coord = if n == 1 {
+            self.extract(ac, K::F, 0)
+        } else {
+            let c: Vec<u32> = (0..n).collect();
+            self.shuffle(ac, ac, K::F, &c)
+        };
+        let Some(img_ty) = self.m_image_type(tvar) else {
+            return un("image type");
+        };
+        let st = self.m.global(Op::TypeSampledImage, None, &[img_ty]);
+        let img = self.def(Op::Load, img_ty, &[tvar]);
+        let sty = self.m.global(Op::TypeSampler, None, &[]);
+        let samp = self.def(Op::Load, sty, &[svar]);
+        let si = self.def(Op::SampledImage, st, &[img, samp]);
+        let v2 = self.vecty(K::F, 2);
+        let l = self.def(Op::ImageQueryLod, v2, &[si, coord]);
+        let (a, b) = (self.extract(l, K::F, 0), self.extract(l, K::F, 1));
+        let z = self.cf(0.0);
+        let r = self.construct(K::F, &[a, b, z, z]);
+        let r = self.swizzle_result(r, &o[2]);
+        self.write(&o[0], r, false)
+    }
+
+    /// `sampleinfo`: the sample count of a multisampled texture (0 for another resource), or
+    /// of the rasterizer (specialization constant 0, 1 by default).
+    fn sampleinfo(&mut self, i: &Inst) -> R<()> {
+        let o = Self::ops(i, 2)?;
+        let u = self.scalar(K::U);
+        let n = if o[1].ty == ty::RASTERIZER {
+            match self.rast_samples {
+                Some(v) => v,
+                None => {
+                    let sc = self.m.global(Op::SpecConstant, Some(u), &[1]);
+                    self.m.decorate(sc, Decoration::SpecId, &[0]);
+                    self.rast_samples = Some(sc);
+                    sc
+                }
+            }
+        } else {
+            match o[1].reg().and_then(|r| self.texs.get(&r)) {
+                Some(t) if t.ms => {
+                    let var = t.var;
+                    self.m.capability(Capability::ImageQuery);
+                    let img_ty = self.img_types[&var];
+                    let img = self.def(Op::Load, img_ty, &[var]);
+                    self.def(Op::ImageQuerySamples, u, &[img])
+                }
+                Some(_) => self.cu(0),
+                None => return un("undeclared texture"),
+            }
+        };
+        let v = self.splat(n, K::U);
+        let r = if i.control & 1 != 0 {
+            self.bitcast(v, K::U, K::F, 4)
+        } else {
+            let tf = self.vecty(K::F, 4);
+            self.def(Op::ConvertUToF, tf, &[v])
+        };
+        let r = self.swizzle_result(r, &o[1]);
+        self.write(&o[0], r, false)
     }
 
     fn vec_of(&mut self, k: K) -> u32 {
@@ -1638,8 +1761,18 @@ impl Tx<'_> {
         let mut args = vec![img, coord];
         if dim != 1 {
             let lod = self.extract(ac, K::I, n);
-            args.push(2);
-            args.push(lod);
+            let off_comps = match dim {
+                2 | 7 => 1,
+                5 => 3,
+                _ => 2,
+            };
+            match self.offset(i, off_comps) {
+                Some(off) => {
+                    // `Lod`, then `ConstOffset`
+                    args.extend([2 | 8, lod, off]);
+                }
+                None => args.extend([2, lod]),
+            }
         }
         let t = self.vecty(ret, 4);
         let r = self.def(Op::ImageFetch, t, &args);
@@ -1906,7 +2039,9 @@ impl Tx<'_> {
                 "sync" => self.sync(i),
                 n if n.starts_with("atomic_") || n.starts_with("imm_atomic_") => self.atomic(i)?,
                 "sample" | "sample_l" | "sample_b" | "sample_d" | "sample_c" | "sample_c_lz"
-                | "gather4" => self.sample(i)?,
+                | "gather4" | "gather4_c" | "gather4_po" | "gather4_po_c" => self.sample(i)?,
+                "lod" => self.lod(i)?,
+                "sampleinfo" => self.sampleinfo(i)?,
                 "ld" => self.load_texel(i)?,
                 "if" | "else" | "endif" | "loop" | "endloop" | "break" | "breakc" | "continue"
                 | "continuec" | "ret" | "retc" | "discard" | "switch" | "case" | "default"
@@ -1942,6 +2077,13 @@ impl Tx<'_> {
         };
         let iface = self.iface.clone();
         self.m.entry_point(model, fid, "main", &iface);
+        if self.flush_denorms {
+            // D3D11 flushes the denormal operands and results of float arithmetic
+            self.m.capability(Capability::DenormFlushToZero);
+            self.m.extension("SPV_KHR_float_controls");
+            self.m
+                .exec_mode(fid, ExecutionMode::DenormFlushToZero, &[32]);
+        }
         if self.compute {
             let ls = self.local_size;
             self.m.exec_mode(fid, ExecutionMode::LocalSize, &ls);
@@ -2101,16 +2243,39 @@ impl Tx<'_> {
                 self.write(&o[0], r, false)
             }
             "f32tof16" => {
+                // IEEE round-to-nearest-even (`PackHalf2x16` may round toward zero and clamp)
                 Self::ops(i, 2)?;
                 let x = self.src(&o[1], K::F)?;
-                let (u, z) = (self.scalar(K::U), self.cf(0.0));
-                let mut parts = Vec::new();
-                for c in 0..4 {
-                    let w = self.extract(x, K::F, c);
-                    let v2 = self.construct(K::F, &[w, z]);
-                    parts.push(self.ext(u, GLSL_PACK_HALF, &[v2]));
-                }
-                let r = self.construct(K::U, &parts);
+                let xu = self.bitcast(x, K::F, K::U, 4);
+                let (sgn_m, abs_m) = (self.u4(0x8000_0000), self.u4(0x7fff_ffff));
+                let (one, c13, c16) = (self.u4(1), self.u4(13), self.u4(16));
+                let sign = self.bin(Op::BitwiseAnd, tu, xu, sgn_m);
+                let a = self.bin(Op::BitwiseAnd, tu, xu, abs_m);
+                // mid range: re-bias the exponent and round to even in the integer domain
+                let odd = self.bin(Op::ShiftRightLogical, tu, a, c13);
+                let odd = self.bin(Op::BitwiseAnd, tu, odd, one);
+                let bias = self.u4(0xc800_0000u32.wrapping_add(0xfff));
+                let t = self.bin(Op::IAdd, tu, a, bias);
+                let t = self.bin(Op::IAdd, tu, t, odd);
+                let mid = self.bin(Op::ShiftRightLogical, tu, t, c13);
+                // below the smallest half normal: a float add aligns the denormal's bits
+                let half = self.u4(0x3f00_0000);
+                let fa = self.bitcast(a, K::U, K::F, 4);
+                let fh = self.bitcast(half, K::U, K::F, 4);
+                let fs = self.bin(Op::FAdd, tf, fa, fh);
+                let su = self.bitcast(fs, K::F, K::U, 4);
+                let small = self.bin(Op::ISub, tu, su, half);
+                // overflow, infinity and NaN
+                let (inf, nan_h, inf_h) = (self.u4(0x7f80_0000), self.u4(0x7e00), self.u4(0x7c00));
+                let is_nan = self.bin(Op::UGreaterThan, tb, a, inf);
+                let big = self.def(Op::Select, tu, &[is_nan, nan_h, inf_h]);
+                let (min_n, max_n) = (self.u4(0x3880_0000), self.u4(0x4780_0000));
+                let is_small = self.bin(Op::ULessThan, tb, a, min_n);
+                let is_big = self.bin(Op::UGreaterThanEqual, tb, a, max_n);
+                let r = self.def(Op::Select, tu, &[is_small, small, mid]);
+                let r = self.def(Op::Select, tu, &[is_big, big, r]);
+                let sg = self.bin(Op::ShiftRightLogical, tu, sign, c16);
+                let r = self.bin(Op::BitwiseOr, tu, r, sg);
                 self.write_k(&o[0], r, K::U, false)
             }
             "udiv" => {
@@ -2125,6 +2290,22 @@ impl Tx<'_> {
                 let r = self.def(Op::Select, tu, &[bz, ones, r]);
                 self.write_k(&o[0], q, K::U, false)?;
                 self.write_k(&o[1], r, K::U, false)
+            }
+            "uaddc" | "usubb" => {
+                // the second result is the carry (or borrow) out, 0 or 1
+                Self::ops(i, 4)?;
+                let (a, b) = (self.src(&o[2], K::U)?, self.src(&o[3], K::U)?);
+                let st = self.m.global(Op::TypeStruct, None, &[tu, tu]);
+                let op = if name == "uaddc" {
+                    Op::IAddCarry
+                } else {
+                    Op::ISubBorrow
+                };
+                let r = self.def(op, st, &[a, b]);
+                let v = self.def(Op::CompositeExtract, tu, &[r, 0]);
+                let c = self.def(Op::CompositeExtract, tu, &[r, 1]);
+                self.write_k(&o[0], v, K::U, false)?;
+                self.write_k(&o[1], c, K::U, false)
             }
             "swapc" => {
                 Self::ops(i, 5)?;
@@ -2204,6 +2385,34 @@ impl Tx<'_> {
         }
     }
 
+    /// `word < length` for a storage buffer (Direct3D 11 reads out-of-range words as zero and
+    /// drops their writes and atomics); `None` for group-shared memory.
+    fn in_bounds(&mut self, var: u32, shared: bool, word: u32) -> Option<u32> {
+        if shared {
+            return None;
+        }
+        let u = self.scalar(K::U);
+        let len = self.def(Op::ArrayLength, u, &[var, 0]);
+        let b = self.boolty(1);
+        Some(self.def(Op::ULessThan, b, &[word, len]))
+    }
+
+    /// Opens a conditional block; the returned merge label closes it with `unguard`.
+    fn guard(&mut self, ok: Option<u32>) -> Option<u32> {
+        let ok = ok?;
+        let (then, merge) = (self.m.id(), self.m.id());
+        self.push(Op::SelectionMerge, &[merge, 0]);
+        self.terminate(Op::BranchConditional, &[ok, then, merge]);
+        self.label(then);
+        Some(merge)
+    }
+
+    fn unguard(&mut self, merge: Option<u32>) {
+        if let Some(m) = merge {
+            self.label(m);
+        }
+    }
+
     fn mask_of(o: &Operand) -> u8 {
         match o.select {
             Select::Mask(m) => m,
@@ -2244,8 +2453,17 @@ impl Tx<'_> {
                 let k = self.cu(sw);
                 self.def(Op::IAdd, u, &[word, k])
             };
-            let p = self.word_ptr(var, shared, wi);
-            *slot = self.def(Op::Load, u, &[p]);
+            let ok = self.in_bounds(var, shared, wi);
+            let at = match ok {
+                Some(ok) => self.def(Op::Select, u, &[ok, wi, z]),
+                None => wi,
+            };
+            let p = self.word_ptr(var, shared, at);
+            let v = self.def(Op::Load, u, &[p]);
+            *slot = match ok {
+                Some(ok) => self.def(Op::Select, u, &[ok, v, z]),
+                None => v,
+            };
         }
         let v = self.construct(K::U, &comps);
         self.write_k(&o[0], v, K::U, false)
@@ -2280,8 +2498,11 @@ impl Tx<'_> {
                 self.def(Op::IAdd, u, &[word, k])
             };
             let x = self.extract(val, K::U, c);
+            let ok = self.in_bounds(var, shared, wi);
+            let g = self.guard(ok);
             let p = self.word_ptr(var, shared, wi);
             self.push(Op::Store, &[p, x]);
+            self.unguard(g);
             j += 1;
         }
         Ok(())
@@ -2350,7 +2571,11 @@ impl Tx<'_> {
         let img_ty = self.img_types[&var];
         let img = self.def(Op::Load, img_ty, &[var]);
         let t = self.vecty(ret, 4);
-        let r = self.def(Op::ImageFetch, t, &[img, coord, 0x40, sample]);
+        let r = match self.offset(i, 2) {
+            // `ConstOffset`, then `Sample`
+            Some(off) => self.def(Op::ImageFetch, t, &[img, coord, 0x48, off, sample]),
+            None => self.def(Op::ImageFetch, t, &[img, coord, 0x40, sample]),
+        };
         let r = self.bitcast(r, ret, K::F, 4);
         let r = self.swizzle_result(r, &o[2]);
         self.write(&o[0], r, false)
@@ -2406,6 +2631,16 @@ impl Tx<'_> {
             }
             _ => (e(self, 0), e(self, 1), e(self, 2)),
         };
+        // a level past the chain has no size
+        let (x, y, zz) = if plain {
+            (x, y, zz)
+        } else {
+            let lod = self.src_scalar(&o[1], K::U)?;
+            let b = self.boolty(1);
+            let ok = self.def(Op::ULessThan, b, &[lod, levels]);
+            let sel = |s: &mut Self, v: u32| s.def(Op::Select, u, &[ok, v, z]);
+            (sel(self, x), sel(self, y), sel(self, zz))
+        };
         let v = self.construct(K::U, &[x, y, zz, levels]);
         let tf = self.vecty(K::F, 4);
         let r = match i.control & 3 {
@@ -2413,8 +2648,10 @@ impl Tx<'_> {
             m => {
                 let f = self.def(Op::ConvertUToF, tf, &[v]);
                 if m == 1 {
+                    // the reciprocal is of the sizes; the level count stays as it is
                     let one = self.splat_const(K::F, 1f32.to_bits());
-                    self.def(Op::FDiv, tf, &[one, f])
+                    let rcp = self.def(Op::FDiv, tf, &[one, f]);
+                    self.shuffle(rcp, f, K::F, &[0, 1, 2, 7])
                 } else {
                     f
                 }
@@ -2595,7 +2832,8 @@ impl Tx<'_> {
     }
 
     /// The pointer an atomic works on and its memory scope (1 device, 2 workgroup).
-    fn atomic_ptr(&mut self, dst: &Operand, addr: &Operand) -> R<(u32, u32)> {
+    /// The target word of an atomic, its scope and its range check (`None`: always in range).
+    fn atomic_ptr(&mut self, dst: &Operand, addr: &Operand) -> R<(u32, u32, Option<u32>)> {
         if dst.ty == ty::UAV && dst.reg().is_some_and(|r| self.uimgs.contains_key(&r)) {
             let (var, dim, arrayed, ret, fmt) = self.uav_img(dst)?;
             if fmt == 0 || ret == K::F {
@@ -2605,7 +2843,11 @@ impl Tx<'_> {
             let u = self.scalar(K::U);
             let pt = self.ptr(StorageClass::Image, u);
             let z = self.cu(0);
-            return Ok((self.def(Op::ImageTexelPointer, pt, &[var, coord, z]), 1));
+            return Ok((
+                self.def(Op::ImageTexelPointer, pt, &[var, coord, z]),
+                1,
+                None,
+            ));
         }
         if dst.ty != ty::UAV && dst.ty != ty::TGSM {
             return un(format!("atomic on a {} operand", dst.type_name()));
@@ -2619,7 +2861,12 @@ impl Tx<'_> {
         } else {
             self.word_of(0, None, x)
         };
-        Ok((self.word_ptr(var, shared, word), if shared { 2 } else { 1 }))
+        let ok = self.in_bounds(var, shared, word);
+        Ok((
+            self.word_ptr(var, shared, word),
+            if shared { 2 } else { 1 },
+            ok,
+        ))
     }
 
     fn atomic(&mut self, i: &Inst) -> R<()> {
@@ -2656,8 +2903,19 @@ impl Tx<'_> {
         if rest.len() < if cmp { 4 } else { 3 } {
             return un(format!("{name}: operand count"));
         }
-        let (ptr, scope) = self.atomic_ptr(&rest[0], &rest[1])?;
+        let (ptr, scope, ok) = self.atomic_ptr(&rest[0], &rest[1])?;
         let sc = self.cu(scope);
+        let scratch = if ok.is_some() && imm {
+            let zero = self.cu(0);
+            let pt = self.ptr(StorageClass::Private, u);
+            let v = self.m.global_var(pt, StorageClass::Private, Some(zero));
+            self.iface.push(v);
+            self.push(Op::Store, &[v, zero]);
+            Some(v)
+        } else {
+            None
+        };
+        let g = self.guard(ok);
         let r = if cmp {
             let c = self.src_scalar(&rest[2], K::U)?;
             let v = self.src_scalar(&rest[3], K::U)?;
@@ -2677,6 +2935,17 @@ impl Tx<'_> {
             };
             let v = self.src_scalar(&rest[2], K::U)?;
             self.def(op, u, &[ptr, sc, sem, v])
+        };
+        let r = match scratch {
+            Some(v) => {
+                self.push(Op::Store, &[v, r]);
+                self.unguard(g);
+                self.def(Op::Load, u, &[v])
+            }
+            None => {
+                self.unguard(g);
+                r
+            }
         };
         if imm {
             let v = self.splat(r, K::U);
@@ -3245,7 +3514,7 @@ mod tests {
     fn refuses_what_it_cannot_do() {
         let e = run(2, 5, &[op(62, 0, &[], &[])]).unwrap_err();
         assert_eq!(e.0, "stage gs");
-        let e = run(1, 5, &[op(132, 0, &[&swz(0, [0; 4], &[0])], &[])]).unwrap_err();
-        assert_eq!(e.0, "opcode uaddc");
+        let e = run(1, 5, &[op(191, 0, &[&swz(0, [0; 4], &[0])], &[])]).unwrap_err();
+        assert_eq!(e.0, "opcode dadd");
     }
 }
