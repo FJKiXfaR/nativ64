@@ -383,10 +383,15 @@ unsafe extern "C" fn on_signal(_sig: i32, _info: *mut libc::siginfo_t, uc: *mut 
     let guest_like = GUEST_LIKE.with(|c| c.get());
     #[cfg(not(test))]
     let guest_like = false;
+    // A marked wait parks only in its kernel call: the region also re-takes its lock once
+    // woken (`Condvar::wait`), and parking there would leave the suspender blocked on it.
+    // The forced path (after `FORCE_AFTER`) parks any thread sitting in a host syscall, even
+    // one made under a host lock (a write or a sleep inside a section nobody marked): if the
+    // suspender then needs that lock, it deadlocks. It is the price of stopping waits nobody
+    // marked; such waits should be marked with `blocking` and hold no lock.
     if !guest_like
         && in_host_code(rip)
-        && !BLOCKING.with(|c| c.get())
-        && !(park.force.load(Relaxed) && at_syscall(rip))
+        && !((BLOCKING.with(|c| c.get()) || park.force.load(Relaxed)) && at_syscall(rip))
     {
         // In a host function that may hold a lock of the host: the suspender asks again.
         return;
@@ -702,6 +707,41 @@ mod tests {
         let t = Instant::now();
         assert!(stop(&park, tid.load(SeqCst) as u32));
         assert!(t.elapsed() < FORCE_AFTER, "{:?}", t.elapsed());
+        word.store(1, SeqCst);
+        futex(&word, libc::FUTEX_WAKE, 1, std::ptr::null());
+        assert!(go(&park));
+        th.join().unwrap();
+    }
+
+    static RETAKEN: Mutex<u32> = Mutex::new(0);
+
+    #[test]
+    fn a_marked_wait_is_not_stopped_while_it_holds_its_lock() {
+        let park = Arc::new(Parked::new());
+        let tid = Arc::new(AtomicUsize::new(0));
+        let word = Arc::new(AtomicU32::new(0));
+        let (p2, t2, w2) = (park.clone(), tid.clone(), word.clone());
+        let th = std::thread::spawn(move || {
+            register_current(&*p2);
+            blocking(|| {
+                // As after `Condvar::wait`: the lock is held again inside the marked region.
+                let mut g = RETAKEN.lock().unwrap();
+                t2.store(gettid() as usize, SeqCst);
+                for _ in 0..100_000_000u32 {
+                    *g = std::hint::black_box(*g).wrapping_add(1);
+                }
+                drop(g);
+                while w2.load(SeqCst) == 0 {
+                    futex(&w2, libc::FUTEX_WAIT, 0, std::ptr::null());
+                }
+            });
+            register_current(std::ptr::null());
+        });
+        while tid.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        assert!(stop(&park, tid.load(SeqCst) as u32));
+        assert!(RETAKEN.try_lock().is_ok(), "stopped with its lock held");
         word.store(1, SeqCst);
         futex(&word, libc::FUTEX_WAKE, 1, std::ptr::null());
         assert!(go(&park));
