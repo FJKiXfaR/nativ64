@@ -9,6 +9,7 @@ mod composite;
 mod compute;
 mod device;
 mod draw;
+pub mod dxrender;
 mod fault;
 mod format;
 mod gpumem;

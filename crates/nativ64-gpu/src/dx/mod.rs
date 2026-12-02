@@ -11,4 +11,5 @@ pub mod com;
 pub mod d3d11;
 pub mod dxgi;
 pub mod names;
+pub mod render;
 pub mod show;

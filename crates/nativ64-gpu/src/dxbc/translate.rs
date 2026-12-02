@@ -37,6 +37,11 @@ fn un<T>(s: impl Into<String>) -> R<T> {
 pub const SET_CBUFFER: u32 = 0;
 pub const SET_TEXTURE: u32 = 1;
 pub const SET_SAMPLER: u32 = 2;
+/// A vertex and a pixel program share the three sets, so the pixel stage's registers sit above
+/// the vertex stage's slots (14 constant buffers, 128 resources, 16 samplers).
+pub const PS_CBUFFER_BASE: u32 = 14;
+pub const PS_TEXTURE_BASE: u32 = 128;
+pub const PS_SAMPLER_BASE: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum K {
@@ -510,7 +515,8 @@ impl Tx<'_> {
         let var = self.m.global_var(pt, StorageClass::Uniform, None);
         self.m
             .decorate(var, Decoration::DescriptorSet, &[SET_CBUFFER]);
-        self.m.decorate(var, Decoration::Binding, &[slot]);
+        let base = if self.pixel { PS_CBUFFER_BASE } else { 0 };
+        self.m.decorate(var, Decoration::Binding, &[slot + base]);
         self.iface.push(var);
         self.cbs.insert(slot, var);
         Ok(())
@@ -561,7 +567,8 @@ impl Tx<'_> {
         let var = self.m.global_var(pt, StorageClass::UniformConstant, None);
         self.m
             .decorate(var, Decoration::DescriptorSet, &[SET_TEXTURE]);
-        self.m.decorate(var, Decoration::Binding, &[reg]);
+        let base = if self.pixel { PS_TEXTURE_BASE } else { 0 };
+        self.m.decorate(var, Decoration::Binding, &[reg + base]);
         self.iface.push(var);
         self.img_types.insert(var, img);
         self.texs.insert(
@@ -585,7 +592,8 @@ impl Tx<'_> {
         let var = self.m.global_var(pt, StorageClass::UniformConstant, None);
         self.m
             .decorate(var, Decoration::DescriptorSet, &[SET_SAMPLER]);
-        self.m.decorate(var, Decoration::Binding, &[reg]);
+        let base = if self.pixel { PS_SAMPLER_BASE } else { 0 };
+        self.m.decorate(var, Decoration::Binding, &[reg + base]);
         self.iface.push(var);
         self.samplers.insert(reg, var);
         Ok(())

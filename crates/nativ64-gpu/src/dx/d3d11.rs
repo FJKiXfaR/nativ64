@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-type Pv = *mut c_void;
+pub type Pv = *mut c_void;
 
 const fn g(a: u32, b: u16, c: u16, d: [u8; 8]) -> Guid {
     Guid::new(a, b, c, d)
@@ -156,7 +156,7 @@ pub struct Child {
 }
 impl Child {
     /// A new child of `dev` (a reference is added).
-    unsafe fn new(dev: Pv) -> Child {
+    pub unsafe fn new(dev: Pv) -> Child {
         add_ref(dev);
         Child { dev: dev as usize }
     }
@@ -177,7 +177,8 @@ pub struct Dev {
 #[repr(C)]
 pub struct Ctx {
     child: Child,
-    rtvs: Mutex<[usize; 8]>,
+    pub(super) rtvs: Mutex<[usize; 8]>,
+    pub(super) st: Mutex<super::render::State>,
 }
 impl Drop for Ctx {
     fn drop(&mut self) {
@@ -216,9 +217,16 @@ pub struct TexDesc {
 #[repr(C)]
 pub struct Tex {
     child: Child,
-    desc: Mutex<TexDesc>,
-    /// Pixels of mip 0, array slice 0 (only render targets and back buffers have any).
-    pixels: Mutex<Vec<u8>>,
+    pub(super) desc: Mutex<TexDesc>,
+    /// Every subresource's bytes (render targets, mappable and initialised textures have any).
+    pub(super) pixels: Mutex<Vec<u8>>,
+    /// Bumped whenever the host bytes change (the GPU copy is stale when it lags).
+    pub(super) ver: AtomicU64,
+}
+impl Drop for Tex {
+    fn drop(&mut self) {
+        super::render::forget_texture(self);
+    }
 }
 
 #[repr(C)]
@@ -226,14 +234,18 @@ pub struct Buf {
     child: Child,
     /// ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride.
     desc: [u32; 6],
-    data: Mutex<Vec<u8>>,
+    pub(super) data: Mutex<Vec<u8>>,
+    pub(super) ver: AtomicU64,
 }
 
 #[repr(C)]
 pub struct Rtv {
     child: Child,
-    tex: usize,
-    format: u32,
+    pub(super) tex: usize,
+    pub(super) format: u32,
+    pub(super) mip: u32,
+    pub(super) layer: u32,
+    pub(super) layers: u32,
 }
 impl Drop for Rtv {
     fn drop(&mut self) {
@@ -244,7 +256,7 @@ impl Drop for Rtv {
 
 // ----------------------------------------------------------------------------- pixels
 
-fn bytes_per_pixel(format: u32) -> usize {
+pub(super) fn bytes_per_pixel(format: u32) -> usize {
     match format {
         1..=4 => 16,
         5..=8 => 12,
@@ -382,7 +394,7 @@ fn block_info(format: u32) -> (u32, usize) {
 }
 
 /// Offset, row pitch and row count of each subresource (mip within array slice), in memory order.
-fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
+pub(super) fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
     let mips = if d.mips == 0 {
         32 - d.width.max(d.height).max(1).leading_zeros()
     } else {
@@ -442,6 +454,7 @@ unsafe fn make_texture(dev: Pv, d: TexDesc, render: bool) -> *mut Obj<Tex> {
             child: Child::new(dev),
             pixels: Mutex::new(new_pixels(&d, render)),
             desc: Mutex::new(d),
+            ver: AtomicU64::new(1),
         },
     )
 }
@@ -472,6 +485,7 @@ pub unsafe fn new_backbuffer(
 /// The back buffer as R, G, B, A bytes.
 pub unsafe fn backbuffer_rgba(tex: Pv) -> Option<(u32, u32, Vec<u8>)> {
     let t = data_of::<Tex>(tex, D3D11_TEXTURE2D)?;
+    super::render::sync_texture(t);
     let d = *t.desc.lock().ok()?;
     let px = t.pixels.lock().ok()?;
     if px.is_empty() {
@@ -565,7 +579,7 @@ fn child_methods() -> Vec<(&'static str, usize)> {
 
 /// Placeholders: answer every interface, do nothing. Tables are longer than the names list so
 /// a method of the real interface beyond it still lands on a thunk.
-fn dummy_vt(kind: usize) -> &'static [usize] {
+pub(super) fn dummy_vt(kind: usize) -> &'static [usize] {
     static TABLES: Mutex<Vec<(usize, &'static [usize])>> = Mutex::new(Vec::new());
     let mut t = TABLES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, v)) = t.iter().find(|(k, _)| *k == kind) {
@@ -613,15 +627,8 @@ macro_rules! dummies {
 dummies! {
     CreateTexture1D(d, i) => D3D11_TEXTURE1D;
     CreateTexture3D(d, i) => D3D11_TEXTURE3D;
-    CreateShaderResourceView(r, d) => D3D11_SHADERRESOURCEVIEW;
     CreateUnorderedAccessView(r, d) => D3D11_UNORDEREDACCESSVIEW;
-    CreateDepthStencilView(r, d) => D3D11_DEPTHSTENCILVIEW;
-    CreateInputLayout(d, n, b, l) => D3D11_INPUTLAYOUT;
     CreateClassLinkage() => D3D11_CLASSLINKAGE;
-    CreateBlendState(d) => D3D11_BLENDSTATE;
-    CreateDepthStencilState(d) => D3D11_DEPTHSTENCILSTATE;
-    CreateRasterizerState(d) => D3D11_RASTERIZERSTATE;
-    CreateSamplerState(d) => D3D11_SAMPLERSTATE;
     CreateQuery(d) => D3D11_QUERY;
     CreatePredicate(d) => D3D11_PREDICATE;
     CreateCounter(d) => D3D11_COUNTER;
@@ -642,9 +649,7 @@ macro_rules! shader_creators {
 }
 
 shader_creators! {
-    CreateVertexShader => D3D11_VERTEXSHADER;
     CreateGeometryShader => D3D11_GEOMETRYSHADER;
-    CreatePixelShader => D3D11_PIXELSHADER;
     CreateHullShader => D3D11_HULLSHADER;
     CreateDomainShader => D3D11_DOMAINSHADER;
     CreateComputeShader => D3D11_COMPUTESHADER;
@@ -663,7 +668,7 @@ fn device_vt() -> &'static [usize] {
             ("CreateTexture3D", CreateTexture3D as *const () as usize),
             (
                 "CreateShaderResourceView",
-                CreateShaderResourceView as *const () as usize,
+                super::render::create_srv as *const () as usize,
             ),
             (
                 "CreateUnorderedAccessView",
@@ -672,18 +677,18 @@ fn device_vt() -> &'static [usize] {
             ("CreateRenderTargetView", d_create_rtv as *const () as usize),
             (
                 "CreateDepthStencilView",
-                CreateDepthStencilView as *const () as usize,
+                super::render::create_dsv as *const () as usize,
             ),
-            ("CreateInputLayout", CreateInputLayout as *const () as usize),
+            ("CreateInputLayout", super::render::create_input_layout as *const () as usize),
             (
                 "CreateVertexShader",
-                CreateVertexShader as *const () as usize,
+                super::render::create_vertex_shader as *const () as usize,
             ),
             (
                 "CreateGeometryShader",
                 CreateGeometryShader as *const () as usize,
             ),
-            ("CreatePixelShader", CreatePixelShader as *const () as usize),
+            ("CreatePixelShader", super::render::create_pixel_shader as *const () as usize),
             ("CreateHullShader", CreateHullShader as *const () as usize),
             (
                 "CreateDomainShader",
@@ -697,18 +702,18 @@ fn device_vt() -> &'static [usize] {
                 "CreateClassLinkage",
                 CreateClassLinkage as *const () as usize,
             ),
-            ("CreateBlendState", CreateBlendState as *const () as usize),
+            ("CreateBlendState", super::render::create_blend as *const () as usize),
             (
                 "CreateDepthStencilState",
-                CreateDepthStencilState as *const () as usize,
+                super::render::create_depth_stencil as *const () as usize,
             ),
             (
                 "CreateRasterizerState",
-                CreateRasterizerState as *const () as usize,
+                super::render::create_rasterizer as *const () as usize,
             ),
             (
                 "CreateSamplerState",
-                CreateSamplerState as *const () as usize,
+                super::render::create_sampler as *const () as usize,
             ),
             ("CreateQuery", CreateQuery as *const () as usize),
             ("CreatePredicate", CreatePredicate as *const () as usize),
@@ -732,20 +737,20 @@ fn device_vt() -> &'static [usize] {
             ("SetExceptionMode", d_set_exc as *const () as usize),
             ("GetExceptionMode", d_get_exc as *const () as usize),
             ("GetImmediateContext1", d_immediate as *const () as usize),
-            ("CreateBlendState1", CreateBlendState as *const () as usize),
+            ("CreateBlendState1", super::render::create_blend1 as *const () as usize),
             (
                 "CreateRasterizerState1",
-                CreateRasterizerState as *const () as usize,
+                super::render::create_rasterizer as *const () as usize,
             ),
             ("GetImmediateContext2", d_immediate as *const () as usize),
             ("CreateTexture2D1", d_create_texture2d as *const () as usize),
             (
                 "CreateRasterizerState2",
-                CreateRasterizerState as *const () as usize,
+                super::render::create_rasterizer as *const () as usize,
             ),
             (
                 "CreateShaderResourceView1",
-                CreateShaderResourceView as *const () as usize,
+                super::render::create_srv as *const () as usize,
             ),
             (
                 "CreateUnorderedAccessView1",
@@ -762,6 +767,8 @@ fn device_vt() -> &'static [usize] {
         vtable(D3D11_DEVICE, &o)
     })
 }
+
+use super::render as R;
 
 static CONTEXT_VT: Table = Table::new();
 
@@ -789,6 +796,30 @@ fn context_vt() -> &'static [usize] {
             ("Flush", c_flush as *const () as usize),
             ("GetType", c_get_type as *const () as usize),
             ("GetContextFlags", c_flags as *const () as usize),
+            ("VSSetConstantBuffers", R::vs_set_cb as *const () as usize),
+            ("PSSetConstantBuffers", R::ps_set_cb as *const () as usize),
+            ("VSSetConstantBuffers1", R::vs_set_cb1 as *const () as usize),
+            ("PSSetConstantBuffers1", R::ps_set_cb1 as *const () as usize),
+            ("VSSetShaderResources", R::vs_set_srv as *const () as usize),
+            ("PSSetShaderResources", R::ps_set_srv as *const () as usize),
+            ("VSSetSamplers", R::vs_set_smp as *const () as usize),
+            ("PSSetSamplers", R::ps_set_smp as *const () as usize),
+            ("VSSetShader", R::vs_set_shader as *const () as usize),
+            ("PSSetShader", R::ps_set_shader as *const () as usize),
+            ("IASetInputLayout", R::ia_set_layout as *const () as usize),
+            ("IASetPrimitiveTopology", R::ia_set_topology as *const () as usize),
+            ("IASetVertexBuffers", R::ia_set_vb as *const () as usize),
+            ("IASetIndexBuffer", R::ia_set_ib as *const () as usize),
+            ("OMSetBlendState", R::om_set_blend as *const () as usize),
+            ("OMSetDepthStencilState", R::om_set_depth as *const () as usize),
+            ("RSSetState", R::rs_set_state as *const () as usize),
+            ("RSSetViewports", R::rs_set_viewports as *const () as usize),
+            ("RSSetScissorRects", R::rs_set_scissors as *const () as usize),
+            ("ClearDepthStencilView", R::c_clear_dsv as *const () as usize),
+            ("Draw", R::c_draw as *const () as usize),
+            ("DrawIndexed", R::c_draw_indexed as *const () as usize),
+            ("DrawInstanced", R::c_draw_instanced as *const () as usize),
+            ("DrawIndexedInstanced", R::c_draw_indexed_instanced as *const () as usize),
         ];
         let mut o = o.to_vec();
         // Pipeline state, draws, dispatches and clears the placeholders cannot honour yet (no
@@ -911,6 +942,7 @@ unsafe fn make_device(level: u32, flags: u32) -> Pv {
         Ctx {
             child: Child::new(dev as Pv),
             rtvs: Mutex::new([0; 8]),
+            st: Mutex::new(super::render::State::new()),
         },
     );
     (*ctx).hdr.set_hook(multithread_hook);
@@ -999,6 +1031,19 @@ unsafe extern "win64" fn d_create_rtv(t: Pv, res: Pv, desc: *const u8, out: *mut
     } else {
         (desc as *const u32).read_unaligned()
     };
+    let (mut mip, mut layer, mut layers) = (0, 0, 1);
+    if !desc.is_null() {
+        let r = |o: usize| (desc.add(o) as *const u32).read_unaligned();
+        match r(4) {
+            4 => mip = r(8),
+            5 => {
+                mip = r(8);
+                layer = r(12);
+                layers = r(16);
+            }
+            _ => {}
+        }
+    }
     let o = Obj::new(
         D3D11_RTV,
         {
@@ -1017,6 +1062,9 @@ unsafe extern "win64" fn d_create_rtv(t: Pv, res: Pv, desc: *const u8, out: *mut
             child: Child::new(t),
             tex,
             format: view_format,
+            mip,
+            layer,
+            layers,
         },
     );
     *out = o as Pv;
@@ -1129,10 +1177,11 @@ unsafe extern "win64" fn d_immediate(t: Pv, out: *mut Pv) {
 
 // ----------------------------------------------------------------------------- context
 
-unsafe extern "win64" fn c_set_rtvs(t: Pv, n: u32, views: *const Pv, _dsv: Pv) {
+unsafe extern "win64" fn c_set_rtvs(t: Pv, n: u32, views: *const Pv, dsv: Pv) {
     let Some(c) = data_of::<Ctx>(t, D3D11_CONTEXT) else {
         return;
     };
+    super::render::set_dsv(t, dsv);
     let mut slots = c.rtvs.lock().unwrap_or_else(|e| e.into_inner());
     let n = (n as usize).min(8);
     let mut next = [0usize; 8];
@@ -1171,6 +1220,9 @@ unsafe extern "win64" fn c_clear_rtv(_t: Pv, view: Pv, color: *const f32) {
     if color.is_null() {
         return;
     }
+    if super::render::clear_rtv(view, *(color as *const [f32; 4])) {
+        return;
+    }
     let (Some(v), c) = (data_of::<Rtv>(view, D3D11_RTV), *(color as *const [f32; 4])) else {
         return;
     };
@@ -1189,9 +1241,11 @@ unsafe extern "win64" fn c_clear_rtv(_t: Pv, view: Pv, color: *const f32) {
     for chunk in px.chunks_exact_mut(p.len()) {
         chunk.copy_from_slice(&p);
     }
+    tex.ver.fetch_add(1, Ordering::AcqRel);
 }
 unsafe extern "win64" fn c_clear_state(t: Pv) {
     c_set_rtvs(t, 0, std::ptr::null(), std::ptr::null_mut());
+    super::render::clear_state(t);
 }
 unsafe extern "win64" fn c_flush(_t: Pv) {}
 unsafe extern "win64" fn c_get_type(_t: Pv) -> u32 {
@@ -1277,6 +1331,7 @@ unsafe extern "win64" fn d_create_buffer(
             child: Child::new(t),
             desc: d,
             data: Mutex::new(data),
+            ver: AtomicU64::new(1),
         },
     ) as Pv;
     S_OK
@@ -1302,6 +1357,8 @@ fn locate<'a>(
 ) -> Option<(std::sync::MutexGuard<'a, Vec<u8>>, usize, u32, u32)> {
     match r {
         Res::Tex(t) => {
+            super::render::sync_texture(t);
+            t.ver.fetch_add(1, Ordering::AcqRel);
             let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
             let &(off, pitch, rows) = sub_layouts(&d).get(sub as usize)?;
             let mut px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
@@ -1315,6 +1372,7 @@ fn locate<'a>(
             Some((px, off, pitch, rows))
         }
         Res::Buf(b) if sub == 0 => {
+            b.ver.fetch_add(1, Ordering::AcqRel);
             let px = b.data.lock().unwrap_or_else(|e| e.into_inner());
             let n = px.len() as u32;
             Some((px, 0, n, 1))
@@ -1358,7 +1416,18 @@ unsafe extern "win64" fn c_map(
     (out.add(12) as *mut u32).write_unaligned(pitch.saturating_mul(rows));
     S_OK
 }
-unsafe extern "win64" fn c_unmap(_t: Pv, _resource: Pv, _sub: u32) {}
+unsafe extern "win64" fn c_unmap(_t: Pv, resource: Pv, _sub: u32) {
+    // The title wrote through the pointer `Map` gave: the bytes changed again.
+    match res(resource) {
+        Some(Res::Tex(t)) => {
+            t.ver.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(Res::Buf(b)) => {
+            b.ver.fetch_add(1, Ordering::AcqRel);
+        }
+        None => {}
+    }
+}
 
 /// Copies `rows` rows of `bytes` bytes between two strided memories.
 unsafe fn copy_rows(
@@ -1438,6 +1507,9 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
     if std::ptr::eq(dst, src) {
         return;
     }
+    if let Res::Tex(t) = &s {
+        super::render::sync_texture(t);
+    }
     let bytes: Vec<u8> = match &s {
         Res::Tex(t) => t.pixels.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         Res::Buf(b) => b.data.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -1454,6 +1526,10 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
     }
     let n = px.len().min(bytes.len());
     px[..n].copy_from_slice(&bytes[..n]);
+    match &d {
+        Res::Tex(t) => t.ver.fetch_add(1, Ordering::AcqRel),
+        Res::Buf(b) => b.ver.fetch_add(1, Ordering::AcqRel),
+    };
 }
 
 /// `CopySubresourceRegion(dst, dstSub, x, y, z, src, srcSub, const D3D11_BOX *)`
