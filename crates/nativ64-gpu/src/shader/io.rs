@@ -195,6 +195,9 @@ pub struct CsIo {
     pub used: Vec<CsUsed>,
     /// LDS size in bytes.
     pub lds_bytes: u32,
+    /// The layout puts parameters past the 16 user SGPRs: the program reads them through the
+    /// address in user dwords 0-1 (`spill_loads` in `spirv/emit/resource.rs`).
+    pub spill: bool,
 }
 
 /// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
@@ -242,6 +245,11 @@ impl StageIo {
             Self::Compute(c) => &c.user,
             Self::Mesh(m) => &m.user,
         }
+    }
+
+    /// A compute program that reads its user data past 16 through user dwords 0-1.
+    pub fn spill(&self) -> bool {
+        matches!(self, Self::Compute(c) if c.spill)
     }
 
     pub fn tables(&self) -> &BTreeSet<u16> {
@@ -626,6 +634,11 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         thread_ids: d.thread_id_vgprs(),
         used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
+        spill: rec.layout.iter().any(|l| l.first_user_dword >= 16)
+            && !rec
+                .layout
+                .iter()
+                .any(|l| l.first_user_dword < 2 && l.user_sgprs > 0),
     })
 }
 
@@ -848,6 +861,13 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
+        st.uniform_sgprs = io
+            .user
+            .clone()
+            .chain(io.group_ids.iter().map(|&(s, _)| s))
+            .collect();
+    }
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {
             st.exchange = exchange;

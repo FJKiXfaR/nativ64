@@ -19,6 +19,7 @@ use super::bindless::buffer_view;
 use super::draw::ClearValue;
 use super::format::{self, FormatInfo};
 use super::imgheap::{ImageHeap, ImageMem};
+use super::readback::Written;
 use super::rgb9e5;
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
@@ -280,7 +281,7 @@ pub struct VkBackend<'g> {
     pub(super) placed: HashMap<super::textures::PlacedKey, Option<TitleImage>>,
     /// The title memory the GPU wrote in the submission (copies, fills, value writes): the
     /// write watch does not see it, so the textures over it are looked at again afterwards.
-    pub(super) gpu_written: Vec<(usize, usize)>,
+    pub(super) gpu_written: Vec<Written>,
     /// Tests: every staging buffer request fails.
     #[cfg(test)]
     no_staging: bool,
@@ -1245,6 +1246,16 @@ impl<'g> VkBackend<'g> {
                     return self.skip(c, "the resource has no image");
                 };
                 self.own(v.resource);
+                // a 9e5 target keeps what its precision holds (alpha is not stored)
+                let color = &if self
+                    .image_desc(v.resource)
+                    .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags))
+                {
+                    let [r, g, b] = rgb9e5::quantize([color[0], color[1], color[2]]);
+                    [r, g, b, color[3]]
+                } else {
+                    *color
+                };
                 let desc = (v.described != 0).then_some(v.desc);
                 let (mip, layer, n) = view_range(img, desc, false);
                 if !covers(rects, mip_size(img.width, mip), mip_size(img.height, mip)) {
@@ -1470,6 +1481,13 @@ impl<'g> VkBackend<'g> {
             self.stats.copies += 1;
             return;
         }
+        if self.readbacks.iter().any(|p| p.overlaps(src, len)) {
+            // the CPU finishes that texture copy after the submission: this one, on the GPU or the
+            // CPU fallback, reads old bytes
+            log_once(
+                "a buffer copy reads bytes a CPU-finished texture copy has yet to write".into(),
+            );
+        }
         // the second import may retire the first's buffer: translate the source again (a hit)
         let m = self.draw.mem.translate(src, len).and_then(|_| {
             let t = self.draw.mem.translate(dst, len)?;
@@ -1479,16 +1497,11 @@ impl<'g> VkBackend<'g> {
             log_once("a buffer copy outside importable memory runs on the CPU".into());
             // SAFETY: the caller checked both ranges lie in committed title memory.
             unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
-            self.gpu_written.push((dst as usize, len as usize));
+            self.gpu_written
+                .push(Written::range(dst as usize, len as usize));
             self.stats.copies += 1;
             return;
         };
-        if self.readbacks.iter().any(|p| p.overlaps(src, len)) {
-            // the CPU finishes that texture copy after the submission: this one reads old bytes
-            log_once(
-                "a buffer copy reads bytes a CPU-finished texture copy has yet to write".into(),
-            );
-        }
         let overlap = src < dst + len && dst < src + len;
         let via = match overlap {
             false => None,
@@ -1502,13 +1515,15 @@ impl<'g> VkBackend<'g> {
                     ));
                     // SAFETY: the caller checked both ranges lie in committed title memory.
                     unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
-                    self.gpu_written.push((dst as usize, len as usize));
+                    self.gpu_written
+                        .push(Written::range(dst as usize, len as usize));
                     self.stats.copies += 1;
                     return;
                 }
             },
         };
-        self.gpu_written.push((dst as usize, len as usize));
+        self.gpu_written
+            .push(Written::range(dst as usize, len as usize));
         global_barrier(d, cb);
         let region = |from: u64, to: u64| {
             [vk::BufferCopy::default()
@@ -1574,7 +1589,7 @@ impl<'g> VkBackend<'g> {
                 }
             },
         };
-        self.gpu_written.push((address as usize, n));
+        self.gpu_written.push(Written::range(address as usize, n));
         global_barrier(d, cb);
         // SAFETY: `cb` is recording outside a rendering instance; the range lies in the
         // import `translate` returned (and the staging buffer holds `n` bytes).
@@ -1624,7 +1639,8 @@ impl<'g> VkBackend<'g> {
             return self.skip(c, "memory we cannot import");
         };
         let bytes = value.to_le_bytes();
-        self.gpu_written.push((address as usize, len as usize));
+        self.gpu_written
+            .push(Written::range(address as usize, len as usize));
         global_barrier(d, cb);
         // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); the
         // dword-aligned range lies in the import `translate` returned.
@@ -2656,6 +2672,18 @@ pub(super) mod tests {
         assert!(r.chunks(4).all(|p| p == cleared));
         let r = packed_of(b.read_back(uploaded).unwrap());
         assert_eq!(r, packed.to_le_bytes().repeat(32));
+
+        // a clear writes the value 9e5 precision holds, not the half float of the request
+        b.execute(&[vec![Command::ClearRenderTarget {
+            handle: rtv(target),
+            view: crate::d3d12::descriptor::render_target_view(rtv(target)),
+            color: [1.0, 0.1, 0.0, 1.0],
+            rects: vec![],
+        }]]);
+        let mut expected = vec![0u8; 8];
+        rgb9e5::expand(&rgb9e5::pack([1.0, 0.1, 0.0]).to_le_bytes(), &mut expected);
+        let r = b.read_back(target).unwrap();
+        assert!(r.bytes.chunks(8).all(|t| t[..6] == expected[..6]));
     }
 
     #[test]
@@ -2847,6 +2875,135 @@ pub(super) mod tests {
         assert_eq!(out[..32], [255, 0, 255, 0].repeat(8));
         assert_eq!(out[1024..1056], [255, 0, 255, 0].repeat(8));
         assert!(plain[..32].iter().all(|&v| v == 0xcd), "{:?}", &plain[..32]);
+    }
+
+    /// A texture copy the CPU finishes, then a buffer copy over the middle of its row: the
+    /// row keeps the later bytes there and gets the texture's on both sides.
+    #[test]
+    fn a_later_write_over_part_of_a_readback_row_keeps_the_rest() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let colour = texture(8, 4, 28, 1);
+        let mut plain = vec![0xcdu8; 1024];
+        let host = buffer(&mut plain);
+        let mut other = vec![0x11u8; 64];
+        let source = buffer(&mut other);
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(colour),
+                view: crate::d3d12::descriptor::render_target_view(rtv(colour)),
+                color: [1.0, 0.0, 1.0, 0.0],
+                rects: vec![],
+            },
+            Command::CopyTextureRegion {
+                dst: CopyLocation::Footprint {
+                    resource: host,
+                    offset: 0,
+                    format: 28,
+                    width: 8,
+                    height: 4,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+                x: 0,
+                y: 0,
+                z: 0,
+                src: CopyLocation::Subresource {
+                    resource: colour,
+                    index: 0,
+                },
+                source_box: Some([0, 0, 0, 8, 1, 1]),
+                flags: 0,
+            },
+            Command::CopyBufferRegion {
+                dst: host,
+                dst_offset: 8,
+                src: source,
+                src_offset: 0,
+                len: 16,
+            },
+        ]]);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        let texels = [255, 0, 255, 0].repeat(2);
+        assert_eq!(plain[..8], texels);
+        assert!(
+            plain[8..24].iter().all(|&v| v == 0x11),
+            "{:?}",
+            &plain[..32]
+        );
+        assert_eq!(plain[24..32], texels);
+        assert!(plain[32..].iter().all(|&v| v == 0xcd));
+    }
+
+    /// Two textures copied side by side into one footprint of title memory: the GPU copies the
+    /// colour one, the CPU finishes the R9G9B9E5 one after the submission. The GPU copy writes
+    /// its rows only, so every row of the other is written out.
+    #[test]
+    fn side_by_side_atlas_copies_keep_both_halves() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (colour, shared) = (texture(8, 4, 28, 1), texture(8, 4, 67, 5));
+        let size = 1024;
+        let title = crate::backend::vk::draw::tests::title_memory(&vec![0xcd; size]);
+        let imported = resource_at(
+            title,
+            ResourceDesc {
+                dimension: BUFFER,
+                width: size as u64,
+                height: 1,
+                format: 0,
+                flags: 0,
+                alignment: 0,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 1,
+            },
+        );
+        let copy = |format, src, x| Command::CopyTextureRegion {
+            dst: CopyLocation::Footprint {
+                resource: imported,
+                offset: 0,
+                format,
+                width: 16,
+                height: 4,
+                depth: 1,
+                row_pitch: 256,
+            },
+            x,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Subresource {
+                resource: src,
+                index: 0,
+            },
+            source_box: None,
+            flags: 0,
+        };
+        let clear = |res, color| Command::ClearRenderTarget {
+            handle: rtv(res),
+            view: crate::d3d12::descriptor::render_target_view(rtv(res)),
+            color,
+            rects: vec![],
+        };
+        b.execute(&[vec![
+            clear(colour, [1.0, 0.0, 1.0, 0.0]),
+            clear(shared, [1.0, 2.0, 0.5, 1.0]),
+            copy(67, shared, 0),
+            copy(28, colour, 8),
+        ]]);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        // SAFETY: the committed title memory made above.
+        let out = unsafe { std::slice::from_raw_parts(title as *const u8, size) };
+        let packed = rgb9e5::pack([1.0, 2.0, 0.5]).to_le_bytes();
+        for (i, row) in out.chunks(256).enumerate() {
+            assert_eq!(row[..32], packed.repeat(8), "row {i}");
+            assert_eq!(row[32..64], [255, 0, 255, 0].repeat(8), "row {i}");
+            assert!(row[64..].iter().all(|&v| v == 0xcd), "row {i}");
+        }
     }
 
     #[test]

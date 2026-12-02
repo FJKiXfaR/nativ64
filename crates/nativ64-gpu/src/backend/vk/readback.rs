@@ -13,6 +13,44 @@ use ash::{vk, Device};
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
 const BUFFER: u32 = 1;
 
+/// Title bytes a command of the submission wrote: `rows` runs of `len` bytes, `pitch` apart
+/// (a buffer range is one run). A texture copy to a footprint leaves the pitch gaps alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Written {
+    pub address: usize,
+    pub len: usize,
+    pub pitch: usize,
+    pub rows: usize,
+}
+
+impl Written {
+    /// The range `[address, address + len)`.
+    pub(super) fn range(address: usize, len: usize) -> Self {
+        Self {
+            address,
+            len,
+            pitch: len,
+            rows: 1,
+        }
+    }
+
+    /// The pieces of `[from, to)` this write covers, in address order.
+    pub(super) fn pieces(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
+        let (a, len, pitch) = (self.address, self.len, self.pitch.max(1));
+        // runs `k` with a + k * pitch < to and a + k * pitch + len > from
+        let first = match from.checked_sub(a + len) {
+            Some(d) => d / pitch + 1,
+            None => 0,
+        };
+        let last = to.saturating_sub(a).div_ceil(pitch).min(self.rows);
+        (first..last).filter_map(move |k| {
+            let start = a + k * pitch;
+            let piece = (start.max(from), (start + len).min(to));
+            (piece.0 < piece.1).then_some(piece)
+        })
+    }
+}
+
 /// A copy the CPU finishes after the submission.
 pub(super) struct Pending {
     /// The staging memory holding the tightly packed rows read from the image.
@@ -34,10 +72,19 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    /// Bytes of a row as written to the title (R9G9B9E5 packs 8 bytes of half floats into 4).
+    fn out(&self) -> u64 {
+        if self.pack {
+            self.row / 2
+        } else {
+            self.row
+        }
+    }
+
     /// Whether the title bytes `[from, from + len)` lie in the span this copy will write.
     pub(super) fn overlaps(&self, from: u64, len: u64) -> bool {
         let last =
-            (self.slices - 1) * self.slice_pitch + (self.rows - 1) * self.row_pitch + self.row;
+            (self.slices - 1) * self.slice_pitch + (self.rows - 1) * self.row_pitch + self.out();
         from < self.address + last && self.address < from + len
     }
 }
@@ -182,8 +229,16 @@ impl VkBackend<'_> {
             }
         };
         if direct.is_some() {
-            // the GPU writes the title's memory: the textures over it must be looked at again
-            self.gpu_written.push((address as usize, len as usize));
+            // the GPU writes the title's memory: the textures over it must be looked at again.
+            // Row by row: a CPU-finished copy beside this one in the footprint keeps its rows.
+            for s in 0..u64::from(deep) {
+                self.gpu_written.push(Written {
+                    address: (address + s * slice_pitch) as usize,
+                    len: (wide * u64::from(element)) as usize,
+                    pitch: pitch as usize,
+                    rows: rows as usize,
+                });
+            }
         }
         let region = [vk::BufferImageCopy {
             buffer_offset,
@@ -230,12 +285,12 @@ impl VkBackend<'_> {
     /// Writes to title memory what the submission, now done, read into staging buffers.
     /// `done` false: the submission failed, and nothing is written.
     pub(super) fn finish_readbacks(&mut self, done: bool) {
-        let written = self.gpu_written.clone();
-        for p in std::mem::take(&mut self.readbacks) {
-            if !done {
-                continue;
-            }
-            let d = &self.gpu.device;
+        let readbacks = std::mem::take(&mut self.readbacks);
+        if !done {
+            return;
+        }
+        let (written, d) = (&self.gpu_written, &self.gpu.device);
+        for p in readbacks {
             let n = (p.row * p.rows * p.slices) as usize;
             // SAFETY: host-visible, coherent memory of at least `n` bytes, freed after this.
             let mapped =
@@ -248,27 +303,123 @@ impl VkBackend<'_> {
             let read = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), n) }.to_vec();
             // SAFETY: mapped above.
             unsafe { d.unmap_memory(p.memory) };
-            let out = if p.pack { p.row / 2 } else { p.row } as usize;
+            let out = p.out() as usize;
+            let later = &written[p.later.min(written.len())..];
+            let mut packed = vec![0; if p.pack { out } else { 0 }];
             for (i, row) in read.chunks_exact(p.row as usize).enumerate() {
                 let (slice, line) = (i as u64 / p.rows, i as u64 % p.rows);
-                let to = p.address + slice * p.slice_pitch + line * p.row_pitch;
-                // a GPU write after this copy in the stream wins: keep its bytes
-                let end = to as usize + out;
-                if written[p.later.min(written.len())..]
-                    .iter()
-                    .any(|&(a, n)| (to as usize) < a + n && a < end)
-                {
-                    continue;
-                }
-                // SAFETY: `copy_to_buffer` checked that every destination row lies in the
-                // buffer, which is title memory.
-                let to = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, out) };
-                if p.pack {
-                    rgb9e5::compress(row, to);
+                let to = (p.address + slice * p.slice_pitch + line * p.row_pitch) as usize;
+                let bytes = if p.pack {
+                    rgb9e5::compress(row, &mut packed);
+                    &packed[..]
                 } else {
-                    to.copy_from_slice(row);
+                    row
+                };
+                // a write after this copy in the stream wins: keep its bytes, write the rest
+                for (a, b) in uncovered(to, to + out, later) {
+                    // SAFETY: `copy_to_buffer` checked that every destination row lies in the
+                    // buffer, which is title memory.
+                    let at = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, b - a) };
+                    at.copy_from_slice(&bytes[a - to..b - to]);
                 }
             }
         }
+    }
+}
+
+/// The pieces of `[from, to)` none of `writes` covers, in address order.
+fn uncovered(from: usize, to: usize, writes: &[Written]) -> Vec<(usize, usize)> {
+    let mut covered: Vec<_> = writes.iter().flat_map(|w| w.pieces(from, to)).collect();
+    covered.sort_unstable();
+    let (mut pieces, mut at) = (Vec::new(), from);
+    for (a, b) in covered {
+        if at < a {
+            pieces.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        pieces.push((at, to));
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{uncovered, Pending, Written};
+    use ash::vk;
+
+    fn pending(pack: bool) -> Pending {
+        Pending {
+            memory: vk::DeviceMemory::null(),
+            address: 0x1000,
+            row_pitch: 256,
+            slice_pitch: 1024,
+            rows: 2,
+            slices: 1,
+            row: 64,
+            pack,
+            later: 0,
+        }
+    }
+
+    #[test]
+    fn a_packed_readback_spans_the_bytes_it_writes() {
+        // rows at 0x1000 and 0x1100, 64 bytes read, 32 written once packed
+        assert!(pending(false).overlaps(0x1100 + 40, 4));
+        assert!(!pending(true).overlaps(0x1100 + 40, 4));
+        assert!(pending(true).overlaps(0x1100 + 28, 4));
+        assert!(!pending(true).overlaps(0x1000 - 4, 4));
+    }
+
+    #[test]
+    fn a_footprint_write_covers_its_rows_not_the_pitch_gaps() {
+        // 3 rows of 32 bytes, 256 apart, from 0x1000
+        let w = Written {
+            address: 0x1000,
+            len: 32,
+            pitch: 256,
+            rows: 3,
+        };
+        let all: Vec<_> = w.pieces(0, 0x2000).collect();
+        assert_eq!(all, [(0x1000, 0x1020), (0x1100, 0x1120), (0x1200, 0x1220)]);
+        // the column beside it in the footprint
+        assert_eq!(w.pieces(0x1120, 0x1140).next(), None);
+        assert_eq!(w.pieces(0x1020, 0x1100).next(), None);
+        assert_eq!(
+            w.pieces(0x1110, 0x1130).collect::<Vec<_>>(),
+            [(0x1110, 0x1120)]
+        );
+        assert_eq!(w.pieces(0x1300, 0x1400).next(), None);
+        let r = Written::range(0x1000, 16);
+        assert_eq!(
+            r.pieces(0x1008, 0x1100).collect::<Vec<_>>(),
+            [(0x1008, 0x1010)]
+        );
+    }
+
+    #[test]
+    fn a_partly_covered_row_keeps_its_uncovered_pieces() {
+        let range = Written::range;
+        assert_eq!(uncovered(0x100, 0x120, &[]), [(0x100, 0x120)]);
+        assert_eq!(
+            uncovered(0x100, 0x120, &[range(0x108, 16)]),
+            [(0x100, 0x108), (0x118, 0x120)]
+        );
+        // overlapping and out of order writes, one past the row
+        let writes = [range(0x110, 0x20), range(0x0f0, 0x14), range(0x10c, 2)];
+        assert_eq!(
+            uncovered(0x100, 0x120, &writes),
+            [(0x104, 0x10c), (0x10e, 0x110)]
+        );
+        assert_eq!(uncovered(0x100, 0x120, &[range(0x0f0, 0x40)]), []);
+        // a footprint write crossing the row in a gap between its runs leaves it whole
+        let footprint = Written {
+            address: 0x020,
+            len: 0x20,
+            pitch: 0x100,
+            rows: 4,
+        };
+        assert_eq!(uncovered(0x100, 0x120, &[footprint]), [(0x100, 0x120)]);
     }
 }

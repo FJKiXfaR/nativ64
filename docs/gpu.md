@@ -369,8 +369,10 @@ and storage views take that format, and sampled views read alpha as one. Other v
 refused. Sampled-only resources stay packed. The packed form is converted on the CPU where
 title memory meets the image: the upload of the host's memory and copies from a buffer
 (decode) and copies to a buffer (encode). Half floats hold every 9e5 value exactly.
-Deviations: shader writes keep negative values and finer precision than 9e5 would (nothing clamps
-or rounds them in the image); blend factors that read
+A render target clear is rounded to 9e5 precision first (negative values to 0, the shared
+exponent picked by the largest component), so it writes what the console's texel holds.
+Deviations: shader writes and blends keep negative values and finer precision than 9e5 would (nothing clamps
+or rounds them in the image; only a copy to a buffer or a readback rounds them); blend factors that read
 destination alpha become ONE / ZERO, but a storage load returns the alpha last written. A
 shader that reads the resource's memory as a buffer or through another resource at the same
 address sees the title's bytes, not the GPU's, as for every written image. Copies between a
@@ -383,9 +385,15 @@ image holds (the 2-byte console depth held in 32-bit float is refused). Packed R
 a half float image, and ranges that cannot be imported at Vulkan's alignment, go through a
 staging buffer the CPU writes out after the submission: later commands of that submission
 still read the old bytes (a `CopyBufferRegion` reading that range logs it once), but a later
-GPU or CPU write to the same bytes (buffer copy, fill, value write) wins: the rows it covers
-are not written out. The GPU writes go to `gpu_written`, so textures over them are looked at
-again. The pass map, which runs on the GPU thread, counts as a stall only while a title waits.
+GPU or CPU write to the same bytes (buffer copy, fill, value write) wins: the bytes it covers
+are not written out, the rest of their rows is. A copy to a footprint counts as written row
+by row, its pitch gaps left to what lies beside it. The GPU writes go to `gpu_written`, so
+textures over them are looked at again. The pass map, which runs on the GPU thread, counts as
+a stall only while a title waits.
+
+The console's 16-bit depth with stencil (format 118) is held in D32 float with stencil. Its
+constant depth bias counts in steps of 1/65535, so it is scaled by 2^24/65535 for the float
+image; the result is exact for depths in [0.5, 1) and shrinks closer to 0.
 
 UAV image creation checks `ALLOW_UNORDERED_ACCESS` (`0x4`) independently of render-target
 (`0x1`), depth-stencil (`0x2`) and higher resource flags. It queries the device's optimal

@@ -8,7 +8,8 @@
 //! values, to ask whether an opcode is supported.
 
 use crate::shader::gfx10::{Enc, Instr, Mods, Operand, Sdwa, Slot};
-use crate::shader::ir::{Inst, Reg};
+use crate::shader::ir::{Inst, Reg, Src};
+use crate::shader::native::MODE_FP16_OVFL;
 
 /// An instruction the translator does not emit yet: `chunk` is the plan chunk that adds it
 /// (6 for an ALU opcode this chunk leaves out, 7 wave operations, 8 I/O, 9 memory).
@@ -127,6 +128,10 @@ pub trait Backend {
     type V: Copy;
     type B: Copy;
     fn k(&mut self, x: u32) -> Self::V;
+    fn mode(&mut self) -> Self::V;
+    fn set_mode(&mut self, mode: Self::V);
+    /// f32 arithmetic that must not contract or reassociate (compensated half arithmetic).
+    fn precise(&mut self, op: FBin, a: Self::V, b: Self::V) -> Self::V;
     fn kb(&mut self, x: bool) -> Self::B;
     fn ibin(&mut self, op: IBin, a: Self::V, b: Self::V) -> Self::V;
     fn iun(&mut self, op: IUn, a: Self::V) -> Self::V;
@@ -240,6 +245,9 @@ impl Backend for Dry {
     type V = ();
     type B = ();
     fn k(&mut self, _: u32) {}
+    fn mode(&mut self) {}
+    fn set_mode(&mut self, _: ()) {}
+    fn precise(&mut self, _: FBin, _: (), _: ()) {}
     fn kb(&mut self, _: bool) {}
     fn ibin(&mut self, _: IBin, _: (), _: ()) {}
     fn iun(&mut self, _: IUn, _: ()) {}
@@ -260,7 +268,17 @@ impl Backend for Dry {
 }
 
 /// Runs the table on host numbers.
-pub struct Cpu;
+pub struct Cpu {
+    pub mode: u32,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self {
+            mode: crate::shader::native::DEFAULT_MODE,
+        }
+    }
+}
 
 fn f(a: u32) -> f32 {
     f32::from_bits(a)
@@ -314,6 +332,53 @@ pub fn f16_to_f32(h: u32) -> u32 {
 }
 
 impl Backend for Cpu {
+    fn mode(&mut self) -> u32 {
+        self.mode
+    }
+    fn set_mode(&mut self, mode: u32) {
+        self.mode = mode;
+    }
+    fn precise(&mut self, op: FBin, a: u32, b: u32) -> u32 {
+        let r = self.fbin(op, a, b);
+        if self.mode & 3 == 0 {
+            return r;
+        }
+        let (a, b) = (f64::from(f(a)), f64::from(f(b)));
+        let exact = match op {
+            FBin::Add => a + b,
+            FBin::Sub => a - b,
+            FBin::Mul => a * b,
+        };
+        let rounded = f64::from(f(r));
+        let rm = self.mode & 3;
+        if rm == 2 && exact == 0.0 && !matches!(op, FBin::Mul) {
+            let b_negative = b.is_sign_negative() ^ matches!(op, FBin::Sub);
+            if a.is_sign_negative() != b_negative {
+                return SIGN;
+            }
+        }
+        let toward_up = rm == 1 || (rm == 3 && exact < 0.0);
+        let toward_down = rm == 2 || (rm == 3 && exact > 0.0);
+        if toward_up && rounded < exact {
+            if r == SIGN {
+                1
+            } else if r & SIGN == 0 {
+                r + 1
+            } else {
+                r - 1
+            }
+        } else if toward_down && rounded > exact {
+            if r == 0 {
+                SIGN | 1
+            } else if r & SIGN == 0 {
+                r - 1
+            } else {
+                r + 1
+            }
+        } else {
+            r
+        }
+    }
     type V = u32;
     type B = bool;
     fn k(&mut self, x: u32) -> u32 {
@@ -530,6 +595,27 @@ fn bit_named(n: &str) -> Option<Bit> {
 const SIGN: u32 = 0x8000_0000;
 const ABS: u32 = 0x7fff_ffff;
 
+/// Refuses an initial MODE the translation does not implement: f32 rounding other than to
+/// nearest even or f32 denormals kept (bits 0-1 and 4-5; the host f32 arithmetic is used as is),
+/// and half results clamped on overflow (FP16_OVFL; the half path rounds to infinity like
+/// IEEE). `s_round_mode`, `s_denorm_mode` and `s_setreg` then only have to refuse writes of
+/// those bits.
+pub fn check_initial_mode(mode: u32) -> Result<(), Unsupported> {
+    if mode & 0x33 != 0 {
+        return Err(Unsupported {
+            chunk: 6,
+            op: format!("initial MODE {mode:#x} with a non-default f32 round / denormal mode"),
+        });
+    }
+    if mode & MODE_FP16_OVFL != 0 {
+        return Err(Unsupported {
+            chunk: 6,
+            op: format!("initial MODE {mode:#x} with the half overflow clamp (FP16_OVFL)"),
+        });
+    }
+    Ok(())
+}
+
 /// Runs one ALU instruction. The values come back in `inst.dsts` order, as a lane mask where
 /// `ctx.dst_mask` says so. Every opcode that is not translated here is an `Unsupported`.
 pub fn exec<K: Backend>(b: &mut K, c: &Ctx<K>) -> Result<Vec<Opd<K>>, Unsupported> {
@@ -537,13 +623,34 @@ pub fn exec<K: Backend>(b: &mut K, c: &Ctx<K>) -> Result<Vec<Opd<K>>, Unsupporte
     let name = i.name();
     // The structurer only lets a `v_readfirstlane` through when its source is uniform: a copy.
     // The other wave instructions come with what the caller made of them (`Ctx::wave`).
-    if let Some(chunk) =
-        non_alu_chunk(i).filter(|_| !is_wave_exempt(name) && matches!(c.wave, Wave::None))
-    {
+    if let Some(chunk) = non_alu_chunk(i).filter(|_| {
+        !is_wave_exempt(name)
+            && !matches!(name, "s_round_mode" | "s_denorm_mode")
+            && matches!(c.wave, Wave::None)
+    }) {
         return Err(Unsupported {
             chunk,
             op: name.to_string(),
         });
+    }
+    if matches!(name, "s_round_mode" | "s_denorm_mode") {
+        let mask = if name == "s_round_mode" { 0xf } else { 0xf0 };
+        let shift = if name == "s_round_mode" { 0 } else { 4 };
+        // f32 mode changes are still outside this translator's contract; the initial f32 bits
+        // are zero (`check_initial_mode`), so a zero f32 field keeps the default.
+        if i.simm16() & 3 != 0 {
+            return Err(Unsupported {
+                chunk: 6,
+                op: "a non-default f32 mode".into(),
+            });
+        }
+        let old = b.mode();
+        let keep_mask = b.k(!mask);
+        let keep = b.ibin(IBin::And, old, keep_mask);
+        let field = b.k(u32::from(i.simm16() & 15) << shift);
+        let mode = b.ibin(IBin::Or, keep, field);
+        b.set_mode(mode);
+        return Ok(vec![]);
     }
     let mods = match i.sdwa {
         Some(sd) => Mods {
@@ -739,19 +846,23 @@ impl<K: Backend> X<'_, K> {
             .slots
             .iter()
             .zip(&self.i.operands)
-            .filter(|(slot, _)| matches!(slot, Slot::Src0(_) | Slot::Src1(_) | Slot::VSrc1(_)))
-            .nth(i)
-            .is_some_and(|(_, op)| {
+            .filter(|(slot, _)| {
                 matches!(
-                    op,
-                    Operand::Reg {
-                        code: 240..=248,
-                        ..
-                    }
+                    slot,
+                    Slot::Src0(_) | Slot::Src1(_) | Slot::Src2(_) | Slot::VSrc1(_) | Slot::Lit
                 )
+            })
+            .nth(i)
+            .and_then(|(_, op)| match op {
+                Operand::Reg {
+                    code: 240..=248, ..
+                } => Some(*op),
+                _ => None,
             });
-        if inline {
-            a = self.b.pack_half(a);
+        if let Some(Operand::Reg { code, .. }) = inline {
+            a = self.k([
+                0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118,
+            ][usize::from(code - 240)]);
         }
         Ok(match self.i.sdwa {
             Some(sd) if i < 2 => self.sdwa_src(a, sd, i),
@@ -807,18 +918,603 @@ impl<K: Backend> X<'_, K> {
         self.k(x.to_bits())
     }
 
-    /// RDNA2 6.7 and 12.10: two independent half operations, with separate source
-    /// selectors and sign modifiers. Widening a half add/product to f32 before RNE
-    /// packing does not introduce double rounding. This does not extend to an FMA.
+    fn mode_bit(&mut self, bit: u32) -> K::B {
+        let mode = self.b.mode();
+        let mask = self.and_k(mode, 1 << bit);
+        self.ick(ICmp::Ne, mask, 0)
+    }
+
+    /// Bit-defined widening, including subnormals and signaling NaNs. No f16 type or
+    /// implementation-defined half conversion is needed by the host device.
+    fn half_widen(&mut self, h: K::V) -> K::V {
+        let sign = self.and_k(h, 0x8000);
+        let sign = self.shl_k(sign, 16);
+        let exp = self.shr_k(h, 10);
+        let exp = self.and_k(exp, 31);
+        let mant = self.and_k(h, 0x3ff);
+        let e = self.ibk(IBin::Add, exp, 112);
+        let e = self.shl_k(e, 23);
+        let m = self.shl_k(mant, 13);
+        let normal = self.ib(IBin::Or, e, m);
+        let special = self.ibk(IBin::Or, m, 0x7f80_0000);
+        let is_special = self.ick(ICmp::Eq, exp, 31);
+        let normal = self.sel(is_special, special, normal);
+        let small = self.b.cvt(Cvt::UToF, mant);
+        let scale = self.fk(1.0 / 16_777_216.0);
+        let small = self.b.precise(FBin::Mul, small, scale);
+        let is_sub = self.ick(ICmp::Eq, exp, 0);
+        let result = self.sel(is_sub, small, normal);
+        self.ib(IBin::Or, result, sign)
+    }
+
+    fn half_minmax(&mut self, a: K::V, b: K::V, max: bool) -> K::V {
+        let order = |s: &mut Self, x| {
+            let negative = s.ick(ICmp::UGe, x, SIGN);
+            let neg = s.b.iun(IUn::Not, x);
+            let pos = s.ibk(IBin::Or, x, SIGN);
+            s.sel(negative, neg, pos)
+        };
+        let (ka, kb) = (order(self, a), order(self, b));
+        let first = self.ic(if max { ICmp::UGe } else { ICmp::ULe }, ka, kb);
+        let r = self.sel(first, a, b);
+        let (ma, mb) = (self.and_k(a, ABS), self.and_k(b, ABS));
+        let (na, nb) = (
+            self.ick(ICmp::UGt, ma, 0x7f80_0000),
+            self.ick(ICmp::UGt, mb, 0x7f80_0000),
+        );
+        let r = self.sel(nb, a, r);
+        let r = self.sel(na, b, r);
+        let signaling = |s: &mut Self, x| {
+            let mag = s.and_k(x, ABS);
+            let nan = s.ick(ICmp::UGt, mag, 0x7f80_0000);
+            let quiet = s.and_k(x, 0x0040_0000);
+            let signaling = s.ick(ICmp::Eq, quiet, 0);
+            s.b.band(nan, signaling)
+        };
+        let (sa, sb) = (signaling(self, a), signaling(self, b));
+        let any = self.b.bor(sa, sb);
+        let ieee = self.mode_bit(9);
+        let propagate = self.b.band(any, ieee);
+        self.selk(propagate, 0x7fc0_0000, r)
+    }
+
+    /// Widen after MODE's input-denormal handling; all nonzero halves are normal f32s.
+    fn half_input(&mut self, raw: K::V) -> K::V {
+        let raw = self.and_k(raw, 0xffff);
+        let mag = self.and_k(raw, 0x7fff);
+        let tiny = self.ick(ICmp::ULt, mag, 0x400);
+        let preserve = self.mode_bit(6);
+        let flush = self.b.bnot(preserve);
+        let flush = self.b.band(flush, tiny);
+        let sign = self.and_k(raw, 0x8000);
+        let raw = self.sel(flush, sign, raw);
+        self.half_widen(raw)
+    }
+
+    /// Integer narrowing in all four MODE rounding directions. Unlike OpQuantizeToF16,
+    /// this preserves half subnormals and has no implementation-defined rounding step.
+    fn half_round(&mut self, a: K::V) -> K::V {
+        let sign = self.shr_k(a, 16);
+        let sign = self.and_k(sign, 0x8000);
+        let mag = self.and_k(a, ABS);
+        let exp = self.shr_k(mag, 23);
+        let mant = self.and_k(mag, 0x7f_ffff);
+        let normal = self.ick(ICmp::UGe, exp, 113);
+        let tiny = self.ick(ICmp::ULt, exp, 102);
+        let overflow = self.ick(ICmp::UGe, exp, 143);
+        let he = self.ibk(IBin::Sub, exp, 112);
+        let he = self.shl_k(he, 10);
+        let normal_h = self.shr_k(mant, 13);
+        let normal_h = self.ib(IBin::Or, he, normal_h);
+        // For half subnormals the integer significand's unit is 2^-24.
+        // Mask every dynamic shift, including those in unselected expressions.
+        let k126 = self.k(126);
+        let sh = self.ib(IBin::Sub, k126, exp);
+        let sh = self.and_k(sh, 31);
+        let full = self.ibk(IBin::Or, mant, 0x80_0000);
+        let sub_h = self.ib(IBin::Shr, full, sh);
+        let one = self.k(1);
+        let unit = self.ib(IBin::Shl, one, sh);
+        let mask = self.ibk(IBin::Sub, unit, 1);
+        let rem = self.ib(IBin::And, full, mask);
+        let normal_rem = self.and_k(mant, 0x1fff);
+        let rem = self.sel(normal, normal_rem, rem);
+        let half_unit = self.shr_k(unit, 1);
+        let midpoint = self.selk(normal, 0x1000, half_unit);
+        let h = self.sel(normal, normal_h, sub_h);
+        let h = self.selk(tiny, 0, h);
+        let h = self.selk(overflow, 0x7bff, h);
+        let odd = self.and_k(h, 1);
+        let odd = self.ick(ICmp::Ne, odd, 0);
+        let above = self.ic(ICmp::UGt, rem, midpoint);
+        let tie = self.ic(ICmp::Eq, rem, midpoint);
+        let tie_up = self.b.band(tie, odd);
+        let nearest_up = self.b.bor(above, tie_up);
+        let not_tiny = self.b.bnot(tiny);
+        let nearest_up = self.b.band(nearest_up, not_tiny);
+        let nearest_up = self.b.bor(nearest_up, overflow);
+        let rem_nz = self.ick(ICmp::Ne, rem, 0);
+        let rem_nz = self.b.band(rem_nz, not_tiny);
+        let mag_nz = self.ick(ICmp::Ne, mag, 0);
+        let tiny_nz = self.b.band(tiny, mag_nz);
+        let inexact = self.b.bor(rem_nz, tiny_nz);
+        let inexact = self.b.bor(inexact, overflow);
+        let mode = self.b.mode();
+        let rm = self.shr_k(mode, 2);
+        let rm = self.and_k(rm, 3);
+        let nearest = self.ick(ICmp::Eq, rm, 0);
+        let positive = self.ick(ICmp::Eq, sign, 0);
+        let negative = self.b.bnot(positive);
+        let up = self.ick(ICmp::Eq, rm, 1);
+        let down = self.ick(ICmp::Eq, rm, 2);
+        let pos_up = self.b.band(positive, up);
+        let neg_down = self.b.band(negative, down);
+        let directed = self.b.bor(pos_up, neg_down);
+        let directed = self.b.band(directed, inexact);
+        let rn = self.b.band(nearest, nearest_up);
+        let increment = self.b.bor(rn, directed);
+        let inc = self.bv(increment);
+        let h = self.ib(IBin::Add, h, inc);
+        let inf_nan = self.ick(ICmp::Eq, exp, 255);
+        let nan = self.ick(ICmp::Ne, mant, 0);
+        let inf = self.k(0x7c00);
+        let special = self.selk(nan, 0x7e00, inf);
+        let h = self.sel(inf_nan, special, h);
+        let hm = self.ick(ICmp::ULt, h, 0x400);
+        let preserve = self.mode_bit(7);
+        let flush = self.b.bnot(preserve);
+        let flush = self.b.band(flush, hm);
+        let h = self.selk(flush, 0, h);
+        self.ib(IBin::Or, h, sign)
+    }
+
+    /// Magnitude-ordered sum with a residual SIGN, followed by round-to-odd. The
+    /// half product fits exactly in f32; only the add can lose a half-way deciding bit.
+    /// Sorting makes `sum - large` exact by Sterbenz (or the original sum exact on
+    /// cancellation). `small - z` has the sign of the lost part even under directed
+    /// host rounding; its magnitude need not be exact. All nonzero intermediates are
+    /// normal f32. NoContraction prevents fusion/reassociation of these operations.
+    fn half_sum(&mut self, a: K::V, b: K::V) -> K::V {
+        let ma = self.and_k(a, ABS);
+        let mb = self.and_k(b, ABS);
+        let swap = self.ic(ICmp::ULt, ma, mb);
+        let large = self.sel(swap, b, a);
+        let small = self.sel(swap, a, b);
+        let sum = self.b.precise(FBin::Add, large, small);
+        let z = self.b.precise(FBin::Sub, sum, large);
+        let err = self.b.precise(FBin::Sub, small, z);
+        let zero = self.k(0);
+        let inexact = self.fc(FCmp::ONe, err, zero);
+        let signs = self.ib(IBin::Xor, sum, err);
+        let same_sign = self.ick(ICmp::ULt, signs, SIGN);
+        let above = self.ibk(IBin::Or, sum, 1);
+        let below = self.ibk(IBin::Sub, sum, 1);
+        let odd = self.and_k(sum, 1);
+        let even = self.ick(ICmp::Eq, odd, 0);
+        let adjust = self.b.band(inexact, even);
+        let sticky = self.sel(same_sign, above, below);
+        let r = self.sel(adjust, sticky, sum);
+        // Exact cancellation is -0 in round-towards-minus-infinity, including +0 + -0.
+        let mode = self.b.mode();
+        let rm = self.and_k(mode, 12);
+        let down = self.ick(ICmp::Eq, rm, 8);
+        let sum_mag = self.and_k(sum, ABS);
+        let is_zero = self.ick(ICmp::Eq, sum_mag, 0);
+        let signs = self.ib(IBin::Xor, a, b);
+        let opposite = self.ick(ICmp::UGe, signs, SIGN);
+        let both = self.ib(IBin::And, a, b);
+        let both_negative = self.ick(ICmp::UGe, both, SIGN);
+        let negative_zero = self.b.band(down, opposite);
+        let negative_zero = self.b.bor(negative_zero, both_negative);
+        let sign_bit = self.k(SIGN);
+        let zero_bits = self.sel(negative_zero, sign_bit, zero);
+        let r = self.sel(is_zero, zero_bits, r);
+        // Handle nonfinite inputs by bits, independently of optional host float controls.
+        let (na, nb) = (
+            self.ick(ICmp::UGt, ma, 0x7f80_0000),
+            self.ick(ICmp::UGt, mb, 0x7f80_0000),
+        );
+        let (ia, ib) = (
+            self.ick(ICmp::Eq, ma, 0x7f80_0000),
+            self.ick(ICmp::Eq, mb, 0x7f80_0000),
+        );
+        let both_inf = self.b.band(ia, ib);
+        let invalid = self.b.band(both_inf, opposite);
+        let nan = self.b.bor(na, nb);
+        let nan = self.b.bor(nan, invalid);
+        let r = self.sel(ib, b, r);
+        let r = self.sel(ia, a, r);
+        self.selk(nan, 0x7fc0_0000, r)
+    }
+
+    fn half_product(&mut self, a: K::V, b: K::V) -> K::V {
+        let product = self.b.precise(FBin::Mul, a, b);
+        let (ma, mb) = (self.and_k(a, ABS), self.and_k(b, ABS));
+        let (za, zb) = (self.ick(ICmp::Eq, ma, 0), self.ick(ICmp::Eq, mb, 0));
+        let (ia, ib) = (
+            self.ick(ICmp::Eq, ma, 0x7f80_0000),
+            self.ick(ICmp::Eq, mb, 0x7f80_0000),
+        );
+        let (na, nb) = (
+            self.ick(ICmp::UGt, ma, 0x7f80_0000),
+            self.ick(ICmp::UGt, mb, 0x7f80_0000),
+        );
+        let invalid_a = self.b.band(za, ib);
+        let invalid_b = self.b.band(zb, ia);
+        let invalid = self.b.bor(invalid_a, invalid_b);
+        let nan = self.b.bor(na, nb);
+        let nan = self.b.bor(nan, invalid);
+        let sign = self.ib(IBin::Xor, a, b);
+        let sign = self.and_k(sign, SIGN);
+        let any_zero = self.b.bor(za, zb);
+        let r = self.sel(any_zero, sign, product);
+        let inf = self.ibk(IBin::Or, sign, 0x7f80_0000);
+        let any_inf = self.b.bor(ia, ib);
+        let r = self.sel(any_inf, inf, r);
+        self.selk(nan, 0x7fc0_0000, r)
+    }
+
+    fn half_fma(&mut self, a: K::V, b: K::V, c: K::V) -> K::V {
+        let product = self.half_product(a, b);
+        self.half_sum(product, c)
+    }
+
+    /// Reduce in turns around the NEAREST quarter, then evaluate on [-pi/4,pi/4].
+    /// This keeps tiny inputs and the ISA's exact quadrantal zeros (cos(0.25)=+0),
+    /// instead of multiplying a large argument by an approximate f32 2*pi.
+    fn half_trig(&mut self, a: K::V, cosine: bool) -> K::V {
+        let mag = self.and_k(a, ABS);
+        let finite = self.ick(ICmp::ULt, mag, 0x7f80_0000);
+        let zero = self.k(0);
+        let safe = self.sel(finite, mag, zero);
+        let whole = self.b.fun(FUn::Floor, safe);
+        let frac = self.b.precise(FBin::Sub, safe, whole);
+        let four = self.fk(4.0);
+        let quarter = self.fk(0.25);
+        let q = self.b.precise(FBin::Mul, frac, four);
+        let q = self.b.fun(FUn::RoundEven, q);
+        let anchor = self.b.precise(FBin::Mul, q, quarter);
+        let residual = self.b.precise(FBin::Sub, frac, anchor);
+        let tau = self.fk(std::f32::consts::TAU);
+        let angle = self.b.precise(FBin::Mul, residual, tau);
+        let sn = self.b.fun(FUn::Sin, angle);
+        let cs = self.b.fun(FUn::Cos, angle);
+        let residual_mag = self.and_k(residual, ABS);
+        let anchor = self.ick(ICmp::Eq, residual_mag, 0);
+        let sn = self.selk(anchor, 0, sn);
+        let cs = self.selk(anchor, 1.0f32.to_bits(), cs);
+        let q = self.b.cvt(Cvt::FToU, q);
+        let odd = self.and_k(q, 1);
+        let odd = self.ick(ICmp::Ne, odd, 0);
+        let mut r = if cosine {
+            self.sel(odd, sn, cs)
+        } else {
+            self.sel(odd, cs, sn)
+        };
+        let q = if cosine { self.ibk(IBin::Add, q, 1) } else { q };
+        let sign = self.and_k(q, 2);
+        let sign = self.ick(ICmp::Ne, sign, 0);
+        let neg = self.fneg(r);
+        r = self.sel(sign, neg, r);
+        if !cosine {
+            let negative = self.ick(ICmp::UGe, a, SIGN);
+            let neg = self.fneg(r);
+            r = self.sel(negative, neg, r);
+        }
+        // Every zero at a quarter boundary is +0 except sin(-0) itself.
+        let rm = self.and_k(r, ABS);
+        let rz = self.ick(ICmp::Eq, rm, 0);
+        r = self.selk(rz, 0, r);
+        let az = self.ick(ICmp::Eq, mag, 0);
+        if !cosine {
+            r = self.sel(az, a, r);
+        }
+        let nan = self.k(0x7fc0_0000);
+        self.sel(finite, r, nan)
+    }
+
+    /// Rounds a half result, then clamps it (RDNA2 6.2.2). Output scaling is refused: the
+    /// ISA says it is ignored with IEEE mode or output-denormal preservation, but how the
+    /// console treats it in the default mode (half denormals kept) is not established.
+    fn half_output(&mut self, value: K::V) -> R<K::V> {
+        if self.mods.omod != 0 {
+            return Err(Unsupported {
+                chunk: 6,
+                op: format!("{} with half output scaling", self.name),
+            });
+        }
+        let mut h = self.half_round(value);
+        if self.mods.clamp {
+            let mag = self.and_k(h, 0x7fff);
+            let nan = self.ick(ICmp::UGt, mag, 0x7c00);
+            let negative = self.ick(ICmp::UGe, h, 0x8000);
+            let above_one = self.ick(ICmp::UGt, mag, 0x3c00);
+            let clamped = self.selk(above_one, 0x3c00, h);
+            let clamped = self.selk(negative, 0, clamped);
+            let dx10 = self.mode_bit(8);
+            let nan_zero = self.b.band(dx10, nan);
+            let clamped = self.selk(nan_zero, 0, clamped);
+            let propagate = self.b.bnot(dx10);
+            let propagate = self.b.band(propagate, nan);
+            h = self.sel(propagate, h, clamped);
+        }
+        Ok(h)
+    }
+
+    fn half_write(&mut self, h: K::V) -> R<Res<K>> {
+        if self.i.sdwa.is_some() {
+            return Ok(Res::v(h));
+        }
+        let old = self.old_dst()?;
+        let high = self.i.enc == Enc::Vop3
+            && self.i.info.flags & crate::shader::gfx10::ops::FLAG_OPSEL != 0
+            && self.mods.opsel & 8 != 0;
+        let (keep, bits) = if high {
+            (self.and_k(old, 0xffff), self.shl_k(h, 16))
+        } else {
+            (self.and_k(old, 0xffff_0000), h)
+        };
+        Ok(Res::v(self.ib(IBin::Or, keep, bits)))
+    }
+
+    fn half_alu_src(&mut self, i: usize) -> R<K::V> {
+        let mut raw = self.half_src(i)?;
+        // OPSEL is ignored for VOP1/VOP2 aliases in VOP3 (RDNA2 6.2.5).
+        if self.i.info.flags & crate::shader::gfx10::ops::FLAG_OPSEL != 0
+            && self.mods.opsel >> i & 1 != 0
+        {
+            raw = self.shr_k(raw, 16);
+        }
+        let mut x = self.half_input(raw);
+        if self.mods.abs >> i & 1 != 0 {
+            x = self.and_k(x, ABS);
+        }
+        if self.mods.neg >> i & 1 != 0 {
+            x = self.fneg(x);
+        }
+        Ok(x)
+    }
+
+    fn half_unary_special(&mut self, name: &str, a: K::V, r: K::V) -> K::V {
+        let mag = self.and_k(a, ABS);
+        let az = self.ick(ICmp::Eq, mag, 0);
+        let inf = self.ick(ICmp::Eq, mag, 0x7f80_0000);
+        let nan = self.ick(ICmp::UGt, mag, 0x7f80_0000);
+        let negative = self.ick(ICmp::UGe, a, SIGN);
+        let sign = self.and_k(a, SIGN);
+        let signed_inf = self.ibk(IBin::Or, sign, 0x7f80_0000);
+        let mut r = match name {
+            "v_rcp_f16" => {
+                let r = self.sel(inf, sign, r);
+                self.sel(az, signed_inf, r)
+            }
+            "v_rsq_f16" => {
+                let r = self.selk(inf, 0, r);
+                let r = self.selk(negative, 0x7fc0_0000, r);
+                self.sel(az, signed_inf, r)
+            }
+            "v_sqrt_f16" => {
+                let r = self.sel(inf, a, r);
+                let r = self.selk(negative, 0x7fc0_0000, r);
+                self.sel(az, a, r)
+            }
+            "v_log_f16" => {
+                let r = self.sel(inf, a, r);
+                let r = self.selk(negative, 0x7fc0_0000, r);
+                let r = self.selk(az, 0xff80_0000, r);
+                let one = self.ick(ICmp::Eq, a, 1.0f32.to_bits());
+                self.selk(one, 0, r)
+            }
+            "v_exp_f16" => self.selk(az, 1.0f32.to_bits(), r),
+            "v_fract_f16" => {
+                let bad = self.b.bor(inf, nan);
+                let r = self.selk(bad, 0x7fc0_0000, r);
+                let mode = self.b.mode();
+                let rm = self.and_k(mode, 12);
+                let down = self.ick(ICmp::Eq, rm, 8);
+                let zero = self.k(0);
+                let z = self.selk(down, SIGN, zero);
+                self.sel(az, z, r)
+            }
+            "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_ldexp_f16" => {
+                let special = self.b.bor(az, inf);
+                self.sel(special, a, r)
+            }
+            _ => r,
+        };
+        r = self.selk(nan, 0x7fc0_0000, r);
+        r
+    }
+
+    fn half_med3(&mut self, a: K::V, b: K::V, c: K::V) -> K::V {
+        let (ma, mb, mc) = (self.and_k(a, ABS), self.and_k(b, ABS), self.and_k(c, ABS));
+        let (na, nb, nc) = (
+            self.ick(ICmp::UGt, ma, 0x7f80_0000),
+            self.ick(ICmp::UGt, mb, 0x7f80_0000),
+            self.ick(ICmp::UGt, mc, 0x7f80_0000),
+        );
+        let any = self.b.bor(na, nb);
+        let any = self.b.bor(any, nc);
+        let lo = self.half_minmax(a, b, false);
+        let lo3 = self.half_minmax(lo, c, false);
+        let hi = self.half_minmax(a, b, true);
+        let mid = self.half_minmax(hi, c, false);
+        let med = self.half_minmax(lo, mid, true);
+        self.sel(any, lo3, med)
+    }
+
+    fn half_alu(&mut self, name: &str) -> R<Res<K>> {
+        if matches!(name, "v_cvt_f16_u16" | "v_cvt_f16_i16") {
+            let raw = self.half_src(0)?;
+            let signed = name == "v_cvt_f16_i16";
+            let raw = if signed {
+                let raw = self.shl_k(raw, 16);
+                self.ibk(IBin::Sar, raw, 16)
+            } else {
+                self.and_k(raw, 0xffff)
+            };
+            let value = self.b.cvt(if signed { Cvt::IToF } else { Cvt::UToF }, raw);
+            let h = self.half_output(value)?;
+            return self.half_write(h);
+        }
+        let a = self.half_alu_src(0)?;
+        let r = match name {
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" => {
+                let b = self.half_alu_src(1)?;
+                match name {
+                    "v_sub_f16" => {
+                        let b = self.fneg(b);
+                        self.half_sum(a, b)
+                    }
+                    "v_subrev_f16" => {
+                        let a = self.fneg(a);
+                        self.half_sum(b, a)
+                    }
+                    _ => self.half_sum(a, b),
+                }
+            }
+            "v_mul_f16" => {
+                let b = self.half_alu_src(1)?;
+                self.half_product(a, b)
+            }
+            "v_fma_f16" => {
+                let b = self.half_alu_src(1)?;
+                let c = self.half_alu_src(2)?;
+                self.half_fma(a, b, c)
+            }
+            "v_fmac_f16" => {
+                let b = self.half_alu_src(1)?;
+                let old = self.old_dst()?;
+                let c = self.half_input(old);
+                self.half_fma(a, b, c)
+            }
+            "v_fmamk_f16" | "v_fmaak_f16" => {
+                let b = self.half_alu_src(1)?;
+                let c = self.half_alu_src(2)?;
+                // IR source order follows the printed operands: MK puts its literal
+                // at index 1, AK at index 2; both are already multiply/add order.
+                self.half_fma(a, b, c)
+            }
+            "v_min_f16" | "v_max_f16" => {
+                let b = self.half_alu_src(1)?;
+                self.half_minmax(a, b, name == "v_max_f16")
+            }
+            "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
+                let b = self.half_alu_src(1)?;
+                let c = self.half_alu_src(2)?;
+                if name == "v_med3_f16" {
+                    self.half_med3(a, b, c)
+                } else {
+                    let t = self.half_minmax(a, b, name == "v_max3_f16");
+                    self.half_minmax(t, c, name == "v_max3_f16")
+                }
+            }
+            "v_ldexp_f16" => {
+                let b = self.half_src(1)?;
+                let b = self.shl_k(b, 16);
+                let b = self.ibk(IBin::Sar, b, 16);
+                // Bound the exponent: avoid overflowing an implementation's ldexp integer.
+                let hi = self.k(64);
+                let lo = self.k((-64i32) as u32);
+                let b = self.ib(IBin::SMin, b, hi);
+                let b = self.ib(IBin::SMax, b, lo);
+                self.b.ldexp(a, b)
+            }
+            "v_sin_f16" | "v_cos_f16" => self.half_trig(a, name == "v_cos_f16"),
+            "v_rcp_f16" => self.b.fun(FUn::Rcp, a),
+            "v_sqrt_f16" => self.b.fun(FUn::Sqrt, a),
+            "v_rsq_f16" => self.b.fun(FUn::Rsq, a),
+            "v_log_f16" => self.b.fun(FUn::Log2, a),
+            "v_exp_f16" => {
+                // Avoid f32 overflow/underflow before half directed rounding. Every
+                // finite exponent outside this interval has the same half rounding
+                // class as its bound, including directed rounding to a subnormal.
+                let lo = self.fk(-64.0);
+                let hi = self.fk(64.0);
+                let below = self.fc(FCmp::OLt, a, lo);
+                let above = self.fc(FCmp::OGt, a, hi);
+                let x = self.sel(below, lo, a);
+                let x = self.sel(above, hi, x);
+                let r = self.b.fun(FUn::Exp2, x);
+                let mag = self.and_k(a, ABS);
+                let special = self.ick(ICmp::UGe, mag, 0x7f80_0000);
+                let negative_inf = self.ick(ICmp::Eq, a, 0xff80_0000);
+                let exceptional = self.selk(negative_inf, 0, a);
+                self.sel(special, exceptional, r)
+            }
+            "v_frexp_mant_f16" | "v_frexp_exp_i16_f16" => {
+                let e = self.shr_k(a, 23);
+                let e = self.and_k(e, 255);
+                let zero = self.ick(ICmp::Eq, e, 0);
+                let inf_nan = self.ick(ICmp::Eq, e, 255);
+                let special = self.b.bor(zero, inf_nan);
+                if name == "v_frexp_exp_i16_f16" {
+                    let e = self.ibk(IBin::Sub, e, 126);
+                    let e = self.selk(special, 0, e);
+                    let e = self.and_k(e, 0xffff);
+                    return self.half_write(e);
+                }
+                let mant = self.and_k(a, 0x807f_ffff);
+                let mant = self.ibk(IBin::Or, mant, 0x3f00_0000);
+                self.sel(special, a, mant)
+            }
+            "v_floor_f16" => self.b.fun(FUn::Floor, a),
+            "v_ceil_f16" => self.b.fun(FUn::Ceil, a),
+            "v_trunc_f16" => self.b.fun(FUn::Trunc, a),
+            "v_rndne_f16" => self.b.fun(FUn::RoundEven, a),
+            "v_fract_f16" => {
+                let fl = self.b.fun(FUn::Floor, a);
+                let neg = self.fneg(fl);
+                self.half_sum(a, neg)
+            }
+            _ => return Err(self.un()),
+        };
+        let r = if matches!(
+            name,
+            "v_rcp_f16"
+                | "v_sqrt_f16"
+                | "v_rsq_f16"
+                | "v_log_f16"
+                | "v_exp_f16"
+                | "v_floor_f16"
+                | "v_ceil_f16"
+                | "v_trunc_f16"
+                | "v_rndne_f16"
+                | "v_ldexp_f16"
+                | "v_fract_f16"
+        ) {
+            self.half_unary_special(name, a, r)
+        } else {
+            r
+        };
+        let h = self.half_output(r)?;
+        self.half_write(h)
+    }
+
+    /// Two independent half operations with their own source selectors and signs.
     fn pk_float(&mut self, name: &str) -> R<Res<K>> {
-        // half_src also converts inline float selectors to their low-half encoding;
-        // literal/register bit patterns, including SSA-folded registers, stay raw.
-        let (a, b) = (self.half_src(0)?, self.half_src(1)?);
+        let a = self.half_src(0)?;
+        let b = self.half_src(1)?;
+        let c = match name {
+            "v_pk_fma_f16" => self.half_src(2)?,
+            "v_pk_fmac_f16" => self.old_dst()?,
+            _ => a,
+        };
         let m = self.mods;
         let mut halves = [a, b];
-        for (h, (sel, neg)) in [(m.opsel, m.neg), (m.opsel_hi, m.abs)]
-            .into_iter()
-            .enumerate()
+        for (h, (sel, neg)) in [
+            (m.opsel, m.neg),
+            (
+                if self.i.enc == Enc::Vop2 {
+                    7
+                } else {
+                    m.opsel_hi
+                },
+                m.abs,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let source = |s: &mut Self, raw: K::V, k: u8| {
                 let raw = if sel >> k & 1 != 0 {
@@ -826,7 +1522,7 @@ impl<K: Backend> X<'_, K> {
                 } else {
                     raw
                 };
-                let x = s.b.unpack_half(raw);
+                let x = s.half_input(raw);
                 if neg >> k & 1 != 0 {
                     s.fneg(x)
                 } else {
@@ -835,102 +1531,17 @@ impl<K: Backend> X<'_, K> {
             };
             let (x, y) = (source(self, a, 0), source(self, b, 1));
             let r = match name {
-                "v_pk_add_f16" => self.fb(FBin::Add, x, y),
-                "v_pk_mul_f16" => self.fb(FBin::Mul, x, y),
-                "v_pk_min_f16" => self.fminmax(x, y, false),
-                "v_pk_max_f16" => self.fminmax(x, y, true),
+                "v_pk_add_f16" => self.half_sum(x, y),
+                "v_pk_mul_f16" => self.half_product(x, y),
+                "v_pk_min_f16" => self.half_minmax(x, y, false),
+                "v_pk_max_f16" => self.half_minmax(x, y, true),
+                "v_pk_fma_f16" | "v_pk_fmac_f16" => {
+                    let z = source(self, c, 2);
+                    self.half_fma(x, y, z)
+                }
                 _ => return Err(self.un()),
             };
-            let r = if m.clamp { self.fclamp(r) } else { r };
-            halves[h] = self.b.pack_half(r);
-        }
-        let hi = self.shl_k(halves[1], 16);
-        Ok(Res::v(self.ib(IBin::Or, halves[0], hi)))
-    }
-
-    /// f16 arithmetic: widen both halves (with their source modifiers), compute in f32 and round
-    /// the result back to f16 in the low half. Double rounding through f32 is not observable for
-    /// add/sub/mul (the products are exact in f32) and is accepted for fma.
-    fn half_bin(&mut self, op: FBin, rev: bool) -> R<Res<K>> {
-        if self.mods.opsel != 0 {
-            return Err(self.un());
-        }
-        let a = self.float_src(0, true)?;
-        let b = self.float_src(1, true)?;
-        let r = if rev {
-            self.fb(op, b, a)
-        } else {
-            self.fb(op, a, b)
-        };
-        let r = if self.mods.clamp { self.fclamp(r) } else { r };
-        Ok(Res::v(self.b.pack_half(r)))
-    }
-
-    fn half_minmax(&mut self, max: bool) -> R<Res<K>> {
-        if self.mods.opsel != 0 {
-            return Err(self.un());
-        }
-        let a = self.float_src(0, true)?;
-        let b = self.float_src(1, true)?;
-        let r = self.fminmax(a, b, max);
-        let r = if self.mods.clamp { self.fclamp(r) } else { r };
-        Ok(Res::v(self.b.pack_half(r)))
-    }
-
-    fn half_fma(&mut self) -> R<Res<K>> {
-        if self.mods.opsel != 0 {
-            return Err(self.un());
-        }
-        let a = self.float_src(0, true)?;
-        let b = self.float_src(1, true)?;
-        let c = self.float_src(2, true)?;
-        let r = self.b.fma(a, b, c);
-        let r = if self.mods.clamp { self.fclamp(r) } else { r };
-        Ok(Res::v(self.b.pack_half(r)))
-    }
-
-    /// An f16 unary function: widen the half, compute in f32, apply the clamp modifier and round
-    /// back to f16 in the low half.
-    fn half_un(&mut self, op: FUn) -> R<Res<K>> {
-        if self.mods.opsel != 0 {
-            return Err(self.un());
-        }
-        let a = self.float_src(0, true)?;
-        let r = self.b.fun(op, a);
-        let r = if self.mods.clamp { self.fclamp(r) } else { r };
-        Ok(Res::v(self.b.pack_half(r)))
-    }
-
-    /// `v_pk_fma_f16`: two half FMAs, each source's half selected by its op_sel / op_sel_hi bit,
-    /// signed by the low-result (neg) and high-result (abs) modifier bits.
-    fn pk_fma(&mut self) -> R<Res<K>> {
-        let (a, b) = (self.half_src(0)?, self.half_src(1)?);
-        let c = self.half_src(2)?;
-        let m = self.mods;
-        let mut halves = [a, b];
-        for (h, (sel, neg)) in [(m.opsel, m.neg), (m.opsel_hi, m.abs)]
-            .into_iter()
-            .enumerate()
-        {
-            let source = |s: &mut Self, raw: K::V, k: u8| {
-                let raw = if sel >> k & 1 != 0 {
-                    s.shr_k(raw, 16)
-                } else {
-                    raw
-                };
-                let x = s.b.unpack_half(raw);
-                if neg >> k & 1 != 0 {
-                    s.fneg(x)
-                } else {
-                    x
-                }
-            };
-            let x = source(self, a, 0);
-            let y = source(self, b, 1);
-            let z = source(self, c, 2);
-            let r = self.b.fma(x, y, z);
-            let r = if m.clamp { self.fclamp(r) } else { r };
-            halves[h] = self.b.pack_half(r);
+            halves[h] = self.half_output(r)?;
         }
         let hi = self.shl_k(halves[1], 16);
         Ok(Res::v(self.ib(IBin::Or, halves[0], hi)))
@@ -1525,9 +2136,11 @@ impl<K: Backend> Res<K> {
     }
 }
 
-/// Opcodes whose result is an f32 (the VOP3 clamp and output modifiers apply).
+/// Opcodes with floating results (VOP3 clamp and output modifiers apply).
 fn float_result(n: &str) -> bool {
-    n.starts_with("v_cvt_f32_")
+    matches!(n, "v_cvt_f16_f32" | "v_cvt_f16_u16" | "v_cvt_f16_i16")
+        || (n.ends_with("_f16") && !n.starts_with("v_cmp") && !n.starts_with("v_cvt_"))
+        || n.starts_with("v_cvt_f32_")
         || (n.ends_with("_f32")
             && !n.starts_with("v_cmp")
             && !n.starts_with("v_frexp_exp")
@@ -1537,25 +2150,12 @@ fn float_result(n: &str) -> bool {
         || n.starts_with("v_fma_mix")
         || matches!(
             n,
-            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16"
-        )
-        || matches!(
-            n,
-            "v_add_f16"
-                | "v_sub_f16"
-                | "v_subrev_f16"
-                | "v_mul_f16"
-                | "v_min_f16"
-                | "v_max_f16"
-                | "v_fma_f16"
-                | "v_mad_f16"
+            "v_pk_add_f16"
+                | "v_pk_mul_f16"
+                | "v_pk_min_f16"
+                | "v_pk_max_f16"
                 | "v_pk_fma_f16"
-                | "v_rcp_f16"
-                | "v_rcp_iflag_f16"
-                | "v_rsq_f16"
-                | "v_sqrt_f16"
-                | "v_exp_f16"
-                | "v_log_f16"
+                | "v_pk_fmac_f16"
         )
 }
 
@@ -1678,7 +2278,7 @@ impl<K: Backend> X<'_, K> {
     }
 
     /// The hardware-register writes the table accepts: everything that does not touch the f32
-    /// rounding and denormal bits of MODE.
+    /// rounding and denormal bits of MODE, nor its half overflow clamp.
     fn setreg(&mut self) -> R<Res<K>> {
         let s = u32::from(self.i.simm16());
         let (id, off, size) = (s & 0x3f, (s >> 6) & 31, ((s >> 11) & 31) + 1);
@@ -1692,6 +2292,21 @@ impl<K: Backend> X<'_, K> {
                 chunk: 6,
                 op: "s_setreg of the f32 round / denormal mode".to_string(),
             });
+        }
+        if id == 1 && bits & MODE_FP16_OVFL != 0 {
+            return Err(Unsupported {
+                chunk: 6,
+                op: "s_setreg of the half overflow clamp (MODE.FP16_OVFL)".to_string(),
+            });
+        }
+        if id == 1 {
+            let old = self.b.mode();
+            let keep = self.and_k(old, !bits);
+            let value = self.v(0)?;
+            let value = self.shl_k(value, off);
+            let value = self.and_k(value, bits);
+            let mode = self.ib(IBin::Or, keep, value);
+            self.b.set_mode(mode);
         }
         Ok(Res {
             data: vec![],
@@ -2278,43 +2893,75 @@ impl<K: Backend> X<'_, K> {
         match name {
             // -- moves and bit operations
             "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => Ok(Res::v(self.v(0)?)),
+            // `v[S + M0]`: the IR reads v[S] as the source and v[S+1..] as implicit reads
+            // (`ir.rs`); an index past them reads 0
+            "v_movrels_b32" => {
+                if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
+                    return Err(self.un());
+                }
+                let base = match self.c.inst.srcs[0].first() {
+                    Some(_) => match self.i.operands.last() {
+                        Some(Operand::Reg { code, .. }) if *code >= 256 => *code - 256,
+                        _ => return Err(self.un()),
+                    },
+                    None => return Err(self.un()),
+                };
+                let Some(m0) = self.c.imps.iter().find(|(r, _)| *r == Reg::M0).map(|p| p.1) else {
+                    return Err(self.un());
+                };
+                let index = self.as_v(m0);
+                let mut regs: Vec<(u16, Opd<K>)> = self
+                    .c
+                    .imps
+                    .iter()
+                    .filter_map(|(r, o)| match r {
+                        Reg::V(n) if *n > base => Some((*n - base, *o)),
+                        _ => None,
+                    })
+                    .collect();
+                regs.sort_by_key(|r| r.0);
+                regs.dedup_by_key(|r| r.0);
+                let mut out = self.k(0);
+                let first = self.v(0)?;
+                for (k, o) in std::iter::once((0, Opd::V(first))).chain(regs) {
+                    let v = self.as_v(o);
+                    let at = self.k(u32::from(k));
+                    let hit = self.b.icmp(ICmp::Eq, index, at);
+                    out = self.b.select(hit, v, out);
+                }
+                Ok(Res::v(out))
+            }
             // the destination gets the source and the source the destination's old value
             "v_swap_b32" => Ok(Res {
                 data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],
                 scc: None,
             }),
-            // Count the bits of a lane mask below this lane (and add the carry-in):
-            // `mbcnt(-1, x)` is the console lane index plus x. The mask is a wave-wide ballot,
-            // the same in every lane; the low instruction counts the bits before `lane` in this
-            // word, the high one those before `lane` in the next word.
+            // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {
+                    // the count of a real mask: a ballot (chunk 7c)
+                    return Err(Unsupported {
+                        chunk: 7,
+                        op: format!("{name} of a mask"),
+                    });
+                }
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {
                         chunk: 7,
                         op: format!("{name} (the lane index of a vertex or pixel program)"),
                     });
                 };
-                let carry = self.v(1)?;
-                let mask = self.v(0)?;
+                let x = self.v(1)?;
                 let c32 = self.k(32);
-                let one = self.k(1);
-                let low = name == "v_mbcnt_lo_u32_b32";
-                // the width of the prefix counted in this word: `min(lane, 32)` for the low
-                // word, `max(lane, 32) - 32` for the high one.
-                let width = if low {
-                    self.b.ibin(IBin::UMin, lane, c32)
+                let r = if name == "v_mbcnt_lo_u32_b32" {
+                    let l = self.b.ibin(IBin::UMin, lane, c32);
+                    self.b.ibin(IBin::Add, l, x)
                 } else {
                     let l = self.b.ibin(IBin::UMax, lane, c32);
-                    self.b.ibin(IBin::Sub, l, c32)
+                    let l = self.b.ibin(IBin::Sub, l, c32);
+                    self.b.ibin(IBin::Add, l, x)
                 };
-                let wide = self.b.icmp(ICmp::UGe, width, c32);
-                let shifted = self.shift(IBin::Shl, one, width);
-                let short = self.ib(IBin::Sub, shifted, one);
-                let all = self.k(u32::MAX);
-                let below = self.b.select(wide, all, short);
-                let bits = self.ib(IBin::And, mask, below);
-                let count = self.b.iun(IUn::BitCount, bits);
-                Ok(Res::v(self.ib(IBin::Add, count, carry)))
+                Ok(Res::v(r))
             }
             "v_not_b32" => {
                 let a = self.v(0)?;
@@ -2516,10 +3163,22 @@ impl<K: Backend> X<'_, K> {
             | "v_pk_min_u16" | "v_pk_max_u16" | "v_pk_min_i16" | "v_pk_max_i16" => {
                 self.pk_int(name)
             }
-            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" => {
-                self.pk_float(name)
-            }
-            "v_pk_fma_f16" => self.pk_fma(),
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16"
+            | "v_pk_fmac_f16" => self.pk_float(name),
+            "v_cvt_f16_u16"
+            | "v_cvt_f16_i16"
+            | "v_frexp_mant_f16"
+            | "v_frexp_exp_i16_f16"
+            | "v_rcp_f16"
+            | "v_sqrt_f16"
+            | "v_rsq_f16"
+            | "v_log_f16"
+            | "v_exp_f16" => self.half_alu(name),
+            "v_sin_f16" | "v_cos_f16" => self.half_alu(name),
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16"
+            | "v_fmac_f16" | "v_fmamk_f16" | "v_fmaak_f16" | "v_min_f16" | "v_max_f16"
+            | "v_min3_f16" | "v_max3_f16" | "v_med3_f16" | "v_ldexp_f16" | "v_floor_f16"
+            | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_fract_f16" => self.half_alu(name),
             // D = S2 + sum of the four byte products (RDNA2 ISA, VOP3P). op_sel does not apply to
             // these opcodes; neg_lo / neg_hi have no integer meaning and are refused.
             "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
@@ -2641,15 +3300,6 @@ impl<K: Backend> X<'_, K> {
             "v_sub_f32" => f2!(self, |a, b| self.fb(FBin::Sub, a, b)),
             "v_subrev_f32" => f2!(self, |a, b| self.fb(FBin::Sub, b, a)),
             "v_mul_f32" => f2!(self, |a, b| self.fb(FBin::Mul, a, b)),
-            // f16 arithmetic: these stages feed their half results to packed work, so widen to
-            // f32, compute and round back (exact for add/sub/mul).
-            "v_add_f16" => self.half_bin(FBin::Add, false),
-            "v_sub_f16" => self.half_bin(FBin::Sub, false),
-            "v_subrev_f16" => self.half_bin(FBin::Sub, true),
-            "v_mul_f16" => self.half_bin(FBin::Mul, false),
-            "v_min_f16" => self.half_minmax(false),
-            "v_max_f16" => self.half_minmax(true),
-            "v_fma_f16" | "v_mad_f16" => self.half_fma(),
             "v_mul_legacy_f32" => f2!(self, |a, b| self.mul_legacy(a, b)),
             "v_min_f32" => f2!(self, |a, b| self.fminmax(a, b, false)),
             "v_max_f32" => f2!(self, |a, b| self.fminmax(a, b, true)),
@@ -2704,11 +3354,6 @@ impl<K: Backend> X<'_, K> {
             "v_ceil_f32" => f1!(self, FUn::Ceil),
             "v_trunc_f32" => f1!(self, FUn::Trunc),
             "v_rndne_f32" => f1!(self, FUn::RoundEven),
-            "v_sqrt_f16" => self.half_un(FUn::Sqrt),
-            "v_rsq_f16" => self.half_un(FUn::Rsq),
-            "v_rcp_f16" | "v_rcp_iflag_f16" => self.half_un(FUn::Rcp),
-            "v_exp_f16" => self.half_un(FUn::Exp2),
-            "v_log_f16" => self.half_un(FUn::Log2),
             "v_sqrt_f32" => f1!(self, FUn::Sqrt),
             "v_rsq_f32" => f1!(self, FUn::Rsq),
             "v_rcp_f32" | "v_rcp_iflag_f32" => f1!(self, FUn::Rcp),
@@ -2798,13 +3443,20 @@ impl<K: Backend> X<'_, K> {
                 Ok(Res::v(self.f2i(fl)))
             }
             "v_cvt_f32_f16" => {
-                let a = self.v(0)?;
-                let r = self.b.unpack_half(a);
-                self.fout(r)
+                let a = self.half_alu_src(0)?;
+                self.fout(a)
             }
             "v_cvt_f16_f32" => {
                 let a = self.fsrc(0)?;
-                Ok(Res::v(self.b.pack_half(a)))
+                let mag = self.and_k(a, ABS);
+                let tiny = self.ick(ICmp::ULt, mag, 0x0080_0000);
+                let preserve = self.mode_bit(4);
+                let flush = self.b.bnot(preserve);
+                let flush = self.b.band(flush, tiny);
+                let sign = self.and_k(a, SIGN);
+                let a = self.sel(flush, sign, a);
+                let h = self.half_output(a)?;
+                self.half_write(h)
             }
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, b) = (self.fsrc(0)?, self.fsrc(1)?);

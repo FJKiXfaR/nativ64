@@ -97,6 +97,9 @@ pub struct Gen {
     wave: bool,
     /// An interpolated half is converted under an explicit entry-point RTE mode.
     half_rte: bool,
+    /// Private invocation state, updated along the program's actual scalar control flow.
+    mode: Option<u32>,
+    initial_mode: u32,
 }
 
 impl Gen {
@@ -117,6 +120,8 @@ impl Gen {
             glsl,
             wave: false,
             half_rte: false,
+            mode: None,
+            initial_mode: crate::shader::native::DEFAULT_MODE,
         }
     }
 
@@ -134,6 +139,19 @@ impl Gen {
         let packed = self.op(Op::CompositeConstruct, pair, &[rounded, zero]);
         let u = self.t_u32();
         self.op(Op::Bitcast, u, &[packed])
+    }
+
+    fn mode_var(&mut self) -> u32 {
+        if let Some(var) = self.mode {
+            return var;
+        }
+        let u = self.t_u32();
+        let ptr = self.t_ptr(StorageClass::Private, u);
+        let initial = self.k(self.initial_mode);
+        let var = self.m.global_var(ptr, StorageClass::Private, Some(initial));
+        self.m.name(var, "fp_mode");
+        self.mode = Some(var);
+        var
     }
 
     fn t_void(&mut self) -> u32 {
@@ -355,6 +373,28 @@ impl Gen {
 }
 
 impl Backend for Gen {
+    fn mode(&mut self) -> u32 {
+        let var = self.mode_var();
+        let u = self.t_u32();
+        self.op(Op::Load, u, &[var])
+    }
+    fn set_mode(&mut self, mode: u32) {
+        let var = self.mode_var();
+        self.store(var, mode);
+    }
+    fn precise(&mut self, op: FBin, a: u32, b: u32) -> u32 {
+        let (a, b) = (self.as_f32(a), self.as_f32(b));
+        let f = self.t_f32();
+        let op = match op {
+            FBin::Add => Op::FAdd,
+            FBin::Sub => Op::FSub,
+            FBin::Mul => Op::FMul,
+        };
+        let r = self.op(op, f, &[a, b]);
+        self.m.decorate(r, Decoration::NoContraction, &[]);
+        self.as_bits(r)
+    }
+
     type V = u32;
     type B = u32;
 
@@ -624,6 +664,9 @@ struct Tr<'a> {
     /// The `If` arms being emitted whose branch is a per-lane test (a barrier must not be in
     /// one).
     lane_ifs: u32,
+    /// The block being emitted, and `structure::workgroup_flow` once a barrier needs it.
+    cur_block: usize,
+    barrier_flow: Option<Vec<bool>>,
     /// The scalar variable of each spill slot `(vgpr, lane)` (`LaneUse::Slot*`).
     slots: HashMap<(u16, u8), u32>,
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
@@ -750,7 +793,9 @@ fn build<'a>(
     host: Host,
     code_slot: u32,
 ) -> Result<Built, SpirvError> {
+    super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
+    g.initial_mode = f.mode;
     let (tu, tb) = (g.t_u32(), g.t_bool());
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);
@@ -807,7 +852,7 @@ fn build<'a>(
     let stage = match io {
         Some(io) => Some(stage::Stage::new(
             io,
-            resource::analyze(f, io.tables(), &s.masks.lanes)?,
+            resource::analyze(f, io.tables(), io.spill(), &s.masks.lanes)?,
         )),
         None => None,
     };
@@ -851,6 +896,8 @@ fn build<'a>(
         host,
         stage,
         lane_ifs: 0,
+        cur_block: 0,
+        barrier_flow: None,
         slots,
         leaves,
         exchange_vars: None,
@@ -928,10 +975,16 @@ fn build<'a>(
             samplers = st.res.samplers.clone();
             flags = st.res.flags();
             let model = st.model();
+            if let Some(mode) = t.g.mode {
+                iface.push(mode);
+            }
             t.g.m.entry_point(model, main, "main", &iface);
             st.exec_modes(&mut t.g.m, main);
         }
         None => {
+            if let Some(mode) = t.g.mode {
+                iface.push(mode);
+            }
             t.g.m
                 .entry_point(ExecutionModel::GLCompute, main, "main", &iface);
             let size = [lanes.unwrap_or(1), 1, 1];
@@ -1099,6 +1152,7 @@ impl Tr<'_> {
     }
 
     fn code(&mut self, b: usize) -> R<()> {
+        self.cur_block = b;
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
@@ -1232,8 +1286,11 @@ impl Tr<'_> {
                         if class == ExecClass::Unknown && self.s.masks.has_wqm {
                             return Err(SpirvError::Unsupported(Unsupported {
                                 chunk: 7,
-                                op: "readfirstlane in a pixel program with unproved WQM state"
-                                    .into(),
+                                op: format!(
+                                    "readfirstlane in a pixel program with unproved WQM state \
+                                     (at +{:#x})",
+                                    i.instr.at
+                                ),
                             }));
                         }
                         class != ExecClass::Wqm
@@ -1425,6 +1482,31 @@ impl Tr<'_> {
                         return bad("a readlane of something that is not a dword");
                     };
                     wave = Wave::Result(Opd::V(self.g.shuffle(x, lane)));
+                }
+                // no value: what read it is a `FirstActive` compare
+                Some(LaneUse::Unused) => {
+                    wave = Wave::Result(Opd::V(self.g.k(0)));
+                }
+                // the lowest console lane index of the subgroup's invocations whose EXEC bit
+                // is set is this one's
+                Some(LaneUse::FirstActive) => {
+                    let Some(&(_, e)) = i.imps.iter().find(|(r, _)| *r == Reg::ExecLo) else {
+                        return bad("a first-lane compare without EXEC");
+                    };
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return Err(SpirvError::Unsupported(alu::Unsupported {
+                            chunk: 7,
+                            op: "the first active lane of a vertex or pixel program".into(),
+                        }));
+                    };
+                    let bit = self.read(e)?;
+                    let bit = self.mask_bit(&[bit]);
+                    let none = self.g.k(u32::MAX);
+                    let mine = self.g.select(bit, me, none);
+                    let first = self.g.group_op(WaveOp::UMin, Scan::Reduce, mine);
+                    let tb = self.g.t_bool();
+                    let is = self.g.op(Op::IEqual, tb, &[me, first]);
+                    wave = Wave::Result(Opd::B(self.g.band(is, bit)));
                 }
                 Some(LaneUse::ReadLane { lane }) => {
                     let Some(x) = dword(&srcs, 0) else {

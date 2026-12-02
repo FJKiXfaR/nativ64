@@ -239,8 +239,12 @@ SSA over 32-bit register dwords, one function per program:
   defined the register). Folded instructions leave no `Inst`; their SCC folds too. Phis go on
   the iterated dominance frontier of the registers that are read somewhere, then trivial and
   dead phis are removed. `Func` carries `idom` and `rpo` for chunks 4-5. Encodings the decoder
-  does not read, and `s_setpc/swappc/rfe/call`, `s_movrel*`, `v_movrel*`, scalar atomics,
-  MUBUF-to-LDS are typed `IrError`s.
+  does not read, and `s_setpc/swappc/rfe/call`, `s_movrel*`, `v_movreld*`/`v_movrelsd*`,
+  scalar atomics, MUBUF-to-LDS are typed `IrError`s. `v_movrels_b32 vD, vS` (`vD = v[S + M0]`,
+  a compiler's dynamic indexing of a register array, inside a waterfall loop on the index)
+  reads M0 and every VGPR from S to 255 (`MOVREL_VGPRS`; one never written reads `undef`); the
+  emitter selects among them by M0, an index past them reads 0 (the console's value there is
+  unspecified **[unverified]**), and the result is never uniform.
   **Chunk 4b** (`ir.rs`): MIMG, MTBUF, DS, VOP3P and FLAT/GLOBAL/SCRATCH are lowered. Data dwords
   follow the decoder (dmask channels, halved by d16, plus one dword for tfe or lwe, which only
   loads accept); NSA address lists name each register; resource and sampler are SGPR quads
@@ -666,6 +670,24 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
   refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
 
+**As built (7f, readfirstlane under WQM)** (`structure/uniform.rs`): two sound rules take
+the pixel `v_readfirstlane` refusals ("unproved WQM state") away.
+- `a & !b` (`s_andn2` / `s_andn1`) of two masks that are both Wqm is Wqm: a narrowing of a
+  quad-complete mask by a compare made under the same state, the host's helper lanes being
+  the console's on both sides. An Exact `b` is not accepted (its helper bits are unspecified
+  on the host), nor is a mask of unknown source.
+- Loop-local uniformity (`LoopUniform`): a lane-wise branch inside a loop lets lanes leave at
+  different iterations, so a value defined there is not uniform for a reader after the loop.
+  Read inside the loop, the lanes still active are on the same iteration and ran the
+  definition together; a VALU result of scalar-only operands is therefore the same in every
+  active lane there. A read counts as inside when its block is in every loop that holds
+  the definition (and its operands' definitions), and no definition is in the join after
+  one; phis stay lane-wise. A `v_readfirstlane` of such a value is a `Copy`. The refusal
+  now names the offset (`at +0x...`).
+- **Corpus** (`--subgroup 32`): translated and validated 13041 -> 13346 (ps 4155 -> 4459,
+  cs 1343 -> 1344, mesh and vs unchanged), invalid 0; the 304 refusals of this class are gone
+  (274 by the Wqm narrowing, 30 by loop-local uniformity).
+
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
 PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
@@ -793,11 +815,39 @@ other console waves in the workgroup must also meet the same dynamic barrier ins
 
 The control-flow proof starts with constant-derived scalar ALU, including scalar loop
 counters initialized before the loop. It propagates varying inputs through values, branch
-regions and join phis to a fixpoint. Entry SGPRs/VGPRs, scalar loads, first-lane results and
-subgroup votes are not assumed workgroup-uniform. Unconditional blocks and reconverged joins
-remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
+regions and join phis to a fixpoint. Values proved the same in every invocation of the group:
+a compute program's user SGPRs and thread-group ids (`Structured::uniform_sgprs`, set by
+`prepare_stage_wave`; mesh sets none), scalar ALU and `s_load`/`s_buffer_load` of such values,
+vector ALU and compares of such values under an EXEC that is itself uniform (the old value of
+a destination is read only by lanes EXEC leaves out, so it is ignored under an all-lanes
+EXEC: the entry one, its copies, restores and phis; every EXEC dword the instruction reads,
+high half included, must be such a value), `v_readfirstlane` already proved a copy,
+derivative-free samples/gathers of such operands (a sampled image is read-only during a
+dispatch) and *barrier-ordered LDS reads* (below). Subgroup votes and other first-lane results
+are not assumed workgroup-uniform. A lane mask is a different matter: the 64-bit value of
+a uniform SGPR pair is the same everywhere but its bit n is the bit of lane n, so a mask
+built from one (`s_and_b64 vcc, exec, s[2:3]`, `s_bfm_b64 vcc, s2, 0`, the mask operand of a
+`v_cndmask`) is not uniform. A scalar operation that writes VCC/EXEC or combines masks, and
+the mask operand of a select or carry, accept only 0, -1, EXEC, lane masks proved uniform and
+bitwise combinations or phis of those (`lane_equal_values`). Unconditional blocks and
+reconverged joins remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
 with a backedge to the program entry has no induction preheader and stays refused. An
 unproved exchange names the operation, offset and missing workgroup-uniform control flow.
+
+**Barrier-ordered LDS reads** (`uniform::clean_lds_reads`). A `ds_read*` at an address every
+lane holds gives one value per instruction on the console. On subgroups of 32 the halves read
+separately, so the value is taken as uniform only when no LDS write or atomic can precede the
+read since the last `s_barrier` (or the entry) on any path **and none is reachable after it
+before the next barrier**: a console wave reads then writes in program order without a race,
+but the half that runs second reads what the first wrote. A write in the same barrier
+interval, before or after, keeps the read per-lane. A program free of races between barriers
+cannot change the address under the halves otherwise. This turns the `v_readfirstlane` of such a value into a
+copy, so it needs no exchange and may sit in divergent flow.
+
+**Barrier under a lane-wise branch.** `s_barrier` was refused under any `Lane` branch, even
+one whose test is the same for every lane. It is now emitted when the block is in proved
+workgroup-uniform flow (`structure::workgroup_flow`), so every invocation reaches it; a branch
+on a lane compare or other unproved value keeps the refusal.
 
 The exchange reuses one key and one value dword per console wave, `8 * ceil(group lanes / 64)`
 bytes of workgroup memory shared by all exchange sites, with no new CPU cache or buffers.
@@ -822,6 +872,17 @@ Negative cases cover varying branches, loop counts and join phis. Pixel regressi
 translate branch votes, first-lane reads and mask counts on 32 and 64 without exchanges. The
 compute/mesh entry points and probe modules pass `spirv-val`. The device test also includes
 repeated first-lane and vote exchanges; GPU execution and full-corpus counts remain unverified here.
+
+**First active lane (`WaveIsFirstLane`).** In a wave32 program, `v_cmp(x)_eq` of
+`s_ff1_i32_b32(EXEC)` and `v_mbcnt_lo(-1, 0)`, where the `s_ff1` reads the very EXEC the compare
+runs under and its result reaches nothing else (copies through phis and preserved old values
+are followed), is `LaneUse::FirstActive`; the `s_ff1` is `Unused` and the `mbcnt` stays the
+console lane index. Emission: the lane's EXEC bit and console lane index, `UMin` reduction of
+the index over the subgroup's invocations whose bit is set, equal to the own index. That is
+the console's first lane in console order whenever the subgroup holds the console wave, which
+the wave rule demands (it is "the first active lane": refused on other widths; wave64 needs
+`v_mbcnt_hi` and both halves, not done). A pixel or vertex program has no lane index and stays
+refused. The pattern guards the atomic of append/reduce code (one lane adds the wave's total).
 
 **Mask first-set indices.** `s_ff1_i32_b32/b64` may also return an index used as data,
 not just as a `v_readlane` operand. Each input dword is balloted separately, then the
@@ -974,10 +1035,22 @@ u64 param_base[N]   per root slot: table → address of its first descriptor in 
                     root descriptor → its address; heaps (types 5, 6) → heap start
 u64 view_table      address of the view table (Resources)
 u32 table_reach[32] per table user SGPR: the bytes imported from its address on
+u32 user_high[30]   user dwords 32..61 (compute parameters past the user SGPRs, below)
 ```
 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
 required by our backend). A user SGPR read is `user_data[i]`.
+
+**Compute user data past 16.** A compute program has 16 user SGPRs; when its layout puts
+parameters at user dword 16 or later (and no row at dwords 0-1), the program reads them
+through the address in `s[0:1]`, its high dword masked to 40 bits (`s_and_b32 s3, s1, 0xff`),
+user dword 16 at byte 0 **[VIctory, seen]**. The corpus has 52 such programs, whose rows reach
+user dword 46. An `s_load_dword*` through that address (copies of `s0`, `s1` or `s1 & k`,
+constant offset) reads `user_data` / `user_high` of the root block, which holds every user
+dword (`spill_loads`, `spirv/emit/resource.rs`); its results are user data, so a buffer built
+from a root descriptor loaded this way is not a memory address. A computed offset, or one past
+user dword 61, is refused by name. Tables stay in user dwords 0..31 (`table_base`); a scalar load
+that covers a spilled table or heap row is refused, and so is a raw load derived from `s[0:1]`.
 
 **Vertex input.** The console prefixes a fetch routine that loads attribute k's channels into
 VGPR `first + k` **[VIctory]**. Ours: each VS input (stage data) → its `ISG1` row → semantic
@@ -2310,6 +2383,11 @@ it says otherwise.
      first address dword, then coordinates (`a16`/`d16` supported). Constant VGPR copies
      proven written for the sampling lanes become `ConstOffset`, restricted to Vulkan's
      portable [-8, 7] range. Dynamic offsets, larger offsets and cubes remain refused.
+     `image_gather4_l` and `_l_o` (any offset, added to the texels): 2D and 2D array; no Vulkan gather takes a level without an AMD
+     extension, so the four texels are fetched at the nearest existing level, in gather order,
+     normalized coordinates clamped to the edge; a constant S# that does not clamp to the edge
+     or reads unnormalized coordinates is refused. **[unverified]**: a table S# is assumed to
+     clamp (its address modes are not applied), and the sampler's level clamps are not.
      `image_get_lod`
      (pixel programs: implicit derivatives): `OpImageQueryLod` on the sampled image, channels
      {clamped level, unclamped level, 0, 0} as D3D's `CalculateLevelOfDetail` and
@@ -2360,7 +2438,7 @@ it says otherwise.
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
-   `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
+   `s_barrier` outside compute or under a per-lane `If` not proved workgroup-uniform (`workgroup_flow`), LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** outside the proven compute cases described
    below (the original compute emitter refused all such samples). Not wired: the console lane index (`LocalInvocationIndex % 64`)
    for `v_mbcnt` and the other wave ops stay refused as chunk 7. Tests: spirv-val'd synthetic
@@ -2509,7 +2587,7 @@ are outside this ranking.
 | Subgroup/wave incompatibility | 710 |
 | Implicit compute derivatives without proven complete quads | 589 |
 | Structuring | 544 |
-| Pixel readfirstlane with unproved WQM state | 304 |
+| Pixel readfirstlane with unproved WQM state (gone since 7f) | 304 |
 | PC-relative address outside a proven constant load | 256 |
 | SRV/UAV kind unproved | 181 |
 | Computed interpolation barycentrics | 163 |
@@ -2594,10 +2672,10 @@ quads. Vertex implicit samples and unsupported flags remain refused.
 RDNA2 sections 6.7 and 12.10 as independent half operations. Each result half
 uses its own `op_sel` and negate bits (`neg_lo`, `neg_hi`), with clamp applied
 per half. Inputs widen to f32 and results pack with RNE. A half add/product
-has sufficient intermediate precision for this path; this argument does not
-apply to an FMA, which remains refused. Float inline selectors carry their
-half encoding in the low 16 bits (including 1/(2*pi) = 0x3118), while literals
-and register words stay raw. The inline-selector layout was checked against
+has sufficient intermediate precision for this path. This was the initial
+implementation; the mode-aware, single-rounding extension below also handles
+FMA. Float inline selectors carry their half encoding in the low 16 bits
+(including 1/(2*pi) = 0x3118), while literals and register words stay raw. The inline-selector layout was checked against
 facts in `../VIctory-mirror/crates/victory-shader/src/emit/valu_tests.rs`
 (at `63bcca43c6a00a758510398fa43096ce7e4f7df0`),
 `packed_add_selects_halves_of_inline_constants`; no implementation was copied.
@@ -2611,6 +2689,131 @@ tests also ran on llvmpipe with `NATIV64_SPIRV_RUN=1`; these are not measurement
 on RDNA2 hardware. The changes add per-translation instructions and temporaries,
 with no persistent cache or GPU allocation.
 
+## Half VALU in compute and graphics programs
+
+The ALU whitelist was common to all stages. Commit `647bbed` added only packed
+add/multiply/minimum/maximum; packed FMA and scalar half arithmetic still reached
+the common chunk-6 refusal. Pixel acceptance of those four operations did not
+imply compute support for `v_pk_fma_f16` or `v_mul_f16`.
+
+The shared translation now handles:
+
+- `v_pk_{add,mul,min,max,fma}_f16` and `v_pk_fmac_f16`;
+- `v_{add,sub,subrev,mul,fma,fmac,fmamk,fmaak}_f16`;
+- `v_{min,max,min3,max3,med3,ldexp}_f16`;
+- `v_{rcp,sqrt,rsq,log,exp,sin,cos,floor,ceil,trunc,rndne,fract}_f16` and
+  `v_frexp_mant_f16` / `v_frexp_exp_i16_f16`;
+- integer-to-half `v_cvt_f16_{u16,i16}` and the existing f32/half conversion pair.
+
+The same table emits CS, mesh, VS and PS, including guarded EXEC writes. Packed
+results independently select their three source halves with `op_sel` and
+`op_sel_hi`, apply `neg_lo` / `neg_hi`, and clamp each result. Scalar VOP3-only
+operations select source halves and the destination with OPSEL; a partial write
+merges the other word from the old VGPR. RDNA2 section 6.2.5 makes OPSEL inactive
+on VOP1/VOP2 aliases in VOP3: those use their low words, or SDWA's explicit source
+and destination selectors. SDWA retains PAD/SEXT/PRESERVE behavior. Float inline
+selectors have their exact half encoding in the low word, including source 2;
+literals and register dwords retain their raw bits.
+
+`Record::mode` reaches IR and the emitter. FSPX reads FLOAT_MODE (RSRC1 bits
+19:12), DX10_CLAMP (bit 21), IEEE (bit 23) and FP16_OVFL (bit 26, MODE bit 23).
+FSSM records have no decoded initial
+MODE field; their explicit translation contract is the console compiler default
+`0x1c0` (RNE, f32 denormals flushed, half/double denormals preserved, DX10 clamp,
+IEEE off). This default is not claimed to be a newly discovered FSSM field.
+Scalar writes to the half-mode fields, `s_round_mode` and `s_denorm_mode` update
+private invocation state along actual control flow, including branches and loops.
+The emitted f32 arithmetic is the host's, so f32 mode stays at its default: an
+initial MODE with f32 rounding other than to nearest even or f32 denormals kept
+(`mode & 0x33 != 0`) is refused at entry, and so is any write of those bits
+(`s_round_mode` / `s_denorm_mode` with a nonzero f32 field, `s_setreg` covering
+them). FP16_OVFL makes the console clamp overflowing half results to 65504; the
+half path rounds them to infinity, so an initial MODE with bit 23 set and any
+`s_setreg` whose field covers bit 23 are refused (the written value is not known
+at translation time). MODE bits 3:2 select all four half rounding modes; bits 6/7
+independently control input/output denormals. Output flushing follows rounding.
+Exact cancellation produces negative zero under rounding towards minus infinity.
+Clamp observes DX10_CLAMP for NaNs. Output scaling (OMOD `mul:2`, `mul:4`,
+`div:2`) on a half result is refused: the ISA ignores it with IEEE mode or output
+denormals, but what the console does in its default mode (half denormals kept)
+is not established, so the translation does not guess. Exception flags are not
+produced.
+
+Arithmetic uses only f32 and u32, with bit-defined half widening and narrowing.
+It introduces no `Float16`, `Int16` or 16-bit-storage capability, and runs on
+hosts without `shaderFloat16` or storage16 features. Existing interpolated-half
+I/O has its existing, separately checked device requirements. No native half
+fast path, persistent cache, scratch buffer or GPU allocation is added here.
+
+A finite half product fits exactly in f32 (at most 22 significand bits; nonzero
+magnitudes from 2^-48 through less than 2^32). Adding its half addend can still
+lose a bit that determines the final half rounding: for example,
+`0x3e00 * 0x3c01 + 0x8001` must give `0x3e01`, whereas narrowing an f32 FMA gives
+`0x3e02`. The translation orders the sum operands by magnitude, determines the
+sign of its residual with noncontracting operations, and makes a round-to-odd
+f32 intermediate. The subsequent integer half conversion rounds once in the
+requested direction, including subnormals, ties, finite overflow and signed
+zeros. Tests also simulate all four host f32 rounding directions; the residual
+sign does not depend on host ties-to-even. Elementary transcendental operations
+retain the host f32 approximation before half narrowing; exp2 bounds finite
+exponents before evaluation so premature f32 overflow/underflow cannot destroy
+directed half rounding. Sine/cosine reduce turns around the nearest quarter,
+keeping tiny arguments and exact quadrantal values instead of multiplying a
+large argument by an approximate f32 2*pi. Arithmetic zero signs and nonfinite
+cases are selected by integer bits, including exact cancellation under a host
+rounding direction different from the guest's.
+
+`OpQuantizeToF16` alone is **not** an exact half fallback: SPIR-V requires it to
+flush half subnormals, and Vulkan leaves its rounding implementation-defined.
+Using it for the default preserve-denormals MODE would be incorrect. The
+integer conversion implements the quantization explicitly instead of assuming
+that opcode or `PackHalf2x16` supplies the requested semantics.
+
+Semantics sources: AMD [RDNA2 ISA](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture),
+sections 3.5, 6.2.2, 6.2.5, 6.4, 6.7, 6.8 and the opcode tables;
+LLVM [AMDGPU kernel descriptor RSRC1 fields](https://llvm.org/docs/AMDGPUUsage.html#kernel-descriptor);
+Khronos [OpQuantizeToF16](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpQuantizeToF16)
+and [Vulkan SPIR-V precision rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
+Only selector-layout and default-mode facts were consulted in the local reference
+implementation; no implementation was copied.
+
+Known approximations, where the translation is not bit-exact with the console:
+
+- NaN results are canonicalised to `0x7e00`: the payload and sign of a NaN
+  operand are lost.
+- `v_rcp_f16`, `v_sqrt_f16`, `v_rsq_f16`, `v_log_f16`, `v_exp_f16`, `v_sin_f16`
+  and `v_cos_f16` evaluate the Vulkan f32 operation (which has its own error
+  bound) before the half rounding; under a directed half rounding mode that error
+  can cross a half boundary, e.g. `v_rcp_f16(2.0)` may give `0x37ff` instead of
+  `0x3800` when rounding towards zero or minus infinity. The result also depends
+  on the driver: on an NVIDIA RTX 2070, `v_sin_f16(2^-24)` gives `0x0003` where
+  the evaluator (host `sin`) gives `0x0006`, so the opt-in device run of the trig
+  test fails there (it was reported passing on llvmpipe).
+- `v_fract_f16(-2^-24)` gives 1.0 (`0x3c00`), like this translation's
+  `v_fract_f32` for its smallest negative input: `x - floor(x)` rounds up to one.
+  A hardware clamp of the result below 1.0 is not modelled.
+
+Synthetic LLVM gfx1013 fixtures check the packed third source, independent
+selectors/signs, inline/literal operands, nonpacked high writes, SDWA, inactive
+lanes, mode writes and branch-dependent modes. The FMA oracle is exact: it decodes
+the halves from their bits (not with the conversion under test), sums the
+product and addend as integers in units of 2^-48 (i128), and rounds that once on
+the half lattice. It checks the finite triples among 4096 random FMA candidates
+for each simulated host f32 rounding direction and all guest half rounding
+modes, plus targeted triples whose exponent gap exceeds f64's 53 bits (a product
+of 2^-48 next to 1024 or 65504, where an f64 sum would drop the product). Another
+2048 f32 candidates (including boundary vectors) exercise every one of the 16
+half-rounding/denormal combinations against a lattice oracle that also decodes
+halves from their bits. Real entry-point modules validate in all four stages,
+without native half types. The opt-in Vulkan vectors execute on llvmpipe; no
+RDNA2 device execution is claimed.
+
+Corpus (`nativ64-shader --spirv --stats --subgroup 32`, all stages): 19066
+programs with IR, 18523 structured, 13006 translated and validated by
+`spirv-val` (CS 1316, mesh 6412, PS 4155, VS 1123), the same counts before and
+after the FP16_OVFL, initial f32 MODE and half OMOD refusals: no corpus program
+loses its translation to them.
+
 ## Open questions
 
 - Unverified ALU semantics (no hardware data, the table follows the ISA text / LLVM): sign of
@@ -2618,11 +2821,13 @@ with no persistent cache or GPU allocation.
   with a NaN (the minimum of the others), `v_cube*` (LLVM's description), `v_frexp_*` of
   denormals (treated like zero), `v_cvt_pk_u8_f32` (truncates, saturates to 255), `v_perm_b32`
   selectors 8..11 (sign bits 15, 31, 47, 63), `v_bfe_i32` with offset + width past 32 (the
-  arithmetic shift fills the field), 16-bit VOP2 ops zeroing the high half of the destination.
+  arithmetic shift fills the field). Half VALU partial writes now preserve the other word
+  (see the half VALU section above).
 - f32 denormals and rounding: the emitted code uses the host's (SPIR-V has no per-instruction
   mode; `DenormPreserve` / `RoundingModeRTE` need `SPV_KHR_float_controls`, core in 1.4).
-  A program that writes the f32 bits of MODE is refused; the default MODE of a stage is not
-  decoded yet. `PackHalf2x16` rounds as the host does (llvmpipe: to nearest even);
+  A program that writes the f32 bits of MODE, or whose initial MODE sets them, is refused;
+  FSPX initial MODE is decoded, while FSSM uses the explicit default contract documented
+  above. `PackHalf2x16` rounds as the host does (llvmpipe: to nearest even);
   `v_mad_f32` / `v_mac_f32` are `OpFMul` + `OpFAdd` without `NoContraction`, so a driver may
   fuse them.
 - `s_wqm` is a move in the probe; in a pixel shader it is a quad-wise OR (chunk 8).

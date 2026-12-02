@@ -176,6 +176,8 @@ impl Block {
 /// A translated program.
 #[derive(Clone, Debug)]
 pub struct Func {
+    /// Initial hardware floating-point MODE, before any scalar mode writes.
+    pub mode: u32,
     pub wave32: bool,
     pub blocks: Vec<Block>,
     pub entry: BlockId,
@@ -215,6 +217,8 @@ impl Func {
 /// EXEC is always one.
 #[derive(Clone, Debug, Default)]
 pub struct EntryRegs {
+    /// Initial MODE; absent for synthetic probes, which use the console default.
+    pub mode: Option<u32>,
     pub sgprs: Vec<Range<u16>>,
     pub vgprs: Vec<Range<u16>>,
     /// A vertex program's attribute VGPRs. When the program opens with the call to the fetch
@@ -286,6 +290,7 @@ impl EntryRegs {
         use super::native::StageData;
         let user = || user_range(rec);
         let mut r = Self::new();
+        r.mode = Some(rec.mode);
         match &rec.data {
             StageData::Vertex(d) => {
                 r = r.with_sgprs(user()).with_vgprs(0..1).with_vgprs(2..4);
@@ -416,6 +421,9 @@ struct Lowered {
     imps: Vec<Reg>,
     olds: Vec<Reg>,
 }
+
+/// The VGPRs a relative move may reach.
+pub const MOVREL_VGPRS: u16 = 256;
 
 fn bad(at: usize, kind: IrErrorKind) -> IrError {
     IrError { at, kind }
@@ -689,7 +697,9 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         | Enc::Flat => {}
         e => return Err(bad(i.at, IrErrorKind::UnsupportedEncoding(e.name()))),
     }
-    if name.contains("movrel") || name.starts_with("s_set_gpr_idx") {
+    if (name.contains("movrel") && !name.starts_with("v_movrels_b32"))
+        || name.starts_with("s_set_gpr_idx")
+    {
         return Err(bad(
             i.at,
             IrErrorKind::Unsupported(format!("{name}: indexed register access")),
@@ -824,6 +834,18 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         lo.srcs.push(vec![Rd::Reg(d)]);
         lo.dsts.push(s);
         lo.olds.push(s);
+    }
+    // `v_movrels_b32 vD, vS` reads `v[S + M0]`: M0 and every VGPR from S on are read (one
+    // never written reads `undef`)
+    if name.starts_with("v_movrels_b32") {
+        let Some([Rd::Reg(Reg::V(s))]) = lo.srcs.first().map(Vec::as_slice) else {
+            return Err(bad(
+                i.at,
+                IrErrorKind::Unsupported("v_movrels_b32 of something that is not a VGPR".into()),
+            ));
+        };
+        lo.olds.extend((s + 1..MOVREL_VGPRS).map(Reg::V));
+        lo.imps.push(Reg::M0);
     }
     if vector && !matches!(name, "v_readlane_b32" | "v_writelane_b32") {
         lo.imps.extend(mask_regs(i.wave32));
@@ -1945,6 +1967,7 @@ impl Builder<'_> {
             }
         }
         let mut f = Func {
+            mode: self.regs.mode.unwrap_or(super::native::DEFAULT_MODE),
             wave32: self.wave32,
             code_data: None,
             blocks,

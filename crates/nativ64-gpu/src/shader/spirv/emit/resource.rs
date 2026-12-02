@@ -59,6 +59,11 @@ pub(in crate::shader::spirv) struct Analysis {
     /// address the program read from memory or computed from it, which the backend cannot
     /// translate (`Translated::memory_addresses`).
     memory_addresses: bool,
+    /// The SMEM loads that read user dwords past the 16 user SGPRs of a compute program
+    /// (`spill_loads`) → the first user dword each reads.
+    spill_loads: HashMap<(usize, usize), u32>,
+    /// The values those loads define: user data, like the user SGPRs.
+    spilled: HashSet<Val>,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
     /// carries no used-resource rows, an image load through a descriptor without an origin
     /// might then read a UAV.
@@ -118,12 +123,11 @@ fn user_derived_in(
 /// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
-fn reads_memory_addresses(
-    f: &Func,
-    loaded: &HashSet<Val>,
-    device: &HashSet<Val>,
-    table_loads: &HashMap<(usize, usize), u16>,
-) -> bool {
+fn reads_memory_addresses(f: &Func, a: &Analysis) -> bool {
+    let (loaded, table_loads) = (&a.loaded, &a.table_loads);
+    // the words of a view's V# and the dwords read from the root block are user data
+    let device: HashSet<Val> = a.device_words.union(&a.spilled).copied().collect();
+    let device = &device;
     let is_loaded = |s: &Src| matches!(s, Src::Val(v) if loaded.contains(v));
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
@@ -131,6 +135,7 @@ fn reads_memory_addresses(
             let words: Option<&[Src]> = match i.instr.enc {
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k))
+                        || a.spill_loads.contains_key(&(b, k))
                         || matches!(
                             i.srcs.first().map(Vec::as_slice),
                             Some([Src::CodeLo(_), Src::CodeHi])
@@ -157,6 +162,114 @@ fn reads_memory_addresses(
         }
     }
     false
+}
+
+/// `s` with the scalar copies (`s_mov_b32`) it went through taken off.
+fn uncopied(f: &Func, mut s: Src) -> Src {
+    for _ in 0..24 {
+        let Src::Val(v) = s else {
+            break;
+        };
+        match def_inst(f, v) {
+            Some(i) if i.instr.name() == "s_mov_b32" => {
+                match i.srcs.first().and_then(|w| w.first()) {
+                    Some(x) => s = *x,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    s
+}
+
+/// The entry value of user SGPR `n`.
+fn is_user_arg(f: &Func, s: Src, n: u16) -> bool {
+    matches!(s, Src::Val(v)
+        if f.vals[v.0 as usize].def == ValDef::Arg && f.vals[v.0 as usize].reg == Reg::S(n))
+}
+
+/// Compute programs get 16 user SGPRs: one whose layout puts parameters past them reads those
+/// through the address in user dwords 0-1 (its high dword masked to 40 bits), user dword 16 at
+/// byte 0 (VIctory `resource.rs`, `spill_loads`: facts only). `spill` says the stage is such a
+/// program. The SMEM loads through that address, with the first user dword each reads; the
+/// root block holds every user dword (`backend/vk/rootblock.rs`), so the loads read it there.
+fn spill_loads(f: &Func, spill: bool, tables: &BTreeSet<u16>) -> R<HashMap<(usize, usize), u32>> {
+    let mut out = HashMap::default();
+    if !spill {
+        return Ok(out);
+    }
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            let name = i.instr.name();
+            if i.instr.enc != Enc::Smem || !name.starts_with("s_load_dword") {
+                continue;
+            }
+            let Some(&[lo, hi]) = i.srcs.first().map(Vec::as_slice) else {
+                continue;
+            };
+            let hi = uncopied(f, hi);
+            let masked = match hi {
+                Src::Val(v) => def_inst(f, v).is_some_and(|d| {
+                    d.instr.name() == "s_and_b32"
+                        && matches!(d.srcs.as_slice(),
+                            [x, y] if matches!((x.first(), y.first()),
+                                (Some(a), Some(Src::Const(_))) | (Some(Src::Const(_)), Some(a))
+                                    if is_user_arg(f, uncopied(f, *a), 1)))
+                }),
+                _ => false,
+            };
+            if !is_user_arg(f, uncopied(f, lo), 0) || !(masked || is_user_arg(f, hi, 1)) {
+                continue;
+            }
+            let soff = match i.srcs.get(1).and_then(|s| s.first()) {
+                None => 0,
+                Some(Src::Const(c)) => i64::from(*c as i32),
+                Some(_) => return refuse("a computed offset into the user data past 16"),
+            };
+            let byte = i64::from(i.instr.mem.offset) + soff;
+            let dwords = i.dsts.len() as i64;
+            let end = 32 + i64::from(super::stage::USER_HIGH_DWORDS);
+            if byte < 0 || byte % 4 != 0 || 16 + byte / 4 + dwords > end {
+                return refuse("a load of user data outside the root block's user dwords");
+            }
+            // a table or heap row holds the low half of an address the root block carries in
+            // full: read as a plain dword it would be the truncated address
+            let first = 16 + byte / 4;
+            if tables
+                .iter()
+                .any(|&t| (first..first + dwords).contains(&i64::from(t)))
+            {
+                return refuse("a load of a descriptor table row past the 16 user SGPRs");
+            }
+            out.insert((b, k), 16 + (byte / 4) as u32);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `s` is computed from user dwords 0 or 1, the address of a spilling program's user data.
+fn from_spill_address(f: &Func, s: Src, depth: u32) -> bool {
+    let Src::Val(v) = s else {
+        return false;
+    };
+    if depth > 24 {
+        return true;
+    }
+    let info = f.vals[v.0 as usize];
+    match info.def {
+        ValDef::Arg => matches!(info.reg, Reg::S(0 | 1)),
+        ValDef::Phi { block, index } => f.blocks[block].phis[index]
+            .args
+            .iter()
+            .any(|(_, a)| *a != s && from_spill_address(f, *a, depth + 1)),
+        ValDef::Inst { .. } => def_inst(f, v).is_some_and(|i| {
+            i.srcs
+                .iter()
+                .flatten()
+                .any(|a| from_spill_address(f, *a, depth + 1))
+        }),
+    }
 }
 
 fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
@@ -440,6 +553,7 @@ fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
         (8, 1, 0 | 2) => 0xc000_0000, // WIDTH low two bits
         (8, 2, 0 | 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
         (8, 3, 0 | 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
+        (8, 4, 0 | 2) => 0xffff_1fff, // DEPTH, BASE_ARRAY
         (4, 1, 1) => 0x3fff_0000,     // STRIDE
         (4, 2, 0 | 1) => u32::MAX,    // NUM_RECORDS
         (4, 3, 1) => 0x0000_0fff,     // DST_SEL
@@ -539,6 +653,8 @@ fn numeric_demand(
     lanes: &HashMap<usize, LaneUse>,
     slot_writes: &HashMap<(u16, u8), Vec<Src>>,
     slot_reads: &[(Val, (u16, u8))],
+    image_words: &HashMap<Val, u32>,
+    constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
     loop {
@@ -547,7 +663,30 @@ fn numeric_demand(
         for blk in &f.blocks {
             for p in &blk.phis {
                 let mask = demand.get(&p.dst).copied().unwrap_or(0);
-                next.extend(p.args.iter().map(|(_, s)| (*s, mask)));
+                // A word of a loaded image or sampler descriptor that joins a value the code
+                // computed is a register the compiler reused: the number read after the
+                // join is the computed one. No shader can observe the base address, the
+                // array base or the filter and clamp state of a view, so the opaque bits of
+                // the descriptor edge are never read as numbers (the source's value there
+                // is undefined); only the bits a view record reconstructs (sizes, mips,
+                // type, depth and array base) keep their demand. A constant on the other edge is no computed
+                // value: phi(word, 0) tested against zero is a null-descriptor test, which
+                // reads the descriptor itself, so such a join keeps its whole demand.
+                let mixed = p
+                    .args
+                    .iter()
+                    .any(|(_, s)| matches!(s, Src::Val(v) if image_words.contains_key(v)))
+                    && p.args.iter().any(|(_, s)| {
+                        matches!(s, Src::Val(v) if !image_words.contains_key(v)
+                        && *v != p.dst
+                        && !constants.contains(v))
+                    });
+                next.extend(p.args.iter().map(|(_, s)| match s {
+                    Src::Val(v) if mixed => {
+                        (*s, mask & image_words.get(v).copied().unwrap_or(u32::MAX))
+                    }
+                    _ => (*s, mask),
+                }));
             }
             for i in &blk.insts {
                 if matches!(
@@ -638,9 +777,17 @@ fn numeric_demand(
 pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     tables: &BTreeSet<u16>,
+    spill: bool,
     lanes: &HashMap<usize, LaneUse>,
 ) -> Result<Analysis, SpirvError> {
+    let spill_loads = spill_loads(f, spill, tables)?;
+    let spilled = spill_loads
+        .keys()
+        .flat_map(|&(b, k)| f.blocks[b].insts[k].dsts.iter().map(|d| d.1))
+        .collect();
     let mut a = Analysis {
+        spill_loads,
+        spilled,
         table_loads: HashMap::default(),
         origin: HashMap::default(),
         loaded: HashSet::default(),
@@ -658,13 +805,19 @@ pub(in crate::shader::spirv) fn analyze(
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
             let name = i.instr.name();
-            if i.instr.enc != Enc::Smem || !name.starts_with("s_load_dword") {
+            if i.instr.enc != Enc::Smem
+                || !name.starts_with("s_load_dword")
+                || a.spill_loads.contains_key(&(b, k))
+            {
                 continue;
             }
             let Some(&[lo, hi]) = i.srcs.first().map(Vec::as_slice) else {
                 continue;
             };
             let Some(n) = table_of(f, tables, lo, 0) else {
+                if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
+                    return refuse("a scalar load through the address of the user data past 16");
+                }
                 continue;
             };
             if !high_is_zero(f, hi, 0) {
@@ -688,7 +841,7 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
-        a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.device_words, &a.table_loads);
+        a.memory_addresses = reads_memory_addresses(f, &a);
         return Ok(a);
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
@@ -733,6 +886,65 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
+    // The words of the image and sampler descriptors, and the copies and joins of only such
+    // words, with the bits a view record gives.
+    let mut image_words: HashMap<Val, u32> = HashMap::default();
+    for &(b, k) in a.table_loads.keys() {
+        let i = &f.blocks[b].insts[k];
+        let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
+        if role == 2 || role == 4 {
+            for (word, (_, v)) in i.dsts.iter().enumerate() {
+                image_words.insert(*v, numeric_fields(i.dsts.len(), word, role));
+            }
+        }
+    }
+    loop {
+        let before = image_words.len();
+        for (dst, srcs) in &flow {
+            if image_words.contains_key(dst) {
+                continue;
+            }
+            let mut keep = u32::MAX;
+            let mut any = false;
+            let all = srcs.iter().all(|s| match s {
+                Src::Val(v) if v == dst => true,
+                Src::Val(v) => image_words.get(v).is_some_and(|m| {
+                    keep &= m;
+                    any = true;
+                    true
+                }),
+                _ => false,
+            });
+            if all && any {
+                image_words.insert(*dst, keep);
+            }
+        }
+        if image_words.len() == before {
+            break;
+        }
+    }
+    // Values that are copies and joins of constants only: not a value the code computed.
+    let mut constants: HashSet<Val> = HashSet::default();
+    loop {
+        let before = constants.len();
+        for (dst, srcs) in &flow {
+            if constants.contains(dst) {
+                continue;
+            }
+            let all = srcs.iter().all(|s| match s {
+                Src::Val(v) if v == dst => true,
+                Src::Val(v) => constants.contains(v),
+                Src::Const(_) => true,
+                _ => false,
+            });
+            if all && srcs.iter().any(|s| !matches!(s, Src::Val(v) if v == dst)) {
+                constants.insert(*dst);
+            }
+        }
+        if constants.len() == before {
+            break;
+        }
+    }
     // Numeric demand follows copies, phis and scalar spills even when they also carry
     // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
     // symbolic identity, so a mixed phi must not silently become a built descriptor.
@@ -743,7 +955,15 @@ pub(in crate::shader::spirv) fn analyze(
     let mut seeds = a.loaded.clone();
     let demand = loop {
         a.loaded = index_closure(&seeds, &flow);
-        let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads);
+        let demand = numeric_demand(
+            f,
+            &a.loaded,
+            lanes,
+            &slot_writes,
+            &slot_reads,
+            &image_words,
+            &constants,
+        );
         let mut grew = false;
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {
@@ -829,7 +1049,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
-    a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.device_words, &a.table_loads);
+    a.memory_addresses = reads_memory_addresses(f, &a);
     Ok(a)
 }
 
@@ -973,7 +1193,7 @@ impl<'a> Tr<'a> {
             .expect("the root block")
     }
 
-    /// `code_base[code_slot]` (root block member 4, the stage's slot): the device address of
+    /// `code_base[code_slot]` (root block member 5, the stage's slot): the device address of
     /// the stage's own code buffer, which is what `s_getpc` means on the console.
     pub(super) fn code_base(&mut self) -> R<u32> {
         if self.stage.is_none() {
@@ -987,7 +1207,7 @@ impl<'a> Tr<'a> {
         let root = self.root();
         let t64 = self.t64();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t64);
-        let (member, slot) = (self.g.k(4), self.g.k(self.code_slot));
+        let (member, slot) = (self.g.k(5), self.g.k(self.code_slot));
         let a = self.g.op(Op::AccessChain, p, &[root, member, slot]);
         // MemoryAccess Aligned, 8
         Ok(self.g.op(Op::Load, t64, &[a, 2, 8]))
@@ -1124,7 +1344,7 @@ impl<'a> Tr<'a> {
 
     /// Proven size/type/mip fields of the image descriptor the registry index names,
     /// from its numeric view record (kind 2 or 3), independent of SRV/UAV image binding.
-    fn texture_words(&mut self, index: u32) -> [u32; 3] {
+    fn texture_words(&mut self, index: u32) -> [u32; 4] {
         let rec = self.record(index);
         let tb = self.g.t_bool();
         let tu = self.g.t_u32();
@@ -1134,7 +1354,7 @@ impl<'a> Tr<'a> {
         let sampled = self.g.op(Op::IEqual, tb, &[kind, two]);
         let storage = self.g.op(Op::IEqual, tb, &[kind, three]);
         let is_texture = self.g.op(Op::LogicalOr, tb, &[sampled, storage]);
-        [8, 12, 16].map(|o| {
+        [8, 12, 16, 20].map(|o| {
             let a = self.add_k64(rec, o);
             let w = self.bda_u32(a);
             let zero = self.g.k(0);
@@ -1832,6 +2052,14 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
+        if let Some(first) = self.res().analysis.spill_loads.get(&(b, k)).copied() {
+            // user data past the 16 user SGPRs: the root block holds it
+            let root = self.root();
+            for j in 0..n as u32 {
+                out.push(Opd::V(self.user_dword(root, first + j)));
+            }
+            return Ok(Some(out));
+        }
         if let Some(t) = self.res().analysis.table_loads.get(&(b, k)).copied() {
             // the slot: the table's base plus what the program added to its low dword
             let lo = self.bits_of(c.srcs[0][0]);
@@ -1934,6 +2162,9 @@ impl<'a> Tr<'a> {
             "buffer_atomic_and" => Some(Op::AtomicAnd),
             "buffer_atomic_or" => Some(Op::AtomicOr),
             "buffer_atomic_xor" => Some(Op::AtomicXor),
+            "buffer_atomic_cmpswap" if matches!(self.io(), StageIo::Compute(_)) => {
+                Some(Op::AtomicCompareExchange)
+            }
             _ => None,
         };
         let (load, n) = match name {
@@ -1995,6 +2226,16 @@ impl<'a> Tr<'a> {
                 return bad("a buffer atomic without data");
             };
             let data = self.bits_of(data);
+            // RDNA2 BUFFER_ATOMIC_CMPSWAP uses VDATA = {replacement, comparison}.
+            // Its result (with GLC) replaces only the first VGPR, as lowered by the IR.
+            let compare = if op == Op::AtomicCompareExchange {
+                if c.srcs[0].len() != 2 || c.inst.dsts.len() != usize::from(m.glc) {
+                    return bad("a buffer compare-exchange with the wrong operand width");
+                }
+                Some(self.bits_of(c.srcs[0][1]))
+            } else {
+                None
+            };
             let tu = self.g.t_u32();
             let tmp = self.tmp_var();
             let zero = self.g.k(0);
@@ -2006,7 +2247,11 @@ impl<'a> Tr<'a> {
                 let ptr = t.g.op(Op::ConvertUToPtr, pt, &[base]);
                 // Device scope, relaxed, as for image atomics. glc only controls the result.
                 let (scope, sem) = (t.g.k(1), t.g.k(0));
-                let old = t.g.op(op, tu, &[ptr, scope, sem, data]);
+                let old = if let Some(compare) = compare {
+                    t.g.op(op, tu, &[ptr, scope, sem, sem, data, compare])
+                } else {
+                    t.g.op(op, tu, &[ptr, scope, sem, data])
+                };
                 t.g.store(tmp, old);
                 Ok(())
             })?;
@@ -2477,6 +2722,8 @@ impl<'a> Tr<'a> {
             "image_sample_c_lz" => (true, true),
             // base level, whatever the stage: nothing to derive
             "image_gather4_lz" | "image_gather4_lz_o" => (true, true),
+            // an explicit level, which a Vulkan gather does not take: four texel fetches
+            "image_gather4_l" | "image_gather4_l_o" => (true, false),
             // explicit gradients, no level
             "image_sample_d" => (true, false),
             // the level an implicit sample would take
@@ -2485,8 +2732,9 @@ impl<'a> Tr<'a> {
         };
         let grad = name == "image_sample_d";
         let bias = name == "image_sample_b";
-        let gather = matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
-        let offset = name == "image_gather4_lz_o";
+        let fetch4 = matches!(name, "image_gather4_l" | "image_gather4_l_o");
+        let gather = fetch4 || matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
+        let offset = matches!(name, "image_gather4_lz_o" | "image_gather4_l_o");
         let cmp = name == "image_sample_c_lz";
         let query = name == "image_get_lod";
         let m = i.img;
@@ -2502,14 +2750,14 @@ impl<'a> Tr<'a> {
         if (gather && !matches!(m.dim, 1 | 3 | 5)) || (cmp && m.dim == 2) {
             return refuse(&format!("{name} on dimension {}", m.dim));
         }
-        if offset && m.dim == 3 {
+        if (offset || fetch4) && m.dim == 3 {
             return refuse(&format!("{name} on dimension {}", m.dim));
         }
         let ns = c.srcs.len();
         if ns < 3 || c.srcs[ns - 2].len() < 8 || c.srcs[ns - 1].len() < 4 {
             return bad("an image sample whose operands do not match its form");
         }
-        let nlod = usize::from(name == "image_sample_l");
+        let nlod = usize::from(name == "image_sample_l" || fetch4);
         // the gradients: dx then dy, one component per dimension of the footprint
         let ngrad = match (grad, m.dim) {
             (false, _) => 0,
@@ -2532,7 +2780,7 @@ impl<'a> Tr<'a> {
         if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
-        let texel_offset = if offset {
+        let texel_offset = if offset && !fetch4 {
             let Some(word) = self.image_constant(c.inst.srcs[ns - 3][0], c.inst, 0) else {
                 return refuse(&format!("{name} with a nonconstant texel offset"));
             };
@@ -2609,6 +2857,14 @@ impl<'a> Tr<'a> {
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {
             let mut desc = SamplerDesc::from_words([*a, *b, *c2, *d]);
+            // the texel fetches of a gather with a level clamp to the edge and scale
+            // normalized coordinates; a table S# is not known here and stays accepted
+            if fetch4 && (desc.address[..2] != [2, 2] || a >> 15 & 1 != 0) {
+                return refuse(&format!(
+                    "{name} with a constant sampler that does not clamp to the edge or reads \
+                     unnormalized coordinates"
+                ));
+            }
             desc.depth = cmp;
             let var = self.static_sampler(desc);
             self.g.load(ts, var)
@@ -2650,6 +2906,10 @@ impl<'a> Tr<'a> {
             let y = self.g.op(Op::CompositeExtract, tf, &[q, 1]);
             let zero = self.g.fconst(0.0);
             self.g.op(Op::CompositeConstruct, v4, &[x, y, zero, zero])
+        } else if fetch4 {
+            let lod = self.address_f32(addr, m.a16, at_coord, ncoord);
+            let word = offset.then(|| self.bits_of(addr[0]));
+            self.gather_at_level(image, &cs, lod, word, chans[0])
         } else if gather {
             let comp = self.g.k(chans[0]);
             match texel_offset {
@@ -2719,6 +2979,93 @@ impl<'a> Tr<'a> {
             "an image sample"
         };
         Ok(Some(self.image_results(c, vals, m.d16, what)?))
+    }
+
+    /// `image_gather4_l` and `_l_o`: channel `chan` of the four texels around `coords` (u, v
+    /// and, on an array, the layer) at level `lod`, in a gather's order. Vulkan has no gather
+    /// with a level (NVIDIA lacks the AMD extension), so the texels are fetched.
+    ///
+    /// shortcuts: the level is the nearest one the image has; coordinates are normalized and
+    /// clamp to the edge, and the sampler's level clamps are not applied. A constant S# that
+    /// wraps, mirrors or reads unnormalized coordinates is refused; a table S# is not known
+    /// at translation and is assumed to clamp.
+    fn gather_at_level(
+        &mut self,
+        image: u32,
+        coords: &[u32],
+        lod: u32,
+        offset: Option<u32>,
+        chan: u32,
+    ) -> u32 {
+        self.g.m.capability(Capability::ImageQuery);
+        let tf = self.g.t_f32();
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let n = coords.len() as u32;
+        let tiv = self.g.m.global(Op::TypeVector, None, &[ti, n]);
+        let v4 = self.vec4(Class::Float);
+        let [zero, one] = [0u32, 1].map(|k| self.g.m.global(Op::Constant, Some(ti), &[k]));
+        let half = self.g.fconst(0.5);
+        let fzero = self.g.fconst(0.0);
+        let levels = self.g.op(Op::ImageQueryLevels, ti, &[image]);
+        let last = self.g.op(Op::ISub, ti, &[levels, one]);
+        let flast = self.g.op(Op::ConvertSToF, tf, &[last]);
+        let near = self.g.op(Op::FAdd, tf, &[lod, half]);
+        let near = self.g.ext(tf, GL::Floor, &[near]);
+        let near = self.g.ext(tf, GL::FClamp, &[near, fzero, flast]);
+        let level = self.g.op(Op::ConvertFToS, ti, &[near]);
+        let size = self.g.op(Op::ImageQuerySizeLod, tiv, &[image, level]);
+        let size: Vec<u32> = (0..n)
+            .map(|k| self.g.op(Op::CompositeExtract, ti, &[size, k]))
+            .collect();
+        // the texel offset: signed six-bit fields in the successive bytes of its dword
+        let offset: Option<[u32; 2]> = offset.map(|word| {
+            let six = self.g.k(6);
+            [0, 8].map(|at| {
+                let at = self.g.k(at);
+                let tu = self.g.t_u32();
+                let v = self.g.op(Op::BitFieldSExtract, tu, &[word, at, six]);
+                self.g.op(Op::Bitcast, ti, &[v])
+            })
+        });
+        // the lower texel of the footprint per axis; the layer is the nearest one
+        let base: Vec<u32> = (0..coords.len())
+            .map(|k| {
+                let p = if k < 2 {
+                    let s = self.g.op(Op::ConvertSToF, tf, &[size[k]]);
+                    let p = self.g.op(Op::FMul, tf, &[coords[k], s]);
+                    self.g.op(Op::FSub, tf, &[p, half])
+                } else {
+                    self.g.op(Op::FAdd, tf, &[coords[k], half])
+                };
+                let p = self.g.ext(tf, GL::Floor, &[p]);
+                let x = self.g.op(Op::ConvertFToS, ti, &[p]);
+                match offset {
+                    Some(o) if k < 2 => self.g.op(Op::IAdd, ti, &[x, o[k]]),
+                    _ => x,
+                }
+            })
+            .collect();
+        let texels: Vec<u32> = [[0, 1], [1, 1], [1, 0], [0, 0]]
+            .iter()
+            .map(|step| {
+                let at: Vec<u32> = (0..coords.len())
+                    .map(|k| {
+                        let x = if k < 2 && step[k] == 1 {
+                            self.g.op(Op::IAdd, ti, &[base[k], one])
+                        } else {
+                            base[k]
+                        };
+                        let max = self.g.op(Op::ISub, ti, &[size[k], one]);
+                        self.g.ext(ti, GL::SClamp, &[x, zero, max])
+                    })
+                    .collect();
+                let at = self.g.op(Op::CompositeConstruct, tiv, &at);
+                // ImageOperands Lod
+                let t = self.g.op(Op::ImageFetch, v4, &[image, at, 2, level]);
+                self.g.op(Op::CompositeExtract, tf, &[t, chan])
+            })
+            .collect();
+        self.g.op(Op::CompositeConstruct, v4, &texels)
     }
 
     /// A constant address word, including a VGPR copy that the sampling lanes all wrote.
@@ -3803,8 +4150,16 @@ impl<'a> Tr<'a> {
         if matches!(self.io(), StageIo::Mesh(_)) && !self.shares_memory() {
             return Ok(());
         }
+        // Lane-wise branches whose tests are the same in every invocation of the group (a
+        // proved `workgroup_flow` block) leave every invocation at the barrier.
         if self.lane_ifs > 0 {
-            return refuse("s_barrier under a per-lane branch");
+            let (f, s) = (self.f, self.s);
+            let flow = self
+                .barrier_flow
+                .get_or_insert_with(|| crate::shader::structure::workgroup_flow(f, s));
+            if !flow.get(self.cur_block).copied().unwrap_or(false) {
+                return refuse("s_barrier under a per-lane branch");
+            }
         }
         // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory
         let (wg, sem) = (self.g.k(2), self.g.k(0x108));

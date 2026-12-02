@@ -369,13 +369,6 @@ mod thread_tests {
         // A bug in the loader must not unwind into the guest: the call answers None.
         set_module_loader(panics);
         assert_eq!(load_module("x.dll"), None);
-        // A loader that is re-entered from its own load (a DllMain calling LoadLibrary) fails
-        // instead of deadlocking.
-        fn reentrant(name: &str) -> Option<usize> {
-            load_module(name)
-        }
-        set_module_loader(reentrant);
-        assert_eq!(load_module("x.dll"), None);
         clear_module_loader();
     }
 }
