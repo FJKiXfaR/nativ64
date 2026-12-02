@@ -2077,6 +2077,14 @@ impl<'a> Tr<'a> {
     }
 
     /// Whether the dword at byte `off + 4 * k` of `buf` is inside it.
+    /// Whether `bytes` bytes at byte `off` are inside the buffer (the dword `in_range` rounds
+    /// the end up to a whole dword).
+    fn in_range_bytes(&mut self, buf: &Buf, off: u32, bytes: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let end = self.add_k64(off, u64::from(bytes));
+        self.g.op(Op::ULessThanEqual, tb, &[end, buf.size])
+    }
+
     fn in_range(&mut self, buf: &Buf, off: u32, k: u64) -> u32 {
         let tb = self.g.t_bool();
         let end = self.add_k64(off, 4 * k + 4);
@@ -2378,7 +2386,25 @@ impl<'a> Tr<'a> {
             "buffer_store_dwordx2" => (false, 2),
             "buffer_store_dwordx3" => (false, 3),
             "buffer_store_dwordx4" => (false, 4),
+            // the byte and short loads: one narrow element, zero or sign extended into the
+            // whole dword (the `_d16` forms pack into a half of it and are not these)
+            "buffer_load_ubyte" | "buffer_load_ushort" | "buffer_load_sbyte"
+            | "buffer_load_sshort" => (true, 1),
+            "buffer_store_byte" | "buffer_store_short" => (false, 1),
             _ => return Ok(None),
+        };
+        let narrow = match name {
+            "buffer_load_ubyte" => Some((1u32, false)),
+            "buffer_load_ushort" => Some((2, false)),
+            "buffer_load_sbyte" => Some((1, true)),
+            "buffer_load_sshort" => Some((2, true)),
+            _ => None,
+        };
+        // the narrow stores write the low byte or short of the data dword
+        let narrow_store: Option<u32> = match name {
+            "buffer_store_byte" => Some(1),
+            "buffer_store_short" => Some(2),
+            _ => None,
         };
         let m = i.mem;
         if m.tfe {
@@ -2615,12 +2641,124 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
+        if let Some(bytes) = narrow_store {
+            // read the aligned pair, replace the element's bytes in it and write it back; the
+            // two dwords are guarded so a buffer end can only leave a byte untouched
+            let Some(&dat) = c.srcs[0].first() else {
+                return bad("a narrow buffer store without data");
+            };
+            let dat = self.bits_of(dat);
+            let (tu, t64) = (self.g.t_u32(), self.t64());
+            let three = self.g.k(3);
+            let not3 = self.g.k(!3u32);
+            let within = self.g.op(Op::BitwiseAnd, tu, &[off, three]);
+            let aligned = self.g.op(Op::BitwiseAnd, tu, &[off, not3]);
+            let base_al = self.add64(buf.base, aligned);
+            let d0_valid = self.in_range(&buf, aligned, 0);
+            let d0_valid = self.and(d0_valid, c.active);
+            let d0_at = self.add_k64(base_al, 0);
+            let d0 = self.guarded_load(d0_at, d0_valid)?;
+            let four = self.k64(4);
+            let next = self.add64(aligned, four);
+            let d1_valid = self.in_range(&buf, next, 0);
+            let d1_valid = self.and(d1_valid, c.active);
+            let d1_at = self.add_k64(base_al, 4);
+            let d1 = self.guarded_load(d1_at, d1_valid)?;
+            let (sh, mask) = (
+                self.g.op(Op::ShiftLeftLogical, tu, &[within, three]),
+                self.g.k(if bytes == 1 { 0xff } else { 0xffff }),
+            );
+            let value = self.g.op(Op::BitwiseAnd, tu, &[dat, mask]);
+            // the 64 bits of the pair, with the element's field replaced
+            let sh64 = self.zext(sh);
+            let bits = self.k64(u64::from(8 * bytes));
+            let field = self.g.op(Op::ShiftLeftLogical, t64, &[bits, sh64]);
+            let one64 = self.k64(1);
+            let field = self.g.op(Op::ISub, t64, &[field, one64]);
+            let val = self.zext(value);
+            let val = self.g.op(Op::ShiftLeftLogical, t64, &[val, sh64]);
+            let not_field = self.g.op(Op::Not, t64, &[field]);
+            let e1 = self.zext(d1);
+            let sh32 = self.g.k(32);
+            let hi = self.g.op(Op::ShiftLeftLogical, t64, &[e1, sh32]);
+            let e0 = self.zext(d0);
+            let old64 = self.g.op(Op::BitwiseOr, t64, &[hi, e0]);
+            let kept = self.g.op(Op::BitwiseAnd, t64, &[old64, not_field]);
+            let new64 = self.g.op(Op::BitwiseOr, t64, &[kept, val]);
+            let tu64 = self.g.op(Op::UConvert, tu, &[new64]);
+            let sh32b = self.k64(32);
+            let b0 = tu64;
+            let b1 = self.g.op(Op::ShiftRightLogical, t64, &[new64, sh32b]);
+            let b1 = self.g.op(Op::UConvert, tu, &[b1]);
+            self.guarded(Some(d0_valid), |t| {
+                t.bda_store_u32(d0_at, b0);
+                Ok(())
+            })?;
+            self.guarded(Some(d1_valid), |t| {
+                t.bda_store_u32(d1_at, b1);
+                Ok(())
+            })?;
+            return Ok(Some(out));
+        }
         if !load && matches!(n, 2 | 4) {
             let Some(data) = c.srcs[0].get(..n) else {
                 return bad("a buffer store with too few data dwords");
             };
             let data: Vec<u32> = data.iter().map(|&d| self.bits_of(d)).collect();
             self.wide_store(&buf, (off, base), &data, c.active)?;
+            return Ok(Some(out));
+        }
+        if let Some((bytes, signed)) = narrow.filter(|_| load) {
+            // The element may start anywhere: read the two dwords of its aligned pair (both
+            // guarded) and take the element's bits out of the 64 of them.
+            let tu = self.g.t_u32();
+            let t64 = self.t64();
+            let three = self.g.k(3);
+            let not3 = self.g.k(!3u32);
+            let within = self.g.op(Op::BitwiseAnd, tu, &[off, three]);
+            let aligned = self.g.op(Op::BitwiseAnd, tu, &[off, not3]);
+            let base_al = self.add64(buf.base, aligned);
+            let d0_valid = self.in_range(&buf, aligned, 0);
+            let d0_valid = self.and(d0_valid, c.active);
+            let d0_at = self.add_k64(base_al, 0);
+            let d0 = self.guarded_load(d0_at, d0_valid)?;
+            let four = self.k64(4);
+            let next = self.add64(aligned, four);
+            let d1_valid = self.in_range(&buf, next, 0);
+            let d1_valid = self.and(d1_valid, c.active);
+            let d1_at = self.add_k64(base_al, 4);
+            let d1 = self.guarded_load(d1_at, d1_valid)?;
+            let sh = self.g.k(32);
+            let e1 = self.zext(d1);
+            let hi = self.g.op(Op::ShiftLeftLogical, t64, &[e1, sh]);
+            let e0 = self.zext(d0);
+            let wide = self.g.op(Op::BitwiseOr, t64, &[hi, e0]);
+            let three8 = self.g.k(3);
+            let bits = self.g.op(Op::ShiftLeftLogical, tu, &[within, three8]);
+            let bits = self.zext(bits);
+            let v = self.g.op(Op::ShiftRightLogical, t64, &[wide, bits]);
+            let v = self.g.op(Op::UConvert, tu, &[v]);
+            let (mask, shift) = if bytes == 1 {
+                (self.g.k(0xff), self.g.k(24))
+            } else {
+                (self.g.k(0xffff), self.g.k(16))
+            };
+            let v = self.g.op(Op::BitwiseAnd, tu, &[v, mask]);
+            let v = if signed {
+                // sign extend from the element's top bit
+                let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+                let v = self.g.op(Op::Bitcast, ti, &[v]);
+                let v = self.g.op(Op::ShiftLeftLogical, ti, &[v, shift]);
+                let v = self.g.op(Op::ShiftRightArithmetic, ti, &[v, shift]);
+                self.g.op(Op::Bitcast, tu, &[v])
+            } else {
+                v
+            };
+            // the element has to be inside the buffer, not just its aligned pair
+            let in_buf = self.in_range_bytes(&buf, off, bytes);
+            let zero = self.g.k(0);
+            let value = self.g.select(in_buf, v, zero);
+            out.push(self.lane_result(c, 0, value));
             return Ok(Some(out));
         }
         for j in 0..n {
