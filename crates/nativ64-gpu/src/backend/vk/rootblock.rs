@@ -154,6 +154,23 @@ pub enum FillError {
 /// shader writing past it would fault the GPU.
 pub const ROOT_DESCRIPTOR_SPAN: u64 = 1 << 20;
 
+#[cfg(test)]
+thread_local! {
+    /// Test fixtures compiled from GLSL read the root block's address as a plain 64-bit pointer.
+    pub static FULL_ROOT_ADDRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The high dword of a root descriptor's address as the title sees it: bits 63:48 stay clear
+/// (the title ORs a stride into the high word to build a V# from the address, and RADV device
+/// addresses are `0xffff8...`), and the shader sign-extends bit 47 where it uses the address.
+fn root_high_word(address: u64) -> u32 {
+    #[cfg(test)]
+    if FULL_ROOT_ADDRESS.get() {
+        return (address >> 32) as u32;
+    }
+    ((address >> 32) & 0xffff) as u32
+}
+
 /// The root block for `rows`, or why it cannot be built. `translate` maps a title address and
 /// the number of bytes wanted from it (at least 1) to a device address and the bytes imported
 /// from there on (None: it is not memory we can import).
@@ -223,8 +240,7 @@ pub fn fill(
                 )?;
                 user(&mut b, n, a as u32);
                 if count > 1 {
-                    // the 48-bit console form: titles OR a stride into the high half to build a V#
-                    user(&mut b, n + 1, ((a >> 32) & 0xffff) as u32);
+                    user(&mut b, n + 1, root_high_word(a));
                 }
             }
             3 | 5 | 6 => {
@@ -276,6 +292,25 @@ mod tests {
 
     fn u64_at(b: &[u8], at: usize) -> u64 {
         u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_root_descriptor_address_keeps_only_48_bits() {
+        let mut args = RootArgs::default();
+        assert!(args.apply(&Command::RootView {
+            compute: false,
+            slot: 0,
+            view: RootView::Srv,
+            address: 0x1_0000_1000,
+        }));
+        // RADV device addresses live in the upper half: 0xffff_8000_...
+        let mut tr = |_, _| Some((0xffff_8123_4567_9000u64, 0x40));
+        let b = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut tr).unwrap();
+        assert_eq!(u32_at(&b, 4 * 8), 0x4567_9000);
+        // the title ORs a stride at bit 16 of the high word: it must read as 1, not 0x3fff
+        let hi = u32_at(&b, 4 * 9);
+        assert_eq!(hi, 0x8123);
+        assert_eq!((hi | 0x10000) >> 16 & 0x3fff, 1);
     }
 
     #[test]

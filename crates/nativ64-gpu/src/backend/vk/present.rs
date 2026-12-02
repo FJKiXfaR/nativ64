@@ -278,6 +278,8 @@ impl<'g> VkBackend<'g> {
 
     fn present_counted(&mut self, planes: &[(usize, Option<Rect>)], window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
+        let _remaps = crate::xmem::gpu_submission();
+        self.draw.mem.drop_changed();
         self.frames += 1;
         self.draw.mem.end_frame();
         note_present_time(self.frames);
