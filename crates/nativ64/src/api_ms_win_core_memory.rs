@@ -532,6 +532,11 @@ pub fn alloc(
         state = protect as u16;
     }
     t.regions.insert(at, Region::new(len, protect, state));
+    forget_stacks_in(
+        &mut STACKS.lock().unwrap_or_else(|e| e.into_inner()),
+        at,
+        at + len,
+    );
     Ok(at)
 }
 
@@ -801,10 +806,23 @@ static STACKS: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new()
 pub fn register_stack(lo: usize, hi: usize) {
     // SAFETY: gettid has no preconditions.
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
-    STACKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(lo, (hi, tid));
+    let mut stacks = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    forget_stacks_in(&mut stacks, lo, hi);
+    stacks.insert(lo, (hi, tid));
+}
+
+/// Drops the stacks overlapping `lo..hi`: their memory was reused (a thread that ended without
+/// unregistering, its mapping since given to a new stack or an allocation), and `VirtualQuery`
+/// must not describe the new owner as a stack.
+fn forget_stacks_in(stacks: &mut BTreeMap<usize, (usize, u32)>, lo: usize, hi: usize) {
+    let stale: Vec<usize> = stacks
+        .range(..hi)
+        .filter(|&(_, &(end, _))| end > lo)
+        .map(|(&s, _)| s)
+        .collect();
+    for s in stale {
+        stacks.remove(&s);
+    }
 }
 
 /// Forgets the stack that starts at `lo` (the thread is gone).
@@ -1119,6 +1137,32 @@ mod tests {
         assert_eq!(steps, 4);
         unregister_stack(lo);
         unsafe { libc::munmap(lo as *mut c_void, SIZE) };
+    }
+
+    #[test]
+    fn an_allocation_over_a_stale_stack_is_not_a_stack() {
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a private anonymous mapping, unmapped below.
+        let m = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        let lo = align_up(m, GRANULARITY);
+        // A thread that ended without unregistering its stack, whose memory is then reused.
+        register_stack(lo, lo + 4 * GRANULARITY);
+        unsafe { libc::munmap(m as *mut c_void, SIZE) };
+        let p = unsafe { VirtualAlloc(lo, GRANULARITY, MEM_RESERVE | MEM_COMMIT, RW) } as usize;
+        assert_eq!(p, lo);
+        let i = query(lo).unwrap();
+        assert_eq!((i.state, i.protect, i.size), (MEM_COMMIT, RW, GRANULARITY));
+        assert!(!STACKS.lock().unwrap().contains_key(&lo));
+        assert_eq!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 1);
     }
 
     #[test]
