@@ -653,6 +653,34 @@ win32! {
     Native fn CreateEventExW(_attrs: *const (), name: *const u16, flags: u32, _access: u32) -> usize {
         handles::create_event(handles::name_w(name), flags & 1 != 0, flags & 2 != 0)
     }
+    Native fn CreateWaitableTimerW(_attrs: *const (), manual: Bool, name: *const u16) -> usize {
+        handles::create_timer(handles::name_w(name), manual != 0)
+    }
+    Native fn CreateWaitableTimerA(_attrs: *const (), manual: Bool, name: *const u8) -> usize {
+        handles::create_timer(handles::name_a(name), manual != 0)
+    }
+    Native fn CreateWaitableTimerExW(_attrs: *const (), name: *const u16, flags: u32, _access: u32) -> usize {
+        handles::create_timer(handles::name_w(name), flags & handles::CREATE_WAITABLE_TIMER_MANUAL_RESET != 0)
+    }
+    // (timer, due time, period in ms, completion routine, its argument, resume from suspend):
+    // a negative due time is relative (100 ns), a positive one an absolute FILETIME. The
+    // completion routine is never called (no APCs).
+    Native fn SetWaitableTimer(h: usize, due: *const i64, period: i32, _routine: usize, _arg: usize, _resume: Bool) -> Bool {
+        if due.is_null() {
+            crate::api_ms_win_core_errorhandling::set_last_error(87);
+            return 0;
+        }
+        handles::set_timer(h, *due, period) as Bool
+    }
+    // (timer, due time, period, routine, argument, wake context, tolerable delay)
+    Native fn SetWaitableTimerEx(h: usize, due: *const i64, period: i32, _routine: usize, _arg: usize, _ctx: *const (), _delay: u32) -> Bool {
+        if due.is_null() {
+            crate::api_ms_win_core_errorhandling::set_last_error(87);
+            return 0;
+        }
+        handles::set_timer(h, *due, period) as Bool
+    }
+    Native fn CancelWaitableTimer(h: usize) -> Bool { handles::cancel_timer(h) as Bool }
     Native fn SetEvent(h: usize) -> Bool { handles::set_event(h) }
     Native fn ResetEvent(h: usize) -> Bool { handles::reset_event(h) }
 
