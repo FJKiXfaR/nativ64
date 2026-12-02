@@ -13,8 +13,8 @@
 //! One file per entry in `translations/` beside `pipelines.bin`, written beside itself and
 //! renamed over, by a thread of its own (never the render thread). Nothing is indexed in memory:
 //! a lookup opens the file named by the key. The directory is trimmed to `MAX_BYTES` when it is
-//! opened (oldest first; a hit refreshes the file's time) and nothing is written once the run
-//! has filled it. A file that does not parse, is truncated or fails its checksum is a miss.
+//! opened: past 3/4 of it, the oldest files go (a hit refreshes the file's time) down to 1/2, so
+//! that a run always has room to write; nothing is written once the run has filled it. A file that does not parse, is truncated or fails its checksum is a miss.
 //! `NATIV64_TRANSLATE_CACHE=0` turns the cache off.
 
 use super::log_once;
@@ -24,15 +24,15 @@ use crate::shader::spirv::Host;
 use crate::shader::ParsedShader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The most the directory holds.
 const MAX_BYTES: u64 = 512 << 20;
-/// The queue of entries waiting for the writer; a full queue drops the entry (translated again
+/// The bytes of entries waiting for the writer; a full queue drops the entry (translated again
 /// next run).
-const QUEUE: usize = 512;
+const QUEUE_BYTES: u64 = 32 << 20;
 /// How often the writer reports its counters.
 const REPORT: Duration = Duration::from_secs(30);
 const MAGIC: &[u8; 4] = b"N64T";
@@ -58,6 +58,9 @@ struct Stats {
     read_ns: AtomicU64,
     written: AtomicU64,
     written_bytes: AtomicU64,
+    dropped: AtomicU64,
+    /// Bytes queued for the writer, not yet handled.
+    queued: AtomicU64,
 }
 
 enum Job {
@@ -67,7 +70,7 @@ enum Job {
 
 struct Cache {
     dir: PathBuf,
-    tx: SyncSender<Job>,
+    tx: Sender<Job>,
     stats: Arc<Stats>,
 }
 
@@ -89,9 +92,9 @@ pub(super) fn open(dir: PathBuf) {
 
 fn start(dir: PathBuf, cap: u64) -> Cache {
     let _ = std::fs::create_dir_all(&dir);
-    let used = trim(&dir, cap);
+    let used = trim(&dir, cap / 4 * 3, cap / 2);
     let stats = Arc::new(Stats::default());
-    let (tx, rx) = sync_channel::<Job>(QUEUE);
+    let (tx, rx) = channel::<Job>();
     let (d, s) = (dir.clone(), stats.clone());
     let spawned = std::thread::Builder::new()
         .name("translation-cache".into())
@@ -101,6 +104,7 @@ fn start(dir: PathBuf, cap: u64) -> Cache {
             loop {
                 match rx.recv_timeout(REPORT) {
                     Ok(Job::Put(key, bytes)) => {
+                        s.queued.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
                         if used + bytes.len() as u64 <= cap && write_entry(&d, &key, &bytes) {
                             used += bytes.len() as u64;
                             s.written.fetch_add(1, Ordering::Relaxed);
@@ -130,7 +134,7 @@ fn start(dir: PathBuf, cap: u64) -> Cache {
 fn report(s: &Stats) {
     let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) / 1_000_000;
     eprintln!(
-        "nativ64-gpu: translation cache: {} hits ({} refusals), {} misses, translating {} ms, reading {} ms, {} entries ({} KiB) written",
+        "nativ64-gpu: translation cache: {} hits ({} refusals), {} misses, translating {} ms, reading {} ms, {} entries ({} KiB) written, {} dropped",
         s.hits.load(Ordering::Relaxed),
         s.refused_hits.load(Ordering::Relaxed),
         s.misses.load(Ordering::Relaxed),
@@ -138,6 +142,7 @@ fn report(s: &Stats) {
         ms(&s.read_ns),
         s.written.load(Ordering::Relaxed),
         s.written_bytes.load(Ordering::Relaxed) >> 10,
+        s.dropped.load(Ordering::Relaxed),
     );
 }
 
@@ -160,9 +165,23 @@ fn path_of(dir: &Path, key: &Key) -> PathBuf {
     dir.join(name)
 }
 
-/// Deletes stray temporaries and the oldest entries until `dir` holds at most `cap` bytes;
-/// returns what remains.
-fn trim(dir: &Path, cap: u64) -> u64 {
+/// Queues an entry for the writer; false (and counted) when the queue already holds
+/// `QUEUE_BYTES`.
+fn enqueue(c: &Cache, key: Key, bytes: Vec<u8>) -> bool {
+    let n = bytes.len() as u64;
+    if c.stats.queued.fetch_add(n, Ordering::Relaxed) + n > QUEUE_BYTES
+        || c.tx.send(Job::Put(key, bytes)).is_err()
+    {
+        c.stats.queued.fetch_sub(n, Ordering::Relaxed);
+        c.stats.dropped.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Deletes stray temporaries, and when `dir` holds more than `high` bytes the oldest entries
+/// until it holds at most `low`; returns what remains.
+fn trim(dir: &Path, high: u64, low: u64) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -182,10 +201,10 @@ fn trim(dir: &Path, cap: u64) -> u64 {
         }
     }
     let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total > cap {
+    if total > high {
         files.sort();
         for (_, len, p) in files {
-            if total <= cap {
+            if total <= low {
                 break;
             }
             if std::fs::remove_file(p).is_ok() {
@@ -491,7 +510,7 @@ fn through(key: Key, translate: impl FnOnce() -> Entry) -> Entry {
     c.stats
         .translate_ns
         .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    let _ = c.tx.try_send(Job::Put(key, encode(&key, &e)));
+    enqueue(c, key, encode(&key, &e));
     e
 }
 
@@ -656,7 +675,7 @@ mod tests {
         let key = stage_key(b"blob", 64, Host::default());
         assert_eq!(lookup(&c, &key), None);
         let e = Entry::Stages(vec![tr(1)]);
-        c.tx.send(Job::Put(key, encode(&key, &e))).unwrap();
+        assert!(enqueue(&c, key, encode(&key, &e)));
         let (ack, done) = sync_channel(1);
         c.tx.send(Job::Flush(ack)).unwrap();
         done.recv().unwrap();
@@ -685,22 +704,91 @@ mod tests {
         }
         std::fs::write(dir.join("x.123.tmp"), b"stale").unwrap();
         let one = keys[0].1;
-        let left = trim(&dir, one * 3 + 1);
+        let left = trim(&dir, one * 3 + 1, one * 3 + 1);
         assert_eq!(left, one * 3);
         assert!(!dir.join("x.123.tmp").exists());
         // the three newest stay
         for (i, (k, _)) in keys.iter().enumerate() {
             assert_eq!(path_of(&dir, k).exists(), i >= 3, "entry {i}");
         }
-        // a run that fills the directory stops writing
-        let c = start(dir.clone(), one * 3 + 1);
-        let key = stage_key(b"new", 64, Host::default());
-        c.tx.send(Job::Put(key, encode(&key, &Entry::Stages(vec![tr(77)]))))
-            .unwrap();
+        // under 3/4 of the cap nothing goes
+        assert_eq!(trim(&dir, one * 3, one), one * 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn flush_writer(c: &Cache) {
         let (ack, done) = sync_channel(1);
         c.tx.send(Job::Flush(ack)).unwrap();
         done.recv().unwrap();
-        assert!(!path_of(&dir, &key).exists());
+    }
+
+    #[test]
+    fn a_full_directory_is_trimmed_at_open_so_new_entries_are_written() {
+        let dir = scratch("reopen");
+        let bytes_of = |i: u8| {
+            let key = stage_key(&[i], 64, Host::default());
+            (key, encode(&key, &Entry::Stages(vec![tr(u32::from(i))])))
+        };
+        let age = |key: &Key, secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(path_of(&dir, key))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        // ten stale entries fill the directory past 3/4 of a cap of 11 of them
+        let mut keys = Vec::new();
+        for i in 0..10u8 {
+            let (key, bytes) = bytes_of(i);
+            assert!(write_entry(&dir, &key, &bytes));
+            age(&key, 1000 + u64::from(i));
+            keys.push((key, bytes.len() as u64));
+        }
+        let one = keys[0].1;
+        let cap = one * 11;
+        // the oldest entry is read again: a hit refreshes it
+        {
+            let c = Cache {
+                dir: dir.clone(),
+                tx: channel().0,
+                stats: Arc::new(Stats::default()),
+            };
+            assert!(lookup(&c, &keys[0].0).is_some());
+        }
+        let c = start(dir.clone(), cap);
+        // 10 entries > 3/4 of 11: trimmed down to 1/2 (5 entries), the freshly read one stays
+        let left = keys
+            .iter()
+            .filter(|(k, _)| path_of(&dir, k).exists())
+            .count();
+        assert_eq!(left, 5);
+        assert!(path_of(&dir, &keys[0].0).exists());
+        assert!(!path_of(&dir, &keys[1].0).exists());
+        // and new writes go through
+        let (key, bytes) = bytes_of(200);
+        assert!(enqueue(&c, key, bytes));
+        flush_writer(&c);
+        assert!(path_of(&dir, &key).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_writer_queue_is_bounded_in_bytes() {
+        let dir = scratch("queue");
+        let c = start(dir.clone(), 1 << 20);
+        // hold the counter at the limit as a backlog would
+        c.stats.queued.store(QUEUE_BYTES, Ordering::Relaxed);
+        let key = stage_key(b"q", 64, Host::default());
+        assert!(!enqueue(&c, key, encode(&key, &Entry::Refused("x".into()))));
+        assert_eq!(c.stats.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(c.stats.queued.load(Ordering::Relaxed), QUEUE_BYTES);
+        // once drained, entries are accepted again
+        c.stats.queued.store(0, Ordering::Relaxed);
+        assert!(enqueue(&c, key, encode(&key, &Entry::Refused("x".into()))));
+        flush_writer(&c);
+        assert!(path_of(&dir, &key).exists());
+        assert_eq!(c.stats.queued.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
