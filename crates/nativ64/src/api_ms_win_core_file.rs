@@ -592,6 +592,9 @@ crate::win32! {
                 crate::handles::create_file_handle(fd)
             }
             Err(e) => {
+                if crate::log::on(crate::log::FILE) {
+                    eprintln!("nativ64: CreateFileW {p:?} access {access:#x} disposition {disposition} -> error {e}");
+                }
                 set_last_error(e);
                 INVALID_HANDLE_VALUE
             }
@@ -766,7 +769,13 @@ crate::win32! {
     Native fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
         let _ = security;
         let r = match crate::handles::name_w(path) {
-            Some(p) => create_directory(&p),
+            Some(p) => {
+                let r = create_directory(&p);
+                if crate::log::on(crate::log::FILE) {
+                    eprintln!("nativ64: CreateDirectoryW {p:?} -> {r:?}");
+                }
+                r
+            }
             None => Err(crate::handles::ERROR_INVALID_PARAMETER),
         };
         status(r)

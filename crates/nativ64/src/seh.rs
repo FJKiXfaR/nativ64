@@ -991,6 +991,12 @@ fn log_exception(rec: *const ExceptionRecord, ctx: *const u8) {
         r.info[0],
         r.info[1]
     );
+    if !ctx.is_null() {
+        // SAFETY: a non-NULL context is a valid CONTEXT; the walk works on a copy.
+        eprintln!("nativ64:   callers {}", unsafe {
+            callers_line(ctx as *mut u8, 24)
+        });
+    }
     if r.code == 0xe06d_7363 {
         if let Some(text) = managed_exception_text(r.info[1]) {
             eprintln!("nativ64:   managed exception {text}");
@@ -1210,6 +1216,134 @@ unsafe fn backtrace_line(ctx: *mut u8, max: usize) -> String {
         }
     }
     line
+}
+
+/// The return addresses above the frame of `ctx`, up to `max`, each as `module+0x…` (the
+/// registered DLL's file name, `image` for an unregistered image such as the main one, bare for
+/// an address outside every image). Never waits for a lock: what it cannot name prints bare.
+unsafe fn callers_line(ctx: *mut u8, max: usize) -> String {
+    let mut line = String::new();
+    let mut buf = CtxBuf::from(ctx);
+    for _ in 0..max {
+        if step(buf.ptr(), 0).is_none() {
+            break;
+        }
+        let ret = Ctx(buf.ptr()).get(CONTEXT_RIP_OFF) as usize;
+        match crate::process::image_base_of_try(ret) {
+            Some(b) => {
+                let name = crate::process::module_name_at_try(b).unwrap_or_else(|| "image".into());
+                line.push_str(&format!(" {name}+{:#x}", ret - b));
+                if name == "gameassembly.dll" {
+                    if let Some(m) = managed_method_at(ret) {
+                        line.push_str(&format!("({m})"));
+                    }
+                }
+            }
+            None => line.push_str(&format!(" {ret:#x}")),
+        }
+    }
+    line
+}
+
+/// The managed method whose compiled code holds `pc`, as `Namespace.Class.Method+0x…`, from a
+/// table of every method's code address built once through the IL2CPP runtime's C API
+/// (`gameassembly.dll` exports). Shared generic code and code the table misses resolve to the
+/// nearest method below, so a name is a hint; `None` before the runtime has a domain, and past
+/// 64 KiB from the nearest method start (the runtime's own C++ code, in the same image).
+fn managed_method_at(pc: usize) -> Option<String> {
+    static TABLE: std::sync::OnceLock<Vec<(usize, String)>> = std::sync::OnceLock::new();
+    if IN_MANAGED_STACK.with(|f| f.get()) {
+        return None;
+    }
+    if TABLE.get().is_none() {
+        IN_MANAGED_STACK.with(|f| f.set(true));
+        let t = managed_method_table();
+        IN_MANAGED_STACK.with(|f| f.set(false));
+        let t = t?;
+        let _ = TABLE.set(t);
+    }
+    let t = TABLE.get()?;
+    let i = t.partition_point(|e| e.0 <= pc);
+    let (start, name) = t.get(i.checked_sub(1)?)?;
+    // Farther than any method body: runtime code (the C++ runtime lives in the same image).
+    (pc - start < 0x10000).then(|| format!("{name}+{:#x}", pc - start))
+}
+
+/// Every method of every loaded assembly with compiled code, sorted by code address.
+fn managed_method_table() -> Option<Vec<(usize, String)>> {
+    use crate::process::{registered_module, ExportRef};
+    use std::ffi::{c_char, CStr};
+    let m = registered_module("gameassembly.dll")?;
+    let e = |n: &str| m.export(ExportRef::Name(n));
+    // SAFETY: the runtime's own C API with the signatures it exports; pointers it returns are
+    // read only when non-NULL.
+    unsafe {
+        let domain_get: unsafe extern "win64" fn() -> usize =
+            std::mem::transmute(e("il2cpp_domain_get")?);
+        let assemblies: unsafe extern "win64" fn(usize, *mut usize) -> *const usize =
+            std::mem::transmute(e("il2cpp_domain_get_assemblies")?);
+        let assembly_image: unsafe extern "win64" fn(usize) -> usize =
+            std::mem::transmute(e("il2cpp_assembly_get_image")?);
+        let class_count: unsafe extern "win64" fn(usize) -> usize =
+            std::mem::transmute(e("il2cpp_image_get_class_count")?);
+        let image_class: unsafe extern "win64" fn(usize, usize) -> usize =
+            std::mem::transmute(e("il2cpp_image_get_class")?);
+        let class_methods: unsafe extern "win64" fn(usize, *mut usize) -> usize =
+            std::mem::transmute(e("il2cpp_class_get_methods")?);
+        let class_name: unsafe extern "win64" fn(usize) -> *const c_char =
+            std::mem::transmute(e("il2cpp_class_get_name")?);
+        let class_ns: unsafe extern "win64" fn(usize) -> *const c_char =
+            std::mem::transmute(e("il2cpp_class_get_namespace")?);
+        let method_name: unsafe extern "win64" fn(usize) -> *const c_char =
+            std::mem::transmute(e("il2cpp_method_get_name")?);
+        let text = |p: *const c_char| {
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        let domain = domain_get();
+        if domain == 0 {
+            return None;
+        }
+        let mut n = 0usize;
+        let list = assemblies(domain, &mut n);
+        if list.is_null() {
+            return None;
+        }
+        let mut t = Vec::new();
+        for a in 0..n {
+            let image = assembly_image(*list.add(a));
+            if image == 0 {
+                continue;
+            }
+            for c in 0..class_count(image) {
+                let k = image_class(image, c);
+                if k == 0 {
+                    continue;
+                }
+                let ns = text(class_ns(k));
+                let cn = text(class_name(k));
+                let mut iter = 0usize;
+                loop {
+                    let mi = class_methods(k, &mut iter);
+                    if mi == 0 {
+                        break;
+                    }
+                    // MethodInfo: the code address is its first word.
+                    let code = (mi as *const usize).read_unaligned();
+                    if code != 0 {
+                        let sep = if ns.is_empty() { "" } else { "." };
+                        t.push((code, format!("{ns}{sep}{cn}.{}", text(method_name(mi)))));
+                    }
+                }
+            }
+        }
+        t.sort_by_key(|e| e.0);
+        t.dedup_by_key(|e| e.0);
+        Some(t)
+    }
 }
 
 /// What the title's top-level filter says: `-1` continue, `1` execute handler (terminate), `0`

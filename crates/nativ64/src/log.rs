@@ -6,6 +6,8 @@
 //! - `seh`: every exception as its dispatch starts (software ones included, which
 //!   `NATIV64_TRACE_FAULTS` does not see);
 //! - `crt`: every invalid parameter the C runtime rejects;
+//! - `file`: every `CreateDirectory*` call and every `CreateFile*` that fails, with the path
+//!   and the error;
 //! - `all`: every channel.
 
 use std::fmt;
@@ -14,6 +16,7 @@ use std::sync::OnceLock;
 pub(crate) const DEBUG: u8 = 1;
 pub(crate) const SEH: u8 = 2;
 pub(crate) const CRT: u8 = 4;
+pub(crate) const FILE: u8 = 8;
 
 /// The channels named in `spec`; unknown names are ignored.
 fn parse(spec: &str) -> u8 {
@@ -22,7 +25,8 @@ fn parse(spec: &str) -> u8 {
             "debug" => DEBUG,
             "seh" => SEH,
             "crt" => CRT,
-            "all" => DEBUG | SEH | CRT,
+            "file" => FILE,
+            "all" => DEBUG | SEH | CRT | FILE,
             _ => 0,
         }
     })
@@ -62,7 +66,8 @@ mod tests {
         assert_eq!(parse(""), 0);
         assert_eq!(parse("debug"), DEBUG);
         assert_eq!(parse("seh, crt"), SEH | CRT);
-        assert_eq!(parse("all"), DEBUG | SEH | CRT);
+        assert_eq!(parse("all"), DEBUG | SEH | CRT | FILE);
+        assert_eq!(parse("file"), FILE);
         assert_eq!(parse("nope,,1"), 0);
         assert_eq!(At(0x1234).to_string(), "0x1234");
     }

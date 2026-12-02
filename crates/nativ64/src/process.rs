@@ -103,6 +103,17 @@ pub fn registered_module_at(base: usize) -> Option<RegisteredModule> {
         .cloned()
 }
 
+/// The file name of the registered module at `base`, without waiting for the module table
+/// (exception logging may run while it is held): `None` then.
+pub(crate) fn module_name_at_try(base: usize) -> Option<String> {
+    let v = match MODULES.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    v.iter().find(|m| m.base == base).map(|m| m.name.clone())
+}
+
 static IMAGE_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Records that the image mapped at `base` spans `size` bytes (the main image and every guest
