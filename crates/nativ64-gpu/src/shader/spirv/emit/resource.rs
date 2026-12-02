@@ -3390,15 +3390,6 @@ impl<'a> Tr<'a> {
                     .then_some(0)
             }
         };
-        // A storage view exposes just one mip. Until explicit mip access on that binding
-        // is implemented, a run-time tag cannot make an ambiguous *_mip access safe.
-        if kind.is_none() && mip {
-            let slot = match origin {
-                Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
-                None => "a dynamic or merged table slot".into(),
-            };
-            return refuse(&format!("an image whose table slot no used-resource row names: {name} at +{:#x}, {slot}; SRV/UAV kind is unproved", c.inst.instr.at));
-        }
         if let Some(kind) = kind {
             if (store && kind != 3) || !matches!(kind, 0 | 3) {
                 return refuse(&format!("{name} on a resource of kind {kind}"));
