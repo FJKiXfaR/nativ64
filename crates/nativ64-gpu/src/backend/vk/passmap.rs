@@ -285,6 +285,9 @@ pub(super) struct PassMap {
     pages: HashMap<u64, bool>,
     /// Why the command being recorded was skipped.
     skipped: Option<String>,
+    /// Why a root table found no view: descriptors on unreadable pages, not views, views
+    /// without a place.
+    probe: std::cell::Cell<[u32; 3]>,
     /// Resources named so far, so each keeps one short name in the file.
     names: HashMap<ImageKey, usize>,
 }
@@ -440,6 +443,13 @@ impl VkBackend<'_> {
         };
         let mut found: Vec<Operand> = Vec::new();
         let mut add = |out: bool, slot: String, place: Option<Place>| {
+            if place.is_none() {
+                self.pm.probe.set({
+                    let mut p = self.pm.probe.get();
+                    p[2] += 1;
+                    p
+                });
+            }
             if let Some(place) = place {
                 if !found.iter().any(|o| o.out == out && o.place == place) {
                     found.push(Operand { out, slot, place });
@@ -447,10 +457,24 @@ impl VkBackend<'_> {
             }
         };
         // Descriptors are 32 bytes at a 32 byte alignment: none straddles a page.
+        let probe = &self.pm.probe;
+        let bump = |i: usize| {
+            let mut p = probe.get();
+            p[i] += 1;
+            probe.set(p);
+        };
         let mut read = |at: u64| {
             let page = at & !4095;
             let ok = *pages.entry(page).or_insert_with(|| readable(page));
-            ok.then(|| view(at)).flatten()
+            if !ok {
+                bump(0);
+                return None;
+            }
+            let v = view(at);
+            if v.is_none() {
+                bump(1);
+            }
+            v
         };
         match &pd.root {
             Some(rs) => {
@@ -523,6 +547,7 @@ impl VkBackend<'_> {
     fn operands_of(&mut self, pd: Option<&PipelineData>) -> Vec<Operand> {
         let Some(pd) = pd else { return Vec::new() };
         let mut pages = std::mem::take(&mut self.pm.pages);
+        self.pm.probe.set([0; 3]);
         let found = self.root_operands(pd, &mut pages);
         self.pm.pages = pages;
         found
@@ -975,6 +1000,32 @@ impl VkBackend<'_> {
         let operands = match c {
             Command::Dispatch { .. } | Command::ExecuteIndirect { .. } => {
                 let mut v = self.operands_of(pd);
+                if let Command::ExecuteIndirect {
+                    arguments,
+                    offset,
+                    count,
+                    count_offset,
+                    ..
+                } = c
+                {
+                    for (slot, res, at) in [
+                        ("indirect arguments", *arguments, *offset),
+                        ("indirect count", *count, *count_offset),
+                    ] {
+                        if res != 0 {
+                            if let Some((_, a)) = info_of_checked(res as *mut _) {
+                                v.push(Operand {
+                                    out: false,
+                                    slot: slot.into(),
+                                    place: Place::Buffer {
+                                        address: a + at,
+                                        size: 256,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
                 if pd.is_some_and(|pd| pd.graphics.is_some()) {
                     v.extend(self.attachments());
                 }
@@ -993,8 +1044,11 @@ impl VkBackend<'_> {
         if let (Command::Dispatch { .. }, Some(pd), true) = (c, pd, operands.is_empty()) {
             let parameters = pd.root.as_ref().map(|r| &r.parameters);
             let t = format!(
-                "  no declared view: root signature {parameters:?}\n  arguments {:?}",
-                self.draw.list.croot
+                "  no declared view: root signature {parameters:?}\n  arguments {:?}\n  descriptors: {} on unreadable pages, {} not views, {} views without a place",
+                self.draw.list.croot,
+                self.pm.probe.get()[0],
+                self.pm.probe.get()[1],
+                self.pm.probe.get()[2]
             );
             self.pm.text(t);
         }

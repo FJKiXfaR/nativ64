@@ -1253,12 +1253,26 @@ fn build_compute(
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
+    let mut required = 0u32;
     let (mut words, static_samplers, rows) = match injected {
         Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t = super::tcache::translate_stage(bytes, &cs, gpu.subgroups.size, gpu.host())?;
+            let host = gpu.subgroups.size;
+            let t = match super::tcache::translate_stage(bytes, &cs, host, gpu.host()) {
+                // a wave32 program on a host that defaults to wider subgroups: run it on 32
+                // (the cache key carries the subgroup size, so each choice has its own entry)
+                Err(e)
+                    if host != 32
+                        && e.contains("a wave32 program")
+                        && gpu.subgroups.compute_can_require(32) =>
+                {
+                    required = 32;
+                    super::tcache::translate_stage(bytes, &cs, 32, gpu.host())?
+                }
+                t => t?,
+            };
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
             }
@@ -1278,13 +1292,17 @@ fn build_compute(
         let module = d
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
             .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
+        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(required);
+        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        if required != 0 {
+            stage_info = stage_info.push_next(&mut size);
+        }
         let info = vk::ComputePipelineCreateInfo::default()
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main"),
-            )
+            .stage(stage_info)
             .layout(layouts.layout);
         let made = d.create_compute_pipelines(gpu.pipeline_cache(), &[info], None);
         d.destroy_shader_module(module, None);

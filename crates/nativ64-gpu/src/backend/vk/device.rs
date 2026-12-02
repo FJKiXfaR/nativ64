@@ -658,7 +658,8 @@ impl Gpu {
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .shader_demote_to_helper_invocation(true);
+            .shader_demote_to_helper_invocation(true)
+            .subgroup_size_control(have_f.f13.subgroup_size_control != 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core);
         // SAFETY: query on a physical device of this instance.
         let have =

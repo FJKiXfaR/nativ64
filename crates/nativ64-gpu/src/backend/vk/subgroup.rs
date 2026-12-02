@@ -49,13 +49,19 @@ pub(crate) struct Subgroups {
     quad_in_all_stages: bool,
     /// `VK_KHR_shader_maximal_reconvergence` and its feature are there.
     pub max_reconvergence: bool,
+    /// The sizes a compute stage may be made to run at (`VK_EXT_subgroup_size_control`, core in
+    /// Vulkan 1.3): `(min, max)`, or `(0, 0)` when it cannot be asked.
+    compute_sizes: (u32, u32),
 }
 
 impl Subgroups {
     /// `phys` must be a Vulkan 1.2 device or later.
     pub(crate) fn query(instance: &Instance, phys: vk::PhysicalDevice) -> Subgroups {
         let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut p11)
+            .push_next(&mut p13);
         let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
         // SAFETY: queries on a physical device of this instance; the feature struct is only
         // chained when the device has its extension.
@@ -79,7 +85,22 @@ impl Subgroups {
             operations: p11.subgroup_supported_operations,
             quad_in_all_stages: p11.subgroup_quad_operations_in_all_stages != 0,
             max_reconvergence: mr.shader_maximal_reconvergence != 0,
+            compute_sizes: if p13
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            {
+                (p13.min_subgroup_size, p13.max_subgroup_size)
+            } else {
+                (0, 0)
+            },
         }
+    }
+
+    /// Whether a compute stage can be made to run at exactly `size` invocations per subgroup
+    /// (a wave32 program on a host whose default is 64: AMD RDNA runs both).
+    pub(crate) fn compute_can_require(&self, size: u32) -> bool {
+        let (min, max) = self.compute_sizes;
+        min != 0 && (min..=max).contains(&size) && size.is_power_of_two()
     }
 
     /// The first requirement the device does not meet.
@@ -190,7 +211,21 @@ mod tests {
             operations: OPERATIONS.iter().fold(Default::default(), |a, o| a | o.0),
             quad_in_all_stages: false,
             max_reconvergence: true,
+            compute_sizes: (0, 0),
         }
+    }
+
+    #[test]
+    fn a_compute_size_can_be_required_only_inside_the_device_range() {
+        let mut s = all();
+        assert!(!s.compute_can_require(32), "no range: cannot be asked");
+        s.compute_sizes = (32, 64);
+        assert!(s.compute_can_require(32));
+        assert!(s.compute_can_require(64));
+        assert!(!s.compute_can_require(16));
+        assert!(!s.compute_can_require(128));
+        s.compute_sizes = (64, 64);
+        assert!(!s.compute_can_require(32));
     }
 
     fn inst(op: Op, operands: &[u32]) -> Vec<u32> {
