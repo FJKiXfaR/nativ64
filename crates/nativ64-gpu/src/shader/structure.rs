@@ -1009,6 +1009,38 @@ fn enter_blocker(f: &Func, d: BlockId, j: Option<BlockId>) -> Option<String> {
     None
 }
 
+/// The first EXEC write of `region` that is not a narrowing of an earlier EXEC (`s_mov exec, -1`,
+/// `s_or exec, ...`), as `name at +offset`.
+///
+/// A `BranchKind::Enter` region also runs in the console waves that skipped it, whose EXEC is
+/// empty: only a write derived from the EXEC they hold keeps them idle, a reset from a
+/// constant would make them do the work.
+fn exec_reset(f: &Func, s: &Structured, region: &[BlockId]) -> Option<String> {
+    let entry: HashSet<Val> = f
+        .args
+        .iter()
+        .filter(|(r, _)| is_exec(*r))
+        .map(|&(_, v)| v)
+        .collect();
+    let derived = |v: &Val| entry.contains(v) || s.masks.within.contains_key(v);
+    region
+        .iter()
+        .flat_map(|&b| &f.blocks[b].insts)
+        .find(|i| {
+            // a constant EXEC is folded into the uses that follow its write, so look at both
+            i.dsts.iter().any(|&(r, v)| is_exec(r) && !derived(&v))
+                || i.imps.iter().any(|(r, src)| {
+                    is_exec(*r)
+                        && match src {
+                            Src::Val(v) => !derived(v),
+                            Src::Const(c) => *c != 0,
+                            _ => false,
+                        }
+                })
+        })
+        .map(|i| format!("{} at +{:#x}", i.instr.name(), i.instr.at))
+}
+
 /// The first scalar memory read of `region` whose address depends on a cross-lane read
 /// (`v_readfirstlane`, a waterfall, a first set bit), as `name at +offset`.
 ///
@@ -1123,6 +1155,11 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
         } else if kind.is_none() && barrier && l.compute && exact {
             why = wide_blocker(f, s, &region, true, true, true)
                 .or_else(|| enter_blocker(f, d, j))
+                .or_else(|| {
+                    exec_reset(f, s, &region).map(|w| {
+                        format!("{w} sets EXEC from something other than the entry EXEC")
+                    })
+                })
                 .or_else(|| {
                     cross_lane_address(f, s, &region).map(|w| {
                         format!("{w} reads an address from a cross-lane read a skipped wave would leave stale")

@@ -8973,6 +8973,21 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn an_entered_region_refuses_an_exec_reset_from_a_constant() {
+        let reset = ["s_mov_b32 exec_lo, -1", "v_mov_b32 v1, 1"];
+        // a skipped wave would get lanes back and run the region's work
+        let p = cs_checked_barrier(true, 256, &reset, &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(
+            e.contains("v_mov_b32 at +") && e.contains("entry EXEC"),
+            "{e}"
+        );
+        // without it the region is entered everywhere
+        let p = cs_checked_barrier(true, 256, &reset[1..], &[STORE_V1]);
+        translate_on(&p, 32).unwrap();
+    }
+
+    #[test]
     fn first_lane_reads_and_first_set_bits_run_in_subgroup_wide_regions() {
         let body32 = [
             "v_readfirstlane_b32 s5, v1",
