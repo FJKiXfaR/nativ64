@@ -284,7 +284,7 @@ pub(crate) fn missing_error(path: &str) -> u32 {
 }
 
 /// Windows wildcard match (`*`, `?`), ignoring case; `*.*` matches every name.
-fn wild_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn wild_match(pattern: &str, name: &str) -> bool {
     let pat: Vec<char> = if pattern == "*.*" {
         vec!['*']
     } else {

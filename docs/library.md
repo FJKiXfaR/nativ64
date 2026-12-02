@@ -87,6 +87,10 @@ dispatch starts (software ones too) with its callers (return addresses as `modul
 invalid parameter the C runtime rejects with the nativ64 function that raised it, `file` prints each
 `CreateDirectoryW` call and each failed `CreateFileW` with its path and error, `all` turns on every channel.
 
+`ntdll` (`src/ntdll.rs`) has `NtQueryDirectoryFile`, which a .NET runtime's directory enumeration P/Invokes: it
+lists the directory a `CreateFileW` handle opened (host entries of that directory, `.` and `..` first, the rest sorted),
+for information classes 1-3, synchronously (event and APC ignored), with the optional wildcard pattern of the first call.
+
 `steam_api64` (`src/steam_api64.rs`) is an offline Steamworks client: `SteamAPI_Init` succeeds, the title is
 reported as started by Steam, interface getters return a zeroed object, `GetSteamID` returns one fixed local account,
 name/language/country getters return text, and any other `Steam*` function `GetProcAddress` asks for is a no-op

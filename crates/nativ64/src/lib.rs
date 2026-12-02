@@ -69,6 +69,7 @@ pub mod keyboard;
 mod log;
 pub mod mmdevapi;
 pub mod msvcp140;
+pub mod ntdll;
 pub mod output;
 pub mod paths;
 pub mod printf;
@@ -176,6 +177,7 @@ pub static TABLES: &[&[Export]] = &[
     xapu::EXPORTS,
     xgameruntime::EXPORTS,
     steam_api64::EXPORTS,
+    ntdll::EXPORTS,
 ];
 
 /// Every registered export (each function appears once per module name it is known under).
