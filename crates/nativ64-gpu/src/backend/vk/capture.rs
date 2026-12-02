@@ -3,7 +3,7 @@
 //! `NATIV64_CAPTURE_FRAME=<n>` arms it: the window opens right after the present that brings
 //! the presented-frame count to `n` or more, and closes after the next present, which writes
 //! the objects and ends the capture (one per run). `NATIV64_CAPTURE_DIR` names the directory
-//! (default `nativ64-capture-<n>` in the working directory). Unset, the cost is one thread-local
+//! (default `<cache>/nativ64/capture-<n>`, outside any checkout). Unset, the cost is one thread-local
 //! flag read at each execute and note site.
 //!
 //! In the window every read of title memory the backend makes is *noted* (`note(addr, len)`);
@@ -77,11 +77,23 @@ fn env_arm() -> Phase {
     }
     let dir = std::env::var_os("NATIV64_CAPTURE_DIR")
         .filter(|d| !d.is_empty())
-        .map_or_else(
-            || PathBuf::from(format!("nativ64-capture-{n}")),
-            PathBuf::from,
-        );
+        .map_or_else(|| default_dir(n), PathBuf::from);
     Phase::Armed { dir, frame: n }
+}
+
+/// The default capture directory: outside any checkout, so that the title's memory it holds can
+/// never be committed (`$XDG_CACHE_HOME`, else `$HOME/.cache`, else the temporary directory).
+fn default_dir(n: u64) -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|d| !d.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("nativ64").join(format!("capture-{n}"))
 }
 
 /// Notes a read of `len` bytes of title memory at `addr`.

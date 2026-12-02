@@ -890,7 +890,7 @@ in the title run (pool peak, frame time).
 format in `capture/file.rs`) so that a replay tool can run it again without the title. The window
 opens right after the present that brings the presented-frame count to `n` or more and closes
 after the next present; one capture per run, written then. `NATIV64_CAPTURE_DIR=<dir>` names the
-directory (default `nativ64-capture-<n>` in the working directory). Unset, the cost is a
+directory (default `nativ64/capture-<n>` under `$XDG_CACHE_HOME`, else `~/.cache`, outside any checkout). Unset, the cost is a
 thread-local flag read per execute and per read of title memory. A capture is derived from the
 title's memory: keep it out of the repository.
 

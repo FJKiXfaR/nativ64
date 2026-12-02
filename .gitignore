@@ -15,4 +15,4 @@ __pycache__/
 # Rust
 target/
 # Frame captures hold title data: never commit them
-/nativ64-capture-*/
+nativ64-capture-*/
