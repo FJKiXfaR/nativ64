@@ -5459,9 +5459,13 @@ pub(crate) mod stage {
     fn raw_scalar_load_reads_a_root_descriptor_address() {
         let lines = vs_lines(&["s_load_dwordx4 s[0:3], s[8:9], 0x0"]);
         let w = translate(&vs_with(&lines, |_| {}), None);
-        assert_eq!(aligned_loads(&w, 8), 0);
-        // four dwords loaded from the address the two user dwords make, and the root block
-        assert_eq!(count_op(&w, 120), 4 + 1); // OpConvertUToPtr
+        // the window table is looked up first (its three records and the resolved address are
+        // the 8-byte aligned loads); an address no window covers is used as it is, which is
+        // what a root descriptor holds
+        assert_eq!(aligned_loads(&w, 8), 4);
+        // four dwords loaded from the address the two user dwords make, the root block's
+        // window table (three records) and the resolved address
+        assert_eq!(count_op(&w, 120), 4 + 1 + 3); // OpConvertUToPtr
     }
 
     /// The vector registers a sample reads and the exports read.

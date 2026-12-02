@@ -264,10 +264,20 @@ fn from_spill_address(f: &Func, s: Src, depth: u32) -> bool {
             .iter()
             .any(|(_, a)| *a != s && from_spill_address(f, *a, depth + 1)),
         ValDef::Inst { .. } => def_inst(f, v).is_some_and(|i| {
-            i.srcs
-                .iter()
-                .flatten()
-                .any(|a| from_spill_address(f, *a, depth + 1))
+            // a value loaded from memory is data the title put there (a pointer it stored),
+            // not a derivation of the user data's address
+            let n = i.instr.name();
+            let load = n.starts_with("s_load_dword")
+                || n.starts_with("s_buffer_load")
+                || n.starts_with("buffer_load")
+                || n.starts_with("image_load")
+                || n.starts_with("ds_read")
+                || n.starts_with("global_load");
+            !load
+                && i.srcs
+                    .iter()
+                    .flatten()
+                    .any(|a| from_spill_address(f, *a, depth + 1))
         }),
     }
 }
@@ -2290,7 +2300,10 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
-        // a raw load from an address the program has: a root descriptor or computed
+        // A raw load from an address the program has: a root descriptor's device address, or a
+        // console address the title stored in memory (a pointer). The window table turns the
+        // console address into the device one; an address no window covers is used as it is
+        // (that is what a root descriptor holds).
         let (lo, hi) = (self.bits_of(c.srcs[0][0]), self.bits_of(c.srcs[0][1]));
         let (lo, hi) = (self.zext(lo), self.zext(hi));
         let t64 = self.t64();
@@ -2298,6 +2311,11 @@ impl<'a> Tr<'a> {
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
         let base = self.g.op(Op::BitwiseOr, t64, &[lo, hi]);
         let base = self.add64(base, off);
+        let mapped = self.window_lookup(base)?;
+        let zero64 = self.k64(0);
+        let tb = self.g.t_bool();
+        let unmatched = self.g.op(Op::IEqual, tb, &[mapped, zero64]);
+        let base = self.g.op(Op::Select, t64, &[unmatched, base, mapped]);
         for j in 0..n {
             let a = self.add_k64(base, 4 * j as u64);
             out.push(Opd::V(self.bda_u32(a)));
