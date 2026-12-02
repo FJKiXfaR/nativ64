@@ -880,6 +880,10 @@ in the title run (pool peak, frame time).
   of non-zero texels per channel; buffers (first MiB) show their state after the submission. The
   present line lists the planes. Pass numbers written in the arm file keep every row of those
   passes and write their images as PNGs. At most 40000 passes and 768 MiB of samples a submission.
+- Subgroup size: a wave32 compute, task or mesh program the host would refuse on its default
+  subgroups (RADV: 64) is translated for 32 and its pipeline asks for that size
+  (`VK_EXT_subgroup_size_control`, `backend/vk/subgroup.rs`); the pass map lists each indirect
+  execution's argument buffer and says why a dispatch's tables declared no view.
 - `NATIV64_SKIP_TALLY=<frames>` counts the draws, mesh dispatches and dispatches the replay
   skipped, per (kind, pipeline serial and stage hashes, reason with its numbers folded), and every
   `<frames>` presented frames prints the 25 biggest (`skip tally` lines), then starts over: which

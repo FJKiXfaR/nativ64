@@ -929,10 +929,24 @@ fn build(
             }?;
             (a, Some(b))
         }
-        None => (
-            super::tcache::translate_stage(vs_bytes, &vs, gpu.subgroups.size, gpu.host())?,
-            None,
-        ),
+        None => {
+            let host = gpu.subgroups.size;
+            let t = match super::tcache::translate_stage(vs_bytes, &vs, host, gpu.host()) {
+                Err(e)
+                    if mesh
+                        && host != 32
+                        && e.contains("a wave32 program")
+                        && gpu
+                            .subgroups
+                            .can_require(vk::ShaderStageFlags::MESH_EXT, 32) =>
+                {
+                    mesh_size = 32;
+                    super::tcache::translate_stage(vs_bytes, &vs, 32, gpu.host())?
+                }
+                t => t?,
+            };
+            (t, None)
+        }
     };
     if let Some(s) = support {
         let link = ps.as_ref().map(|p| io::link(&vs, p));
