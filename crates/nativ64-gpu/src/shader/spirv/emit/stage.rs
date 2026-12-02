@@ -481,7 +481,40 @@ impl<'a> Tr<'a> {
 
     /// DPP16 row_shr reads lane r-N of each row; choose an active in-range shuffle
     /// index even at the boundary, then apply BOUND_CTRL to that destination.
-    pub(super) fn row_shift(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+    /// Whether this lane's row and bank are enabled by a DPP's masks: the rows are the
+    /// four groups of 16 lanes and the banks the four groups of 4 within a row.
+    fn dpp_enabled(&mut self, row_mask: u8, bank_mask: u8) -> (u32, bool) {
+        let id = self.subgroup_id();
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let four = self.g.k(4);
+        let row = self.g.op(Op::ShiftRightLogical, tu, &[id, four]);
+        let rm = self.g.k(u32::from(row_mask));
+        let rowbit = self.g.op(Op::ShiftRightLogical, tu, &[rm, row]);
+        let one_k = self.g.k(1);
+        let rowbit = self.g.op(Op::BitwiseAnd, tu, &[rowbit, one_k]);
+        let fifteen = self.g.k(15);
+        let lane = self.g.op(Op::BitwiseAnd, tu, &[id, fifteen]);
+        let two = self.g.k(2);
+        let bank = self.g.op(Op::ShiftRightLogical, tu, &[lane, two]);
+        let bm = self.g.k(u32::from(bank_mask));
+        let bankbit = self.g.op(Op::ShiftRightLogical, tu, &[bm, bank]);
+        let one_k = self.g.k(1);
+        let bankbit = self.g.op(Op::BitwiseAnd, tu, &[bankbit, one_k]);
+        let both = self.g.op(Op::BitwiseAnd, tu, &[rowbit, bankbit]);
+        let one = self.g.k(1);
+        let enabled = self.g.op(Op::IEqual, tb, &[both, one]);
+        (enabled, row_mask != 15 || bank_mask != 15)
+    }
+
+    pub(super) fn row_shift(
+        &mut self,
+        x: u32,
+        old: u32,
+        amount: u8,
+        zero: bool,
+        row_mask: u8,
+        bank_mask: u8,
+    ) -> R<u32> {
         if let Some(stage) = &self.stage {
             let group = match stage.io {
                 StageIo::Compute(c) => c.group.iter().product::<u32>(),
@@ -502,14 +535,28 @@ impl<'a> Tr<'a> {
         let safe = self.g.select(inside, source, id);
         let shifted = self.g.shuffle(x, safe);
         let outside = if zero { self.g.k(0) } else { old };
-        Ok(self.g.select(inside, shifted, outside))
+        let permuted = self.g.select(inside, shifted, outside);
+        let (enabled, masked) = self.dpp_enabled(row_mask, bank_mask);
+        Ok(if masked {
+            self.g.select(enabled, permuted, old)
+        } else {
+            permuted
+        })
     }
 
     /// A DPP16 row operation of source 0 within each row of 16 lanes: `row_shl`, `row_ror`,
     /// `row_mirror`, `row_half_mirror`, `row_share` and `row_xmask` (the ISA's control
     /// encodings). Lanes the operation does not source (a left shift past the row) keep the
     /// destination's previous value unless the shift zero-fills.
-    pub(super) fn row_op(&mut self, x: u32, old: u32, ctrl: u16, zero: bool) -> R<u32> {
+    pub(super) fn row_op(
+        &mut self,
+        x: u32,
+        old: u32,
+        ctrl: u16,
+        zero: bool,
+        row_mask: u8,
+        bank_mask: u8,
+    ) -> R<u32> {
         if let Some(stage) = &self.stage {
             let group = match stage.io {
                 StageIo::Compute(c) => c.group.iter().product::<u32>(),
@@ -558,12 +605,18 @@ impl<'a> Tr<'a> {
         };
         let source = self.g.op(Op::BitwiseOr, tu, &[base, in_row]);
         let shifted = self.g.shuffle(x, source);
-        Ok(match inside {
+        let permuted = match inside {
             Some(inside) => {
                 let outside = if zero { self.g.k(0) } else { old };
                 self.g.select(inside, shifted, outside)
             }
             None => shifted,
+        };
+        let (enabled, masked) = self.dpp_enabled(row_mask, bank_mask);
+        Ok(if masked {
+            self.g.select(enabled, permuted, old)
+        } else {
+            permuted
         })
     }
 

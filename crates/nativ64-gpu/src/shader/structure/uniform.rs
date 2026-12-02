@@ -18,11 +18,23 @@ pub enum LaneUse {
     MaskDword,
     /// Reassemble a nonuniform mask dword before a VGPR move.
     MaskWord { half: u8 },
-    /// A full-mask DPP16 right shift within each row of 16, under whole-wave EXEC.
-    RowShift { amount: u8, zero: bool },
-    /// Another full-mask DPP16 row operation (left shift, rotate, mirror, share, xor mask)
-    /// within each row of 16, under whole-wave EXEC; `ctrl` is the DPP control field.
-    RowOp { ctrl: u16, zero: bool },
+    /// A DPP16 right shift within each row of 16, under whole-wave EXEC: the lanes its row
+    /// and bank masks do not enable keep the destination's previous value.
+    RowShift {
+        amount: u8,
+        zero: bool,
+        row_mask: u8,
+        bank_mask: u8,
+    },
+    /// Another DPP16 row operation (left shift, rotate, mirror, share, xor mask) within each
+    /// row of 16, under whole-wave EXEC; `ctrl` is the DPP control field, and the lanes its
+    /// row and bank masks do not enable keep the destination's previous value.
+    RowOp {
+        ctrl: u16,
+        zero: bool,
+        row_mask: u8,
+        bank_mask: u8,
+    },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
@@ -1257,8 +1269,6 @@ pub(super) fn lane_use(
         // source 0 and leaves source 1 alone, so the table can run it on the shifted value.
         if d.kind == crate::shader::gfx10::DppKind::Dpp16
             && (0x111..=0x11f).contains(&d.ctrl)
-            && d.row_mask == 15
-            && d.bank_mask == 15
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
             && exec.len() == if f.wave32 { 1 } else { 2 }
             && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
@@ -1266,6 +1276,8 @@ pub(super) fn lane_use(
             return Some(LaneUse::RowShift {
                 amount: (d.ctrl & 15) as u8,
                 zero: d.bound_ctrl,
+                row_mask: d.row_mask,
+                bank_mask: d.bank_mask,
             });
         }
         // The other row forms are lane permutations within a row of 16 too: the same
@@ -1276,8 +1288,6 @@ pub(super) fn lane_use(
                 d.ctrl,
                 0x101..=0x10f | 0x121..=0x12f | 0x140 | 0x141 | 0x150..=0x15f | 0x160..=0x16f
             )
-            && d.row_mask == 15
-            && d.bank_mask == 15
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
             && exec.len() == if f.wave32 { 1 } else { 2 }
             && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
@@ -1285,6 +1295,8 @@ pub(super) fn lane_use(
             return Some(LaneUse::RowOp {
                 ctrl: d.ctrl,
                 zero: d.bound_ctrl,
+                row_mask: d.row_mask,
+                bank_mask: d.bank_mask,
             });
         }
         return None;

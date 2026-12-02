@@ -1391,7 +1391,12 @@ impl Tr<'_> {
                         self.s.exchange.contains(&i.instr.at),
                     )?));
                 }
-                Some(LaneUse::RowShift { amount, zero }) => {
+                Some(LaneUse::RowShift {
+                    amount,
+                    zero,
+                    row_mask,
+                    bank_mask,
+                }) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a DPP row shift of something that is not a dword");
                     };
@@ -1409,7 +1414,7 @@ impl Tr<'_> {
                     let shifted = if self.s.cooperative {
                         self.cooperative_row(x, old, amount, zero)?
                     } else {
-                        self.row_shift(x, old, amount, zero)?
+                        self.row_shift(x, old, amount, zero, row_mask, bank_mask)?
                     };
                     // the table runs the instruction on the permuted source 0 (source 1, if
                     // any, is untouched by the shift)
@@ -1419,7 +1424,12 @@ impl Tr<'_> {
                     srcs[0][0] = Opd::V(shifted);
                     wave = Wave::Source;
                 }
-                Some(LaneUse::RowOp { ctrl, zero }) => {
+                Some(LaneUse::RowOp {
+                    ctrl,
+                    zero,
+                    row_mask,
+                    bank_mask,
+                }) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a DPP row operation of something that is not a dword");
                     };
@@ -1431,7 +1441,7 @@ impl Tr<'_> {
                         let tu = self.g.t_u32();
                         self.g.load(tu, ptr)
                     };
-                    let shifted = self.row_op(x, old, ctrl, zero)?;
+                    let shifted = self.row_op(x, old, ctrl, zero, row_mask, bank_mask)?;
                     if srcs.is_empty() || srcs[0].is_empty() {
                         return bad("a DPP row operation without a source");
                     }

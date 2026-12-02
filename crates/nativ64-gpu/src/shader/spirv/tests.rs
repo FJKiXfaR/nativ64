@@ -510,19 +510,62 @@ fn interp_wave(
                         lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
                     }
                 }
-                Some(LaneUse::RowShift { amount, zero }) => {
+                Some(LaneUse::RowShift {
+                    amount,
+                    zero,
+                    row_mask,
+                    bank_mask,
+                }) => {
                     let xs: Vec<_> = sts
                         .iter()
                         .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
                         .collect::<Result<_, _>>()?;
                     let old = i.imps.iter().find(|(r, _)| *r == i.dsts[0].0).unwrap().1;
                     for (n, st) in sts.iter_mut().enumerate() {
-                        let x = if n % 16 >= usize::from(amount) {
+                        let enabled =
+                            (row_mask >> (n / 16) & 1) != 0 && (bank_mask >> (n % 16 / 4) & 1) != 0;
+                        let x = if !enabled {
+                            as_u32(rd(&st.env, old)?)
+                        } else if n % 16 >= usize::from(amount) {
                             xs[n - usize::from(amount)]
                         } else if zero {
                             0
                         } else {
                             as_u32(rd(&st.env, old)?)
+                        };
+                        lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
+                    }
+                }
+                Some(LaneUse::RowOp {
+                    ctrl,
+                    zero,
+                    row_mask,
+                    bank_mask,
+                }) => {
+                    let xs: Vec<_> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    let old = i.imps.iter().find(|(r, _)| *r == i.dsts[0].0).unwrap().1;
+                    let n_in = usize::from(ctrl & 15);
+                    for (n, st) in sts.iter_mut().enumerate() {
+                        let enabled =
+                            (row_mask >> (n / 16) & 1) != 0 && (bank_mask >> (n % 16 / 4) & 1) != 0;
+                        let lane = n % 16;
+                        // the source lane within the row, or none when the form leaves it
+                        let source = match ctrl {
+                            0x101..=0x10f if lane + n_in < 16 => Some(lane + n_in),
+                            0x121..=0x12f => Some((lane + 16 - n_in) % 16),
+                            0x140 => Some(15 - lane),
+                            0x141 => Some(lane ^ 8),
+                            0x150..=0x15f => Some(n_in),
+                            0x160..=0x16f => Some(lane ^ n_in),
+                            _ => None,
+                        };
+                        let x = match (enabled, source) {
+                            (true, Some(s)) => xs[n - lane + s],
+                            (true, None) if zero => 0,
+                            _ => as_u32(rd(&st.env, old)?),
                         };
                         lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
                     }
@@ -9821,7 +9864,15 @@ fn full_exec_dpp_right_shifts_keep_their_16_lane_rows() {
         ),
     ] {
         let (fun, st) = wave_ok(&[asm]);
-        assert_eq!(lane_uses(&[asm]), [LaneUse::RowShift { amount, zero }]);
+        assert_eq!(
+            lane_uses(&[asm]),
+            [LaneUse::RowShift {
+                amount,
+                zero,
+                row_mask: 15,
+                bank_mask: 15
+            }]
+        );
         module_of(&fun).unwrap();
         for host in [16, 32, 64] {
             assert!(crate::shader::io::refuse_wave(&fun, &st, host, false).is_ok());
@@ -9852,7 +9903,7 @@ fn full_exec_dpp_right_shifts_keep_their_16_lane_rows() {
 }
 
 #[test]
-fn dpp_row_shifts_under_partial_exec_or_partial_row_masks_stay_refused() {
+fn dpp_row_shifts_under_partial_exec_or_divergence_stay_refused() {
     assert_eq!(
         first_cross_lane(&[
             "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
@@ -9861,10 +9912,20 @@ fn dpp_row_shifts_under_partial_exec_or_partial_row_masks_stay_refused() {
         ]),
         "v_mov_b32 (dpp)"
     );
-    assert_eq!(
-        first_cross_lane(&["v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf",]),
-        "v_mov_b32 (dpp)"
-    );
+    // A partial row mask is accepted: the lanes it disables keep their old value, which the
+    // emitter selects, and the enabled rows shift as usual.
+    let lines = ["v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf"];
+    let (fun, _st) = wave_ok(&lines);
+    match lane_uses(&lines)[0] {
+        LaneUse::RowShift {
+            amount: 1,
+            row_mask: 5,
+            bank_mask: 15,
+            ..
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    module_of(&fun).unwrap();
     assert_eq!(
         first_cross_lane(&[
             "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
