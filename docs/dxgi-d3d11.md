@@ -26,11 +26,31 @@ accepted and dropped, and `GetData` finishes every query at once (event TRUE, ti
 so a title's frame loop runs and presents. `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV load/store
 for every format (engines refuse random-write targets otherwise).
 
-## Next: shaders (DXBC SM5)
+## Shaders (DXBC SM4/SM5)
 
-Design, not started: a DXBC front end (container parser, `SHEX`/`SHDR` token decoder, signatures from
-`ISGN`/`OSGN`/`PCSG`) that emits SPIR-V through the same emitter as the console translator (`shader/`),
-with the D3D11 binding model (b/t/s/u slots mapped onto fixed descriptor sets, constant buffers as
-uniform buffers, resource views bound at draw time). No vkd3d, no dxil-spirv, no Wine. Draws then
-need real buffers, textures and a pipeline cache keyed by (shaders, input layout, states, render
+`crates/nativ64-gpu/src/dxbc/` is the native front end; the shaders reach SPIR-V through the module builder
+of `shader/spirv` (no vkd3d, no dxil-spirv, no Wine).
+
+| File | Role |
+|------|------|
+| `container.rs` | Chunks, signatures (`ISGN`/`OSGN`/`PCSG`/`ISG1`/`OSG1`/`OSG5`), `RDEF` bindings and constant buffers, `STAT`; the checksum is ignored |
+| `decode.rs` | Version and length tokens, opcodes, extended opcode tokens, operands (type, mask/swizzle/scalar selection, modifiers, 1 to 3 index dimensions with relative indices, immediates) and declaration payloads; `customdata` |
+| `disasm.rs` | Text listing |
+| `translate.rs` | Vertex and pixel programs, SM4.x and 5.0, to SPIR-V |
+| `dump.rs` | `NATIV64_DXBC_DUMP=<dir>`: `Create{Vertex,Pixel,Geometry,Hull,Domain,Compute}Shader` write their bytecode to `<dir>/<hash>.dxbc` |
+
+`nativ64-dxbc --disasm <blob|dir>...` lists blobs, `--stats` counts what parses and decodes (stages, models,
+opcode histogram, unknown opcodes), `--spirv --stats` translates every vertex/pixel blob, validates it with
+`spirv-val` and lists the refusals by reason, `--spirv <blob> -o out.spv` writes one module.
+
+Binding model of the translation: constant buffers `b#` are uniform buffers in set 0, textures `t#` sampled
+images in set 1, samplers `s#` samplers in set 2, binding = register. Registers are `vec4` of float bits in
+Private variables (integer instructions bitcast), inputs and outputs follow the declarations and signatures
+(location = register, system values as built-ins), outputs go through shadow registers copied out before
+each return. Control flow is structured (`if`/`else`, `loop`, `break[c]`, `continue[c]`, `ret[c]`, `discard`).
+Refused with a reason: other stages, SM5.1, `switch`, subroutines, UAVs and raw/structured buffers,
+multisampled textures, clip/cull distances, indexed inputs/outputs, doubles, `resinfo`, bit-manipulation and
+atomics opcodes.
+
+Next: draws need real buffers, textures and a pipeline cache keyed by (shaders, input layout, states, render
 targets), reusing `backend/vk`.
