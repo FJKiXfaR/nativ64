@@ -56,12 +56,14 @@ pub mod winmm;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;
+pub mod dwmapi;
 pub mod file_mapping;
 mod filetime;
 pub mod format_message;
 pub mod gameinput;
 pub mod gdi32;
 pub mod handles;
+pub mod hid;
 pub mod imm32;
 mod log;
 pub mod mmdevapi;
@@ -73,6 +75,7 @@ pub mod process;
 mod scanf;
 pub mod secur32;
 pub mod seh;
+pub mod setupapi;
 pub mod shell32;
 mod slots;
 pub mod stall;
@@ -161,6 +164,9 @@ pub static TABLES: &[&[Export]] = &[
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
+    dwmapi::EXPORTS,
+    hid::EXPORTS,
+    setupapi::EXPORTS,
     xapu::EXPORTS,
     xgameruntime::EXPORTS,
 ];
