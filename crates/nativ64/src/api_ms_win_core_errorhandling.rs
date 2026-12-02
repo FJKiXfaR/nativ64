@@ -73,8 +73,12 @@ pub static ASM_EXPORTS: &[crate::Export] = &[
     },
 ];
 
+/// SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX.
+const THREAD_ERROR_MODE_MASK: u32 = 0x1 | 0x2 | 0x8000;
+
 thread_local! {
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
+    static THREAD_ERROR_MODE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Used by other modules to report failures the Windows way.
@@ -92,6 +96,20 @@ win32! {
     }
     Native fn SetErrorMode(mode: u32) -> u32 { ERROR_MODE.swap(mode, Ordering::AcqRel) }
     Native fn GetErrorMode() -> u32 { ERROR_MODE.load(Ordering::Acquire) }
+    // The calling thread's own error mode (0 until set, overriding the process mode); bits other
+    // than the three of Windows are refused with ERROR_INVALID_PARAMETER.
+    Native fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32 {
+        if mode & !THREAD_ERROR_MODE_MASK != 0 {
+            set_last_error(87);
+            return 0;
+        }
+        let prev = THREAD_ERROR_MODE.with(|m| m.replace(mode));
+        if !old.is_null() {
+            *old = prev;
+        }
+        1
+    }
+    Native fn GetThreadErrorMode() -> u32 { THREAD_ERROR_MODE.with(|m| m.get()) }
     // Installs the filter and returns the previous one (Windows semantics).
     Native fn SetUnhandledExceptionFilter(filter: usize) -> usize {
         UNHANDLED_FILTER.swap(filter, Ordering::AcqRel)
@@ -139,6 +157,20 @@ mod tests {
             let first = SetErrorMode(3);
             assert_eq!(SetErrorMode(first), 3);
             assert_eq!(GetErrorMode(), first);
+            SetErrorMode(first);
+
+            // The thread mode is per thread and validated.
+            assert_eq!(GetThreadErrorMode(), 0);
+            let mut old = 99;
+            assert_eq!(SetThreadErrorMode(0x8001, &mut old), 1);
+            assert_eq!(old, 0);
+            assert_eq!(SetThreadErrorMode(0x4, &mut old), 0);
+            assert_eq!(GetLastError(), 87);
+            assert_eq!(GetThreadErrorMode(), 0x8001);
+            std::thread::spawn(|| assert_eq!(GetThreadErrorMode(), 0))
+                .join()
+                .unwrap();
+            assert_eq!(SetThreadErrorMode(0, std::ptr::null_mut()), 1);
         }
     }
 
