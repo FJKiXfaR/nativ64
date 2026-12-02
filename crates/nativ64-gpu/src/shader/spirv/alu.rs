@@ -227,8 +227,10 @@ pub fn non_alu_chunk(i: &Instr) -> Option<u8> {
 }
 
 /// The wave instructions the structurer vets and `exec` runs per lane: a `v_readfirstlane` /
-/// `v_readlane` of a uniform value or a waterfall index is a copy, `v_mbcnt` of -1 is the
-/// console lane index. (Spill slots are handled by the emitter, before the table.)
+/// `v_readlane` of a uniform value or a waterfall index is a copy. `v_mbcnt` reads a
+/// 32-bit word and the console lane index; abstract masks must first be reconstructed
+/// by the emitter. It never reads another lane's registers. (Spill slots are handled
+/// by the emitter, before the table.)
 fn is_wave_exempt(name: &str) -> bool {
     name.starts_with("v_readfirstlane")
         || name.starts_with("v_readlane")
@@ -2936,31 +2938,46 @@ impl<K: Backend> X<'_, K> {
                 data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],
                 scc: None,
             }),
-            // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
+            // Count source bits below the console lane, independently for each half.
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
-                if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {
-                    // the count of a real mask: a ballot (chunk 7c)
+                if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
+                    return Err(self.un());
+                }
+                let (Opd::V(mask), Opd::V(x)) = (self.src(0, 0)?, self.src(1, 0)?) else {
                     return Err(Unsupported {
                         chunk: 7,
-                        op: format!("{name} of a mask"),
+                        op: format!("{name} (mask word or accumulator was not reconstructed)"),
                     });
-                }
+                };
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {
                         chunk: 7,
                         op: format!("{name} (the lane index of a vertex or pixel program)"),
                     });
                 };
-                let x = self.v(1)?;
                 let c32 = self.k(32);
-                let r = if name == "v_mbcnt_lo_u32_b32" {
-                    let l = self.b.ibin(IBin::UMin, lane, c32);
-                    self.b.ibin(IBin::Add, l, x)
+                let count = if name == "v_mbcnt_lo_u32_b32" {
+                    self.b.ibin(IBin::UMin, lane, c32)
                 } else {
                     let l = self.b.ibin(IBin::UMax, lane, c32);
-                    let l = self.b.ibin(IBin::Sub, l, c32);
-                    self.b.ibin(IBin::Add, l, x)
+                    self.b.ibin(IBin::Sub, l, c32)
                 };
+                // Keep the common lane-index idiom as cheap as before.
+                if self.c.inst.srcs[0].first() == Some(&Src::Const(u32::MAX)) {
+                    return Ok(Res::v(self.ib(IBin::Add, count, x)));
+                }
+                // Avoid a shift by 32 even in an unselected SPIR-V expression. At
+                // count=32 the shift is zero; at count=0 select the empty prefix.
+                let shift = self.ib(IBin::Sub, c32, count);
+                let shift = self.and_k(shift, 31);
+                let ones = self.k(u32::MAX);
+                let prefix = self.ib(IBin::Shr, ones, shift);
+                let empty = self.ick(ICmp::Eq, count, 0);
+                let zero = self.k(0);
+                let prefix = self.sel(empty, zero, prefix);
+                let bits = self.ib(IBin::And, mask, prefix);
+                let count = self.b.iun(IUn::BitCount, bits);
+                let r = self.ib(IBin::Add, count, x);
                 Ok(Res::v(r))
             }
             "v_not_b32" => {

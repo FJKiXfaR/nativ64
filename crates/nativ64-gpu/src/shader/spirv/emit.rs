@@ -236,15 +236,6 @@ impl Gen {
         self.op(Op::GroupNonUniformBallotBitCount, t, &[scope, 0, b])
     }
 
-    /// The number of invocations before this one (in host lane order) whose `pred` is set.
-    pub(super) fn ballot_rank(&mut self, pred: u32) -> u32 {
-        let b = self.ballot(pred);
-        let t = self.t_u32();
-        let scope = self.k(3);
-        // 2 exclusive scan
-        self.op(Op::GroupNonUniformBallotBitCount, t, &[scope, 2, b])
-    }
-
     /// The host lane of the first invocation whose `pred` is set.
     pub(super) fn ballot_first(&mut self, pred: u32) -> u32 {
         let b = self.ballot(pred);
@@ -1350,7 +1341,9 @@ impl Tr<'_> {
                 _ => {}
             }
             let lane = match lane_use {
-                Some(LaneUse::LaneIndex { .. }) => self.lane_index(i.instr.wave32)?,
+                Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. }) => {
+                    self.lane_index(i.instr.wave32)?
+                }
                 _ => None,
             };
             let mut srcs = Vec::new();
@@ -1360,6 +1353,26 @@ impl Tr<'_> {
                     v.push(self.read(d)?);
                 }
                 srcs.push(v);
+            }
+            if matches!(
+                lane_use,
+                Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. })
+            ) {
+                let halves = match lane_use {
+                    Some(LaneUse::MbcntMask { halves }) => halves,
+                    _ => [None; 2],
+                };
+                for (operand, half) in halves.into_iter().enumerate() {
+                    if let Some(half) = half {
+                        // Console order, including both host subgroups of a wave64.
+                        let words = self.mask_words_at(i, operand, Some(half))?;
+                        srcs[operand][0] = Opd::V(words[half as usize]);
+                    } else if let Opd::B(bit) = srcs[operand][0] {
+                        // The classifier proved every bit of this word identical.
+                        let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
+                        srcs[operand][0] = Opd::V(self.g.select(bit, ones, zero));
+                    }
+                }
             }
             let mut wave = Wave::None;
             if let Some(LaneUse::Quad { sel }) = lane_use {
@@ -1427,7 +1440,7 @@ impl Tr<'_> {
                     let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
                     wave = Wave::Result(Opd::V(self.g.select(bit, ones, zero)));
                 }
-                Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank { hi: false }) => {
+                Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let bit = self.without_helpers(bit, &i.srcs[0]);
                     let r = if self.s.cooperative {
@@ -1445,13 +1458,7 @@ impl Tr<'_> {
                         match lane_use {
                             Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
                             Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
-                            _ => {
-                                let (Some(x), rank) = (dword(&srcs, 1), self.g.ballot_rank(bit))
-                                else {
-                                    return bad("a mask count that does not start from a dword");
-                                };
-                                self.g.ibin(IBin::Add, rank, x)
-                            }
+                            _ => unreachable!(),
                         }
                     };
                     wave = Wave::Result(Opd::V(r));
@@ -1481,12 +1488,6 @@ impl Tr<'_> {
                     };
                     let flag = if eq { same } else { self.g.bnot(same) };
                     wave = Wave::Result(Opd::B(flag));
-                }
-                Some(LaneUse::Rank { hi: true }) => {
-                    let Some(x) = dword(&srcs, 1) else {
-                        return bad("a mask count that does not start from a dword");
-                    };
-                    wave = Wave::Result(Opd::V(x));
                 }
                 Some(LaneUse::ReadHostLane) => {
                     let (Some(x), Some(lane)) = (dword(&srcs, 0), dword(&srcs, 1)) else {
@@ -1740,14 +1741,19 @@ impl Tr<'_> {
     /// Reassemble both dwords independently: the mask IR repeats the invocation's bit in
     /// each half, but an operand can contain a zero half or two different masks.
     fn mask_words(&mut self, i: &Inst) -> R<[u32; 2]> {
+        let half = match self.s.masks.lanes[&i.instr.at] {
+            LaneUse::MaskWord { half } => Some(half),
+            _ => None,
+        };
+        self.mask_words_at(i, 0, half)
+    }
+
+    fn mask_words_at(&mut self, i: &Inst, operand: usize, half: Option<u8>) -> R<[u32; 2]> {
         let mut bits = [self.g.kb(false); 2];
         let mut uniform_words = [None; 2];
-        for (k, src) in i.srcs[0].iter().enumerate() {
+        for (k, src) in i.srcs[operand].iter().enumerate() {
             let x = self.read(*src)?;
-            let half = match self.s.masks.lanes[&i.instr.at] {
-                LaneUse::MaskWord { half } => half as usize,
-                _ => k,
-            };
+            let half = half.map_or(k, usize::from);
             bits[half] = self.mask_bit(&[x]);
             // A scalar word proved all-zero/all-one also describes absent lanes. A
             // ballot alone would lose those bits in a partial wave.

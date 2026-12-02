@@ -210,7 +210,8 @@ fn takes_lane_mask(name: &str) -> bool {
         || (name.contains("_co_ci_"))
 }
 
-/// Instructions whose result depends on other lanes, whatever their operands.
+/// Instructions requiring lane-use classification. MBCNT is local for numeric
+/// words, but abstract boolean masks need reconstruction before it can count bits.
 pub fn cross_lane_by_nature(i: &Instr) -> bool {
     let n = i.name();
     i.dpp.is_some()
