@@ -22,11 +22,14 @@ use super::replay::{TitleImage, VkBackend};
 use crate::capture::file::{
     bitmap, CaptureWriter, Event, Header, ImageHeader, LiveStats, Objects, GRANULE, PAGE,
 };
+use crate::capture::objects::{
+    CommandSignatureCapture, PipelineCapture, QueryHeapCapture, RootSignatureCapture,
+};
 use crate::d3d12::command::{Command, Rect};
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The most one note covers (bigger is a mistake of the caller, not memory worth copying).
@@ -133,32 +136,45 @@ fn with_live(f: impl FnOnce(&mut Live)) {
     });
 }
 
-/// The objects the commands name that are not in a live set.
+/// The objects the commands name that are not in a live set, snapshotted the first time a
+/// command names them: the title may free one before the window closes, and its vtable word
+/// outlives the free, so a read at close could not tell it from a live object. `None` is an
+/// address that is not one of ours. (An address freed and reused inside the window keeps its
+/// first snapshot: shortcut.)
 #[derive(Default)]
 struct Named {
-    pipelines: BTreeSet<usize>,
-    root_signatures: BTreeSet<usize>,
-    command_signatures: BTreeSet<usize>,
-    query_heaps: BTreeSet<usize>,
+    pipelines: BTreeMap<usize, Option<PipelineCapture>>,
+    root_signatures: BTreeMap<usize, Option<RootSignatureCapture>>,
+    command_signatures: BTreeMap<usize, Option<CommandSignatureCapture>>,
+    query_heaps: BTreeMap<usize, Option<QueryHeapCapture>>,
 }
 
 impl Named {
     fn scan(&mut self, lists: &[Vec<Command>]) {
+        use crate::d3d12::{pipeline, query, rootobj, signature};
         for c in lists.iter().flatten() {
             match c {
                 Command::SetPipeline { pipeline } | Command::ClearState { pipeline } => {
-                    self.pipelines.insert(*pipeline);
+                    self.pipelines
+                        .entry(*pipeline)
+                        .or_insert_with(|| pipeline::snapshot_pipeline(*pipeline));
                 }
                 Command::RootSignature { signature, .. } => {
-                    self.root_signatures.insert(*signature);
+                    self.root_signatures
+                        .entry(*signature)
+                        .or_insert_with(|| rootobj::snapshot_root_signature(*signature));
                 }
                 Command::ExecuteIndirect { signature, .. } => {
-                    self.command_signatures.insert(*signature);
+                    self.command_signatures
+                        .entry(*signature)
+                        .or_insert_with(|| signature::snapshot_command_signature(*signature));
                 }
                 Command::BeginQuery { heap, .. }
                 | Command::EndQuery { heap, .. }
                 | Command::ResolveQueries { heap, .. } => {
-                    self.query_heaps.insert(*heap);
+                    self.query_heaps
+                        .entry(*heap)
+                        .or_insert_with(|| query::snapshot_query_heap(*heap));
                 }
                 _ => {}
             }
@@ -294,7 +310,7 @@ impl Live {
     }
 
     fn objects(&self) -> Objects {
-        use crate::d3d12::{descriptor, pipeline, query, resource, rootobj, signature};
+        use crate::d3d12::{descriptor, resource};
         Objects {
             resources: crate::capture::live_resources()
                 .into_iter()
@@ -304,30 +320,22 @@ impl Live {
                 .into_iter()
                 .filter_map(descriptor::snapshot_heap)
                 .collect(),
-            pipelines: self
-                .named
-                .pipelines
-                .iter()
-                .filter_map(|&o| pipeline::snapshot_pipeline(o))
-                .collect(),
+            pipelines: self.named.pipelines.values().flatten().cloned().collect(),
             root_signatures: self
                 .named
                 .root_signatures
-                .iter()
-                .filter_map(|&o| rootobj::snapshot_root_signature(o))
+                .values()
+                .flatten()
+                .cloned()
                 .collect(),
             command_signatures: self
                 .named
                 .command_signatures
-                .iter()
-                .filter_map(|&o| signature::snapshot_command_signature(o))
+                .values()
+                .flatten()
+                .cloned()
                 .collect(),
-            query_heaps: self
-                .named
-                .query_heaps
-                .iter()
-                .filter_map(|&o| query::snapshot_query_heap(o))
-                .collect(),
+            query_heaps: self.named.query_heaps.values().flatten().cloned().collect(),
             views: descriptor::snapshot_views(),
         }
     }
