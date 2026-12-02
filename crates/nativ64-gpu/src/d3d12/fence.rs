@@ -96,6 +96,7 @@ pub unsafe fn set(this: *mut c_void, value: u64) {
     waiters.retain(|&(wanted, event)| {
         if wanted <= value {
             nativ64::handles::set_event(event);
+            nativ64::stall::disarm_gpu_event(event);
             false
         } else {
             true
@@ -141,8 +142,20 @@ unsafe extern "win64" fn set_event_on_completion(
     if event.is_null() {
         return E_NOTIMPL;
     }
+    // set when a queue's signal, run on the GPU thread, reaches the value: a title thread waiting
+    // on the event waits for that thread (`nativ64::stall`)
+    nativ64::stall::arm_gpu_event(event as usize);
     waiters.push((value, event as usize));
     S_OK
+}
+
+impl Drop for FenceData {
+    fn drop(&mut self) {
+        let waiters = self.waiters.get_mut().unwrap_or_else(|e| e.into_inner());
+        for &(_, event) in waiters.iter() {
+            nativ64::stall::disarm_gpu_event(event);
+        }
+    }
 }
 
 /// Slot 10: the CPU's own `Signal`.
@@ -204,8 +217,19 @@ mod tests {
                 S_OK
             );
             assert_eq!(data(f).waiters.lock().unwrap().len(), 1);
+            assert!(
+                nativ64::stall::waits_for_gpu(&[0x7fff_0001]),
+                "a wait on it waits for the GPU thread"
+            );
             set(f, 4);
             assert!(data(f).waiters.lock().unwrap().is_empty());
+            assert!(!nativ64::stall::waits_for_gpu(&[0x7fff_0001]));
+            // a fence released with a wait still queued leaves no armed event behind
+            assert_eq!(
+                set_event_on_completion(f, 9, 0x7fff_0002 as *mut c_void),
+                S_OK
+            );
+            assert!(nativ64::stall::waits_for_gpu(&[0x7fff_0002]));
             let other = guid(1, 2, 3, [4; 8]);
             let mut out = std::ptr::dangling_mut();
             assert_eq!(
@@ -219,6 +243,7 @@ mod tests {
             );
             XObject::<FenceData>::release(out);
             XObject::<FenceData>::release(f);
+            assert!(!nativ64::stall::waits_for_gpu(&[0x7fff_0002]));
         }
     }
 }

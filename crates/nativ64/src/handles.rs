@@ -659,6 +659,9 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
 
     let mut registered = false;
     let mut slept = false;
+    // an event a GPU-thread signal sets: the title is blocked on that thread (`stall`)
+    let for_gpu = crate::stall::waits_for_gpu(handles);
+    let mut held = None;
     let result = loop {
         let seq = waiter.futex.load(SeqCst);
         let done = if wait_all {
@@ -692,6 +695,9 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
             }
             registered = true;
         }
+        if for_gpu {
+            held.get_or_insert_with(crate::stall::waiting);
+        }
         drop(k);
         futex_wait(&waiter.futex, seq, remaining);
         slept = true;
@@ -703,6 +709,7 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
         }
     }
     drop(k);
+    drop(held);
     result
 }
 
@@ -1116,6 +1123,26 @@ mod tests {
         assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
         assert_eq!(poll(a), WAIT_TIMEOUT);
         assert_eq!(poll(b), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn a_wait_on_an_armed_event_waits_for_the_gpu_thread() {
+        let e = event(false, false);
+        crate::stall::arm_gpu_event(e);
+        let before = crate::stall::waiters();
+        let t = spawn(move || unsafe { WaitForSingleObject(e, INF) });
+        sleep();
+        assert_eq!(crate::stall::waiters(), before + 1);
+        crate::stall::disarm_gpu_event(e);
+        unsafe { SetEvent(e) };
+        assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
+        assert_eq!(crate::stall::waiters(), before);
+        // an unarmed event is any other wait
+        let t = spawn(move || unsafe { WaitForSingleObject(e, INF) });
+        sleep();
+        assert_eq!(crate::stall::waiters(), before);
+        unsafe { SetEvent(e) };
+        assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
     }
 
     #[test]

@@ -11,7 +11,12 @@
 //!
 //! Work marked on the GPU thread ([`mark_gpu_thread`]) holds the title up only while a title
 //! thread is blocked on that thread ([`waiting`]): the title otherwise runs on, and its
-//! sleeps are not stretched for work it does not wait for.
+//! sleeps are not stretched for work it does not wait for. A title thread waiting on an event
+//! that a GPU-thread signal sets ([`arm_gpu_event`], a fence's `SetEventOnCompletion`) is
+//! blocked on that thread too.
+//!
+//! `NATIV64_STALL_TRACE=1` logs every one-second sleep (`watchdog sleep`): how long the title
+//! was held, how long the GPU thread was busy, and whether the sleep was stretched.
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -54,6 +59,11 @@ struct State {
     ended: u64,
     /// The milliseconds of all the busy periods that ended.
     total: u64,
+    /// When the GPU thread's current marked work began (meaningful while `deferred` is not 0),
+    /// waited for or not (traced only).
+    gpu_since: u64,
+    /// The milliseconds of the GPU thread's marked work that ended (traced only).
+    gpu_total: u64,
 }
 
 fn now() -> u64 {
@@ -70,7 +80,13 @@ impl State {
     /// Applies `change`, opening or closing the busy period if it flips `active`.
     fn change(&mut self, at: u64, change: impl FnOnce(&mut State)) {
         let before = self.active();
+        let gpu_before = self.deferred != 0;
         change(self);
+        match (gpu_before, self.deferred != 0) {
+            (false, true) => self.gpu_since = at,
+            (true, false) => self.gpu_total += at.saturating_sub(self.gpu_since),
+            _ => {}
+        }
         match (before, self.active()) {
             (false, true) => self.since = at,
             (true, false) => {
@@ -109,6 +125,16 @@ impl State {
         };
         self.total + running
     }
+
+    /// The milliseconds of the GPU thread's marked work up to `at`, waited for or not.
+    fn gpu_spent(&self, at: u64) -> u64 {
+        let running = if self.deferred != 0 {
+            at.saturating_sub(self.gpu_since)
+        } else {
+            0
+        };
+        self.gpu_total + running
+    }
 }
 
 impl Stalls {
@@ -121,6 +147,8 @@ impl Stalls {
                 since: 0,
                 ended: 0,
                 total: 0,
+                gpu_since: 0,
+                gpu_total: 0,
             }),
             summed: AtomicU64::new(0),
         }
@@ -150,23 +178,31 @@ impl Stalls {
         Waiting { stalls: self }
     }
 
-    /// The time, and the milliseconds spent in calls up to it.
-    fn spent(&self) -> (u64, u64) {
+    /// The time, the milliseconds spent in calls up to it, and those of the GPU thread's work.
+    fn spent(&self) -> (u64, u64, u64) {
         let state = self.state();
         let at = now();
-        (at, state.spent(at))
+        (at, state.spent(at), state.gpu_spent(at))
     }
 
-    fn sleep(&self, duration: Duration) {
+    /// Sleeps `duration`, stretched when a stall overlaps it; whether it was.
+    #[cfg(test)]
+    fn sleep(&self, duration: Duration) -> bool {
+        self.sleep_traced(duration, false)
+    }
+
+    fn sleep_traced(&self, duration: Duration, trace: bool) -> bool {
         let start = Instant::now();
-        let (from, before) = self.spent();
+        let (from, before, gpu_before) = self.spent();
         thread::sleep(duration);
-        let (at, spent, overlap) = {
+        let (at, spent, gpu, waiters, overlap) = {
             let state = self.state();
             let at = now();
             (
                 at,
                 state.spent(at).saturating_sub(before),
+                state.gpu_spent(at).saturating_sub(gpu_before),
+                state.waiters,
                 state.overlap(from, at),
             )
         };
@@ -186,9 +222,18 @@ impl Stalls {
         } else {
             false
         };
+        if trace {
+            eprintln!(
+                "nativ64: watchdog sleep {} ms: title held {spent} ms, GPU thread busy {gpu} ms, \
+                 {waiters} title threads waiting on it, {}",
+                at - from,
+                if stretch { "stretched" } else { "kept" }
+            );
+        }
         if stretch {
             thread::sleep((duration * 2 + MARGIN).saturating_sub(start.elapsed()));
         }
+        stretch
     }
 }
 
@@ -278,6 +323,47 @@ pub fn waiting() -> Waiting<'static> {
     STALLS.waiting()
 }
 
+/// Events that a GPU-thread signal will set, with how many pending signals will set each.
+static GPU_EVENTS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+fn gpu_events() -> MutexGuard<'static, Vec<(usize, u32)>> {
+    GPU_EVENTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Event `h` will be set by a signal the GPU thread reaches (a fence's `SetEventOnCompletion`
+/// for an unreached value): a title thread waiting on it is [`waiting`] for that thread. Each
+/// call is undone by one [`disarm_gpu_event`].
+pub fn arm_gpu_event(h: usize) {
+    let mut events = gpu_events();
+    match events.iter_mut().find(|(e, _)| *e == h) {
+        Some((_, n)) => *n += 1,
+        None => events.push((h, 1)),
+    }
+}
+
+/// The signal an [`arm_gpu_event`] call announced has set `h`, or will never come.
+pub fn disarm_gpu_event(h: usize) {
+    let mut events = gpu_events();
+    if let Some(i) = events.iter().position(|(e, _)| *e == h) {
+        events[i].1 -= 1;
+        if events[i].1 == 0 {
+            events.swap_remove(i);
+        }
+    }
+}
+
+/// Title threads blocked on the GPU thread now.
+#[cfg(test)]
+pub(crate) fn waiters() -> u32 {
+    STALLS.state().waiters
+}
+
+/// Whether a wait on `handles` is a wait for the GPU thread: one of them is armed.
+pub fn waits_for_gpu(handles: &[usize]) -> bool {
+    let events = gpu_events();
+    !events.is_empty() && handles.iter().any(|h| events.iter().any(|(e, _)| e == h))
+}
+
 /// Marks host work that holds the title up, until the guard drops. Not for waits on the GPU,
 /// nor for anything a title bound by it does all the time.
 pub fn busy() -> Busy<'static> {
@@ -287,8 +373,13 @@ pub fn busy() -> Busy<'static> {
 /// `thread::sleep(duration)`, stretched past twice `duration` when a stall overlaps it.
 pub(crate) fn sleep(duration: Duration) {
     static ON: OnceLock<bool> = OnceLock::new();
+    static TRACE: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| enabled(std::env::var("NATIV64_STALL_SHIM").ok().as_deref())) {
-        crate::handles::suspend::blocking(|| STALLS.sleep(duration))
+        let trace =
+            *TRACE.get_or_init(|| std::env::var("NATIV64_STALL_TRACE").is_ok_and(|v| v == "1"));
+        crate::handles::suspend::blocking(|| {
+            STALLS.sleep_traced(duration, trace);
+        })
     } else {
         crate::handles::suspend::blocking(|| thread::sleep(duration))
     }
@@ -383,7 +474,7 @@ mod tests {
                 .collect();
             let mut last = 0;
             while !calls.iter().all(|c| c.is_finished()) {
-                let (at, spent) = stalls.spent();
+                let (at, spent, _) = stalls.spent();
                 assert!(spent >= last, "{spent} after {last}");
                 assert!(spent <= at - from, "{spent} in {} ms", at - from);
                 last = spent;
@@ -503,5 +594,42 @@ mod tests {
             assert!(took < nap * 2, "{took:?}");
         });
         assert_eq!(stalls.summed.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn armed_events_are_counted_per_signal() {
+        // handles no other test uses: the registry is the process's
+        let (a, b) = (0x7ead_0001, 0x7ead_0002);
+        assert!(!waits_for_gpu(&[a, b]));
+        arm_gpu_event(a);
+        arm_gpu_event(a);
+        assert!(waits_for_gpu(&[b, a]));
+        assert!(!waits_for_gpu(&[b]));
+        disarm_gpu_event(a);
+        assert!(waits_for_gpu(&[a]), "one signal still pending");
+        disarm_gpu_event(a);
+        disarm_gpu_event(a); // an extra disarm is ignored
+        assert!(!waits_for_gpu(&[a]));
+    }
+
+    #[test]
+    fn the_gpu_threads_work_is_timed_whether_waited_for_or_not() {
+        let mut s = Stalls::new().state.into_inner().unwrap();
+        s.change(10, |s| s.deferred += 1);
+        assert!(!s.active(), "nobody waits");
+        assert_eq!(s.gpu_spent(30), 20);
+        s.change(40, |s| s.deferred -= 1);
+        assert_eq!(s.gpu_spent(100), 30);
+        assert_eq!(s.spent(100), 0, "not a stall: the title ran on");
+    }
+
+    #[test]
+    fn a_traced_sleep_during_a_waited_stall_is_stretched() {
+        let stalls = Stalls::new();
+        let _busy = stalls.busy(true);
+        let _waiting = stalls.waiting();
+        let t = Instant::now();
+        assert!(stalls.sleep_traced(STALL, true));
+        assert!(t.elapsed() >= STALL * 2 + MARGIN);
     }
 }

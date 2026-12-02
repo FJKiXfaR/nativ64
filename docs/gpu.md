@@ -791,7 +791,10 @@ for that submission: compiling its misses one after the other can hold it for te
   the stretching off, `=force` (diagnostics) stretches every sleep so no detector fires.
   Compiles and imports now run on the GPU thread (see below): they are marked there, and count
   as a stall only while a title thread is blocked on that thread (a full queue, the frame
-  limit, a drain), since the title otherwise runs on and keeps its sleeps.
+  limit, a drain, or a wait on an event a fence's `SetEventOnCompletion` will set: the queue
+  signal that sets it runs on the GPU thread), since the title otherwise runs on and keeps
+  its sleeps. `NATIV64_STALL_TRACE=1` logs each one-second sleep (`watchdog sleep`: title
+  held, GPU thread busy, title threads waiting on it, stretched or kept).
 
 ### Asynchronous queue
 
