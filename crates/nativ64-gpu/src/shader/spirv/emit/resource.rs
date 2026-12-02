@@ -553,10 +553,13 @@ fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
         (8, 1, 0 | 2) => 0xc000_0000, // WIDTH low two bits
         (8, 2, 0 | 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
         (8, 3, 0 | 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
-        (8, 4, 0 | 2) => 0xffff_1fff, // DEPTH, BASE_ARRAY
-        (4, 1, 1) => 0x3fff_0000,     // STRIDE
-        (4, 2, 0 | 1) => u32::MAX,    // NUM_RECORDS
-        (4, 3, 1) => 0x0000_0fff,     // DST_SEL
+        // word 4 is the view record's own twenty-first byte word, returned whole by
+        // `texture_words` (DEPTH, BASE_ARRAY and the bits between them): every bit is the
+        // record's, as the console's T# is the title's own description of that texture.
+        (8, 4, 0 | 2) => u32::MAX,
+        (4, 1, 1) => 0x3fff_0000,  // STRIDE
+        (4, 2, 0 | 1) => u32::MAX, // NUM_RECORDS
+        (4, 3, 1) => 0x0000_0fff,  // DST_SEL
         _ => 0,
     }
 }
