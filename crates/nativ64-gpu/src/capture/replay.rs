@@ -549,6 +549,8 @@ pub fn replay(
         report.planes.push(presents);
         let _ = std::io::stdout().flush();
     }
+    // saved here, not at exit, so that the summary `main` prints is the last output
+    gpu.save_pipeline_cache();
     Ok(report)
 }
 
