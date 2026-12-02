@@ -1481,7 +1481,9 @@ pub(super) fn lane_use(
         });
     }
     if n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32" {
-        return (src(0) == Some(Src::Const(u32::MAX))).then_some(LaneUse::LaneIndex {
+        // the console lane index for an all-ones mask, else the count of the mask's set bits
+        // below this lane: the ALU arm ballots a mask source and counts it
+        return Some(LaneUse::LaneIndex {
             hi: n == "v_mbcnt_hi_u32_b32",
         });
     }

@@ -148,6 +148,9 @@ pub trait Backend {
     /// The f16 in the low half as f32 bits.
     fn unpack_half(&mut self, a: Self::V) -> Self::V;
     fn select(&mut self, c: Self::B, a: Self::V, b: Self::V) -> Self::V;
+    /// The low two dwords of the ballot of `bit` over the subgroup: the lanes whose bit is set,
+    /// as a mask (the title reads a mask as a number this way).
+    fn ballot_words(&mut self, bit: Self::B) -> (Self::V, Self::V);
     fn bnot(&mut self, a: Self::B) -> Self::B;
     fn band(&mut self, a: Self::B, b: Self::B) -> Self::B;
     fn bor(&mut self, a: Self::B, b: Self::B) -> Self::B;
@@ -244,6 +247,9 @@ pub struct Dry;
 impl Backend for Dry {
     type V = ();
     type B = ();
+    fn ballot_words(&mut self, _bit: ()) -> ((), ()) {
+        ((), ())
+    }
     fn k(&mut self, _: u32) {}
     fn mode(&mut self) {}
     fn set_mode(&mut self, _: ()) {}
@@ -534,6 +540,10 @@ impl Backend for Cpu {
     }
     fn bxor(&mut self, a: bool, b: bool) -> bool {
         a ^ b
+    }
+    fn ballot_words(&mut self, bit: bool) -> (u32, u32) {
+        // one invocation per run: lane 0
+        (u32::from(bit), 0)
     }
 }
 
@@ -2948,7 +2958,19 @@ impl<K: Backend> X<'_, K> {
                     });
                 };
                 let carry = self.v(1)?;
-                let mask = self.v(0)?;
+                // a mask source is a per-lane bit in this translation: ballot it into the
+                // dwords the console's mask number has
+                let mask = match self.src(0, 0)? {
+                    Opd::B(bit) => {
+                        let (lo, hi) = self.b.ballot_words(bit);
+                        if name == "v_mbcnt_lo_u32_b32" {
+                            lo
+                        } else {
+                            hi
+                        }
+                    }
+                    Opd::V(v) => v,
+                };
                 let c32 = self.k(32);
                 let one = self.k(1);
                 let low = name == "v_mbcnt_lo_u32_b32";

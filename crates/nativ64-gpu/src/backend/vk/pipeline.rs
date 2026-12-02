@@ -1036,7 +1036,11 @@ fn build(
             return Err("fp16 interpolation needs shaderFloat16 and shaderRoundingModeRTEFloat16, which this device lacks".into());
         }
         if t.memory_addresses {
-            return Err("a stage that reads memory through an address it loaded".into());
+            // The address was loaded from memory, so the host cannot translate it. The import
+            // range guard clamps the reads through it to zero instead of faulting the GPU, so
+            // such a pipeline is replayed (f4c586e3, restored from before the merge that lost
+            // it; the refusal it replaces unskipped 96 of the title's pipelines).
+            log_once("a stage reads memory through an address it loaded: reads are bounded".into());
         }
     }
     // the stages that read their own code (`s_getpc`): the root block names the imported blob
@@ -1398,7 +1402,10 @@ fn build_compute(
             let t = io::translate_stage_on(&cs, &[], None, gpu.subgroups.size, gpu.host())
                 .map_err(|e| e.to_string())?;
             if t.memory_addresses {
-                return Err("a stage that reads memory through an address it loaded".into());
+                // as in the graphics path: bounded reads, not a refusal
+                log_once(
+                    "a stage reads memory through an address it loaded: reads are bounded".into(),
+                );
             }
             if t.code {
                 code_needs.push((2, bytes.to_vec()));

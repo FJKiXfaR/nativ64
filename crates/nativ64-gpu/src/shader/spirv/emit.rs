@@ -373,6 +373,16 @@ impl Gen {
 }
 
 impl Backend for Gen {
+    fn ballot_words(&mut self, bit: u32) -> (u32, u32) {
+        let t = self.t_u32();
+        let scope = self.k(3);
+        self.m.capability(Capability::GroupNonUniformBallot);
+        let tv4 = self.m.global(Op::TypeVector, None, &[t, 4]);
+        let ballot = self.op(Op::GroupNonUniformBallot, tv4, &[scope, bit]);
+        let lo = self.op(Op::CompositeExtract, t, &[ballot, 0]);
+        let hi = self.op(Op::CompositeExtract, t, &[ballot, 1]);
+        (lo, hi)
+    }
     fn mode(&mut self) -> u32 {
         let var = self.mode_var();
         let u = self.t_u32();
