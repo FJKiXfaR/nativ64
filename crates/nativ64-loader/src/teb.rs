@@ -160,6 +160,7 @@ fn process_heap() -> usize {
 /// A thread's TEB. Unmapped on drop (the thread must not touch `gs` afterwards).
 pub struct Teb {
     ptr: *mut u8,
+    stack_lo: usize,
 }
 
 impl Teb {
@@ -176,6 +177,7 @@ impl Teb {
 
 impl Drop for Teb {
     fn drop(&mut self) {
+        nativ64::api_ms_win_core_memory::unregister_stack(self.stack_lo);
         unsafe { libc::munmap(self.ptr.cast(), TEB_SIZE) };
     }
 }
@@ -201,7 +203,11 @@ pub fn install_for_current_thread(stack_base: usize, stack_limit: usize) -> Resu
         unsafe { libc::munmap(ptr.cast(), TEB_SIZE) };
         return Err(LoadError::Os("arch_prctl(ARCH_SET_GS)", e));
     }
-    Ok(Teb { ptr })
+    nativ64::api_ms_win_core_memory::register_stack(stack_limit, stack_base);
+    Ok(Teb {
+        ptr,
+        stack_lo: stack_limit,
+    })
 }
 
 #[cfg(test)]

@@ -791,11 +791,77 @@ pub struct Info {
     pub kind: u32,
 }
 
+/// Guest thread stacks (`lo..hi`, keyed by `lo`), which `VirtualQuery` reports as Windows lays
+/// a stack out rather than as the one big host mapping they are.
+static STACKS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Records a thread's stack so `VirtualQuery` can describe it; see [`stack_info`].
+pub fn register_stack(lo: usize, hi: usize) {
+    STACKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(lo, hi);
+}
+
+/// Forgets the stack that starts at `lo` (the thread is gone).
+pub fn unregister_stack(lo: usize) {
+    STACKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&lo);
+}
+
+/// The lowest page of `lo..hi` the thread has touched (the top page when none is resident yet).
+fn lowest_touched(lo: usize, hi: usize) -> usize {
+    let pages = (hi - lo) / PAGE;
+    let mut v = vec![0u8; pages];
+    // SAFETY: `lo..hi` is the stack mapping of a live thread and `v` holds one byte per page.
+    let r = unsafe { libc::mincore(lo as *mut c_void, hi - lo, v.as_mut_ptr()) };
+    match (r == 0)
+        .then(|| v.iter().position(|&b| b & 1 != 0))
+        .flatten()
+    {
+        Some(i) => lo + i * PAGE,
+        None => hi - PAGE,
+    }
+}
+
+/// A stack as Windows reports it: the pages the thread has touched are committed read-write, the
+/// page below them is its `PAGE_GUARD` page and everything under that is reserved. (A Boehm
+/// collector finds the bottom of a stack by walking pages down while they stay read-write, so a
+/// 64 MiB stack shown as one committed block costs it 16384 queries per thread per collection.)
+fn stack_info(lo: usize, hi: usize, page: usize) -> Info {
+    let top = lowest_touched(lo, hi);
+    let guard = top.saturating_sub(PAGE).max(lo);
+    let (end, state, protect) = if page >= top {
+        (hi, MEM_COMMIT, 0x04)
+    } else if page >= guard {
+        (top, MEM_COMMIT, 0x04 | PAGE_GUARD)
+    } else {
+        (guard, MEM_RESERVE, 0)
+    };
+    Info {
+        base: page,
+        allocation_base: lo,
+        allocation_protect: 0x04,
+        size: end - page,
+        state,
+        protect,
+        kind: MEM_PRIVATE,
+    }
+}
+
 pub fn query(addr: usize) -> Result<Info, u32> {
     if addr > MAX_ADDRESS {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let page = addr & !(PAGE - 1);
+    let stack = STACKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=page)
+        .next_back()
+        .map(|(&lo, &hi)| (lo, hi));
+    if let Some((lo, hi)) = stack.filter(|&(_, hi)| page < hi) {
+        return Ok(stack_info(lo, hi, page));
+    }
     let t = table();
     if let Some(b) = find(&t, page) {
         let r = &t.regions[&b];
@@ -966,6 +1032,60 @@ mod tests {
 
     fn err() -> u32 {
         unsafe { GetLastError() }
+    }
+
+    #[test]
+    fn registered_stack_reads_committed_guard_reserved() {
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a private anonymous mapping, unmapped below.
+        let lo = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        let hi = lo + SIZE;
+        register_stack(lo, hi);
+        // Touch the top 3 pages only.
+        for p in 1..=3 {
+            unsafe { ((hi - p * PAGE) as *mut u8).write_volatile(1) };
+        }
+        let top = query(hi - 1).unwrap();
+        assert_eq!(
+            (top.state, top.protect, top.allocation_base),
+            (MEM_COMMIT, RW, lo)
+        );
+        assert_eq!(top.size, PAGE);
+        let touched = query(hi - 3 * PAGE).unwrap();
+        assert_eq!(
+            (touched.state, touched.protect, touched.size),
+            (MEM_COMMIT, RW, 3 * PAGE)
+        );
+        let guard = query(hi - 4 * PAGE).unwrap();
+        assert_eq!(
+            (guard.state, guard.protect, guard.size),
+            (MEM_COMMIT, RW | PAGE_GUARD, PAGE)
+        );
+        let below = query(lo + 5 * PAGE).unwrap();
+        assert_eq!((below.state, below.protect), (MEM_RESERVE, 0));
+        assert_eq!(below.size, SIZE - 5 * PAGE - 4 * PAGE);
+        // A walk down page by page, as a collector does, stops at the guard page.
+        let (mut p, mut steps) = (hi, 0);
+        loop {
+            let i = query(p - 1).unwrap();
+            steps += 1;
+            if i.protect & PAGE_GUARD != 0 {
+                break;
+            }
+            p = i.base;
+        }
+        assert_eq!(steps, 4);
+        unregister_stack(lo);
+        unsafe { libc::munmap(lo as *mut c_void, SIZE) };
     }
 
     fn mbi(addr: usize) -> [u8; MBI_SIZE] {
