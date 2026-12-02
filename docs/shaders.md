@@ -1041,16 +1041,30 @@ u32 user_high[30]   user dwords 32..61 (compute parameters past the user SGPRs, 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
 required by our backend). A user SGPR read is `user_data[i]`.
 
-**Compute user data past 16.** A compute program has 16 user SGPRs; when its layout puts
-parameters at user dword 16 or later (and no row at dwords 0-1), the program reads them
-through the address in `s[0:1]`, its high dword masked to 40 bits (`s_and_b32 s3, s1, 0xff`),
-user dword 16 at byte 0 **[VIctory, seen]**. The corpus has 52 such programs, whose rows reach
-user dword 46. An `s_load_dword*` through that address (copies of `s0`, `s1` or `s1 & k`,
-constant offset) reads `user_data` / `user_high` of the root block, which holds every user
-dword (`spill_loads`, `spirv/emit/resource.rs`); its results are user data, so a buffer built
-from a root descriptor loaded this way is not a memory address. A computed offset, or one past
-user dword 61, is refused by name. Tables stay in user dwords 0..31 (`table_base`); a scalar load
-that covers a spilled table or heap row is refused, and so is a raw load derived from `s[0:1]`.
+**Compute user data past 16.** When a compute layout puts parameters at user dword 16
+or later and has no row at dwords 0-1, `s[0:1]` is the address of the spilled user data:
+byte zero names user dword 16, with the address's high dword optionally masked to 40 bits.
+`spirv/emit/user_data.rs` recognizes scalar and 64-bit copies, clearing the base's alignment
+bits, and low/high additions whose `s_addc_u32` consumes the matching low-half carry.
+An addition within the base dword needs no carry. It reads `s_load_dword`, `x2`, `x4`, `x8`
+and `x16` from the root block, including computed SGPR offsets with proven unsigned bounds
+(masks, shifts, constant additions and bounded joins). RDNA2 discards the low two bits of
+the base, immediate and SGPR offset **separately**; the immediate is signed, the SGPR offset
+unsigned. The combined immediate/SGPR offset must be nonnegative, and the complete load
+must end by user dword 61.
+An unbounded offset, a range crossing that end, or an address whose displacement cannot be
+proved within the block is refused explicitly; no fallback reads through the original address.
+
+The logical user array is not contiguous physical memory: dwords 0..31 are `user_data` at
+byte 0, and 32..61 are `user_high` at byte 520, after the table addresses, view-table address
+and table reaches. Each loaded dword maps independently, including vectors straddling 31/32;
+metadata is never read as user data. Results retain user-data provenance, so a buffer built
+from a root descriptor loaded this way does not require arbitrary-address translation.
+Table/heap words are read like the corresponding user SGPRs; fixed indices also retain their
+table provenance for later descriptor loads. Tables themselves remain at user dwords 0..31.
+Interpreter tests cover every available constant index at all five widths, computed offsets,
+31/32 crossings, the last dword, component alignment, pointer copies/additions and refusals;
+the emitted modules are checked with `spirv-val`.
 
 **Vertex input.** The console prefixes a fetch routine that loads attribute k's channels into
 VGPR `first + k` **[VIctory]**. Ours: each VS input (stage data) → its `ISG1` row → semantic

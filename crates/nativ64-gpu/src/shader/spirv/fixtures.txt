@@ -1615,3 +1615,29 @@ f2080406	v_add_f32 v2, 1.0, v4
 000008e200000380	buffer_load_format_d16_xyz v[0:1], off, s[12:15], 0
 0000e0e900002380	tbuffer_load_format_d16_x v0, off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT]
 f902007e03140600	v_mov_b32_sdwa v0, v3 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD
+
+# Spilled user-data loads (gfx1013, wave32).
+000304f4080000fa	s_load_dwordx2 s[12:13], s[0:1], 0x8
+901d8dbe	s_bitset1_b32 s13, 16
+089f0687	s_and_b32 s6, s8, 31
+08830687	s_and_b32 s6, s8, 3
+0682068f	s_lshl_b32 s6, s6, 2
+00060080	s_add_u32 s0, s0, s6
+01800182	s_addc_u32 s1, s1, 0
+00840080	s_add_u32 s0, s0, 4
+00c40087	s_and_b32 s0, s0, -4
+000482be	s_mov_b64 s[2:3], s[0:1]
+000400f40000000c	s_load_dword s16, s[0:1], s6
+000404f40000000c	s_load_dwordx2 s[16:17], s[0:1], s6
+000408f40000000c	s_load_dwordx4 s[16:19], s[0:1], s6
+00040cf40000000c	s_load_dwordx8 s[16:23], s[0:1], s6
+000410f40000000c	s_load_dwordx16 s[16:31], s[0:1], s6
+010400f4b40000fa	s_load_dword s16, s[2:3], 0xb4
+1002027e	v_mov_b32_e32 v1, s16
+000078e000010380	buffer_store_dwordx4 v[1:4], off, s[12:15], 0
+088f0687	s_and_b32 s6, s8, 15
+080386be	s_mov_b32 s6, s8
+01800187	s_and_b32 s1, s1, 0
+c40386be	s_mov_b32 s6, -4
+020420f4100000fa	s_buffer_load_dword s16, s[4:7], 0x10
+06840680	s_add_u32 s6, s6, 4

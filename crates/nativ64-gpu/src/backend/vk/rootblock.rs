@@ -8,9 +8,9 @@
 //! u64 view_table      at 384   device address of the view table
 //! u32 table_reach[32] at 392   per table: the bytes imported from `table_base[n]` on (a slot
 //!                              past them was never written: the shader reads it as no view)
-//! u32 user_high[30]   at 520   user dwords 32..62: a compute program reads its parameters
+//! u32 user_high[30]   at 520   user dwords 32..61: a compute program reads its parameters
 //!                              past the 16 user SGPRs from memory, up to user dword 46 in
-//!                              the first title (`spill_loads`, `shader/spirv/emit/resource.rs`)
+//!                              observed layouts (`shader/spirv/emit/user_data.rs`)
 //! ```
 //!
 //! A row of the layout (`first dword` = SGPR n, `user sgprs` = count, `slot` = root parameter)

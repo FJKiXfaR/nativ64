@@ -60,8 +60,8 @@ pub(in crate::shader::spirv) struct Analysis {
     /// translate (`Translated::memory_addresses`).
     memory_addresses: bool,
     /// The SMEM loads that read user dwords past the 16 user SGPRs of a compute program
-    /// (`spill_loads`) → the first user dword each reads.
-    spill_loads: HashMap<(usize, usize), u32>,
+    /// (`user_data::loads`) and their proven root-block ranges.
+    spill_loads: HashMap<(usize, usize), super::user_data::Load>,
     /// The values those loads define: user data, like the user SGPRs.
     spilled: HashSet<Val>,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
@@ -164,90 +164,6 @@ fn reads_memory_addresses(f: &Func, a: &Analysis) -> bool {
     false
 }
 
-/// `s` with the scalar copies (`s_mov_b32`) it went through taken off.
-fn uncopied(f: &Func, mut s: Src) -> Src {
-    for _ in 0..24 {
-        let Src::Val(v) = s else {
-            break;
-        };
-        match def_inst(f, v) {
-            Some(i) if i.instr.name() == "s_mov_b32" => {
-                match i.srcs.first().and_then(|w| w.first()) {
-                    Some(x) => s = *x,
-                    None => break,
-                }
-            }
-            _ => break,
-        }
-    }
-    s
-}
-
-/// The entry value of user SGPR `n`.
-fn is_user_arg(f: &Func, s: Src, n: u16) -> bool {
-    matches!(s, Src::Val(v)
-        if f.vals[v.0 as usize].def == ValDef::Arg && f.vals[v.0 as usize].reg == Reg::S(n))
-}
-
-/// Compute programs get 16 user SGPRs: one whose layout puts parameters past them reads those
-/// through the address in user dwords 0-1 (its high dword masked to 40 bits), user dword 16 at
-/// byte 0 (VIctory `resource.rs`, `spill_loads`: facts only). `spill` says the stage is such a
-/// program. The SMEM loads through that address, with the first user dword each reads; the
-/// root block holds every user dword (`backend/vk/rootblock.rs`), so the loads read it there.
-fn spill_loads(f: &Func, spill: bool, tables: &BTreeSet<u16>) -> R<HashMap<(usize, usize), u32>> {
-    let mut out = HashMap::default();
-    if !spill {
-        return Ok(out);
-    }
-    for (b, blk) in f.blocks.iter().enumerate() {
-        for (k, i) in blk.insts.iter().enumerate() {
-            let name = i.instr.name();
-            if i.instr.enc != Enc::Smem || !name.starts_with("s_load_dword") {
-                continue;
-            }
-            let Some(&[lo, hi]) = i.srcs.first().map(Vec::as_slice) else {
-                continue;
-            };
-            let hi = uncopied(f, hi);
-            let masked = match hi {
-                Src::Val(v) => def_inst(f, v).is_some_and(|d| {
-                    d.instr.name() == "s_and_b32"
-                        && matches!(d.srcs.as_slice(),
-                            [x, y] if matches!((x.first(), y.first()),
-                                (Some(a), Some(Src::Const(_))) | (Some(Src::Const(_)), Some(a))
-                                    if is_user_arg(f, uncopied(f, *a), 1)))
-                }),
-                _ => false,
-            };
-            if !is_user_arg(f, uncopied(f, lo), 0) || !(masked || is_user_arg(f, hi, 1)) {
-                continue;
-            }
-            let soff = match i.srcs.get(1).and_then(|s| s.first()) {
-                None => 0,
-                Some(Src::Const(c)) => i64::from(*c as i32),
-                Some(_) => return refuse("a computed offset into the user data past 16"),
-            };
-            let byte = i64::from(i.instr.mem.offset) + soff;
-            let dwords = i.dsts.len() as i64;
-            let end = 32 + i64::from(super::stage::USER_HIGH_DWORDS);
-            if byte < 0 || byte % 4 != 0 || 16 + byte / 4 + dwords > end {
-                return refuse("a load of user data outside the root block's user dwords");
-            }
-            // a table or heap row holds the low half of an address the root block carries in
-            // full: read as a plain dword it would be the truncated address
-            let first = 16 + byte / 4;
-            if tables
-                .iter()
-                .any(|&t| (first..first + dwords).contains(&i64::from(t)))
-            {
-                return refuse("a load of a descriptor table row past the 16 user SGPRs");
-            }
-            out.insert((b, k), 16 + (byte / 4) as u32);
-        }
-    }
-    Ok(out)
-}
-
 /// Whether `s` is computed from user dwords 0 or 1, the address of a spilling program's user data.
 fn from_spill_address(f: &Func, s: Src, depth: u32) -> bool {
     let Src::Val(v) = s else {
@@ -281,7 +197,13 @@ fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
 
 /// The table user SGPR whose value `s` is plus an offset: the SGPR itself, copies, additions
 /// of anything to such a value, phis whose inputs all agree.
-fn table_of(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<u16> {
+fn table_of(
+    f: &Func,
+    tables: &BTreeSet<u16>,
+    spills: &HashMap<(usize, usize), super::user_data::Load>,
+    s: Src,
+    depth: u32,
+) -> Option<u16> {
     let Src::Val(v) = s else {
         return None;
     };
@@ -289,6 +211,16 @@ fn table_of(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<u16>
         return None;
     }
     let info = f.vals[v.0 as usize];
+    if let ValDef::Inst { block, index } = info.def {
+        if let Some(first) = spills.get(&(block, index)).and_then(|load| load.first) {
+            let j = f.blocks[block].insts[index]
+                .dsts
+                .iter()
+                .position(|d| d.1 == v)?;
+            let n = (first + j as u32) as u16;
+            return tables.contains(&n).then_some(n);
+        }
+    }
     match info.def {
         ValDef::Arg => match info.reg {
             Reg::S(n) if tables.contains(&n) => Some(n),
@@ -300,7 +232,7 @@ fn table_of(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<u16>
                 if *a == s {
                     continue;
                 }
-                let n = table_of(f, tables, *a, depth + 1)?;
+                let n = table_of(f, tables, spills, *a, depth + 1)?;
                 if found.is_some_and(|x| x != n) {
                     return None;
                 }
@@ -315,9 +247,9 @@ fn table_of(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<u16>
             }
             let at = |a: usize| i.srcs.get(a).and_then(|s| s.first()).copied();
             match i.instr.name() {
-                "s_mov_b32" => table_of(f, tables, at(0)?, depth + 1),
-                "s_add_u32" | "s_add_i32" => table_of(f, tables, at(0)?, depth + 1)
-                    .or_else(|| table_of(f, tables, at(1)?, depth + 1)),
+                "s_mov_b32" => table_of(f, tables, spills, at(0)?, depth + 1),
+                "s_add_u32" | "s_add_i32" => table_of(f, tables, spills, at(0)?, depth + 1)
+                    .or_else(|| table_of(f, tables, spills, at(1)?, depth + 1)),
                 _ => None,
             }
         }
@@ -326,7 +258,13 @@ fn table_of(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<u16>
 
 /// The table user SGPR whose value `s` is and the constant added to it: `table_of` where
 /// every addition is of a constant.
-fn table_addend(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<(u16, u32)> {
+fn table_addend(
+    f: &Func,
+    tables: &BTreeSet<u16>,
+    spills: &HashMap<(usize, usize), super::user_data::Load>,
+    s: Src,
+    depth: u32,
+) -> Option<(u16, u32)> {
     let Src::Val(v) = s else {
         return None;
     };
@@ -334,6 +272,16 @@ fn table_addend(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<
         return None;
     }
     let info = f.vals[v.0 as usize];
+    if let ValDef::Inst { block, index } = info.def {
+        if let Some(first) = spills.get(&(block, index)).and_then(|load| load.first) {
+            let j = f.blocks[block].insts[index]
+                .dsts
+                .iter()
+                .position(|d| d.1 == v)?;
+            let n = (first + j as u32) as u16;
+            return tables.contains(&n).then_some((n, 0));
+        }
+    }
     match info.def {
         ValDef::Arg => match info.reg {
             Reg::S(n) if tables.contains(&n) => Some((n, 0)),
@@ -345,7 +293,7 @@ fn table_addend(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<
                 if *a == s {
                     continue;
                 }
-                let t = table_addend(f, tables, *a, depth + 1)?;
+                let t = table_addend(f, tables, spills, *a, depth + 1)?;
                 if found.is_some_and(|x| x != t) {
                     return None;
                 }
@@ -360,12 +308,12 @@ fn table_addend(f: &Func, tables: &BTreeSet<u16>, s: Src, depth: u32) -> Option<
             }
             let at = |a: usize| i.srcs.get(a).and_then(|s| s.first()).copied();
             match i.instr.name() {
-                "s_mov_b32" => table_addend(f, tables, at(0)?, depth + 1),
+                "s_mov_b32" => table_addend(f, tables, spills, at(0)?, depth + 1),
                 "s_add_u32" | "s_add_i32" => {
                     let (a, b) = (at(0)?, at(1)?);
                     match (a, b) {
                         (x, Src::Const(k)) | (Src::Const(k), x) => {
-                            let (n, c) = table_addend(f, tables, x, depth + 1)?;
+                            let (n, c) = table_addend(f, tables, spills, x, depth + 1)?;
                             Some((n, c.wrapping_add(k)))
                         }
                         _ => None,
@@ -780,7 +728,7 @@ pub(in crate::shader::spirv) fn analyze(
     spill: bool,
     lanes: &HashMap<usize, LaneUse>,
 ) -> Result<Analysis, SpirvError> {
-    let spill_loads = spill_loads(f, spill, tables)?;
+    let spill_loads = super::user_data::loads(f, spill)?;
     let spilled = spill_loads
         .keys()
         .flat_map(|&(b, k)| f.blocks[b].insts[k].dsts.iter().map(|d| d.1))
@@ -814,9 +762,9 @@ pub(in crate::shader::spirv) fn analyze(
             let Some(&[lo, hi]) = i.srcs.first().map(Vec::as_slice) else {
                 continue;
             };
-            let Some(n) = table_of(f, tables, lo, 0) else {
+            let Some(n) = table_of(f, tables, &a.spill_loads, lo, 0) else {
                 if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
-                    return refuse("a scalar load through the address of the user data past 16");
+                    return refuse("a user-data address whose complete load range cannot be proved inside the root block");
                 }
                 continue;
             };
@@ -832,7 +780,9 @@ pub(in crate::shader::spirv) fn analyze(
                 Some(Src::Const(k)) => Some(*k),
                 Some(_) => None,
             };
-            if let (Some((t, add)), Some(soff)) = (table_addend(f, tables, lo, 0), soff) {
+            if let (Some((t, add)), Some(soff)) =
+                (table_addend(f, tables, &a.spill_loads, lo, 0), soff)
+            {
                 let at = add
                     .wrapping_add(soff)
                     .wrapping_add(i.instr.mem.offset as u32);
@@ -1154,7 +1104,7 @@ impl<'a> Tr<'a> {
         &mut self.st().res
     }
 
-    fn t64(&mut self) -> u32 {
+    pub(super) fn t64(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         self.g.m.global(Op::TypeInt, None, &[64, 0])
     }
@@ -1166,12 +1116,12 @@ impl<'a> Tr<'a> {
             .global(Op::Constant, Some(t), &[v as u32, (v >> 32) as u32])
     }
 
-    fn zext(&mut self, x: u32) -> u32 {
+    pub(super) fn zext(&mut self, x: u32) -> u32 {
         let t = self.t64();
         self.g.op(Op::UConvert, t, &[x])
     }
 
-    fn add64(&mut self, a: u32, b: u32) -> u32 {
+    pub(super) fn add64(&mut self, a: u32, b: u32) -> u32 {
         let t = self.t64();
         self.g.op(Op::IAdd, t, &[a, b])
     }
@@ -1181,7 +1131,7 @@ impl<'a> Tr<'a> {
         self.add64(a, k)
     }
 
-    fn root(&self) -> u32 {
+    pub(super) fn root(&self) -> u32 {
         self.stage
             .as_ref()
             .and_then(|s| s.res.root)
@@ -1189,7 +1139,7 @@ impl<'a> Tr<'a> {
     }
 
     /// A `u32` at a device address.
-    fn bda_u32(&mut self, addr: u32) -> u32 {
+    pub(super) fn bda_u32(&mut self, addr: u32) -> u32 {
         let tu = self.g.t_u32();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
         let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
@@ -2028,6 +1978,9 @@ impl<'a> Tr<'a> {
         if c.inst.dsts.len() != n {
             return bad("an SMEM load whose results do not match its width");
         }
+        if let Some(load) = self.res().analysis.spill_loads.get(&(b, k)).copied() {
+            return self.user_data_load(c, load, n).map(Some);
+        }
         let tu = self.g.t_u32();
         let off = self.smem_offset(c);
         let mut out = Vec::new();
@@ -2038,14 +1991,6 @@ impl<'a> Tr<'a> {
                 let a = self.add_k64(buf.base, 4 * j as u64);
                 let a = self.add64(a, off);
                 out.push(Opd::V(self.guarded_load(a, valid)?));
-            }
-            return Ok(Some(out));
-        }
-        if let Some(first) = self.res().analysis.spill_loads.get(&(b, k)).copied() {
-            // user data past the 16 user SGPRs: the root block holds it
-            let root = self.root();
-            for j in 0..n as u32 {
-                out.push(Opd::V(self.user_dword(root, first + j)));
             }
             return Ok(Some(out));
         }

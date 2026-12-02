@@ -10,7 +10,7 @@ use crate::shader::spirv::alu::{Backend, IBin, Unsupported};
 
 /// Inclusive unsigned bounds. Only simple scalar expressions are understood; in particular
 /// loop recurrences and branch-dependent ranges do not establish a proof.
-fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
+pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
     if let Src::Const(k) = s {
         return Some((k, k));
     }

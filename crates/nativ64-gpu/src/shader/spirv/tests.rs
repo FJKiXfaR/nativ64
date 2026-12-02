@@ -3646,6 +3646,8 @@ pub(crate) mod stage {
     mod cooperative;
     mod grad_samples;
     mod uniform_barrier;
+    mod user_data;
+    mod vm;
     mod vsharp;
     use super::super::gpu::StageImage;
     use super::*;
@@ -6614,21 +6616,21 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn a_table_row_past_16_is_not_read_as_a_plain_dword() {
+    fn a_table_row_past_16_reads_its_user_dword() {
         let lines = [
             "s_and_b32 s3, s1, 0xff",
             "s_mov_b32 s2, s0",
             "s_load_dwordx2 s[4:5], s[2:3], 0x8",
             "s_waitcnt lgkmcnt(0)",
-            "v_mov_b32 v2, s9",
         ];
         let mut c = CsSpec::new(4 << 1, [1, 1, 1]);
         c.table = Some(18);
-        assert!(io::translate_stage(&cs_blob(&lines, &c), &[], None, 64).is_err());
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert!(!t.memory_addresses);
     }
 
     #[test]
-    fn a_raw_read_through_the_user_data_address_is_refused_in_a_spilling_program() {
+    fn an_unaligned_base_increment_stays_within_the_first_spilled_dword() {
         let lines = [
             "s_and_b32 s3, s1, 0xff",
             "s_mov_b32 s2, s0",
@@ -6638,7 +6640,8 @@ pub(crate) mod stage {
         ];
         let mut c = CsSpec::new(4 << 1, [1, 1, 1]);
         c.root_at = 18;
-        assert!(io::translate_stage(&cs_blob(&lines, &c), &[], None, 64).is_err());
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert!(!t.memory_addresses);
     }
 
     /// 8x4 groups with x and y group ids in s4, s5 and two thread-id VGPRs: stores

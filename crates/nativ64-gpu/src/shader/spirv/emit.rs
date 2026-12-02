@@ -15,6 +15,7 @@ mod cooperative;
 mod mesh;
 mod resource;
 mod stage;
+mod user_data;
 
 use spirv::{
     AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op as GL,
