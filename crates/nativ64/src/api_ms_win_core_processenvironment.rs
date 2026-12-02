@@ -48,6 +48,7 @@ fn set_current_dir(p: &str) -> i32 {
     match crate::api_ms_win_core_file::stat_path(&full) {
         Ok(m) if m.is_dir() => {
             *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(full);
+            crate::process::params_changed();
             1
         }
         Ok(_) => {
@@ -286,6 +287,8 @@ win32! {
                 return 0;
             };
             vars.remove(at);
+            drop(vars);
+            crate::process::params_changed();
             return 1;
         }
         let value = CStr::from_ptr(value).to_bytes().to_vec();
@@ -293,6 +296,8 @@ win32! {
             Some(at) => vars[at].1 = value,
             None => vars.push((name.to_vec(), value)),
         }
+        drop(vars);
+        crate::process::params_changed();
         1
     }
 }

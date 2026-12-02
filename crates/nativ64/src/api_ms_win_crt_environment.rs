@@ -28,6 +28,7 @@ fn put_env(name: &[u8], value: &[u8]) -> i32 {
         set_errno(EINVAL);
         return EINVAL;
     }
+    crate::process::params_changed();
     0
 }
 

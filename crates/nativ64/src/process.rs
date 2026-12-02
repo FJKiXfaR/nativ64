@@ -180,6 +180,22 @@ pub fn thread_hooks() -> Option<ThreadHooks> {
     *THREAD_HOOKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static PARAMS_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Installs what runs after the environment block, the current directory or the command line
+/// changed, so the base can refresh the copies guest code reads from the PEB.
+pub fn set_params_hook(f: fn()) {
+    *PARAMS_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+/// Tells the base the process parameters changed (no lock of ours may be held).
+pub(crate) fn params_changed() {
+    let f = *PARAMS_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = f {
+        f();
+    }
+}
+
 /// Smallest stack a guest thread gets.
 pub const MIN_THREAD_STACK: usize = 1 << 20;
 /// `CreateThread` flag: the stack size is the reserve, not the initial commit.
