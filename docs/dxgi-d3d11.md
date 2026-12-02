@@ -21,6 +21,11 @@ RGBA8 and shown in the window's surface; `NATIV64_DUMP_FRAMES` dumps it as PNG a
 Everything else (buffers, other textures, views, states, shaders, queries) is a placeholder that
 answers every interface, and the other methods log once.
 
+Pipeline state (`*Set*`, `Draw*`, `Dispatch*`, `Clear*` other than the render-target clear, `Begin`/`End`) is
+accepted and dropped, and `GetData` finishes every query at once (event TRUE, timestamp in ns, disjoint at 1 GHz),
+so a title's frame loop runs and presents. `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV load/store
+for every format (engines refuse random-write targets otherwise).
+
 ## Next: shaders (DXBC SM5)
 
 Design, not started: a DXBC front end (container parser, `SHEX`/`SHDR` token decoder, signatures from

@@ -773,8 +773,92 @@ fn context_vt() -> &'static [usize] {
             ("GetType", c_get_type as *const () as usize),
             ("GetContextFlags", c_flags as *const () as usize),
         ];
+        let mut o = o.to_vec();
+        // Pipeline state, draws, dispatches and clears the placeholders cannot honour yet (no
+        // shader is translated): accepted and dropped, so a title runs its frame loop.
+        for name in super::names::IFACES[D3D11_CONTEXT]
+            .slots
+            .split_ascii_whitespace()
+        {
+            if o.iter().all(|&(n, _)| n != name) && is_dropped_call(name) {
+                o.push((name, c_noop as *const () as usize));
+            }
+        }
+        o.push(("GetData", c_get_data as *const () as usize));
+        o.push((
+            "OMSetRenderTargetsAndUnorderedAccessViews",
+            c_set_rtvs_uavs as *const () as usize,
+        ));
         vtable(D3D11_CONTEXT, &o)
     })
+}
+
+/// The context methods that only record state or queue work for a pipeline we do not run.
+fn is_dropped_call(name: &str) -> bool {
+    const STAGES: [&str; 6] = ["VS", "PS", "GS", "HS", "DS", "CS"];
+    STAGES
+        .iter()
+        .any(|s| name.strip_prefix(s).is_some_and(|r| r.starts_with("Set")))
+        || [
+            "IASet", "RSSet", "OMSet", "SOSet", "Draw", "Dispatch", "Discard", "Clear",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+            && name != "ClearState"
+            && name != "ClearRenderTargetView"
+        || matches!(
+            name,
+            "Begin"
+                | "End"
+                | "SetPredication"
+                | "GenerateMips"
+                | "SetResourceMinLOD"
+                | "ResolveSubresource"
+                | "CopyStructureCount"
+                | "UpdateSubresource1"
+                | "ResolveSubresource1"
+        )
+}
+
+/// Any void method whose arguments are not used (the caller owns the stack in the win64 ABI).
+unsafe extern "win64" fn c_noop(_t: Pv) {}
+
+/// `OMSetRenderTargetsAndUnorderedAccessViews(n, rtvs, dsv, ...)`: `n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL`
+/// (`u32::MAX`) leaves the targets alone; the UAV slots are not kept.
+unsafe extern "win64" fn c_set_rtvs_uavs(t: Pv, n: u32, views: *const Pv, dsv: Pv) {
+    if n != u32::MAX {
+        c_set_rtvs(t, n, views, dsv);
+    }
+}
+
+/// `GetData(query, data, size, flags)`: every query is finished at once. An event reads TRUE, a
+/// timestamp the host clock in ns, a disjoint query 1 GHz and not disjoint; the rest read zero.
+unsafe extern "win64" fn c_get_data(
+    _t: Pv,
+    _q: Pv,
+    data: *mut u8,
+    size: u32,
+    _flags: u32,
+) -> HRESULT {
+    if data.is_null() {
+        return S_OK;
+    }
+    std::ptr::write_bytes(data, 0, size as usize);
+    match size {
+        4 => (data as *mut u32).write_unaligned(1),
+        8 => {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            (data as *mut u64)
+                .write_unaligned(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64);
+        }
+        16 => (data as *mut u64).write_unaligned(1_000_000_000),
+        _ => {}
+    }
+    S_OK
 }
 
 unsafe fn device_hook(h: *mut Hdr, iid: &Guid) -> Option<*mut Hdr> {
@@ -949,7 +1033,7 @@ unsafe extern "win64" fn d_check_format(_t: Pv, format: u32, out: *mut u32) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = if format == 0 { 0 } else { 0x000F_FFFF };
+    *out = if format == 0 { 0 } else { 0x07FF_FFFF };
     if format == 0 {
         E_FAIL
     } else {
@@ -992,7 +1076,10 @@ unsafe extern "win64" fn d_check_feature(
     };
     match feature {
         0 | 4 => put(0, 1), // THREADING (concurrent creates), D3D10_X_HARDWARE_OPTIONS
-        2 => put(4, 0x000F_FFFF),
+        2 => put(4, 0x07FF_FFFF),
+        // FORMAT_SUPPORT2: atomics and typed UAV load/store (an engine refuses random-write targets
+        // without the store bit).
+        3 => put(4, 0xFF),
         _ => {}
     }
     S_OK
@@ -1706,6 +1793,83 @@ mod tests {
             release(rtv);
             release(tex);
             release(ctx);
+        }
+    }
+
+    #[test]
+    fn format_support2_reports_typed_uav_store() {
+        unsafe {
+            let mut data = [28u32, 0xdead];
+            assert_eq!(
+                d_check_feature(std::ptr::null_mut(), 3, data.as_mut_ptr().cast(), 8),
+                S_OK
+            );
+            assert_eq!(data[0], 28);
+            assert_eq!(data[1] & 0xc0, 0xc0);
+        }
+    }
+
+    #[test]
+    fn pipeline_state_calls_are_accepted_and_queries_finish() {
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    7,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx
+                ),
+                S_OK
+            );
+            let pos = |n: &str| {
+                super::super::names::IFACES[D3D11_CONTEXT]
+                    .slots
+                    .split_ascii_whitespace()
+                    .position(|m| m == n)
+                    .unwrap()
+            };
+            for n in [
+                "RSSetViewports",
+                "VSSetShader",
+                "PSSetConstantBuffers1",
+                "CSSetUnorderedAccessViews",
+                "IASetVertexBuffers",
+                "DrawIndexed",
+                "Dispatch",
+                "ClearDepthStencilView",
+                "Begin",
+            ] {
+                assert_eq!(slot(ctx, pos(n)), c_noop as *const () as usize, "{n}");
+            }
+            assert_ne!(
+                slot(ctx, pos("ClearRenderTargetView")),
+                c_noop as *const () as usize
+            );
+            let get: unsafe extern "win64" fn(Pv, Pv, *mut u8, u32, u32) -> HRESULT =
+                std::mem::transmute(slot(ctx, pos("GetData")));
+            let mut event = [0u8; 4];
+            assert_eq!(
+                get(ctx, std::ptr::null_mut(), event.as_mut_ptr(), 4, 0),
+                S_OK
+            );
+            assert_eq!(u32::from_le_bytes(event), 1);
+            let mut disjoint = [0u8; 16];
+            assert_eq!(
+                get(ctx, std::ptr::null_mut(), disjoint.as_mut_ptr(), 16, 0),
+                S_OK
+            );
+            assert_eq!(
+                u64::from_le_bytes(disjoint[..8].try_into().unwrap()),
+                1_000_000_000
+            );
+            assert_eq!(disjoint[8], 0);
         }
     }
 
