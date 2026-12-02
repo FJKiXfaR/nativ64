@@ -3307,6 +3307,25 @@ fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
 }
 
 #[test]
+fn a_lane_mask_copied_to_a_vgpr_is_rebuilt_with_a_ballot() {
+    // e467c3bc refused this copy: a vector comparison's mask dword has bits in lanes this one
+    // cannot see, so the per-lane bits alone do not make the dword. The current mask_words
+    // rebuilds the whole dword with a ballot (and the exchange where the halves are split), so
+    // the copy translates -- the lost refusal is obsolete, not restored. The test stays as the
+    // record of which way the mask copy is meant to go.
+    let lines = ["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"];
+    let (fun, st) = wave_ok(&lines);
+    let uses = lane_uses(&lines);
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert!(
+        matches!(uses[0], LaneUse::MaskWord { .. } | LaneUse::MaskDword),
+        "{uses:?}"
+    );
+    module_of(&fun).unwrap();
+    let _ = st;
+}
+
+#[test]
 fn a_sixty_four_bit_multiply_add_carries_into_the_mask() {
     let lines = ["[w64] v_mad_u64_u32 v[10:11], s[6:7], v2, v3, v[4:5]"];
     let (fun, st) = wave_ok(&lines);

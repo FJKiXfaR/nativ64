@@ -159,6 +159,77 @@ def lost(since: str | None, out: str | None) -> int:
     return 1 if found else 0
 
 
+def current_names(path: str) -> list[str]:
+    """The `fn` names a file defines in the work tree (empty when it is gone)."""
+    out = git("grep", "-h", "-E", r"fn [a-zA-Z_][a-zA-Z0-9_]*", "HEAD", "--", path)
+    return re.findall(r"fn ([a-zA-Z_][a-zA-Z0-9_]*)", out)
+
+
+def triage(since: str | None, out: str) -> int:
+    """A worksheet per lost name: what the current tree has instead, and what upstream had."""
+    import difflib
+
+    symbols = our_symbols(AUTHOR)
+    by_merge = lost_by_merge(symbols, since)
+    rows = []
+    for merge, names in by_merge.items():
+        subject = git("log", "-1", "--format=%s", merge).strip()
+        for name in names:
+            s = symbols[name]
+            file = s["file"]
+            stem = re.sub(r"^(fn|enum) ", "", name)
+            hints = []
+            exists = subprocess.run(["git", "cat-file", "-e", f"HEAD:{file}"], capture_output=True)
+            if exists.returncode != 0:
+                hints.append("file gone from work")
+            elif name.startswith("fn "):
+                names_now = current_names(file)
+                close = difflib.get_close_matches(stem, names_now, n=2, cutoff=0.6)
+                if close:
+                    hints.append("current file has " + ", ".join("fn " + c for c in close))
+            if name.startswith("fn ") and file.endswith("tests.rs"):
+                hints.append("test: restore adapted to the current API")
+            upstream = subprocess.run(
+                ["git", "log", "--oneline", "--all", "-S", name, "origin/main", "--", file],
+                capture_output=True,
+            )
+            if upstream.returncode == 0 and upstream.stdout.strip():
+                hints.append("upstream history had it too: compare intents")
+            rows.append((merge[:8], subject[:60], name, file, s["commit"], "; ".join(hints)))
+    rows.sort(key=lambda r: (r[0], r[3], r[2]))
+    with open(out, "w") as f:
+        f.write("merge\tsubject\tname\tfile\tours\thints\tclass\taction\n")
+        for r in rows:
+            f.write("\t".join(r + ("", "")) + "\n")
+    print(f"triage: {len(rows)} rows written to {out}")
+    print("triage: class is one of complement / equivalent / unused-but-keep / obsolete; fill it in")
+    return 0
+
+
+def lost_by_merge(symbols: dict[str, dict], since: str | None) -> dict[str, list[str]]:
+    """The names each merge dropped (as `lost`, but kept per merge)."""
+    import collections
+
+    present = matches("HEAD", list(symbols))
+    absent = [p for p in symbols if p not in present]
+    by_merge: dict[str, list[str]] = collections.defaultdict(list)
+    for merge in merges(since):
+        if not absent:
+            break
+        changed = git("diff", "--name-only", merge + "^1", merge).splitlines()
+        if not changed:
+            continue
+        here = [p for p in absent if symbols[p]["file"] in changed]
+        if not here:
+            continue
+        before = matches(merge + "^1", here, changed)
+        after = matches(merge, here, changed)
+        for name in before - after:
+            by_merge[merge].append(name)
+            absent.remove(name)
+    return by_merge
+
+
 def check(since: str) -> int:
     return lost(since, None)
 
@@ -173,11 +244,16 @@ def main() -> int:
     lo.add_argument("--out")
     ch = sub.add_parser("check", help="names the merges in COMMIT..work dropped (exit 1 if any)")
     ch.add_argument("--since", required=True)
+    tr = sub.add_parser("triage", help="a worksheet per lost name (class it by hand)")
+    tr.add_argument("--since")
+    tr.add_argument("--out", default="docs/merge-triage.tsv")
     args = ap.parse_args()
     if args.cmd == "review":
         return review(args.base)
     if args.cmd == "lost":
         return lost(args.since, args.out)
+    if args.cmd == "triage":
+        return triage(args.since, args.out)
     return check(args.since)
 
 

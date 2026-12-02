@@ -1,0 +1,807 @@
+merge	subject	name	file	ours	hints	class	action
+201b3fbb	Merge upstream main (memory/import fixes) into work, keeping	buffer view formats (dxgi:count) {line}	crates/nativ64-gpu/src/backend/vk/bindless.rs	ae1bf0e2	upstream history had it too: compare intents		
+201b3fbb	Merge upstream main (memory/import fixes) into work, keeping	fn log_buffer_formats	crates/nativ64-gpu/src/backend/vk/bindless.rs	ae1bf0e2	upstream history had it too: compare intents		
+201b3fbb	Merge upstream main (memory/import fixes) into work, keeping	view table: {} views still waiting to translate, retrying {RETRY_BUDGET} a submission	crates/nativ64-gpu/src/backend/vk/bindless.rs	7cbfe45f	upstream history had it too: compare intents		
+201b3fbb	Merge upstream main (memory/import fixes) into work, keeping	import: title {start:#x}..{run_end:#x} -> device {:#x} (offset {:#x})	crates/nativ64-gpu/src/backend/vk/gpumem.rs	184f0ac2	upstream history had it too: compare intents		
+201b3fbb	Merge upstream main (memory/import fixes) into work, keeping	nativ64-gpu: building pipeline {} ({bytes} shader bytes, rect {rect})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	602051bd	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn a_lane_mask_copied_to_a_vgpr_still_needs_its_other_bits	crates/nativ64-gpu/src/shader/spirv/tests.rs	e467c3bc	current file has fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits; test: restore adapted to the current API; upstream history had it too: compare intents	equivalent	e467c3bc refused a non-uniform mask copied to a VGPR; the current mask_words rebuilds the dword with a ballot, so the copy translates. Refusal obsolete, behaviour kept; the test now pins the current way (5bf757a..: a_lane_mask_copied_to_a_vgpr_is_rebuilt_with_a_ballot).
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn a_write_is_committed_by_the_update_and_read_back	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn apply_update	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn close_update, fn create_update; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn blobs_of	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn config_dir	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn container_dir	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn container, fn container_size; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn container_info_of	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn container_info, fn container_size; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn container_name	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn container_size, fn container_info; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn containers_of	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn container, fn container_info; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn delete_container_async	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn delete_container, fn enumerate_containers; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn delete_container_result	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn delete_container, fn delete_result; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn enumerate_blob_info	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn enumerate_blobs, fn enumerate_blobs_by_name; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn enumerate_blob_info_by_name	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn enumerate_blobs_by_name, fn enumerate_containers_by_name; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn enumerate_container_info	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn enumerate_containers, fn enumerate_containers_by_name; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn enumerate_container_info_by_name	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn enumerate_containers_by_name, fn enumerate_containers; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn files_trap	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn fix_up	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn get_container_info	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn container_info, fn delete_container; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn names_round_trip_through_the_file_system_form	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn disk_round_trip_through_provider_slots; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn new_provider	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn provider, fn open_provider; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn provider_for_test	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn provider_root, fn provider; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn quota_and_containers_are_answered	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn read_blob_data	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn read_blobs; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn read_blob_data_async	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn read_blobs, fn read_async; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn read_blob_data_result	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn read_result, fn read_blobs; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn read_layout	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn read_blobs, fn read_async; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn read_names	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn read_async, fn read_result; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn remaining_quota	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn remaining_quota_async	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn quota_async; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn remaining_quota_result	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn quota_result, fn initialize_result; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn root_dir	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn submit_blob_delete	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn submit_result; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn submit_blob_write	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn submit_result; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn submit_update	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn submit_async, fn close_update; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn submit_update_async	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn submit_async, fn quota_async; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn submit_update_result	crates/nativ64/src/xgamesave.rs	1bf22073	current file has fn submit_result, fn quota_result; upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn the_async_pair_completes_with_the_result	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	fn update_ops	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+26cca081	Merge origin/main (transactional XGameSave provider, DS swiz	nativ64: unimplemented XGameSave save-files method, slot {SLOT}	crates/nativ64/src/xgamesave.rs	1bf22073	upstream history had it too: compare intents		
+4441dc57	Merge origin/main (GetCopyableFootprints, CreateCommittedRes	fn GetEnvironmentVariableW	crates/nativ64/src/api_ms_win_core_processenvironment.rs	7d3a612b	current file has fn GetEnvironmentVariableA, fn SetEnvironmentVariableA; upstream history had it too: compare intents		
+4441dc57	Merge origin/main (GetCopyableFootprints, CreateCommittedRes	fn copy_narrow	crates/nativ64/src/api_ms_win_core_processenvironment.rs	7d3a612b	upstream history had it too: compare intents		
+4441dc57	Merge origin/main (GetCopyableFootprints, CreateCommittedRes	fn environment_round_trip	crates/nativ64/src/api_ms_win_core_processenvironment.rs	7d3a612b	current file has fn environment_variables; upstream history had it too: compare intents		
+4441dc57	Merge origin/main (GetCopyableFootprints, CreateCommittedRes	fn narrow_and_wide_command_line_agree	crates/nativ64/src/api_ms_win_core_processenvironment.rs	7d3a612b	current file has fn narrow_and_wide_agree; upstream history had it too: compare intents		
+4b16e6bb	Merge remote-tracking branch 'origin/main' into work (second	SPV_KHR_shader_atomic_int64	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5ea8c0a7			
+604c2de0	Merge origin/main: wave instructions per lane, and the XGame	pipeline {serial} lost the device: its draws are skipped from now on (recorded in {})	crates/nativ64-gpu/src/backend/vk/draw.rs	00b12574	upstream history had it too: compare intents		
+604c2de0	Merge origin/main: wave instructions per lane, and the XGame	skipping {} pipeline(s) that lost the device in an earlier run ({})	crates/nativ64-gpu/src/backend/vk/draw.rs	00b12574	upstream history had it too: compare intents		
+604c2de0	Merge origin/main: wave instructions per lane, and the XGame	fn wave_uniform	crates/nativ64-gpu/src/shader/structure.rs	bf00679e	current file has fn is_uniform; upstream history had it too: compare intents		
+604c2de0	Merge origin/main: wave instructions per lane, and the XGame	fn uniform_readfirstlane_passes_structuring	crates/nativ64-gpu/src/shader/structure/tests.rs	bf00679e	test: restore adapted to the current API		
+604c2de0	Merge origin/main: wave instructions per lane, and the XGame	fn system_api_gives_the_console_and_sandbox_ids	crates/nativ64/src/xgameruntime.rs	35ed9d37	current file has fn system_api_gives_the_sandbox_id; upstream history had it too: compare intents		
+814102d7	Merge origin/main (presented frame in the input log, typeles	no unordered access to {:?}: not a storage image	crates/nativ64-gpu/src/backend/vk/textures.rs	c1752113	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn lost	crates/nativ64-gpu/src/backend/mod.rs	00b12574	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: no Vulkan ({e}); null backend until the next try	crates/nativ64-gpu/src/backend/mod.rs	00b12574	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	present: no host window (the frame is not shown)	crates/nativ64-gpu/src/backend/mod.rs	0aeb9322	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn clamp_count	crates/nativ64-gpu/src/backend/vk/bindless.rs	95398df4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn clear_clamp_log	crates/nativ64-gpu/src/backend/vk/bindless.rs	95398df4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn count_format	crates/nativ64-gpu/src/backend/vk/bindless.rs	ae1bf0e2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn formats_on	crates/nativ64-gpu/src/backend/vk/bindless.rs	ae1bf0e2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn update_imports	crates/nativ64-gpu/src/backend/vk/bindless.rs	184f0ac2	current file has fn update; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	compute pipeline {} ({:?}) dispatched	crates/nativ64-gpu/src/backend/vk/compute.rs	d69dedc3	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: compute pipeline {} took {pipe_ms} ms	crates/nativ64-gpu/src/backend/vk/compute.rs	a4df9a40	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: dispatch recorded in {total} ms (pipeline {pipe_ms} ms, view table {vt_ms} ms, root {rb_ms} ms, commands {} ms)	crates/nativ64-gpu/src/backend/vk/compute.rs	a4df9a40	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: the root block of a dispatch took {rb_ms} ms	crates/nativ64-gpu/src/backend/vk/compute.rs	a4df9a40	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: the view table of a dispatch took {vt_ms} ms	crates/nativ64-gpu/src/backend/vk/compute.rs	a4df9a40	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	).map(|h| std::path::PathBuf::from(h).join(	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device fault reporting: {}	crates/nativ64-gpu/src/backend/vk/device.rs	faada0c9	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device fault vendor info: {} (code {:#x}, data {:#x})	crates/nativ64-gpu/src/backend/vk/device.rs	e8a4aaab	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device fault: address {:#x} (precision {:#x}, type {:?})	crates/nativ64-gpu/src/backend/vk/device.rs	e8a4aaab	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device: mesh shaders {}, ray query {}, geometry {}	crates/nativ64-gpu/src/backend/vk/device.rs	6e7d8855	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn load_pipeline_cache	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	current file has fn pipeline_cache, fn save_pipeline_cache; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn log_device_fault	crates/nativ64-gpu/src/backend/vk/device.rs	7c0898a7	current file has fn device_budget; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn maybe_save_pipeline_cache	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	current file has fn save_pipeline_cache, fn pipeline_cache; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn onoff	crates/nativ64-gpu/src/backend/vk/device.rs	6e7d8855	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn pipeline_cache_path	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	current file has fn pipeline_cache, fn save_pipeline_cache; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline cache: cannot create ({e:?})	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline cache: cannot read ({:?})	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline cache: cannot save ({e})	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline cache: saved {} bytes to {}	crates/nativ64-gpu/src/backend/vk/device.rs	1adb2286	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline cache: {cache_note}	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline cache: {} pipelines, {} KiB written	crates/nativ64-gpu/src/backend/vk/device.rs	1adb2286	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	vkGetDeviceFaultInfoEXT (filled): {r:?}	crates/nativ64-gpu/src/backend/vk/device.rs	3398f10d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	vkGetDeviceFaultInfoEXT: {r:?}	crates/nativ64-gpu/src/backend/vk/device.rs	3398f10d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a mesh dispatch on a device without vkCmdDrawMeshTasksEXT	crates/nativ64-gpu/src/backend/vk/draw.rs	c2abef15	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	an unwritten slot {words:08x?}	crates/nativ64-gpu/src/backend/vk/draw.rs	d1c065b0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	draw cbv: {draw} index {index} at {a:#x} size {size} first {}	crates/nativ64-gpu/src/backend/vk/draw.rs	a688999d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	draw index: {draw} at {:#x} size {} format {} first {idx:08x?}	crates/nativ64-gpu/src/backend/vk/draw.rs	256ab6e5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	draw rows: pipeline {} ps {:016x} row root_type {} slot {} user sgpr {}..{} table_offset {} addr {addr:#x} heap {heap:#x} slot {slot:#x} is {what}	crates/nativ64-gpu/src/backend/vk/draw.rs	0f653705	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	draw vertex: {draw} slot {slot} at {:#x} size {} stride {} first bytes {}	crates/nativ64-gpu/src/backend/vk/draw.rs	256ab6e5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bad_pipeline	crates/nativ64-gpu/src/backend/vk/draw.rs	1eaaf413	current file has fn quad_pipeline, fn pipeline; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bad_pipelines	crates/nativ64-gpu/src/backend/vk/draw.rs	00b12574	current file has fn quad_pipeline, fn pipeline; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bad_pipelines_path	crates/nativ64-gpu/src/backend/vk/draw.rs	00b12574	current file has fn quad_pipeline, fn pipeline_with; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn device_range	crates/nativ64-gpu/src/backend/vk/draw.rs	1870b455	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn last_drawn	crates/nativ64-gpu/src/backend/vk/draw.rs	f496dcdb	current file has fn try_draw; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn log_rows	crates/nativ64-gpu/src/backend/vk/draw.rs	f6d3be5d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn log_rows_once	crates/nativ64-gpu/src/backend/vk/draw.rs	55aa7e65	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn log_vertex	crates/nativ64-gpu/src/backend/vk/draw.rs	256ab6e5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mesh_dispatch_command	crates/nativ64-gpu/src/backend/vk/draw.rs	c2abef15	current file has fn mesh_command, fn draw_command; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mesh_quarantine_on	crates/nativ64-gpu/src/backend/vk/draw.rs	999dcbe0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn note_bad_pipeline	crates/nativ64-gpu/src/backend/vk/draw.rs	1eaaf413	current file has fn quad_pipeline, fn describe_bound_pipeline; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn note_drawn	crates/nativ64-gpu/src/backend/vk/draw.rs	f496dcdb	current file has fn try_draw; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skipped_by_pipeline	crates/nativ64-gpu/src/backend/vk/draw.rs	f496dcdb	current file has fn quad_pipeline; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	index {index} hole, no view	crates/nativ64-gpu/src/backend/vk/draw.rs	25fe93bf	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	index {index} hole, view {v:?}	crates/nativ64-gpu/src/backend/vk/draw.rs	25fe93bf	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	index {index} {bound}; {entry}	crates/nativ64-gpu/src/backend/vk/draw.rs	25fe93bf	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	mesh draw: pipeline {} groups {groups:?}	crates/nativ64-gpu/src/backend/vk/draw.rs	b730326e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: pipeline {} for a draw took {} ms	crates/nativ64-gpu/src/backend/vk/draw.rs	fef87ecc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: the commands of a draw took {} ms	crates/nativ64-gpu/src/backend/vk/draw.rs	fef87ecc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: the images of a draw took {} ms	crates/nativ64-gpu/src/backend/vk/draw.rs	51258622	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: the root block of a draw took {} ms	crates/nativ64-gpu/src/backend/vk/draw.rs	fef87ecc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	render target {i} is {samples}-sampled, the pipeline was made for {} samples	crates/nativ64-gpu/src/backend/vk/draw.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	the depth target is {samples}-sampled, the pipeline was made for {} samples	crates/nativ64-gpu/src/backend/vk/draw.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn integer_normalized_packed_and_depth_formats	crates/nativ64-gpu/src/backend/vk/format.rs	b459e5a8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn the_single_and_two_channel_families_follow_the_dxgi_numbering	crates/nativ64-gpu/src/backend/vk/format.rs	ed729626	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn import_generation	crates/nativ64-gpu/src/backend/vk/gpumem.rs	184f0ac2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn import_ranges	crates/nativ64-gpu/src/backend/vk/gpumem.rs	184f0ac2	current file has fn imports, fn import_cap; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn sweep_graveyard	crates/nativ64-gpu/src/backend/vk/gpumem.rs	067380d3	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	import: title {start:#x}..{end:#x} -> device {:#x}	crates/nativ64-gpu/src/backend/vk/gpumem.rs	d1e277f4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	).is_ok_and(|v| !v.is_empty() && v != 	crates/nativ64-gpu/src/backend/vk/inspect.rs	64851fc4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	NATIV64_DRAW_ONLY_PIPELINE	crates/nativ64-gpu/src/backend/vk/inspect.rs	0428e5d0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skipped_by_ps	crates/nativ64-gpu/src/backend/vk/inspect.rs	b6c9cc0d	current file has fn skipped_by_filter; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skipped_by_serial	crates/nativ64-gpu/src/backend/vk/inspect.rs	0428e5d0	current file has fn skipped_by_filter; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skipped_by_skip_ps	crates/nativ64-gpu/src/backend/vk/inspect.rs	0e33526f	current file has fn skipped_by_filter; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn precompile_pipelines	crates/nativ64-gpu/src/backend/vk/mod.rs	cb9aa51c	current file has fn precompile, fn precompile_shaders; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a mesh pipeline on a device without VK_EXT_mesh_shader	crates/nativ64-gpu/src/backend/vk/pipeline.rs	c2abef15	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a pipe for a pipeline child	crates/nativ64-gpu/src/backend/vk/pipeline.rs	2129d41b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn child_wanted	crates/nativ64-gpu/src/backend/vk/pipeline.rs	2129d41b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn create_in_child	crates/nativ64-gpu/src/backend/vk/pipeline.rs	2129d41b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn log_submission_serials	crates/nativ64-gpu/src/backend/vk/pipeline.rs	3990d3af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn note_submission_serial	crates/nativ64-gpu/src/backend/vk/pipeline.rs	3990d3af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn sample_count_flags	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn sample_counts_are_the_targets_or_refused	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skip_fingerprint	crates/nativ64-gpu/src/backend/vk/pipeline.rs	8ea92305	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skip_serial	crates/nativ64-gpu/src/backend/vk/pipeline.rs	3990d3af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skip_shader	crates/nativ64-gpu/src/backend/vk/pipeline.rs	022a730b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn skip_stage	crates/nativ64-gpu/src/backend/vk/pipeline.rs	6dd47ae1	current file has fn stage, fn parse_stage; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fork for a pipeline child	crates/nativ64-gpu/src/backend/vk/pipeline.rs	2129d41b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	graphics-{:06}-{tag}.spv	crates/nativ64-gpu/src/backend/vk/pipeline.rs	ac414c71	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	invalid SPIR-V ({what}): {why}	crates/nativ64-gpu/src/backend/vk/pipeline.rs	8f4e42ca	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	mesh pipeline {} built (stages {:?})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	b730326e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: building pipeline {} ({bytes} shader bytes, rect {rect}) took {:.2} s ({})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	1f4c2801	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: compiling compute-{n:06} (dumped to {})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	ac414c71	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: compiling graphics {} (dumped)	crates/nativ64-gpu/src/backend/vk/pipeline.rs	ac414c71	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: pipeline {} fingerprint {fingerprint:016x} stages {}	crates/nativ64-gpu/src/backend/vk/pipeline.rs	9e32eabc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: submitting pipeline serials {}	crates/nativ64-gpu/src/backend/vk/pipeline.rs	3990d3af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	pipeline {} is not replayed: {why}	crates/nativ64-gpu/src/backend/vk/pipeline.rs	9e32eabc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	skipped (NATIV64_SKIP_PIPELINE names {})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	3990d3af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	skipped (NATIV64_SKIP_SHADER names a {stage} blob)	crates/nativ64-gpu/src/backend/vk/pipeline.rs	022a730b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	skipped (NATIV64_SKIP_STAGE names {stage})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	6dd47ae1	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	skipped (an earlier creation or its draws lost the device)	crates/nativ64-gpu/src/backend/vk/pipeline.rs	00b12574	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	spirv-val rejects the {what} module {}: {why}	crates/nativ64-gpu/src/backend/vk/pipeline.rs	8f4e42ca	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	the driver's compiler crashed in a child process	crates/nativ64-gpu/src/backend/vk/pipeline.rs	2129d41b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	the first stage has no I/O	crates/nativ64-gpu/src/backend/vk/pipeline.rs	c2abef15	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	there is no 3-sample flag	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	swapchain on the window: {}x{}, format {:?}	crates/nativ64-gpu/src/backend/vk/present.rs	0aeb9322	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	 (set NATIV64_LOG_SUBMIT for the serials)	crates/nativ64-gpu/src/backend/vk/replay.rs	95398df4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	NATIV64_EXIT_ON_DEVICE_LOST	crates/nativ64-gpu/src/backend/vk/replay.rs	00b12574	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a depth/stencil resolve is not replayed (Vulkan resolves colour only)	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a host-visible allocation	crates/nativ64-gpu/src/backend/vk/replay.rs	ef376ec0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a mesh dispatch's arguments at {:#x} are not in host memory (flags {flags:#x}, payload {payload:#x})	crates/nativ64-gpu/src/backend/vk/replay.rs	0adc71b0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a multisampled target is never uploaded	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a write to memory that is not committed	crates/nativ64-gpu/src/backend/vk/replay.rs	c283ec8a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	bind_buffer_memory ({e})	crates/nativ64-gpu/src/backend/vk/replay.rs	ef376ec0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device fault address {addr:#x} (precision {precision:#x}) is outside all {} imported ranges	crates/nativ64-gpu/src/backend/vk/replay.rs	2a3024b0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device fault address {addr:#x} (precision {precision:#x}) touches the import of title {start:#x}..{end:#x} at device {dev:#x}	crates/nativ64-gpu/src/backend/vk/replay.rs	7c0898a7	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	device fault address {addr:#x} is in the import of title {start:#x}..{end:#x} at device {dev:#x} (+{:#x}, precision {precision:#x})	crates/nativ64-gpu/src/backend/vk/replay.rs	7c0898a7	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn a_multisampled_target_resolves_into_its_twin	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bottom_of_pipe_writes_and_waits	crates/nativ64-gpu/src/backend/vk/replay.rs	c283ec8a	current file has fn bottom_of_pipe_writes_land_in_title_memory; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn env_on	crates/nativ64-gpu/src/backend/vk/replay.rs	8f4e42ca	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn exit_on_device_lost	crates/nativ64-gpu/src/backend/vk/replay.rs	35f3577f	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mesh_dispatch	crates/nativ64-gpu/src/backend/vk/replay.rs	0adc71b0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn replay_one	crates/nativ64-gpu/src/backend/vk/replay.rs	81a09232	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn submit_split	crates/nativ64-gpu/src/backend/vk/replay.rs	3e3fb355	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn write_fault_snapshot	crates/nativ64-gpu/src/backend/vk/replay.rs	35f3577f	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	in the import of title {start:#x}..{end:#x} at device {dev:#x} (+{:#x})	crates/nativ64-gpu/src/backend/vk/replay.rs	b971444f	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	indirect dispatch argument {:?} is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	eb7a8821	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	indirect draw argument {:?} is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	eb7a8821	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	indirect execution not replayed: a dispatch it depends on was skipped	crates/nativ64-gpu/src/backend/vk/replay.rs	eb7a8821	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	indirect execution replayed ({replayed} arguments)	crates/nativ64-gpu/src/backend/vk/replay.rs	546a34fc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	indirect execution with signature {:?} is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	546a34fc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	indirect indexed argument {:?} is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	eb7a8821	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: device loss snapshot {} ({})	crates/nativ64-gpu/src/backend/vk/replay.rs	35f3577f	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: exiting (NATIV64_EXIT_ON_DEVICE_LOST=0 keeps the process)	crates/nativ64-gpu/src/backend/vk/replay.rs	35f3577f	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: recording {what} took {} ms	crates/nativ64-gpu/src/backend/vk/replay.rs	40b03829	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: the loop clamp stopped {n} loop(s) in the last submission{}	crates/nativ64-gpu/src/backend/vk/replay.rs	95398df4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-gpu: writebottom setup {} ms (committed {} ms) at {:#x}	crates/nativ64-gpu/src/backend/vk/replay.rs	fef87ecc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	no Vulkan sample count for {} samples	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	no image for a {}-sample texture that is neither a render nor a depth target	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	not replaying: the Vulkan device was lost (the title keeps running)	crates/nativ64-gpu/src/backend/vk/replay.rs	b767b97e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	outside all imported ranges (a title address, or a freed import)	crates/nativ64-gpu/src/backend/vk/replay.rs	b971444f	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	read_back: resource {resource:#x} ({w}x{h}, {size} bytes): {what} failed	crates/nativ64-gpu/src/backend/vk/replay.rs	ef376ec0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	read_back: resource {resource:#x} has aspect {:?}	crates/nativ64-gpu/src/backend/vk/replay.rs	fd9a39ab	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	read_back: resource {resource:#x} has no image ({} images)	crates/nativ64-gpu/src/backend/vk/replay.rs	fd9a39ab	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	read_back: resource {resource:#x} is {w}x{h} x {bytes} bytes ({size} total)	crates/nativ64-gpu/src/backend/vk/replay.rs	fd9a39ab	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	replay batch failed: {e}	crates/nativ64-gpu/src/backend/vk/replay.rs	40b03829	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	resolve from {} samples into {} samples is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	the resolve counts as a copy	crates/nativ64-gpu/src/backend/vk/replay.rs	d3c0895d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	the wait is satisfied, not skipped	crates/nativ64-gpu/src/backend/vk/replay.rs	c283ec8a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{what} of {groups:?} replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	0adc71b0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{what} with group counts {groups:?} is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	0adc71b0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	NATIV64_DESCRIPTOR_CHECK	crates/nativ64-gpu/src/backend/vk/rootblock.rs	ecda73af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn descriptor_check	crates/nativ64-gpu/src/backend/vk/rootblock.rs	ecda73af	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn resource_heap	crates/nativ64-gpu/src/backend/vk/rootblock.rs	55aa7e65	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn pick_present_mode	crates/nativ64-gpu/src/backend/vk/swapchain.rs	9e32eabc	current file has fn pick_extent, fn present_clear; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn the_present_mode_falls_back_to_fifo	crates/nativ64-gpu/src/backend/vk/swapchain.rs	ed12cbc4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	vkGetPhysicalDeviceSurfacePresentModesKHR	crates/nativ64-gpu/src/backend/vk/swapchain.rs	9e32eabc	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a view of dimension {} of a 1D texture	crates/nativ64-gpu/src/backend/vk/textures.rs	e645df43	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bound_is_view	crates/nativ64-gpu/src/backend/vk/textures.rs	0f653705	current file has fn bound_len; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn describe_entry	crates/nativ64-gpu/src/backend/vk/textures.rs	55aa7e65	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64-precompile: {n} pipeline(s) in the driver pipeline cache	crates/nativ64-gpu/src/bin/nativ64-precompile.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	usage: nativ64-precompile <dump-dir>	crates/nativ64-gpu/src/bin/nativ64-precompile.rs	cb9aa51c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	  no memory or image instructions	crates/nativ64-gpu/src/bin/nativ64-shader.rs	8acef4ec	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn origins_print	crates/nativ64-gpu/src/bin/nativ64-shader.rs	0f653705	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn print_textures	crates/nativ64-gpu/src/bin/nativ64-shader.rs	8acef4ec	current file has fn print_ir; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	no record for the blob's stage	crates/nativ64-gpu/src/bin/nativ64-shader.rs	0f653705	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	usage: nativ64-shader [--disasm | --ir | --textures] <blob.dxbc>... | --hex <file>	crates/nativ64-gpu/src/bin/nativ64-shader.rs	8acef4ec	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	shard {}/{}: {ok} compiled, {} failed	crates/nativ64-gpu/src/bin/vk-compile-batch.rs	db1fb181	file gone from work; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	unknown argument {other}	crates/nativ64-gpu/src/bin/vk-compile-batch.rs	db1fb181	file gone from work; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	unknown stage {other} in {list}	crates/nativ64-gpu/src/bin/vk-compile-batch.rs	db1fb181	file gone from work; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	usage: vk-compile-batch --batch <list> [--shard i n]	crates/nativ64-gpu/src/bin/vk-compile-batch.rs	db1fb181	file gone from work; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{} modules in shard {}/{}	crates/nativ64-gpu/src/bin/vk-compile-batch.rs	db1fb181	file gone from work; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	usage: vk-compile <vert.spv> <frag.spv>	crates/nativ64-gpu/src/bin/vk-compile.rs	ac414c71	file gone from work; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn every_stage_answers_a_descriptor_kind	crates/nativ64-gpu/src/shader/io.rs	ec7bfeb9	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn used_rows_name_the_table_slots	crates/nativ64-gpu/src/shader/io.rs	ec7bfeb9	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	  {} dsts {:?} srcs {:?}	crates/nativ64-gpu/src/shader/ir.rs	1e83ec64	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn vdst_code	crates/nativ64-gpu/src/shader/ir.rs	6870883a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	undef debug: block +{:#x}:	crates/nativ64-gpu/src/shader/ir.rs	1e83ec64	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	undef debug: {reg} at +{at:#x}	crates/nativ64-gpu/src/shader/ir.rs	e10963d2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	enum F64Bin	crates/nativ64-gpu/src/shader/spirv/alu.rs	393235e4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn active_count	crates/nativ64-gpu/src/shader/spirv/alu.rs	c20dce03	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn active_first	crates/nativ64-gpu/src/shader/spirv/alu.rs	c20dce03	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn f32_to_f64	crates/nativ64-gpu/src/shader/spirv/alu.rs	393235e4	current file has fn f32_to_f16_rte, fn f16_to_f32; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn f64_to_f32	crates/nativ64-gpu/src/shader/spirv/alu.rs	393235e4	current file has fn f16_to_f32; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn f64bin	crates/nativ64-gpu/src/shader/spirv/alu.rs	393235e4	current file has fn fbin, fn fbin; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn lane_id	crates/nativ64-gpu/src/shader/spirv/alu.rs	d531ec2a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn pack_half2	crates/nativ64-gpu/src/shader/spirv/alu.rs	ab7773a1	current file has fn pack_half, fn pack_half; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn unpack_half2	crates/nativ64-gpu/src/shader/spirv/alu.rs	ab7773a1	current file has fn unpack_half, fn unpack_half; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn extra_capability	crates/nativ64-gpu/src/shader/spirv/builder.rs	db1fb181	current file has fn capability; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a broadcast of a lane mask	crates/nativ64-gpu/src/shader/spirv/emit.rs	f4c586e3	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn as_data	crates/nativ64-gpu/src/shader/spirv/emit.rs	6cfa8c30	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn clamp_count_on	crates/nativ64-gpu/src/shader/spirv/emit.rs	45b430c4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn code_prologue	crates/nativ64-gpu/src/shader/spirv/emit.rs	ad0e5025	current file has fn code_read; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn code_word	crates/nativ64-gpu/src/shader/spirv/emit.rs	ad0e5025	current file has fn code_read, fn code; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn dpp_lane	crates/nativ64-gpu/src/shader/spirv/emit.rs	b9795c53	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn f64_type	crates/nativ64-gpu/src/shader/spirv/emit.rs	393235e4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn fn_tmp	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	current file has fn fcmp; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn init_wave_scratch	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn loop_clamp	crates/nativ64-gpu/src/shader/spirv/emit.rs	edb58395	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn spin_sync	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn spin_wait	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn u64_of	crates/nativ64-gpu/src/shader/spirv/emit.rs	393235e4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn wave64_sync	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn wave_scratch	crates/nativ64-gpu/src/shader/spirv/emit.rs	7c2ba0d7	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn wave_xchg	crates/nativ64-gpu/src/shader/spirv/emit.rs	7c2ba0d7	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn wg_atomic_iadd	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn wg_atomic_load	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn wg_memory_barrier	crates/nativ64-gpu/src/shader/spirv/emit.rs	f7c31e3e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn words64	crates/nativ64-gpu/src/shader/spirv/emit.rs	393235e4	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn zext32	crates/nativ64-gpu/src/shader/spirv/emit.rs	393235e4	current file has fn ext; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{} returned {} results, not {}	crates/nativ64-gpu/src/shader/spirv/emit.rs	242f0e00	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	SPV_EXT_shader_atomic_float_min_max	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	dcebcd7a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS atomic without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b95b32b3	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS atomic without its value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	8f9e2a16	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS compare-and-swap without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	cd87a5ee	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS compare-and-swap without the compared value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	cd87a5ee	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS compare-and-swap without the stored value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	cd87a5ee	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS read without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	026dcff0	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS write without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2af2cf41	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a DS write without its data	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2af2cf41	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a buffer atomic without a descriptor	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	bb87c4b1	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a buffer atomic without a value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	bb87c4b1	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a buffer format op whose operands do not match its width	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a buffer format op wider than its format	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	472bfb11	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a bvh intersection with too few operands	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a code load without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	ad0e5025	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a d16 image load of a UAV	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	f5e90a52	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a flat access without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	184f0ac2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a flat atomic without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	f9b61b9c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a flat store with too few data dwords	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	184f0ac2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a gather whose operands do not match its form	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5b32277c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a gather whose results do not match its dmask	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5b32277c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a gather without a channel	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5b32277c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a half component that is a mask	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	25351646	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a loaded descriptor's words in a branch condition	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	a1577627	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a mesh allocation request outside the mesh stage	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b730326e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a mesh allocation request whose M0 is not a dword	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b879d928	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a mesh allocation request without its M0	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b879d928	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a sampled image that is not loaded from a table reads the hole	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	db1fb181	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a table address with a high dword: the low dword names the table	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	db1fb181	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a v_movreld_b32 destination below its base register	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	6870883a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a v_movreld_b32 without a VGPR destination	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	182412de	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a v_movreld_b32 without its index, value and old value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	182412de	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a v_movrels_b32 whose source is not a VGPR base	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	6870883a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a v_movrels_b32 with no VGPR to choose	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	639c55cf	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a v_movrels_b32 without its index	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	639c55cf	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	an image atomic without its value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	dcebcd7a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	an image compare-swap without its comparator	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	7f828e93	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	an image compare-swap without its value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	7f828e93	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	an image sample whose results do not match its dmask	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5b32277c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	buffer format op '{other}'	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	buffer format {name} ({other})	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	ds_swizzle_b32 without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	c7d14421	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	enum BufNum	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bda_atomic	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	dcebcd7a	current file has fn ds_atomic, fn ds_atomic32; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bvh	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bvh_box	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn cross3	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn dot3	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn ds_cmpst	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	cd87a5ee	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn ds_read_u16	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	faada0c9	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn ds_write_b16	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2af2cf41	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn extract_bits	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	ae1bf0e2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn fcmpv	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn field_reg	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	6870883a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn flat_atomic	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	f9b61b9c	current file has fn ds_atomic, fn image_atomic; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn fmax	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn format_components	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	fdefb9f2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn gather_fetched	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b8a106e3	current file has fn gather_at_level; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn guarded_bda	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	d97804d5	current file has fn guarded_load; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn half_words	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	25351646	current file has fn dwords; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn image_resinfo	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a28f034	current file has fn image_get_resinfo, fn image_results; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn import_word	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	184f0ac2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn imports_table	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	184f0ac2	current file has fn format_table, fn view_table; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn land	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	e7fe6e45	current file has fn and; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mem_range	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	1870b455	current file has fn in_range; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn movreld	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	182412de	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn movrels	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	639c55cf	current file has fn res; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mubuf_atomic	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	bb87c4b1	current file has fn image_atomic, fn ds_atomic; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mubuf_format	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn pack_component	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn record_dword	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	927d0633	current file has fn record, fn lds_load_dword; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn sampled_image	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5b32277c	current file has fn sample_gradients, fn sampler_array; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn sign_extend	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn store_data	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	25351646	current file has fn storage_array; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn ufmt	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn unpack_component	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a89c0b8	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn va_to_device	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	184f0ac2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn workgroup_barrier	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	6c4d3ff5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	image_bvh_intersect_ray (disabled by NATIV64_NO_BVH)	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	ac414c71	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	image_get_resinfo of an image that is not loaded from a table: the hole	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	db1fb181	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	image_get_resinfo on dimension {}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a28f034	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	image_get_resinfo whose results do not match its dmask	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a28f034	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	image_get_resinfo without its level	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a28f034	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	image_get_resinfo without its operands	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	2a28f034	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	origin: {name} idxen {} offen {} offset {}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b35aef41	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	origin: {name} image {origin:?}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0f653705	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	origin: {name} sampler static words {w:08x?}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5c8bba51	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	origin: {name} sampler table {origin:?}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5c8bba51	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	origin: {name} user sgpr {sgpr} table offset {offset} bytes	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	bb87c4b1	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	the words of a descriptor used as numbers, of an odd width	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	a1577627	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{name} on a non-2D image	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5b32277c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{name} with a16 gradients	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5ab56c4e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{name} with d16, tfe, lwe or unorm	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	9a843e8d	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	{} of a descriptor that is not loaded	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	33eb587a	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	SPV_KHR_fragment_shader_barycentric	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	db1fb181	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a ds_bpermute without its operands	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	2148ab37	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a lane exchange without its operand	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	b6973fb2	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a permlane without its operands	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	e1ae1a87	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a primitive export without indices	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	b879d928	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	exp pos1..3 without clip distances	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	8f18011b	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn bary_value	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	db1fb181	current file has fn attr_value; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn ds_bpermute	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	2148ab37	current file has fn quad_perm; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn lane_exchange	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	b6973fb2	current file has fn lane_index; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mesh_output_slot	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	b730326e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mesh_wave_index	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	24d99316	current file has fn lane_index; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn permlane	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	e1ae1a87	current file has fn perm_lane16; upstream history had it too: compare intents	equivalent	e1ae1a8's permlane helper and 5cb0aaa's LaneUse::PermLane were both dropped; re-implemented as LaneUse::PermLane16 (1b14709) with the fi/bound_ctrl cases and tests. Nothing left to restore.
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn workgroup_id_x	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	b730326e	current file has fn subgroup_id; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a BaryCoordKHR builtin variable	crates/nativ64-gpu/src/shader/spirv/tests.rs	db1fb181	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	an OpImageSample* is emitted	crates/nativ64-gpu/src/shader/spirv/tests.rs	db1fb181	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	exp mrt0, v0, v0, v0, v0 done	crates/nativ64-gpu/src/shader/spirv/tests.rs	bf00679e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn a_barrier_outside_compute_is_refused_and_one_under_a_lane_branch_moves_to_the_merge	crates/nativ64-gpu/src/shader/spirv/tests.rs	a0177b21	current file has fn a_barrier_outside_compute_or_under_a_lane_branch_is_refused; test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn a_sampler_neither_constant_nor_loaded_samples_with_default_modes	crates/nativ64-gpu/src/shader/spirv/tests.rs	530c5bda	current file has fn a_sampler_neither_constant_nor_loaded_is_refused; test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn a_texture_that_is_not_loaded_from_a_table_samples_the_hole	crates/nativ64-gpu/src/shader/spirv/tests.rs	db1fb181	current file has fn a_texture_that_is_not_loaded_is_refused; test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn a_wave32_compute_entry_translates	crates/nativ64-gpu/src/shader/spirv/tests.rs	a6e7f01c	test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn barycentrics_used_other_than_by_interp_read_the_barycentric_builtin	crates/nativ64-gpu/src/shader/spirv/tests.rs	db1fb181	current file has fn barycentrics_used_other_than_by_interp_are_refused; test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn chunk_9b_sample_forms_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	8d05a26b	test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn descriptor_words_used_as_numbers_come_from_the_view_record	crates/nativ64-gpu/src/shader/spirv/tests.rs	a1577627	current file has fn image_descriptor_words_used_as_numbers_are_refused, fn a_buffer_v_sharp_used_as_numbers_comes_whole_from_its_view_record; test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn uniform_readfirstlane_translates_to_a_copy	crates/nativ64-gpu/src/shader/spirv/tests.rs	bf00679e	current file has fn pixel_readfirstlane_of_a_loop_local_value_translates_as_a_copy; test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	v_readfirstlane_b32 s2, s1	crates/nativ64-gpu/src/shader/spirv/tests.rs	bf00679e	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn is_ballot_count	crates/nativ64-gpu/src/shader/structure.rs	f4c586e3	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn is_mask_op	crates/nativ64-gpu/src/shader/structure.rs	6cfa8c30	current file has fn mask_op, fn is_mask; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn untranslated_cross_lane	crates/nativ64-gpu/src/shader/structure.rs	f4c586e3	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn irreducible_graph_becomes_a_state_machine	crates/nativ64-gpu/src/shader/structure/tests.rs	5ebba1a2	test: restore adapted to the current API; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	a row pitch that makes the copy huge	crates/nativ64-gpu/src/xg_xs.rs	e759d68c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn a_garbage_linear_pitch_is_refused	crates/nativ64-gpu/src/xg_xs.rs	e759d68c	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn cache_hint_lengths	crates/nativ64-loader/src/fault.rs	04a12bda	current file has fn cache_hint_base; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn cache_hint_loop_is_skipped_in_one_trap	crates/nativ64-loader/src/fault.rs	925d7d90	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn cache_hint_loop_with_a_rex_base_and_no_passes_left	crates/nativ64-loader/src/fault.rs	925d7d90	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn cpu_without_clwb_runs_a_real_flush_loop	crates/nativ64-loader/src/fault.rs	925d7d90	current file has fn cpu_with_clzero_runs_real_loop; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn cpu_without_clwb_runs_real_instruction	crates/nativ64-loader/src/fault.rs	04a12bda	current file has fn cpu_with_clzero_runs_real_loop; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn find_host_base	crates/nativ64-loader/src/fault.rs	3c374912	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn load_maps	crates/nativ64-loader/src/fault.rs	84d968f5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn mapping_of	crates/nativ64-loader/src/fault.rs	84d968f5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn not_cache_hints	crates/nativ64-loader/src/fault.rs	04a12bda	current file has fn cache_hint_base, fn emulate_cache_hint; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn say_host_address	crates/nativ64-loader/src/fault.rs	84d968f5	current file has fn say_host_frames, fn say_host_location; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn say_host_backtrace	crates/nativ64-loader/src/fault.rs	84d968f5	current file has fn say_host_frames, fn say_host_location; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	nativ64: host stack ({n} frames):	crates/nativ64-loader/src/fault.rs	84d968f5	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn imports_before_fault	crates/nativ64-loader/src/stubs.rs	838a02ad	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn recent_imports	crates/nativ64-loader/src/stubs.rs	838a02ad	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn snapshot_imports	crates/nativ64-loader/src/stubs.rs	734178dd	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn debug_break_raises_the_breakpoint_exception	crates/nativ64/src/api_ms_win_core_debug.rs	ab0b1bdd	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn echo_enabled	crates/nativ64/src/api_ms_win_core_debug.rs	d9282158	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn null_and_empty_strings_are_harmless	crates/nativ64/src/api_ms_win_core_debug.rs	d9282158	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn output_a	crates/nativ64/src/api_ms_win_core_debug.rs	d9282158	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn output_w	crates/nativ64/src/api_ms_win_core_debug.rs	d9282158	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn utf16_decodes_like_the_host	crates/nativ64/src/api_ms_win_core_debug.rs	d9282158	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn filetime_to_local	crates/nativ64/src/api_ms_win_core_file.rs	4c568b49	current file has fn filetime; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn local_filetime_to_filetime	crates/nativ64/src/api_ms_win_core_file.rs	4c568b49	current file has fn LocalFileTimeToFileTime; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	feature {f} answered {v}	crates/nativ64/src/api_ms_win_core_processthreads.rs	22af2d05	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	enum value	crates/nativ64/src/api_ms_win_core_sysinfo.rs	82668884	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn logical_processor_information_ex	crates/nativ64/src/api_ms_win_core_sysinfo.rs	82668884	current file has fn GetLogicalProcessorInformationEx, fn GetLogicalProcessorInformation; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn logical_processor_information_ex_needs_a_buffer	crates/nativ64/src/api_ms_win_core_sysinfo.rs	82668884	current file has fn GetLogicalProcessorInformationEx, fn GetLogicalProcessorInformation; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn memory_sizes_are_plausible	crates/nativ64/src/api_ms_win_core_sysinfo.rs	82668884	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn system_info_describes_the_host	crates/nativ64/src/api_ms_win_core_sysinfo.rs	22af2d05	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn system_time_adjustment_is_the_host_clock	crates/nativ64/src/api_ms_win_core_sysinfo.rs	22af2d05	current file has fn system_time_adjustment; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn epoch_round_trips_through_systemtime	crates/nativ64/src/api_ms_win_core_timezone.rs	4c568b49	current file has fn epoch_round_trips; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn milliseconds_and_invalid_dates	crates/nativ64/src/api_ms_win_core_timezone.rs	4c568b49	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn null_pointers_fail	crates/nativ64/src/api_ms_win_core_timezone.rs	4c568b49	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn read_systemtime	crates/nativ64/src/api_ms_win_core_timezone.rs	4c568b49	current file has fn filetime_to_systemtime; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn write_systemtime	crates/nativ64/src/api_ms_win_core_timezone.rs	4c568b49	current file has fn filetime_to_systemtime; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn log_invalid_parameter	crates/nativ64/src/api_ms_win_crt_runtime.rs	296f95a3	current file has fn _invalid_parameter, fn invalid_parameter; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn from_local	crates/nativ64/src/filetime.rs	4c568b49	current file has fn from_parts; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn local_conversions_are_inverse	crates/nativ64/src/filetime.rs	4c568b49	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn local_offset_matches_libc	crates/nativ64/src/filetime.rs	4c568b49	current file has fn local_offset_now; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn parts_round_trip	crates/nativ64/src/filetime.rs	4c568b49	upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn systemtime_known_instants	crates/nativ64/src/filetime.rs	4c568b49	current file has fn known_instants; upstream history had it too: compare intents		
+905f6e0d	Merge origin/main (77 upstream commits) into work	fn to_local	crates/nativ64/src/filetime.rs	4c568b49	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pending_line	crates/nativ64-gpu/src/backend/trace.rs	684588bc			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn save_pipeline_cache_now	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	current file has fn save_pipeline_cache, fn pipeline_cache; upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn submit_once_what	crates/nativ64-gpu/src/backend/vk/device.rs	684588bc	current file has fn submit_once, fn submit_handles		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	pipeline cache: {made} pipelines, {} KiB written to {}	crates/nativ64-gpu/src/backend/vk/device.rs	cb9aa51c	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	an indirect draw of mesh tasks or quads	crates/nativ64-gpu/src/backend/vk/draw.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	an indirect draw with a count buffer, without drawIndirectCount	crates/nativ64-gpu/src/backend/vk/draw.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn describe_pipeline	crates/nativ64-gpu/src/backend/vk/draw.rs	22b450f8	current file has fn describe_bound_pipeline, fn quad_pipeline		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn skip_draw	crates/nativ64-gpu/src/backend/vk/draw.rs	6cc2343a	current file has fn skip, fn draw		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the bound pipeline has no graphics state	crates/nativ64-gpu/src/backend/vk/draw.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the bound pipeline is a mesh pipeline	crates/nativ64-gpu/src/backend/vk/draw.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the bound pipeline is not a mesh pipeline	crates/nativ64-gpu/src/backend/vk/draw.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	).map_or(true, |v| v != 	crates/nativ64-gpu/src/backend/vk/format.rs	33b41a6e			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn r32_int_targets	crates/nativ64-gpu/src/backend/vk/format.rs	33b41a6e			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn check_shader_size	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	pipeline code buffer: {e}	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the pixel stage was parsed	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d5c6b7cf	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the {what} module is {} words of SPIR-V (limit {MAX_SHADER_WORDS})	crates/nativ64-gpu/src/backend/vk/pipeline.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	NATIV64_SCREENSHOT_REQUEST	crates/nativ64-gpu/src/backend/vk/present.rs	bd4603b5	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn an_empty_presented_resource_falls_back_to_a_drawn_target	crates/nativ64-gpu/src/backend/vk/present.rs	ef31edcf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dump_frame_to	crates/nativ64-gpu/src/backend/vk/present.rs	bd4603b5	current file has fn dump_frame, fn dump_plane; upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pick_mode	crates/nativ64-gpu/src/backend/vk/present.rs	ef31edcf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn present_source_with	crates/nativ64-gpu/src/backend/vk/present.rs	ef31edcf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn screenshot_request	crates/nativ64-gpu/src/backend/vk/present.rs	bd4603b5	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_presented_resource_is_shown_when_the_draws_wrote_it	crates/nativ64-gpu/src/backend/vk/present.rs	51b24482			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-draw: frame {} draws {} drawn {} skips pipeline {} memory {} target {} state {} dispatches {} dispatched {}	crates/nativ64-gpu/src/backend/vk/present.rs	364ea631			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-present: frame {} presented {resource:#x} shown {source:#x} {w}x{h} fallback {fallback} targets {:?} draws presented {} {:?}	crates/nativ64-gpu/src/backend/vk/present.rs	c40b9163			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: a stride of {stride} for the argument type {kind}	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: argument type {k} is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: the argument buffer is not one of ours	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: the arguments at {args_va:#x} are not imported	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: the signature is not one of ours	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: {} arguments in a signature, not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ExecuteIndirect: {} indexed, max {max}, stride {stride}, pipeline {}	crates/nativ64-gpu/src/backend/vk/replay.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-gpu: submitting {line}	crates/nativ64-gpu/src/backend/vk/replay.rs	684588bc			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-list: a list of {} commands:	crates/nativ64-gpu/src/backend/vk/replay.rs	2ac820c7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn rewriting_a_view_reuses_its_registry_index	crates/nativ64-gpu/src/d3d12/descriptor.rs	90675eb5	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn debug	crates/nativ64-gpu/src/d3d12/frame.rs	70b13206			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn frame_micros	crates/nativ64-gpu/src/d3d12/frame.rs	64f79d60			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_frame_statistics_record_has_ordered_nonzero_times	crates/nativ64-gpu/src/d3d12/frame.rs	64f79d60			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-frame: ScheduleFrameEventX kind {_kind} offset {_offset} flags {_flags}	crates/nativ64-gpu/src/d3d12/frame.rs	70b13206			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-frame: SetFrameIntervalX length_us {length_us} period {_period} flags {_flags}	crates/nativ64-gpu/src/d3d12/frame.rs	70b13206			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-frame: WaitFrameEventX kind {kind} timeout_ms {timeout_ms} flags {flags} -> {hr} wait {wait:?}	crates/nativ64-gpu/src/d3d12/frame.rs	70b13206			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn bind_debug	crates/nativ64-gpu/src/d3d12/list.rs	22b450f8			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cmd_debug	crates/nativ64-gpu/src/d3d12/list.rs	22b450f8			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-bind: {where_}: none	crates/nativ64-gpu/src/d3d12/list.rs	22b450f8			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-bind: {where_}: not a pipeline	crates/nativ64-gpu/src/d3d12/list.rs	22b450f8			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-bind: {where_}: pipeline #{} graphics {} stages {:?}	crates/nativ64-gpu/src/d3d12/list.rs	22b450f8			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	each console slot has its own answer	crates/nativ64-gpu/src/d3d12/pipeline.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_console_description_becomes_a_container_the_parser_takes	crates/nativ64-gpu/src/d3d12/pipeline.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn create_derived	crates/nativ64-gpu/src/d3d12/pipeline.rs	358ef787	current file has fn create_stream, fn create_graphics		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn create_derived_patches_a_stream_base_state	crates/nativ64-gpu/src/d3d12/pipeline.rs	358ef787			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn deserialize_graphics	crates/nativ64-gpu/src/d3d12/pipeline.rs	2ac820c7	current file has fn deserialize_x, fn create_graphics		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn deserialize_graphics_is_refused_with_a_null_out	crates/nativ64-gpu/src/d3d12/pipeline.rs	2ac820c7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn deserialize_x_builds_a_pipeline_from_the_console_description	crates/nativ64-gpu/src/d3d12/pipeline.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn fspx_container	crates/nativ64-gpu/src/d3d12/pipeline.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn get_scratch_size	crates/nativ64-gpu/src/d3d12/pipeline.rs	0e620b39			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn path_name	crates/nativ64-gpu/src/d3d12/pipeline.rs	2ac820c7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn set_path	crates/nativ64-gpu/src/d3d12/pipeline.rs	2ac820c7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn slot_11_answers_the_scratch_size_through_a_blob	crates/nativ64-gpu/src/d3d12/pipeline.rs	0e620b39			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn subobject_at	crates/nativ64-gpu/src/d3d12/pipeline.rs	358ef787	current file has fn subobject		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_console_slot_span_of_a_pipeline_state_is_covered	crates/nativ64-gpu/src/d3d12/pipeline.rs	292b6af5			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-pipeline: #{} graphics {} stages {:?} root {}	crates/nativ64-gpu/src/d3d12/pipeline.rs	6cc2343a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-pipeline: object {:#x} serial {} path {}	crates/nativ64-gpu/src/d3d12/pipeline.rs	2ac820c7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: CreateDerivedPipelineState: record tag {tag}	crates/nativ64-gpu/src/d3d12/pipeline.rs	358ef787			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: CreateDerivedPipelineState: the base is not a stream pipeline (graphics {}, stages {:?}, root {})	crates/nativ64-gpu/src/d3d12/pipeline.rs	df703203			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: DeserializeGraphicsPipelineStateX refused, blob head {head}	crates/nativ64-gpu/src/d3d12/pipeline.rs	2ac820c7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	not a compute record: {other:?}	crates/nativ64-gpu/src/d3d12/pipeline.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	slot 11 is a console extension	crates/nativ64-gpu/src/d3d12/pipeline.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the last console slot is a trap	crates/nativ64-gpu/src/d3d12/pipeline.rs	292b6af5			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the pipeline-state vtable covers the console's 64 slots	crates/nativ64-gpu/src/d3d12/pipeline.rs	292b6af5			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the rasterizer subobject	crates/nativ64-gpu/src/d3d12/pipeline.rs	358ef787			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the sample mask subobject	crates/nativ64-gpu/src/d3d12/pipeline.rs	358ef787			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	, {ms:.1} ms since the last frame	crates/nativ64-gpu/src/d3d12/present.rs	1c84cb32	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: PresentX plane word {w} = {v:#x} is a resource {}x{} format {}	crates/nativ64-gpu/src/d3d12/present.rs	a8999c21			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn copyable_footprints_pad_rows_to_256_and_stack_the_mips	crates/nativ64-gpu/src/d3d12/resource.rs	0566e13b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn copyable_row_bytes	crates/nativ64-gpu/src/d3d12/resource.rs	0566e13b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn native_description	crates/nativ64-gpu/src/d3d12/rootsig.rs	88c3091c	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn put_raw	crates/nativ64-gpu/src/d3d12/rootsig.rs	88c3091c	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dump_pipelines_dir	crates/nativ64-gpu/src/lib.rs	b971444f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dump_spirv_dir	crates/nativ64-gpu/src/lib.rs	b971444f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn log_import_addresses	crates/nativ64-gpu/src/lib.rs	b971444f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_container_without_dxil_can_carry_the_native_program	crates/nativ64-gpu/src/shader/container.rs	47943b08			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_native_program_parses_its_packet_code_and_records	crates/nativ64-gpu/src/shader/container.rs	47943b08			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_part_that_is_not_fspx_is_none	crates/nativ64-gpu/src/shader/container.rs	47943b08			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn fspx_program	crates/nativ64-gpu/src/shader/container.rs	47943b08			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn parse_fspx	crates/nativ64-gpu/src/shader/container.rs	47943b08	current file has fn parse, fn parse		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn synthetic_fspx	crates/nativ64-gpu/src/shader/container.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the 0x41 record before the hash	crates/nativ64-gpu/src/shader/container.rs	47943b08			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	three granules of four VGPRs	crates/nativ64-gpu/src/shader/container.rs	47943b08			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn descriptor_kind_only	crates/nativ64-gpu/src/shader/io.rs	9543b5d4	current file has fn descriptor_kind		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ir debug: undefined read {reg} at +{at:#x}; values of it so far: {defined:?}	crates/nativ64-gpu/src/shader/ir.rs	4aa172bf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn bitfield_mask_of_constants_folds	crates/nativ64-gpu/src/shader/ir/tests.rs	24c77f77	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_dumped_fspx_container_translates	crates/nativ64-gpu/src/shader/mod.rs	4d6238c1			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn an_fspx_compute_container_parses_into_a_native_program	crates/nativ64-gpu/src/shader/mod.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn census	crates/nativ64-gpu/src/shader/mod.rs	7a424a7c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_dumped_fspx_programs_translate	crates/nativ64-gpu/src/shader/mod.rs	2e3b2d65			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fspx disasm {i} +{at:#x}: {e:?}	crates/nativ64-gpu/src/shader/mod.rs	3f2de231			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fspx disasm {i} +{at:#x}: {}	crates/nativ64-gpu/src/shader/mod.rs	3f2de231			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fspx dump: {} of {} translate	crates/nativ64-gpu/src/shader/mod.rs	2e3b2d65			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fspx: translated to {} words	crates/nativ64-gpu/src/shader/mod.rs	4d6238c1			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: shader census: {n} distinct blobs (last {stage} {len} B), FSPX {} , failed {}	crates/nativ64-gpu/src/shader/mod.rs	7a424a7c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: shader {hash:016x} ({stage}, {} bytes): {text}{}	crates/nativ64-gpu/src/shader/mod.rs	391d33e6			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	native FSPX console program: {e}	crates/nativ64-gpu/src/shader/mod.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the FSPX container parses	crates/nativ64-gpu/src/shader/mod.rs	4d6238c1			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the FSPX program does not translate: {e}	crates/nativ64-gpu/src/shader/mod.rs	4d6238c1			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the synthetic packet is wave64	crates/nativ64-gpu/src/shader/mod.rs	b71ec78a			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	{} programs do not translate	crates/nativ64-gpu/src/shader/mod.rs	2e3b2d65			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	FSPX: code is all prologue	crates/nativ64-gpu/src/shader/native.rs	3f2de231			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_fspx_hash_prologue_is_skipped	crates/nativ64-gpu/src/shader/native.rs	3f2de231			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn fmac_f16	crates/nativ64-gpu/src/shader/spirv/alu.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_f16	crates/nativ64-gpu/src/shader/spirv/alu.rs	9efc054d	current file has fn pack_half, fn pack_half		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_f16_src	crates/nativ64-gpu/src/shader/spirv/alu.rs	9efc054d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_fmac_f16	crates/nativ64-gpu/src/shader/spirv/alu.rs	2e3b2d65			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_u16	crates/nativ64-gpu/src/shader/spirv/alu.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_u16_src	crates/nativ64-gpu/src/shader/spirv/alu.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn scalar_f16	crates/nativ64-gpu/src/shader/spirv/alu.rs	9efc054d	current file has fn scalar		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn unary_f16	crates/nativ64-gpu/src/shader/spirv/alu.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a DPP mirror of something that is not a dword	crates/nativ64-gpu/src/shader/spirv/emit.rs	f6b7ca92			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a DPP mirror without the lane index	crates/nativ64-gpu/src/shader/spirv/emit.rs	f6b7ca92			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a constant-lane v_readlane in a wave64 program	crates/nativ64-gpu/src/shader/spirv/emit.rs	f818b48d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a lane permute without the lane index	crates/nativ64-gpu/src/shader/spirv/emit.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a permute of something that is not a dword	crates/nativ64-gpu/src/shader/spirv/emit.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a v_readlane of something that is not a dword	crates/nativ64-gpu/src/shader/spirv/emit.rs	f818b48d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	an s_wqm without its destination dwords	crates/nativ64-gpu/src/shader/spirv/emit.rs	33edfd9c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	an s_wqm without its source dwords	crates/nativ64-gpu/src/shader/spirv/emit.rs	33edfd9c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dword_of	crates/nativ64-gpu/src/shader/spirv/emit.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn nodes_have_barrier	crates/nativ64-gpu/src/shader/spirv/emit.rs	953a7383			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn wqm	crates/nativ64-gpu/src/shader/spirv/emit.rs	33edfd9c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	SPV_EXT_shader_image_atomic_int64	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	507750a2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a DS store without its address	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a buffer atomic whose data does not match its form	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a buffer atomic with more results than it writes	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a buffer atomic without its data	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a global load whose results do not match its width	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a global store with too few data dwords	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a global store without data	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn ds_atomic_kind	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b95b32b3	current file has fn ds_atomic, fn ds_atomic_op		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn ds_read_narrow	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn ds_write_narrow	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dynamic_addresses	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	efee16d2	current file has fn reads_memory_addresses		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn flat_parts	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn format_width	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	25351646	current file has fn format_table		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn half_bits_of	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	25351646			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_atomic	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b95b32b3	current file has fn ds_atomic, fn ds_atomic32		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pair64	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn root_member64	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn tmp_var_of	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	507750a2	current file has fn tmp_var, fn tmp_hi_var		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn translate_va	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	33edfd9c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn translate_va_search	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	33edfd9c	current file has fn table_reach		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn typed_store_value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	83fcdc10	current file has fn typed_store, fn typed_store_channels		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn windows_addr	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	efee16d2	current file has fn windows_base		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: sampler debug: {} at +{:#x}: operand words {:?}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	24c77f77			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	phi for {} at block +{:#x}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	refusal: s_barrier under {} lane branches (stage {:?})	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	33edfd9c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the value of an LDS atomic	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the words of a loaded descriptor used as numbers: {site}, {slot}; the requested dword is not reconstructed	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	{name} (flat/global atomics)	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	{name} returning half of the old 64-bit value	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	{name} with too few data dwords	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	25351646			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	{op} at the end of block +{:#x}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	{} operand {j} at +{:#x}	crates/nativ64-gpu/src/shader/spirv/emit/resource.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn is_compute	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	953a7383			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn is_fspx	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	8cdd0401			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn run_stage_code	crates/nativ64-gpu/src/shader/spirv/gpu.rs	d5c6b7cf	current file has fn run_stage, fn run_stage_out_at		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn run_stage_impl	crates/nativ64-gpu/src/shader/spirv/gpu.rs	d5c6b7cf	current file has fn run_stage, fn run_stage_out_at		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn run_stage_windows	crates/nativ64-gpu/src/shader/spirv/gpu.rs	efee16d2	current file has fn run_stage, fn run_stage_out_at		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	) || l.trim_start().starts_with(	crates/nativ64-gpu/src/shader/spirv/tests.rs	507750a2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	11 then 21 added to the dword	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	SRV/UAV kind is unproved	crates/nativ64-gpu/src/shader/spirv/tests.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	a workgroup OpControlBarrier is emitted	crates/nativ64-gpu/src/shader/spirv/tests.rs	953a7383			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	an address outside every window reads 0	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_add v2, off, s[12:15], 0 offset:64 glc	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_add v3, off, s[12:15], 0 offset:64	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_add_x2 v[2:3], off, s[12:15], 0	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_add_x2 v[2:3], off, s[12:15], 0 glc	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_add_x2 v[4:5], off, s[12:15], 0 offset:8	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_cmpswap_x2 v[6:9], off, s[12:15], 0 offset:32	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_swap_x2 v[10:11], off, s[12:15], 0 offset:40	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_atomic_umax_x2 v[2:3], off, s[12:15], 0 offset:16	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_load_dword v4, off, s[12:15], 0 offset:64	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_load_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256	crates/nativ64-gpu/src/shader/spirv/tests.rs	25351646			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v2, off, s[12:15], 0 offset:64	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v3, off, s[12:15], 0	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v3, off, s[12:15], 0 offset:4	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v3, off, s[12:15], 0 offset:8	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v4, off, s[12:15], 0	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v4, off, s[12:15], 0 offset:4	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v5, off, s[12:15], 0 offset:4	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v6, off, s[12:15], 0 offset:8	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dword v9, off, s[12:15], 0	crates/nativ64-gpu/src/shader/spirv/tests.rs	f818b48d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_dwordx2 v[2:3], off, s[12:15], 0 offset:24	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_format_d16_xy v6, off, s[12:15], 0 offset:16	crates/nativ64-gpu/src/shader/spirv/tests.rs	25351646			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_format_x v8, off, s[12:15], 0 offset:16	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_format_xy v[8:9], off, s[12:15], 0 offset:24	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_format_xyzw v[2:5], off, s[12:15], 0	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	buffer_store_format_xyzw v[8:11], off, s[12:15], 0 offset:32	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_add_rtn_u32 v4, v0, v3	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_max_rtn_u32 v6, v0, v3	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_read_i16 v3, v0 offset:2	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_read_u16 v3, v0 offset:2	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_read_u8 v3, v0 offset:1	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_write_b16 v0, v3 offset:2	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	ds_write_b8 v0, v3 offset:1	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_constant_lane_readlane_is_a_subgroup_shuffle	crates/nativ64-gpu/src/shader/spirv/tests.rs	f818b48d	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn a_run_time_slot_is_a_uav_when_its_table_names_only_uavs	crates/nativ64-gpu/src/shader/spirv/tests.rs	9543b5d4	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn addresses_read_from_memory_are_translated	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2	current file has fn addresses_read_from_memory_are_flagged; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn buffer_atomics_add_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn buffer_atomics_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af	current file has fn buffer_atomic_cmpswap_fixtures_validate; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_buffer_atomics	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_d16_formats	crates/nativ64-gpu/src/shader/spirv/tests.rs	25351646	current file has fn cs_format_access; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_dynamic_addresses	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_global_accesses	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96	current file has fn cs_format_access; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_lds_atomics	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3	current file has fn cs_lds_mirror; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_lds_narrow_reads	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0	current file has fn cs_lds_mirror; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_lds_narrow_stores	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466	current file has fn cs_lds_mirror; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_own_address	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf	current file has fn cs_format_access; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_typed_stores	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10	current file has fn cs_typed_loads; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn cs_wide_buffer_atomics	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn d16_formats_convert_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	25351646	current file has fn typed_loads_convert_on_a_device; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn d16_formats_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	25351646	current file has fn translate; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dbg_fixture_lookup	crates/nativ64-gpu/src/shader/spirv/tests.rs	82d5597b	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dot4_products	crates/nativ64-gpu/src/shader/spirv/tests.rs	23a27e5b	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dynamic_addresses_run_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn dynamic_addresses_translate_through_the_window_table	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2	current file has fn global_loads_resolve_through_the_window_table; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn global_accesses_run_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn global_accesses_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn half_arithmetic_extras	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466	current file has fn scalar_arithmetic_and_scc, fn float_arithmetic; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_atomics_add_and_max_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3	current file has fn buffer_atomic_add_and_umax_use_their_native_device_atomics; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_atomics_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3	current file has fn translate; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_narrow_reads_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_narrow_reads_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_narrow_stores_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466	current file has fn typed_loads_convert_on_a_device; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn lds_narrow_stores_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_half_ops	crates/nativ64-gpu/src/shader/spirv/tests.rs	9efc054d	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn packed_integer_ops	crates/nativ64-gpu/src/shader/spirv/tests.rs	5cb0aaa4	current file has fn sixteen_bit_integer_ops, fn integer_vector_ops; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn s_wqm_expands_each_quad_bit_and_keeps_scc_off	crates/nativ64-gpu/src/shader/spirv/tests.rs	33edfd9c	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn scalar_half_ops	crates/nativ64-gpu/src/shader/spirv/tests.rs	9efc054d	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn sixty_four_bit_mad	crates/nativ64-gpu/src/shader/spirv/tests.rs	33edfd9c	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_programs_own_address_loads_its_code_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf	current file has fn typed_loads_convert_on_a_device; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_programs_own_address_translates	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn typed_stores_convert_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10	current file has fn typed_loads_convert_on_a_device; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn typed_stores_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn wide_buffer_atomics_run_on_a_device	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn wide_buffer_atomics_translate	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7	test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn wide_image_atomics_use_an_r64ui_image	crates/nativ64-gpu/src/shader/spirv/tests.rs	507750a2	current file has fn image_atomics_go_through_a_texel_pointer_of_an_r32ui_image; test: restore adapted to the current API		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_load_dword v3, v0, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_load_dword v3, v[4:5], off	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_load_dword v9, v[8:9], off	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_load_sshort v8, v6, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_load_ushort v10, v6, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v0, v2, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v10, v9, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v12, v10, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v4, v3, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v6, v7, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v9, v8, s[0:1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	global_store_dword v[6:7], v3, off	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	no access chain for the window table	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	requested dword is not reconstructed	crates/nativ64-gpu/src/shader/spirv/tests.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	s_and_b32 operand 0 at +0x24	crates/nativ64-gpu/src/shader/spirv/tests.rs	8683d8f0	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	s_load_dword s4, s[2:3], null	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	s_mov_b32 s15, 0x1016000	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	s_mov_b32 s15, 0x1032000	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	s_mov_b32 s15, 0x1047000	crates/nativ64-gpu/src/shader/spirv/tests.rs	83fcdc10			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the add returns the old value	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the address is user data	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the byte and half writes	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the compare-exchange wrote	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the glc add returns the old value	crates/nativ64-gpu/src/shader/spirv/tests.rs	db13b4af			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the global load read it back	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the global store wrote the dword	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the max returns the value before it	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the old value, returned by glc	crates/nativ64-gpu/src/shader/spirv/tests.rs	5ea8c0a7			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the second add raised it	crates/nativ64-gpu/src/shader/spirv/tests.rs	b95b32b3			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the stage reads its own code	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the translated load read the plain store	crates/nativ64-gpu/src/shader/spirv/tests.rs	efee16d2			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the value stored for the narrow loads	crates/nativ64-gpu/src/shader/spirv/tests.rs	0dbc9e96			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the word from the program's own code	crates/nativ64-gpu/src/shader/spirv/tests.rs	d5c6b7cf			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_add_f16 v3, v0, v1 op_sel:[1,0]	crates/nativ64-gpu/src/shader/spirv/tests.rs	9efc054d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_dot4_i32_i8 v3, v0, v1, v2 op_sel:[0,1,0] op_sel_hi:[1,0,1]	crates/nativ64-gpu/src/shader/spirv/tests.rs	23a27e5b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_mad_u64_u32 v[4:5], s2, v0, v1, v[2:3]	crates/nativ64-gpu/src/shader/spirv/tests.rs	33edfd9c			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_mov_b32 v2, 0x11223344	crates/nativ64-gpu/src/shader/spirv/tests.rs	ca199466			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_mov_b32 v2, 0x80010203	crates/nativ64-gpu/src/shader/spirv/tests.rs	026dcff0			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_mov_b32 v6, 0x38003c00	crates/nativ64-gpu/src/shader/spirv/tests.rs	25351646			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_pk_add_f16 v3, v0, v1 op_sel_hi:[1,0]	crates/nativ64-gpu/src/shader/spirv/tests.rs	9efc054d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_pk_mad_u16 v3, v0, v1, v2	crates/nativ64-gpu/src/shader/spirv/tests.rs	5cb0aaa4			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	v_readlane_b32 s3, v9, 3	crates/nativ64-gpu/src/shader/spirv/tests.rs	f818b48d			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn forced_active	crates/nativ64-gpu/src/wsi/wayland.rs	0cb16484	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn XMemVirtualQuery	crates/nativ64-gpu/src/xmem.rs	1968709c	current file has fn XMemVirtualAlloc; upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn gpu_class_allocations_are_listed_for_the_backend	crates/nativ64-gpu/src/xmem.rs	f73c9b5b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn gpu_ranges	crates/nativ64-gpu/src/xmem.rs	f73c9b5b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn register_gpu_range	crates/nativ64-gpu/src/xmem.rs	f73c9b5b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn unregister_gpu_range	crates/nativ64-gpu/src/xmem.rs	f73c9b5b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn virtual_query_refuses_bad_arguments_and_reserved_pages	crates/nativ64-gpu/src/xmem.rs	1968709c	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn virtual_query_reports_committed_xmem_as_usable	crates/nativ64-gpu/src/xmem.rs	1968709c	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	the GPU-class allocation is not listed	crates/nativ64-gpu/src/xmem.rs	f73c9b5b			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	SlotTable: too many slots	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	SlotTable::with_extension: from out of range	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn an_extension_slot_answers_e_notimpl	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn ext_trap	crates/nativ64-gpu/src/xobj.rs	789af403	current file has fn trap		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn not_implemented_ext	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn with_extension	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: unimplemented {} console-extension slot	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: unimplemented {} slot beyond the method table (+>={:#x})	crates/nativ64-gpu/src/xobj.rs	789af403			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn executable	crates/nativ64/src/xasync.rs	bb678897			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn xasync_begin_guest	crates/nativ64/src/xasync.rs	bb678897			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64-async: status {block:p} -> {hr:#x}	crates/nativ64/src/xasync.rs	82b1bd43			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: XTaskQueueSubmitCallback with a callback that is not executable ({code:#x}, context {context:p}): refused	crates/nativ64/src/xasync.rs	c7e3abf8			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: async slot6 block {block:p} {words:x?} work {work:#x} (executable {})	crates/nativ64/src/xasync.rs	b87df698			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn display_acquire	crates/nativ64/src/xgameruntime.rs	ee19eb0f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn display_api_defers_the_screen_timeout	crates/nativ64/src/xgameruntime.rs	ee19eb0f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn display_close	crates/nativ64/src/xgameruntime.rs	ee19eb0f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn display_launch_uri	crates/nativ64/src/xgameruntime.rs	ee19eb0f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn fixed64	crates/nativ64/src/xgameruntime.rs	65ae8b70			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn game_api_gives_the_title_id_and_ignores_launching	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn game_launch_new	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn game_restart_on_crash	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn game_title_id	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn get_analytics_info	crates/nativ64/src/xgameruntime.rs	65ae8b70			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn hdr_mode_stays_disabled_on_an_sdr_host	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn hdr_trap	crates/nativ64/src/xgameruntime.rs	73926b0b	current file has fn trap; upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn hdr_try_enable	crates/nativ64/src/xgameruntime.rs	73926b0b	current file has fn trace_enabled, fn set_trace_enabled; upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn persistent_local_storage_reports_path_and_quota	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pls_path	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pls_path_at	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pls_path_size	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pls_prompt_async	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pls_prompt_result	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn pls_space_info	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	fn the_analytics_info_is_the_console_identity	crates/nativ64/src/xgameruntime.rs	65ae8b70			
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: XLaunchNewGame({}, {}) ignored: a single title runs	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: XLaunchUri({text}) refused: no shell on the host	crates/nativ64/src/xgameruntime.rs	ee19eb0f	upstream history had it too: compare intents		
+93cec71c	Merge remote-tracking branch 'origin/main' into work	nativ64: unimplemented XDisplay HDR method, slot {SLOT}	crates/nativ64/src/xgameruntime.rs	73926b0b	upstream history had it too: compare intents		
+b1b1a1ac	Merge remote-tracking branch 'up/main' into work	fn host_pages_are_mapped_and_wild_ones_are_not	crates/nativ64-gpu/src/backend/vk/passmap.rs	ebff716b	upstream history had it too: compare intents		
+b1b1a1ac	Merge remote-tracking branch 'up/main' into work	fn half_bin	crates/nativ64-gpu/src/shader/spirv/alu.rs	3fd0b1bc	current file has fn half_widen, fn half_input		
+b1b1a1ac	Merge remote-tracking branch 'up/main' into work	fn pk_fma	crates/nativ64-gpu/src/shader/spirv/alu.rs	3fd0b1bc	current file has fn pk_float, fn fma		
+b1b1a1ac	Merge remote-tracking branch 'up/main' into work	word 4 (DEPTH or BASE_ARRAY)	crates/nativ64-gpu/src/shader/spirv/tests.rs	0fcdb285	upstream history had it too: compare intents		
+b1b1a1ac	Merge remote-tracking branch 'up/main' into work	fn reentrant	crates/nativ64/src/process.rs	c5549251	upstream history had it too: compare intents		
+bfc75f1e	Merge remote-tracking branch 'origin/main'	ExecuteIndirect is not replayed	crates/nativ64-gpu/src/backend/vk/replay.rs	edbd3f1d	upstream history had it too: compare intents		
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	GPU memory: the window table ({e:?})	crates/nativ64-gpu/src/backend/vk/gpumem.rs	efee16d2			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	GPU memory: {va:#x} is out of bounds	crates/nativ64-gpu/src/backend/vk/gpumem.rs	d0bfb8bd			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	GPU memory: {va:#x}..{end:#x} did not import ({s:#x}..{e:#x})	crates/nativ64-gpu/src/backend/vk/gpumem.rs	d0bfb8bd			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	GPU memory: {va:#x}..{end:#x} is not importable memory	crates/nativ64-gpu/src/backend/vk/gpumem.rs	d0bfb8bd			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	GPU memory: {} imports, the window table holds {WINDOW_CAP}	crates/nativ64-gpu/src/backend/vk/gpumem.rs	efee16d2			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn an_import_that_reaches_sideways_takes_its_neighbours_with_it	crates/nativ64-gpu/src/backend/vk/gpumem.rs	24e7b78f			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn cap_from	crates/nativ64-gpu/src/backend/vk/gpumem.rs	3a24e329			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn import_union	crates/nativ64-gpu/src/backend/vk/gpumem.rs	24e7b78f	current file has fn import, fn import_cap		
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn log_import_activity	crates/nativ64-gpu/src/backend/vk/gpumem.rs	5d5cc40b			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn the_import_cap_is_an_env_override_or_a_share_of_the_hosts_memory	crates/nativ64-gpu/src/backend/vk/gpumem.rs	3a24e329			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn the_window_table_is_imported_and_empty_before_imports	crates/nativ64-gpu/src/backend/vk/gpumem.rs	33b41a6e			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	the table is not re-imported every call	crates/nativ64-gpu/src/backend/vk/gpumem.rs	33b41a6e			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	the window table's device address	crates/nativ64-gpu/src/backend/vk/gpumem.rs	33b41a6e			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	fn array_type	crates/nativ64-gpu/src/shader/spirv/builder.rs	8683d8f0	upstream history had it too: compare intents		
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	refusal: high half: {name} attr {attr} chan {chan} high {high} fp16 {} pack2 {} half {:?} usage {} loc {:?} flat {}	crates/nativ64-gpu/src/shader/spirv/emit/stage.rs	33edfd9c			
+d777f059	Merge origin/main (memory imports, zero pages, shader array 	the high half of an input without a packed fp16 pair	crates/nativ64-gpu/src/shader/spirv/tests.rs	1523b80c	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn write_record	crates/nativ64-gpu/src/backend/vk/bindless.rs	4f3b51c2	current file has fn image_record		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	nativ64-gpu: view table reset: {} ms ({} ranges, {} spans, {} dirty)	crates/nativ64-gpu/src/backend/vk/bindless.rs	13872aff			
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	nativ64-gpu: view table update: {total:?} (fetch {fetch_done:?}, {} views from {first}, {dirty_len} dirty, {} retried)	crates/nativ64-gpu/src/backend/vk/bindless.rs	13872aff			
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	nativ64-gpu: view table: full reset over {} ranges	crates/nativ64-gpu/src/backend/vk/bindless.rs	13872aff			
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	) || index_mode.as_deref() == Some(	crates/nativ64-gpu/src/backend/vk/textures.rs	ae79053d	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn classify_at	crates/nativ64-gpu/src/backend/vk/textures.rs	4e2316bf	current file has fn classify; upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn hole_indexed	crates/nativ64-gpu/src/backend/vk/textures.rs	ae79053d	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn log_hole	crates/nativ64-gpu/src/backend/vk/textures.rs	f7c7c67c	current file has fn hole; upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn log_hole_list	crates/nativ64-gpu/src/backend/vk/textures.rs	55aa7e65	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn log_hole_textures	crates/nativ64-gpu/src/backend/vk/textures.rs	29b74181	current file has fn hold_extras, fn sync_textures; upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	further sampled views left empty are not logged (more than {HOLE_LOGS})	crates/nativ64-gpu/src/backend/vk/textures.rs	f7c7c67c	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	hole list: {} empty sampled slots of {count} (first 48: {:?})	crates/nativ64-gpu/src/backend/vk/textures.rs	55aa7e65	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	nativ64-gpu: uploading {:?} ({size} bytes of host memory)	crates/nativ64-gpu/src/backend/vk/textures.rs	9072ca60	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	no upload of a planar texture ({:?})	crates/nativ64-gpu/src/backend/vk/textures.rs	ec3484e4	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	placed {key:?} {desc:x?}	crates/nativ64-gpu/src/backend/vk/textures.rs	55aa7e65	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	sampled view {index} is left empty (other): {other:?}	crates/nativ64-gpu/src/backend/vk/textures.rs	4e2316bf	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	texture stats: {:?} {size} bytes, {nz} nonzero ({:.1}%)	crates/nativ64-gpu/src/backend/vk/textures.rs	0f653705	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	texture views left empty: {shown}	crates/nativ64-gpu/src/backend/vk/textures.rs	29b74181	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	texture {res:#x} {desc:x?}	crates/nativ64-gpu/src/backend/vk/textures.rs	55aa7e65	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	, name.as_deref().unwrap_or(	crates/nativ64-loader/src/stubs.rs	2f6177d2	upstream history had it too: compare intents		
+dcc84b18	merge: bring work up to origin/main (staging ring, detile th	fn recent_imports_records_the_last_calls	crates/nativ64-loader/src/stubs.rs	2f6177d2	upstream history had it too: compare intents		
