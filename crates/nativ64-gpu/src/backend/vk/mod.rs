@@ -248,8 +248,29 @@ pub struct ShaderWarm {
     pub failed: u64,
     /// Containers whose translation needs the pipeline (render targets, link) and was skipped.
     pub skipped: u64,
+    /// Failures per normalized reason (instruction offsets and filenames removed).
+    pub reasons: std::collections::BTreeMap<String, u64>,
     /// The first failures, as `(what, error)`.
     pub errors: Vec<(String, String)>,
+}
+
+/// A translation error with the offsets a corpus-wide tally should not split on: the failing
+/// instruction's `+0x...`, the pipeline's ` at ...` and the chunk number are kept out of the key.
+fn reason_key(why: &str) -> String {
+    let mut out = String::new();
+    let mut rest = why;
+    while let Some(i) = rest.find(" at +0x") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        // skip " at +0x..." up to the next space
+        if let Some(j) = rest[1..].find(' ') {
+            rest = &rest[1 + j..];
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 /// Scans the game files under `root` for DXBC shader containers and translates the compute ones
@@ -372,7 +393,8 @@ pub fn precompile_shaders(
                         }
                         Err(e) => {
                             w.failed += 1;
-                            if w.errors.len() < 24 {
+                            *w.reasons.entry(reason_key(&e.to_string())).or_default() += 1;
+                            if w.errors.len() < 8 {
                                 w.errors.push((
                                     format!("{}@{}", path.display(), at + start as u64),
                                     e.to_string(),
@@ -396,6 +418,11 @@ pub fn precompile_shaders(
     );
     for (what, why) in &w.errors {
         eprintln!("nativ64-precompile: {what}: {why}");
+    }
+    let mut by_count: Vec<(&String, &u64)> = w.reasons.iter().collect();
+    by_count.sort_by(|a, b| b.1.cmp(a.1));
+    for (why, n) in by_count.iter().take(30) {
+        eprintln!("nativ64-precompile: {n:6} skipped: {why}");
     }
     Ok(w)
 }

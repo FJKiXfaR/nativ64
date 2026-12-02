@@ -889,6 +889,18 @@ impl<K: Backend> X<'_, K> {
         Ok(Res::v(self.b.pack_half(r)))
     }
 
+    /// An f16 unary function: widen the half, compute in f32, apply the clamp modifier and round
+    /// back to f16 in the low half.
+    fn half_un(&mut self, op: FUn) -> R<Res<K>> {
+        if self.mods.opsel != 0 {
+            return Err(self.un());
+        }
+        let a = self.float_src(0, true)?;
+        let r = self.b.fun(op, a);
+        let r = if self.mods.clamp { self.fclamp(r) } else { r };
+        Ok(Res::v(self.b.pack_half(r)))
+    }
+
     /// `v_pk_fma_f16`: two half FMAs, each source's half selected by its op_sel / op_sel_hi bit,
     /// signed by the low-result (neg) and high-result (abs) modifier bits.
     fn pk_fma(&mut self) -> R<Res<K>> {
@@ -1538,6 +1550,12 @@ fn float_result(n: &str) -> bool {
                 | "v_fma_f16"
                 | "v_mad_f16"
                 | "v_pk_fma_f16"
+                | "v_rcp_f16"
+                | "v_rcp_iflag_f16"
+                | "v_rsq_f16"
+                | "v_sqrt_f16"
+                | "v_exp_f16"
+                | "v_log_f16"
         )
 }
 
@@ -2686,6 +2704,11 @@ impl<K: Backend> X<'_, K> {
             "v_ceil_f32" => f1!(self, FUn::Ceil),
             "v_trunc_f32" => f1!(self, FUn::Trunc),
             "v_rndne_f32" => f1!(self, FUn::RoundEven),
+            "v_sqrt_f16" => self.half_un(FUn::Sqrt),
+            "v_rsq_f16" => self.half_un(FUn::Rsq),
+            "v_rcp_f16" | "v_rcp_iflag_f16" => self.half_un(FUn::Rcp),
+            "v_exp_f16" => self.half_un(FUn::Exp2),
+            "v_log_f16" => self.half_un(FUn::Log2),
             "v_sqrt_f32" => f1!(self, FUn::Sqrt),
             "v_rsq_f32" => f1!(self, FUn::Rsq),
             "v_rcp_f32" | "v_rcp_iflag_f32" => f1!(self, FUn::Rcp),

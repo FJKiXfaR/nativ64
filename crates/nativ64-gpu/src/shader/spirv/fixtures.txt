@@ -1213,3 +1213,9 @@ ff038ebe80000000	s_mov_b32 s14, 128
 03400ecc00030a1c	v_pk_fma_f16 v3, v0, v1, v2
 090065d700020002	[w64] v_mbcnt_lo_u32_b32 v9, s0, s1
 0a0066d700020002	[w64] v_mbcnt_hi_u32_b32 v10, s0, s1
+00a9067e	v_rcp_f16 v3, v0
+00ad067e	v_rsq_f16 v3, v0
+00ab067e	v_sqrt_f16 v3, v0
+00b1067e	v_exp_f16 v3, v0
+00af067e	v_log_f16 v3, v0
+0380d4d500010102	v_rcp_f16 v3, v0 clamp

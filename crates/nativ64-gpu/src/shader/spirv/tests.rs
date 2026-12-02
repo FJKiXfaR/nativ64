@@ -1399,6 +1399,18 @@ fn half_arithmetic_widens_computes_and_rounds_back() {
             o
         })],
     );
+    // f16 unary functions widen, compute and round back: 1/2 = 0.5, sqrt(4) = 2, 2^2 = 4,
+    // log2(4) = 2; the clamp modifier applies to the f32 result.
+    let one_in = |a| -> Io { Box::leak(Box::new([(V0, a)])) };
+    let one_out = |r| -> Io { Box::leak(Box::new([(V3, r)])) };
+    check(&["v_rcp_f16 v3, v0"], &[(one_in(0x4000), one_out(0x3800))]);
+    check(&["v_sqrt_f16 v3, v0"], &[(one_in(0x4400), one_out(0x4000))]);
+    check(&["v_exp_f16 v3, v0"], &[(one_in(0x4000), one_out(0x4400))]);
+    check(&["v_log_f16 v3, v0"], &[(one_in(0x4400), one_out(0x4000))]);
+    check(
+        &["v_rcp_f16 v3, v0 clamp"],
+        &[(one_in(0x3800), one_out(0x3c00))],
+    );
     // Packed: low 1.0 * 2.0 + 0.5 = 2.5, high -1.0 * 2.0 + 0.5 = -1.5
     check(
         &["v_pk_fma_f16 v3, v0, v1, v2"],
