@@ -465,12 +465,19 @@ impl Swapchain<'_> {
 
     /// Acquire an image and scale `src` (`w` x `h`, its first mip and layer, in `GENERAL` layout,
     /// written by earlier submissions on the queue) over all of it. `Ok(false)` as for
-    /// `present_clear`. The source keeps its encoding (UNORM to UNORM): callers hand sRGB
-    /// sources to `present_rgba`.
-    pub fn present_image(&mut self, src: vk::Image, w: u32, h: u32) -> Result<bool> {
+    /// `present_clear`. The swapchain follows the encoding of `format`, the source's (sRGB to
+    /// sRGB, UNORM to UNORM), so the blit keeps the bytes.
+    pub fn present_image(
+        &mut self,
+        src: vk::Image,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+    ) -> Result<bool> {
         if w == 0 || h == 0 {
             return Ok(false);
         }
+        self.set_source_format(format);
         self.present_with(|d, cb, image, _range, extent| {
             let layers = vk::ImageSubresourceLayers::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)

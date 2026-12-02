@@ -604,10 +604,10 @@ pub unsafe fn backbuffer_rgba(tex: Pv) -> Option<(u32, u32, Vec<u8>)> {
     Some((d.width, d.height, to_rgba8(d.format, &px)))
 }
 
-/// The back buffer's device image when the GPU holds its picture (`w`, `h`, image), for a
-/// present without a trip through host memory; None for sRGB formats (the swap chain shows
-/// UNORM bytes) and for pictures only the host has.
-pub unsafe fn backbuffer_image(tex: Pv) -> Option<(u32, u32, ash::vk::Image)> {
+/// The back buffer's device image when the GPU holds its picture (`w`, `h`, image, its Vulkan
+/// format), for a present without a trip through host memory; None for pictures only the host
+/// has.
+pub unsafe fn backbuffer_image(tex: Pv) -> Option<(u32, u32, ash::vk::Image, ash::vk::Format)> {
     let t = data_of::<Tex>(tex, D3D11_TEXTURE2D)?;
     let px = t.pixels.lock().ok()?;
     if px.is_empty() {
@@ -615,11 +615,7 @@ pub unsafe fn backbuffer_image(tex: Pv) -> Option<(u32, u32, ash::vk::Image)> {
     }
     let src = super::render::tex_src(t, &px);
     let (image, format) = crate::backend::vk::dxrender::existing(|r| r.present_source(&src))??;
-    let srgb = matches!(
-        format,
-        ash::vk::Format::R8G8B8A8_SRGB | ash::vk::Format::B8G8R8A8_SRGB
-    );
-    (!srgb).then_some((src.w, src.h, image))
+    Some((src.w, src.h, image, format))
 }
 
 pub unsafe fn resize_backbuffer(tex: Pv, w: u32, h: u32, format: u32) -> bool {
@@ -2500,6 +2496,22 @@ mod tests {
                 &px[..4]
             );
             assert_eq!(px.len(), 4 * 2 * 4);
+            // An sRGB target the GPU drew is presented from its device image, with its format
+            // (the swap chain follows the encoding; no trip through host memory).
+            desc[4] = 29;
+            let mut stex = std::ptr::null_mut();
+            assert_eq!(
+                ct2(dev, desc.as_ptr(), std::ptr::null_mut(), &mut stex),
+                S_OK
+            );
+            let mut srtv = std::ptr::null_mut();
+            assert_eq!(crtv(dev, stex, std::ptr::null(), &mut srtv), S_OK);
+            set(ctx, 1, &srtv, std::ptr::null_mut());
+            clear(ctx, srtv, [1.0f32, 0.5, 0.0, 1.0].as_ptr());
+            if crate::backend::vk::dxrender::existing(|_| ()).is_some() {
+                let (w, h, _, f) = backbuffer_image(stex).expect("device image");
+                assert_eq!((w, h, f), (4, 2, ash::vk::Format::R8G8B8A8_SRGB));
+            }
             // an empty bytecode is refused
             let mut vs = std::ptr::null_mut();
             let cvs: unsafe extern "win64" fn(Pv, usize, usize, usize, *mut Pv) -> HRESULT =

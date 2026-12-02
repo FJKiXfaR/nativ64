@@ -125,9 +125,9 @@ pub fn present(hwnd: usize, w: u32, h: u32, rgba: &[u8]) {
 
 /// Shows the device image `image` (`w` x `h`, UNORM, `GENERAL` layout, its drawing already
 /// submitted) in `hwnd`, scaled to the window.
-pub fn present_image(hwnd: usize, w: u32, h: u32, image: ash::vk::Image) {
+pub fn present_image(hwnd: usize, w: u32, h: u32, image: ash::vk::Image, format: ash::vk::Format) {
     new_frame(w, h, hwnd);
-    with_chain(hwnd, (w, h), |sc| sc.present_image(image, w, h));
+    with_chain(hwnd, (w, h), |sc| sc.present_image(image, format, w, h));
 }
 
 /// Runs `show` on the window's swapchain (made at first use, resized to the window).

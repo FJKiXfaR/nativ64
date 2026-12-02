@@ -979,8 +979,8 @@ unsafe fn do_present(t: Pv, flags: u32) -> HRESULT {
     // NATIV64_D3D11_HOST_PRESENT: every frame through host memory (the slower path, kept to
     // compare and to rule the direct copy out).
     if !show::next_frame_dumped() && std::env::var_os("NATIV64_D3D11_HOST_PRESENT").is_none() {
-        if let Some((w, h, image)) = super::d3d11::backbuffer_image(c.buffer as Pv) {
-            show::present_image(d.hwnd, w, h, image);
+        if let Some((w, h, image, format)) = super::d3d11::backbuffer_image(c.buffer as Pv) {
+            show::present_image(d.hwnd, w, h, image, format);
             return S_OK;
         }
     }
