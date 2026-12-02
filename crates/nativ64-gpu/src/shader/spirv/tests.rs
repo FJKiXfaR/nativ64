@@ -9303,6 +9303,37 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn mesh_output_counts_are_the_declared_maxima_unless_the_host_asks_for_m0() {
+        // m0 asks for 3 vertices and 1 primitive; the record declares 64 and 64
+        let p = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
+        let counts = |host: super::super::Host| {
+            let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
+            validate(&t.words);
+            let all = insts(&t.words);
+            let set: Vec<_> = all
+                .iter()
+                .filter(|(op, _)| *op == OP_SET_MESH_OUTPUTS)
+                .collect();
+            assert_eq!(set.len(), 1);
+            set[0]
+                .1
+                .iter()
+                .map(|&id| {
+                    all.iter()
+                        .find(|(op, o)| *op == 43 && o[1] == id) // OpConstant
+                        .map(|(_, o)| o[2])
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counts(super::super::Host::default()), [Some(64), Some(64)]);
+        let m0 = super::super::Host {
+            mesh_alloc_counts: true,
+            ..super::super::Host::default()
+        };
+        assert_eq!(counts(m0), [None, None], "counts computed from m0");
+    }
+
+    #[test]
     fn mesh_clip_distances_and_the_link_with_a_pixel_shader() {
         let lines = mesh_lines(&["exp pos1, v1, off, off, off"]);
         let p = mesh_blob(&lines, true, |_, _| {});

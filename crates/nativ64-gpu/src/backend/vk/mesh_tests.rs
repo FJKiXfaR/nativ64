@@ -85,6 +85,35 @@ fn mesh_blob() -> Vec<u8> {
 }
 
 fn mesh_blob_with_outputs(linked: bool) -> Vec<u8> {
+    mesh_blob_shaped(linked, &Shape::default())
+}
+
+/// What the synthetic mesh program varies: its record (lanes, declared vertices and
+/// primitives), the `m0` of its allocation request, its primitive export and whether only lane
+/// 0 exports one.
+struct Shape {
+    lanes: u8,
+    vertices: u8,
+    primitives: u8,
+    m0: u32,
+    prim: u32,
+    lane0_prim: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Shape {
+            lanes: 128,
+            vertices: 3,
+            primitives: 1,
+            m0: 0x1003,
+            prim: 0x200400,
+            lane0_prim: false,
+        }
+    }
+}
+
+fn mesh_blob_shaped(linked: bool, shape: &Shape) -> Vec<u8> {
     let mut lines = vec![
         "s_bfe_u32 s3, s3, 0x40018",
         "v_mbcnt_lo_u32_b32 v0, -1, 0",
@@ -105,6 +134,21 @@ fn mesh_blob_with_outputs(linked: bool) -> Vec<u8> {
         "v_mov_b32 v4, 0x200400",
         "exp prim, v4, off, off, off done",
     ];
+    if shape.lane0_prim {
+        // positions from every lane, then the allocation and a primitive from lane 0 only
+        lines.splice(
+            10..,
+            [
+                "s_mov_b32 m0, 0x1003",
+                "exp pos0, v4, v5, v6, v7 done",
+                "[w64] v_cmpx_eq_u32 0, v0",
+                "s_cbranch_execz 1",
+                "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
+                "v_mov_b32 v4, 0x200400",
+                "exp prim, v4, off, off, off done",
+            ],
+        );
+    }
     if linked {
         lines.splice(
             15..15,
@@ -130,6 +174,23 @@ fn mesh_blob_with_outputs(linked: bool) -> Vec<u8> {
                 (text == line).then_some(hex)
             })
             .unwrap_or_else(|| panic!("missing fixture {line}"));
+        // the two literals the shape sets (the fixture's last dword)
+        let literal = match line {
+            "s_mov_b32 m0, 0x1003" => Some(shape.m0),
+            "v_mov_b32 v4, 0x200400" => Some(shape.prim),
+            _ => None,
+        };
+        let hex = match literal {
+            Some(v) => format!(
+                "{}{}",
+                &hex[..hex.len() - 8],
+                v.to_le_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            None => hex.to_string(),
+        };
         code.extend(
             (0..hex.len())
                 .step_by(2)
@@ -159,7 +220,16 @@ fn mesh_blob_with_outputs(linked: bool) -> Vec<u8> {
     if linked {
         p[e + 0xc8..e + 0xd4].copy_from_slice(&[6, 1, 0, 0, 0, 0, 6, 2, 1, 0, 0, 0]);
     }
-    p[e + 0x448..e + 0x450].copy_from_slice(&[128, 0, 3, 0, 1, 0, 2, 2]);
+    p[e + 0x448..e + 0x450].copy_from_slice(&[
+        shape.lanes,
+        0,
+        shape.vertices,
+        0,
+        shape.primitives,
+        0,
+        2,
+        2,
+    ]);
     native_blob(13, &p)
 }
 
@@ -266,6 +336,92 @@ fn mesh_and_direct_x_render_with_graphics_roots_and_reuse_the_pipeline() {
         .chain([direct(1)])
         .collect()]);
     assert_eq!((b.stats.mesh_replayed, b.draw.pipelines.built()), (3, 1));
+}
+
+/// Renders `shape`'s program once over a blue 8x8 target (red where it draws) with these
+/// positions (per lane, clip space), on a device whose `mesh_alloc_counts` is `m0_counts`.
+fn render_shape(
+    shape: &Shape,
+    positions: &[f32],
+    m0_counts: bool,
+) -> Option<super::replay::Readback> {
+    let _changes = gpu_changes_lock();
+    let mut g = mesh_or_skip()?;
+    g.mesh_alloc_counts = m0_counts;
+    let mut b = VkBackend::new(&g);
+    let tex = texture(8, 8, 28, 1);
+    let target = rtv(tex);
+    let pipe = pipeline(&mesh_blob_shaped(false, shape), false, false);
+    let mut bytes = floats(positions);
+    bytes.resize(usize::from(shape.lanes) * 16, 0); // every lane may load a position
+    let mut list = clear(target, [0.0, 0.0, 1.0, 1.0]);
+    list.extend(args(pipe, target, title_memory(&bytes)));
+    list.push(direct(1));
+    b.execute(&[list]);
+    assert_eq!(
+        (b.stats.mesh_replayed, b.stats.mesh_skips.total()),
+        (1, 0),
+        "{:?}",
+        b.stats
+    );
+    Some(b.read_back(tex).expect("rendered target"))
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+#[test]
+fn mesh_output_counts_are_the_declared_maxima_not_m0() {
+    // the request allocates nothing; lane 0's full-screen triangle still draws
+    let shape = Shape {
+        m0: 0,
+        ..Shape::default()
+    };
+    let Some(image) = render_shape(&shape, &TRIANGLE, false) else {
+        return;
+    };
+    assert_eq!(pixel(&image, 4, 4), RED);
+    // the old path (NATIV64_MESH_ALLOC_COUNTS=1) takes m0's zero counts and draws nothing
+    let image = render_shape(&shape, &TRIANGLE, true).unwrap();
+    assert_eq!(pixel(&image, 4, 4), BLUE);
+}
+
+#[test]
+fn mesh_primitives_no_lane_exports_stay_culled() {
+    // 64 lanes, six vertices and two primitives declared (and asked); lane 0 exports
+    // (0, 1, 2), the left half, lane 1 no primitive although its vertices would cover all
+    let shape = Shape {
+        lanes: 64,
+        vertices: 6,
+        primitives: 2,
+        m0: 0x2006,
+        lane0_prim: true,
+        ..Shape::default()
+    };
+    let mut positions = vec![0.0, -3.0, 0.0, 1.0, 0.0, 3.0, 0.0, 1.0, -3.0, 0.0, 0.0, 1.0];
+    positions.extend(TRIANGLE);
+    let Some(image) = render_shape(&shape, &positions, false) else {
+        return;
+    };
+    assert_eq!(pixel(&image, 1, 4), RED);
+    assert_eq!(pixel(&image, 6, 4), BLUE);
+}
+
+#[test]
+fn a_mesh_primitive_naming_an_unwritten_vertex_draws_nothing() {
+    // corner 0 is vertex 3; three vertices are declared
+    let shape = Shape {
+        prim: 0x200403,
+        ..Shape::default()
+    };
+    let mut positions = TRIANGLE.to_vec();
+    positions.extend([-1.0, 3.0, 0.0, 1.0]); // lane 3 has a position but writes no vertex
+    let Some(image) = render_shape(&shape, &positions, false) else {
+        return;
+    };
+    for (x, y) in [(1, 1), (4, 4), (6, 6)] {
+        assert_eq!(pixel(&image, x, y), BLUE, "({x}, {y})");
+    }
 }
 
 #[test]

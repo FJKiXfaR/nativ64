@@ -149,6 +149,9 @@ pub struct Gpu {
     pub(super) subgroups: Subgroups,
     /// `VK_EXT_memory_budget` is enabled on the device.
     memory_budget: bool,
+    /// Mesh programs take their output counts from the allocation request
+    /// (`Host::mesh_alloc_counts`); tests set it, runs read `NATIV64_MESH_ALLOC_COUNTS`.
+    pub(super) mesh_alloc_counts: bool,
     /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
     cache: Option<PipelineCache>,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
@@ -336,6 +339,7 @@ impl Gpu {
             shared_int64: self.caps.shared_int64,
             resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
+            mesh_alloc_counts: self.mesh_alloc_counts,
         }
     }
 
@@ -467,6 +471,7 @@ impl Gpu {
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
                 Ok(Gpu {
                     mesh,
+                    mesh_alloc_counts: crate::shader::spirv::emit::mesh_alloc_counts_env(),
                     caps,
                     subgroups,
                     memory_budget,

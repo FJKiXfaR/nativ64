@@ -722,6 +722,9 @@ pub struct Host {
     pub resource_min_lod: bool,
     /// KHR/NV `computeDerivativeGroupLinear`, enabled on the logical device.
     pub compute_derivatives: Option<ComputeDerivatives>,
+    /// Mesh output counts from `m0` of the allocation request instead of the declared maxima
+    /// (`NATIV64_MESH_ALLOC_COUNTS=1`, `emit::mesh`): the old path, kept for A/B runs.
+    pub mesh_alloc_counts: bool,
 }
 
 impl Default for Host {
@@ -733,8 +736,15 @@ impl Default for Host {
             shared_int64: true,
             resource_min_lod: true,
             compute_derivatives: Some(ComputeDerivatives::Khr),
+            mesh_alloc_counts: false,
         }
     }
+}
+
+/// `NATIV64_MESH_ALLOC_COUNTS=1` (read once): `Host::mesh_alloc_counts` for the run.
+pub fn mesh_alloc_counts_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_MESH_ALLOC_COUNTS").as_deref() == Ok("1"))
 }
 
 /// Translates a structured program to the probe module.
