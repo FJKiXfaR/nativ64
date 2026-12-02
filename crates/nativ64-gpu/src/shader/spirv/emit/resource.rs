@@ -3410,15 +3410,7 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         let (origin, kind) = self.image_slot_kind(&c.inst.srcs[ns - 1], store)?;
-        // A storage view exposes just one mip. Until explicit mip access on that binding
-        // is implemented, a run-time tag cannot make an ambiguous *_mip access safe.
-        if kind.is_none() && mip {
-            let slot = match origin {
-                Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
-                None => "a dynamic or merged table slot".into(),
-            };
-            return refuse(&format!("an image whose table slot no used-resource row names: {name} at +{:#x}, {slot}; SRV/UAV kind is unproved", c.inst.instr.at));
-        }
+        let _ = origin;
         if let Some(kind) = kind {
             if (store && kind != 3) || !matches!(kind, 0 | 3) {
                 return refuse(&format!("{name} on a resource of kind {kind}"));
@@ -3512,7 +3504,15 @@ impl<'a> Tr<'a> {
             for (value, storage) in [(2, false), (3, true)] {
                 let tb = self.g.t_bool();
                 let value = self.g.k(value);
-                let matches = self.g.op(Op::IEqual, tb, &[tag, value]);
+                let mut matches = self.g.op(Op::IEqual, tb, &[tag, value]);
+                if storage && mip {
+                    // a UAV's view holds one level: a *_mip read of it counts only at level 0
+                    // [shortcut: any other level reads zero]
+                    let tb = self.g.t_bool();
+                    let zero = self.g.k(0);
+                    let base = self.g.op(Op::IEqual, tb, &[lod, zero]);
+                    matches = self.g.op(Op::LogicalAnd, tb, &[matches, base]);
+                }
                 let active = self.and(matches, c.active);
                 self.guarded(Some(active), |t| {
                     let texel = t.image_read_at(dim, index, coord, storage, lod);

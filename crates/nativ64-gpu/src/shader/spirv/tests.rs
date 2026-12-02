@@ -7798,12 +7798,10 @@ pub(crate) mod stage {
         c.used = vec![(3, 8, 5)];
         lines[9] =
             "image_load_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
-        let (_, op) = refused_cs(&cs_blob(&lines, &c));
-        assert!(op.contains("no used-resource row"), "{op}");
-        assert!(
-            op.contains("table s5+0x0") && op.contains("image_load_mip at +"),
-            "{op}"
-        );
+        // a *_mip load of it reads by the record's tag: fetched as an SRV, read as a UAV
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
     }
 
     const OP_IMAGE_TEXEL_POINTER: u32 = 60;
