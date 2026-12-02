@@ -4077,8 +4077,11 @@ mod tests {
         let mut px = vec![0u8; 8 * 4 * 4];
         assert!(r.has_gpu_content(1));
         assert!(r.sync_to_host(&t, &mut px, "test"));
-        assert_eq!(&px[..4], &[255, 127, 0, 255]);
-        assert_eq!(&px[px.len() - 4..], &[255, 127, 0, 255]);
+        // 0.5 * 255 = 127.5: Vulkan lets a UNORM conversion round either way (NVIDIA 127, RADV 128)
+        for p in [&px[..4], &px[px.len() - 4..]] {
+            assert_eq!([p[0], p[2], p[3]], [255, 0, 255]);
+            assert!(matches!(p[1], 127 | 128), "green {}", p[1]);
+        }
         assert!(!r.has_gpu_content(1));
     }
 
