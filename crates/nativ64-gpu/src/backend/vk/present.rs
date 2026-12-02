@@ -278,7 +278,7 @@ impl<'g> VkBackend<'g> {
 
     fn present_counted(&mut self, planes: &[(usize, Option<Rect>)], window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
-        let _remaps = crate::xmem::gpu_submission();
+        let remaps = crate::xmem::gpu_submission();
         self.draw.mem.drop_changed();
         self.frames += 1;
         self.draw.mem.end_frame();
@@ -341,6 +341,8 @@ impl<'g> VkBackend<'g> {
         if self.inspecting_at_present() {
             self.dump_targets();
         }
+        // the swapchain blit reads images only: remaps need not wait for acquire or vsync
+        drop(remaps);
         let Some(win) = window else { return };
         if !self.swapchains.contains_key(&win.hwnd) {
             let sc =
