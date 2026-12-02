@@ -29,6 +29,7 @@
 //! `snapshot_*` reads a live object into the matching struct. [`live_resources`] and
 //! [`live_heaps`] list what a capture has to snapshot.
 
+pub mod file;
 pub mod objects;
 pub mod wire;
 
