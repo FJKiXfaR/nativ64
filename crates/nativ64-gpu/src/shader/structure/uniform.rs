@@ -1533,12 +1533,12 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                 // Keep quad-local operations supported under lane-wise flow. These
                 // region sets include the join to reject divergent phis; membership
                 // alone does not make a quad source unavailable.
+                // `MaskFirst` (the console index of a mask's first set bit) is a pure
+                // scalar operation on a uniform mask value: it reads no other lane's
+                // register, so lane-wise flow and loops do not make it unavailable.
                 if matches!(
                     u,
-                    LaneUse::RowShift { .. }
-                        | LaneUse::MaskFirst
-                        | LaneUse::MaskWord { .. }
-                        | LaneUse::Swizzle { .. }
+                    LaneUse::RowShift { .. } | LaneUse::MaskWord { .. } | LaneUse::Swizzle { .. }
                 ) {
                     let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
