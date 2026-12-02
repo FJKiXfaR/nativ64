@@ -42,13 +42,13 @@ pub static ASM_EXPORTS: &[Export] = &[
     Export {
         module: "api-ms-win-core-rtlsupport",
         name: "RtlRestoreContext",
-        addr: seh::nativ64_rtl_restore_context as *const (),
+        addr: seh::rtl_restore_context as *const (),
         status: Status::Native,
     },
     Export {
         module: "kernel32",
         name: "RtlRestoreContext",
-        addr: seh::nativ64_rtl_restore_context as *const (),
+        addr: seh::rtl_restore_context as *const (),
         status: Status::Native,
     },
     Export {

@@ -8,6 +8,8 @@
 //! - `crt`: every invalid parameter the C runtime rejects;
 //! - `file`: every `CreateDirectory*` call and every `CreateFile*` that fails, with the path
 //!   and the error;
+//! - `life`: the window and process life cycle: `PostQuitMessage`, `DestroyWindow`, host
+//!   activation changes, `ExitProcess` and `TerminateProcess`;
 //! - `all`: every channel.
 
 use std::fmt;
@@ -17,6 +19,7 @@ pub(crate) const DEBUG: u8 = 1;
 pub(crate) const SEH: u8 = 2;
 pub(crate) const CRT: u8 = 4;
 pub(crate) const FILE: u8 = 8;
+pub(crate) const LIFE: u8 = 16;
 
 /// The channels named in `spec`; unknown names are ignored.
 fn parse(spec: &str) -> u8 {
@@ -26,7 +29,8 @@ fn parse(spec: &str) -> u8 {
             "seh" => SEH,
             "crt" => CRT,
             "file" => FILE,
-            "all" => DEBUG | SEH | CRT | FILE,
+            "life" => LIFE,
+            "all" => DEBUG | SEH | CRT | FILE | LIFE,
             _ => 0,
         }
     })
@@ -66,7 +70,8 @@ mod tests {
         assert_eq!(parse(""), 0);
         assert_eq!(parse("debug"), DEBUG);
         assert_eq!(parse("seh, crt"), SEH | CRT);
-        assert_eq!(parse("all"), DEBUG | SEH | CRT | FILE);
+        assert_eq!(parse("all"), DEBUG | SEH | CRT | FILE | LIFE);
+        assert_eq!(parse("life"), LIFE);
         assert_eq!(parse("file"), FILE);
         assert_eq!(parse("nope,,1"), 0);
         assert_eq!(At(0x1234).to_string(), "0x1234");

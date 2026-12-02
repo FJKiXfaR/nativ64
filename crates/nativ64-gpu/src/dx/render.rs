@@ -858,7 +858,9 @@ impl State {
             scissor: None,
         }
     }
-    unsafe fn clear(&mut self) {
+    /// Releases every held reference and zeroes the slots, without reassigning `self`
+    /// (reassigning would run `Drop`, which calls this again).
+    unsafe fn release_all(&mut self) {
         let mut all: Vec<*mut usize> = vec![
             &mut self.vs,
             &mut self.ps,
@@ -900,6 +902,9 @@ impl State {
             release_ref(*p);
             *p = 0;
         }
+    }
+    unsafe fn clear(&mut self) {
+        self.release_all();
         *self = State::new();
     }
 }
@@ -907,7 +912,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         // SAFETY: releases the references the setters took.
-        unsafe { self.clear() };
+        unsafe { self.release_all() };
     }
 }
 
@@ -2104,4 +2109,32 @@ unsafe fn dispatch(t: Pv, groups: [u32; 3], indirect: Option<(BufSrc, u32)>) {
         indirect,
     };
     dr::with(Some(gpu), |r| r.dispatch(&d));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_and_drop_terminate_and_release_once() {
+        static T: Table = Table::new();
+        let vt = T.get(|| vtable_n(DXGI_ADAPTER, 8, &[]));
+        let o = Obj::new(DXGI_ADAPTER, vt, &[], 0u32);
+        let p = o as Pv;
+        // SAFETY: `p` is a live object; the state owns the one reference taken by `put`.
+        unsafe {
+            let mut s = State::new();
+            put(&mut s.vs, p);
+            put(&mut s.cb[1][3], p);
+            assert_eq!((*o).hdr.ref_count(), 3);
+            s.clear();
+            assert_eq!((*o).hdr.ref_count(), 1);
+            assert_eq!(s.vs, 0);
+            put(&mut s.ps, p);
+            assert_eq!((*o).hdr.ref_count(), 2);
+            drop(s);
+            assert_eq!((*o).hdr.ref_count(), 1);
+            assert_eq!(release(p), 0);
+        }
+    }
 }

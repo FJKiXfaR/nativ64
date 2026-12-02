@@ -377,7 +377,12 @@ win32! {
     Native fn CallWindowProcW(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
         windowing::call_window_proc(proc_addr, hwnd, msg, w, l)
     }
-    Native fn DestroyWindow(hwnd: usize) -> i32 { windowing::destroy_window(hwnd) as i32 }
+    Native fn DestroyWindow(hwnd: usize) -> i32 {
+        if crate::log::on(crate::log::LIFE) {
+            eprintln!("nativ64: DestroyWindow {hwnd:#x}");
+        }
+        windowing::destroy_window(hwnd) as i32
+    }
     Native fn PeekMessageW(msg: *mut Msg, hwnd: usize, min: u32, max: u32, flags: u32) -> i32 {
         windowing::peek_message(msg, hwnd, min, max, flags) as i32
     }
@@ -402,7 +407,12 @@ win32! {
         set_last_error(ERROR_INVALID_PARAMETER);
         0
     }
-    Native fn PostQuitMessage(code: i32) { windowing::post_message(0, WM_QUIT, code as usize, 0); }
+    Native fn PostQuitMessage(code: i32) {
+        if crate::log::on(crate::log::LIFE) {
+            eprintln!("nativ64: PostQuitMessage {code}");
+        }
+        windowing::post_message(0, WM_QUIT, code as usize, 0);
+    }
     Native fn MsgWaitForMultipleObjects(count: u32, handles: *const usize, wait_all: i32, ms: u32, mask: u32) -> u32 {
         msg_wait(count, handles, wait_all, ms, mask)
     }
@@ -747,9 +757,9 @@ win32! {
     Native fn GetDoubleClickTime() -> u32 { 500 }
     Native fn GetCaretBlinkTime() -> u32 { 530 }
     Native fn GetMessageExtraInfo() -> isize { 0 }
-    Native fn GetActiveWindow() -> usize { windowing::main_window().unwrap_or(0) }
-    Native fn GetFocus() -> usize { windowing::main_window().unwrap_or(0) }
-    Native fn GetForegroundWindow() -> usize { windowing::main_window().unwrap_or(0) }
+    Native fn GetActiveWindow() -> usize { windowing::focus_window().unwrap_or(0) }
+    Native fn GetFocus() -> usize { windowing::focus_window().unwrap_or(0) }
+    Native fn GetForegroundWindow() -> usize { windowing::focus_window().unwrap_or(0) }
     Native fn SetFocus(_hwnd: usize) -> usize { 0 }
     Native fn SetForegroundWindow(_hwnd: usize) -> i32 { 1 }
     Native fn AllowSetForegroundWindow(_pid: u32) -> i32 { 1 }

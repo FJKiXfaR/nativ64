@@ -14,6 +14,8 @@
 //! - `click:<x>:<y>@<seconds>`: the pointer moves to the client point and the left button is
 //!   pressed and released 0.1 s later.
 //! - `move:<x>:<y>@<seconds>`: the pointer moves.
+//! - `focus:0@<seconds>` / `focus:1@<seconds>`: the window loses / gains the keyboard focus.
+//! - `size:min@<seconds>` / `size:restore@<seconds>`: the window is minimized / restored.
 
 use crate::windowing::Msg;
 use std::sync::{Mutex, OnceLock};
@@ -628,6 +630,10 @@ enum Step {
     Key(u8, bool),
     Move(i32, i32),
     Button(bool),
+    /// The window gains (true) or loses the focus.
+    Focus(bool),
+    /// The window is minimized (true) or restored.
+    Minimize(bool),
 }
 
 struct Script {
@@ -667,6 +673,8 @@ fn parse_script(text: &str) -> Vec<(f64, Step)> {
                     steps.push((at + dur.unwrap_or(0.1), Step::Button(false)));
                 }
             }
+            ["focus", v @ ("0" | "1")] => steps.push((at, Step::Focus(*v == "1"))),
+            ["size", v @ ("min" | "restore")] => steps.push((at, Step::Minimize(*v == "min"))),
             [vk] => match u8::from_str_radix(vk, 16) {
                 Ok(vk) => {
                     steps.push((at, Step::Key(vk, true)));
@@ -718,6 +726,21 @@ fn poll_script_at(hwnd: usize, now: Instant, env: Option<String>) -> Vec<Msg> {
             Step::Key(vk, down) => out.extend(vk_event(hwnd, vk, down)),
             Step::Move(x, y) => out.push(pointer_move(hwnd, x, y)),
             Step::Button(down) => out.extend(pointer_button(hwnd, 0x110, down)),
+            Step::Focus(on) => {
+                if !on {
+                    out.extend(release_all(hwnd));
+                }
+                out.push(Msg::new(hwnd, 0x0006, on as usize, 0));
+            }
+            Step::Minimize(min) => {
+                out.extend(crate::windowing::size_message(hwnd, min));
+                out.push(Msg::new(
+                    hwnd,
+                    0x0006,
+                    (!min) as usize | (min as usize) << 16,
+                    0,
+                ));
+            }
         }
     }
     out

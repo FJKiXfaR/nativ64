@@ -85,7 +85,8 @@ Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separat
 dispatch starts (software ones too) with its callers (return addresses as `module+offset`; in
 `gameassembly.dll` also the nearest IL2CPP method, named through the runtime's own C API), `crt` prints each
 invalid parameter the C runtime rejects with the nativ64 function that raised it, `file` prints each
-`CreateDirectoryW` call and each failed `CreateFileW` with its path and error, `all` turns on every channel.
+`CreateDirectoryW` call and each failed `CreateFileW` with its path and error, `life` prints `PostQuitMessage`, `DestroyWindow`, host activation changes and the process end code, `all` turns on every channel.
+`NATIV64_KEY_SCRIPT` also takes `focus:0|1@s` (the window loses / gains the focus) and `size:min|restore@s`.
 
 `ntdll` (`src/ntdll.rs`) has `NtQueryDirectoryFile`, which a .NET runtime's directory enumeration P/Invokes: it
 lists the directory a `CreateFileW` handle opened (host entries of that directory, `.` and `..` first, the rest sorted),

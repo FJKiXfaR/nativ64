@@ -36,6 +36,9 @@ pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_SHOWWINDOW: u32 = 0x0018;
@@ -187,6 +190,64 @@ pub fn window_surface(hwnd: usize) -> Option<RawSurface> {
 }
 
 /// The title's main window: the oldest live top-level window (None before the first).
+/// Whether the window system has the keyboard focus on the title (it starts with it).
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The window that has the focus: the main window, or none while the host took the focus away
+/// (`GetFocus`, `GetActiveWindow`, `GetForegroundWindow`).
+pub fn focus_window() -> Option<usize> {
+    if FOCUSED.load(Ordering::Relaxed) {
+        main_window()
+    } else {
+        None
+    }
+}
+
+/// What a host activation or size event does on Windows. Records the focus (and the minimized
+/// state) and returns the messages that follow the event: a lost activation also sends
+/// `WM_ACTIVATEAPP(FALSE)` and `WM_KILLFOCUS`, a gained one `WM_ACTIVATEAPP(TRUE)` before it and
+/// `WM_SETFOCUS` after. Any other message is returned as it is.
+pub fn expand_host_event(m: Msg) -> Vec<Msg> {
+    let thread = current_thread() as isize;
+    let to = |message, wparam, lparam| Msg::new(m.hwnd, message, wparam, lparam);
+    match m.message {
+        WM_ACTIVATE => {
+            let active = m.wparam & 0xffff != 0;
+            if crate::log::on(crate::log::LIFE) {
+                eprintln!("nativ64: host activation {active}");
+            }
+            if FOCUSED.swap(active, Ordering::Relaxed) == active {
+                return vec![m];
+            }
+            if active {
+                vec![to(WM_ACTIVATEAPP, 1, thread), m, to(WM_SETFOCUS, 0, 0)]
+            } else {
+                vec![m, to(WM_ACTIVATEAPP, 0, thread), to(WM_KILLFOCUS, 0, 0)]
+            }
+        }
+        WM_SIZE => {
+            windows(|t| {
+                if let Some(w) = t.get_mut(&m.hwnd) {
+                    w.minimized = m.wparam == SIZE_MINIMIZED;
+                    w.maximized = m.wparam == SIZE_MAXIMIZED;
+                }
+            });
+            vec![m]
+        }
+        _ => vec![m],
+    }
+}
+
+/// The `WM_SIZE` of a minimize (client size 0) or restore (the window's size) of `hwnd`.
+pub fn size_message(hwnd: usize, minimize: bool) -> Option<Msg> {
+    let (w, h) = windows(|t| t.get(&hwnd).map(|w| (w.w, w.h)))?;
+    Some(if minimize {
+        Msg::new(hwnd, WM_SIZE, SIZE_MINIMIZED, 0)
+    } else {
+        Msg::new(hwnd, WM_SIZE, SIZE_RESTORED, makelong(w, h))
+    })
+}
+
 pub fn main_window() -> Option<usize> {
     windows(|t| {
         t.iter()
@@ -638,7 +699,7 @@ pub unsafe fn peek_message(out: *mut Msg, hwnd: usize, min: u32, max: u32, flags
     if let Some(main) = main_window() {
         events.extend(crate::keyboard::poll_script(main));
     }
-    for m in events {
+    for m in events.into_iter().flat_map(expand_host_event) {
         // Events for unknown windows are dropped (the window is gone).
         if m.hwnd != 0 && !windows(|t| t.contains_key(&m.hwnd)) {
             continue;
@@ -737,6 +798,9 @@ pub fn def_window_proc(hwnd: usize, msg: u32, _w: usize, _l: isize) -> isize {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Tests that change the process-wide focus state take this.
+    static FOCUS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     use super::*;
     use std::cell::RefCell;
 
@@ -857,6 +921,46 @@ pub(crate) mod tests {
                 ERROR_INVALID_PARAMETER
             );
         }
+    }
+
+    #[test]
+    fn host_activation_sends_the_app_and_focus_messages() {
+        let _g = FOCUS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        FOCUSED.store(true, Ordering::Relaxed);
+        let lost = expand_host_event(Msg::new(0x10, WM_ACTIVATE, 0, 0));
+        let kinds: Vec<u32> = lost.iter().map(|m| m.message).collect();
+        assert_eq!(kinds, [WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS]);
+        assert_eq!(lost[1].wparam, 0);
+        assert_eq!(focus_window(), None, "no window has the focus");
+        // the same state again adds nothing
+        assert_eq!(
+            expand_host_event(Msg::new(0x10, WM_ACTIVATE, 0, 0)).len(),
+            1
+        );
+        let gained = expand_host_event(Msg::new(0x10, WM_ACTIVATE, 1, 0));
+        let kinds: Vec<u32> = gained.iter().map(|m| m.message).collect();
+        assert_eq!(kinds, [WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS]);
+        assert_eq!(gained[0].wparam, 1);
+    }
+
+    #[test]
+    fn host_size_events_track_the_minimized_state() {
+        let _g = FOCUS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        class(c"w_min");
+        let h = make(c"w_min", 0);
+        take_log();
+        let m = size_message(h, true).unwrap();
+        assert_eq!(
+            (m.message, m.wparam, m.lparam),
+            (WM_SIZE, SIZE_MINIMIZED, 0)
+        );
+        expand_host_event(m);
+        assert!(window_info(h).unwrap().3, "iconic");
+        let r = size_message(h, false).unwrap();
+        assert_eq!(r.wparam, SIZE_RESTORED);
+        assert_ne!(r.lparam, 0, "the restored size is reported");
+        expand_host_event(r);
+        assert!(!window_info(h).unwrap().3);
     }
 
     #[test]
