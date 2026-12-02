@@ -1419,6 +1419,25 @@ impl Tr<'_> {
                     srcs[0][0] = Opd::V(shifted);
                     wave = Wave::Source;
                 }
+                Some(LaneUse::RowOp { ctrl, zero }) => {
+                    let Some(x) = dword(&srcs, 0) else {
+                        return bad("a DPP row operation of something that is not a dword");
+                    };
+                    let old = if zero {
+                        self.g.k(0)
+                    } else {
+                        let (reg, val) = i.dsts[0];
+                        let ptr = self.var(reg, self.s.masks.is_mask(val))?;
+                        let tu = self.g.t_u32();
+                        self.g.load(tu, ptr)
+                    };
+                    let shifted = self.row_op(x, old, ctrl, zero)?;
+                    if srcs.is_empty() || srcs[0].is_empty() {
+                        return bad("a DPP row operation without a source");
+                    }
+                    srcs[0][0] = Opd::V(shifted);
+                    wave = Wave::Source;
+                }
                 Some(LaneUse::MaskDword) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));

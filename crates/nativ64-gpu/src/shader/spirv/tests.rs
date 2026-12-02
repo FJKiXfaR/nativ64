@@ -3261,6 +3261,29 @@ fn a_dpp_row_shift_of_a_non_move_source_is_accepted() {
 }
 
 #[test]
+fn the_other_dpp_row_operations_are_accepted() {
+    // row_shl, row_ror, row_mirror, row_half_mirror, row_share and row_xmask of source 0 on
+    // an ALU instruction: each becomes a lane permutation within the row of 16 that the
+    // emitter shuffles, and the table runs the instruction on it.
+    for asm in [
+        "v_add_nc_u32 v3, v0, v1 row_shl:1",
+        "v_add_nc_u32 v3, v0, v1 row_ror:1",
+        "v_add_nc_u32 v3, v0, v1 row_mirror",
+        "v_add_nc_u32 v3, v0, v1 row_half_mirror",
+        "v_add_nc_u32 v3, v0, v1 row_share:3",
+        "v_add_nc_u32 v3, v0, v1 row_xmask:3",
+    ] {
+        let (fun, _st) = wave_ok(&[asm]);
+        assert!(
+            matches!(lane_uses(&[asm])[0], LaneUse::RowOp { .. }),
+            "{asm}: {:?}",
+            lane_uses(&[asm])[0]
+        );
+        module_of(&fun).unwrap();
+    }
+}
+
+#[test]
 fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
     let lines = ["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"];
     let (fun, st) = wave_ok(&lines);
@@ -9858,11 +9881,8 @@ fn dpp_row_shifts_under_partial_exec_or_partial_row_masks_stay_refused() {
 
 #[test]
 fn unproved_dpp_modes_stay_refused_by_name() {
-    // A row shift and a partial row mask are not quad ops.
-    assert_eq!(
-        first_cross_lane(&["v_mov_b32_dpp v1, v0 row_shl:1 row_mask:0xf bank_mask:0xf"]),
-        "v_mov_b32 (dpp)"
-    );
+    // A partial row mask is not a whole-row operation (the row and bank masks must be all
+    // on for a row form to be a permutation of source 0 the emitter can write).
     assert_eq!(
         first_cross_lane(&["v_mov_b32_dpp v1, v0 quad_perm:[1,0,3,2] row_mask:0x5 bank_mask:0xf"]),
         "v_mov_b32 (dpp)"

@@ -20,6 +20,9 @@ pub enum LaneUse {
     MaskWord { half: u8 },
     /// A full-mask DPP16 right shift within each row of 16, under whole-wave EXEC.
     RowShift { amount: u8, zero: bool },
+    /// Another full-mask DPP16 row operation (left shift, rotate, mirror, share, xor mask)
+    /// within each row of 16, under whole-wave EXEC; `ctrl` is the DPP control field.
+    RowOp { ctrl: u16, zero: bool },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
@@ -1249,6 +1252,25 @@ pub(super) fn lane_use(
                 zero: d.bound_ctrl,
             });
         }
+        // The other row forms are lane permutations within a row of 16 too: the same
+        // conditions (whole wave, every row and bank enabled, no source modifiers) make them
+        // a shift of source 0 the table can run on.
+        if d.kind == crate::shader::gfx10::DppKind::Dpp16
+            && matches!(
+                d.ctrl,
+                0x101..=0x10f | 0x121..=0x12f | 0x140 | 0x141 | 0x150..=0x15f | 0x160..=0x16f
+            )
+            && d.row_mask == 15
+            && d.bank_mask == 15
+            && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
+            && exec.len() == if f.wave32 { 1 } else { 2 }
+            && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
+        {
+            return Some(LaneUse::RowOp {
+                ctrl: d.ctrl,
+                zero: d.bound_ctrl,
+            });
+        }
         return None;
     }
     let src = |k: usize| inst.srcs.get(k).and_then(|v| v.first()).copied();
@@ -1540,7 +1562,10 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                 // register, so lane-wise flow and loops do not make it unavailable.
                 if matches!(
                     u,
-                    LaneUse::RowShift { .. } | LaneUse::MaskWord { .. } | LaneUse::Swizzle { .. }
+                    LaneUse::RowShift { .. }
+                        | LaneUse::RowOp { .. }
+                        | LaneUse::MaskWord { .. }
+                        | LaneUse::Swizzle { .. }
                 ) {
                     let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));

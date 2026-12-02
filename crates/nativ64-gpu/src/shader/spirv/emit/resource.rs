@@ -2099,6 +2099,7 @@ impl<'a> Tr<'a> {
         match c.inst.instr.enc {
             Enc::Smem => self.smem(c, b, k),
             Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
+            Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_get_resinfo(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
@@ -3528,6 +3529,74 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// `image_get_resinfo`: the size of the image at the level its address holds, and its
+    /// number of levels when dmask asks. Vulkan's `OpImageQuerySizeLod` gives width and
+    /// height for a 2D or cube image (the depth of those is one); `OpImageQueryLevels` gives
+    /// the level count. The console's dmask channels are width, height, depth, levels.
+    fn image_get_resinfo(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        let m = i.img;
+        if m.a16 || m.d16 || m.tfe || m.lwe {
+            return refuse("image_get_resinfo with a16, d16, tfe or lwe");
+        }
+        let dim = match m.dim {
+            1 | 3 => m.dim,
+            d => return refuse(&format!("image_get_resinfo on dimension {d}")),
+        };
+        let ns = c.srcs.len();
+        if ns < 2 || c.srcs[ns - 1].len() < 8 {
+            return bad("an image size query whose operands do not match its form");
+        }
+        // the slot's kind, as `image_ls` reads it: a UAV's sampled-array element would be
+        // another image, so a query on one is refused until storage views carry a size.
+        let first = match c.inst.srcs[ns - 1].first() {
+            Some(Src::Val(v)) => Some(*v),
+            _ => None,
+        };
+        let origin = first.and_then(|v| self.res().analysis.origin.get(&v).copied());
+        let kind = origin.and_then(|(sgpr, offset)| self.io().descriptor_kind(sgpr, offset));
+        if kind == Some(3) {
+            return refuse("image_get_resinfo on a UAV");
+        }
+        if c.srcs[ns - 2].is_empty() {
+            return bad("an image size query without its level");
+        }
+        let level = self.bits_of(c.srcs[ns - 2][0]);
+        let index = self.bits_of(c.srcs[ns - 1][0]);
+        self.non_uniform(index);
+        let (tex, img_ty) = self.texture_array(dim);
+        let image = self.array_element(tex, img_ty, index);
+        let img = self.g.op(Op::Image, img_ty, &[image]);
+        let tu = self.g.t_u32();
+        self.g.m.capability(Capability::ImageQuery);
+        let tsize = self.g.m.global(Op::TypeVector, None, &[tu, 2]);
+        let size = self.g.op(Op::ImageQuerySizeLod, tsize, &[img, level]);
+        let w = self.g.op(Op::CompositeExtract, tu, &[size, 0]);
+        let h = self.g.op(Op::CompositeExtract, tu, &[size, 1]);
+        let levels = if m.dmask & 8 != 0 {
+            self.g.op(Op::ImageQueryLevels, tu, &[img])
+        } else {
+            self.g.k(0)
+        };
+        let one = self.g.k(1);
+        let mut out = Vec::new();
+        for ch in 0..4 {
+            if m.dmask >> ch & 1 == 0 {
+                continue;
+            }
+            out.push(Opd::V(match ch {
+                0 => w,
+                1 => h,
+                2 => one,
+                _ => levels,
+            }));
+        }
+        if out.len() != c.inst.dsts.len() {
+            return bad("an image size query whose results do not match its mask");
+        }
+        Ok(Some(out))
+    }
+
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         self.image_ls(c, false)
     }
@@ -4249,16 +4318,22 @@ impl<'a> Tr<'a> {
             (_, Some(r)) => (false, r),
             _ => return Ok(None),
         };
-        // (elements, scale of the paired offsets in bytes, dwords per element)
-        let (elems, scale, w) = match rest {
-            "_b32" => (1, 0, 1),
-            "_b64" => (1, 0, 2),
-            "_b96" => (1, 0, 3),
-            "_b128" => (1, 0, 4),
-            "2_b32" => (2, 4, 1),
-            "2_b64" => (2, 8, 2),
-            "2st64_b32" => (2, 256, 1),
-            "2st64_b64" => (2, 512, 2),
+        // (elements, scale of the paired offsets in bytes, dwords per element, narrow element
+        // bits and sign) — a narrow element (`u8`, `i8`, `b8`, `u16`, `i16`, `b16`) lives in the
+        // dword at its byte address and reads or writes the byte or half the address names.
+        let (elems, scale, w, narrow) = match rest {
+            "_b32" => (1, 0, 1, None),
+            "_b64" => (1, 0, 2, None),
+            "_b96" => (1, 0, 3, None),
+            "_b128" => (1, 0, 4, None),
+            "2_b32" => (2, 4, 1, None),
+            "2_b64" => (2, 8, 2, None),
+            "2st64_b32" => (2, 256, 1, None),
+            "2st64_b64" => (2, 512, 2, None),
+            "_u8" | "_b8" => (1, 0, 1, Some((8, false))),
+            "_i8" => (1, 0, 1, Some((8, true))),
+            "_u16" | "_b16" => (1, 0, 1, Some((16, false))),
+            "_i16" => (1, 0, 1, Some((16, true))),
             _ => return Ok(None),
         };
         if i.mem.gds {
@@ -4286,6 +4361,49 @@ impl<'a> Tr<'a> {
             let k = self.g.k(off);
             let byte = self.g.op(Op::IAdd, tu, &[addr, k]);
             let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
+            if let Some((bits, signed)) = narrow {
+                // the dword holding the element, and the shift the address's low two bits
+                // name (0 or 16 for a 16-bit element, 0/8/16/24 for an 8-bit one)
+                let three = self.g.k(3);
+                let low = self.g.op(Op::BitwiseAnd, tu, &[byte, three]);
+                let eight = self.g.k(8);
+                let sh = self.g.op(Op::IMul, tu, &[low, eight]);
+                let mask = self.g.k(if bits == 8 { 0xff } else { 0xffff });
+                let inside = self.g.op(Op::ULessThan, tb, &[word, nn]);
+                let zero = self.g.k(0);
+                let safe = self.g.select(inside, word, zero);
+                let old = self.lds_load_dword(var, safe);
+                if read {
+                    let v = self.g.op(Op::ShiftRightLogical, tu, &[old, sh]);
+                    let v = self.g.op(Op::BitwiseAnd, tu, &[v, mask]);
+                    let v = if signed {
+                        let top = self.g.k(32 - bits);
+                        let l = self.g.op(Op::ShiftLeftLogical, tu, &[v, top]);
+                        self.g.op(Op::ShiftRightArithmetic, tu, &[l, top])
+                    } else {
+                        v
+                    };
+                    let v = self.g.select(inside, v, zero);
+                    out.push(self.lane_result(c, e, v));
+                } else {
+                    let Some(&d) = c.srcs.get(1 + e).and_then(|s| s.first()) else {
+                        return bad("a DS write with too few data dwords");
+                    };
+                    let d = self.bits_of(d);
+                    let dmasked = self.g.op(Op::BitwiseAnd, tu, &[d, mask]);
+                    let put = self.g.op(Op::ShiftLeftLogical, tu, &[dmasked, sh]);
+                    let keep_mask = self.g.op(Op::ShiftLeftLogical, tu, &[mask, sh]);
+                    let not_keep = self.g.op(Op::Not, tu, &[keep_mask]);
+                    let keep = self.g.op(Op::BitwiseAnd, tu, &[old, not_keep]);
+                    let merged = self.g.op(Op::BitwiseOr, tu, &[keep, put]);
+                    let ok = self.and(inside, c.active);
+                    self.guarded(Some(ok), |t| {
+                        t.lds_store_dword(var, safe, merged);
+                        Ok(())
+                    })?;
+                }
+                continue;
+            }
             for j in 0..w {
                 let kj = self.g.k(j as u32);
                 let idx = self.g.op(Op::IAdd, tu, &[word, kj]);

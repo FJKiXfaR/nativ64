@@ -1407,3 +1407,9 @@ f7ff85bf	s_cbranch_scc1 -9
 008034dc00007d05	global_load_dwordx2 v[5:6], v[0:1], off
 fa02064a001101ff	v_add_nc_u32 v3, v0, v1 row_shr:1
 fa02064a001109ff	v_add_nc_u32 v3, v0, v1 row_shr:1 bound_ctrl:1
+fa02064a000101ff	v_add_nc_u32 v3, v0, v1 row_shl:1
+fa02064a002101ff	v_add_nc_u32 v3, v0, v1 row_ror:1
+fa02064a004001ff	v_add_nc_u32 v3, v0, v1 row_mirror
+fa02064a004101ff	v_add_nc_u32 v3, v0, v1 row_half_mirror
+fa02064a005301ff	v_add_nc_u32 v3, v0, v1 row_share:3
+fa02064a006301ff	v_add_nc_u32 v3, v0, v1 row_xmask:3

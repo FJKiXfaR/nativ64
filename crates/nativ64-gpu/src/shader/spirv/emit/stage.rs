@@ -505,6 +505,68 @@ impl<'a> Tr<'a> {
         Ok(self.g.select(inside, shifted, outside))
     }
 
+    /// A DPP16 row operation of source 0 within each row of 16 lanes: `row_shl`, `row_ror`,
+    /// `row_mirror`, `row_half_mirror`, `row_share` and `row_xmask` (the ISA's control
+    /// encodings). Lanes the operation does not source (a left shift past the row) keep the
+    /// destination's previous value unless the shift zero-fills.
+    pub(super) fn row_op(&mut self, x: u32, old: u32, ctrl: u16, zero: bool) -> R<u32> {
+        if let Some(stage) = &self.stage {
+            let group = match stage.io {
+                StageIo::Compute(c) => c.group.iter().product::<u32>(),
+                StageIo::Mesh(m) => m.group_lanes,
+                _ => return unsupported("a DPP row operation outside compute or mesh"),
+            };
+            if group % 16 != 0 {
+                return unsupported("a DPP row operation in a workgroup not divisible by 16");
+            }
+        }
+        let id = self.subgroup_id();
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let fifteen = self.g.k(15);
+        let lane = self.g.op(Op::BitwiseAnd, tu, &[id, fifteen]);
+        let not15 = self.g.k(!15u32);
+        let base = self.g.op(Op::BitwiseAnd, tu, &[id, not15]);
+        let n = self.g.k(u32::from(ctrl & 15));
+        // (source lane within the row, inside the row when the form can leave it)
+        let (in_row, inside) = match ctrl {
+            // row_shl:N reads the lane N to the right, within the row
+            0x101..=0x10f => {
+                let sum = self.g.op(Op::IAdd, tu, &[lane, n]);
+                let sixteen = self.g.k(16);
+                let inside = self.g.op(Op::ULessThan, tb, &[sum, sixteen]);
+                (sum, Some(inside))
+            }
+            // row_ror:N rotates the row right by N
+            0x121..=0x12f => {
+                let sixteen = self.g.k(16);
+                let sum = self.g.op(Op::IAdd, tu, &[lane, sixteen]);
+                let sum = self.g.op(Op::ISub, tu, &[sum, n]);
+                let ror = self.g.op(Op::BitwiseAnd, tu, &[sum, fifteen]);
+                (ror, None)
+            }
+            // row_mirror reverses the row; row_half_mirror swaps its two halves
+            0x140 => (self.g.op(Op::ISub, tu, &[fifteen, lane]), None),
+            0x141 => {
+                let eight = self.g.k(8);
+                (self.g.op(Op::BitwiseXor, tu, &[lane, eight]), None)
+            }
+            // row_share:N broadcasts lane N of the row
+            0x150..=0x15f => (n, None),
+            // row_xmask:N reads the lane whose low bits are the lane's xor N
+            0x160..=0x16f => (self.g.op(Op::BitwiseXor, tu, &[lane, n]), None),
+            other => return unsupported(&format!("a DPP row operation {other:#x}")),
+        };
+        let source = self.g.op(Op::BitwiseOr, tu, &[base, in_row]);
+        let shifted = self.g.shuffle(x, source);
+        Ok(match inside {
+            Some(inside) => {
+                let outside = if zero { self.g.k(0) } else { old };
+                self.g.select(inside, shifted, outside)
+            }
+            None => shifted,
+        })
+    }
+
     pub(super) fn begin_stage(&mut self) -> R<()> {
         let io = self.io();
         let tu = self.g.t_u32();
