@@ -1958,7 +1958,8 @@ impl Tr<'_> {
     /// True when the branch of block `b` is taken.
     fn branch_cond(&mut self, b: usize, op: &str, cond: &[(Reg, Src)]) -> R<u32> {
         let tb = self.g.t_bool();
-        if let Some(Some(k @ (BranchKind::Lane(t) | BranchKind::Wave(t)))) = self.s.branches.get(b)
+        if let Some(Some(k @ (BranchKind::Lane(t) | BranchKind::Wave(t) | BranchKind::Quad(t)))) =
+            self.s.branches.get(b)
         {
             let o = self.read(Src::Val(t.vals[0]))?;
             let mut bit = match o {
@@ -1975,7 +1976,10 @@ impl Tr<'_> {
                     bit = self.g.bor(bit, next);
                 }
             }
-            if matches!(k, BranchKind::Wave(_)) {
+            if matches!(k, BranchKind::Quad(_)) {
+                // the host subgroup goes in when any invocation does
+                bit = self.g.any(bit);
+            } else if matches!(k, BranchKind::Wave(_)) {
                 // the wave goes in when any lane does
                 bit = if self.s.exchange.contains(&self.f.blocks[b].at) {
                     // Select the first set bit's 1, or lane zero's 0 for an empty mask.

@@ -2957,10 +2957,11 @@ impl<'a> Tr<'a> {
                     let Some(extension) = self.host.compute_derivatives else {
                         return refuse(&format!("{name} with implicit compute derivatives requires KHR/NV computeDerivativeGroupLinear"));
                     };
-                    // A surviving lane branch may have returned or bypassed the definitions
-                    // used by another member of this quad. Do not invent helper invocations.
-                    if c.active.is_some() || self.s.branches.iter().flatten().any(|b| !matches!(b, BranchKind::Uniform)) {
-                        return refuse(&format!("{name} with implicit compute derivatives: complete lane quads are not proven under EXEC or lane branches"));
+                    // Every invocation of a host subgroup must reach the sample: lane branches
+                    // were made subgroup-wide (`BranchKind::Quad`) when their region allowed it,
+                    // and the result write stays under `active`. Do not invent helper invocations.
+                    if self.s.branches.iter().flatten().any(|b| matches!(b, BranchKind::Lane(_))) {
+                        return refuse(&format!("{name} with implicit compute derivatives: a lane branch could not be made subgroup-wide (scalar side effect, barrier or cross-lane operation in its region)"));
                     }
                     self.g.m.extension(extension.spirv_extension());
                     self.g.m.capability(Capability::ComputeDerivativeGroupLinearKHR);

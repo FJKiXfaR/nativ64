@@ -864,6 +864,15 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    if matches!(rec.data, StageData::Compute(_))
+        && func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| structure::implicit_derivatives(i.instr.name()))
+    {
+        structure::quad_branches(func, st);
+    }
     if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
         st.uniform_sgprs = io
             .user

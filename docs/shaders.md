@@ -2685,10 +2685,23 @@ neighbours by local x/y coordinates and generally differs (for example in an
 preferring KHR; the translator declares the matching SPIR-V extension, capability
 and linear execution mode once per entry point. The older ash NV feature struct
 is an ABI alias of the KHR struct. The group must contain a multiple of four
-invocations. Only full EXEC with no surviving lane-dependent branches is currently
-accepted: the translator does not create helper lanes or approximate derivatives
-after divergence. Unsupported devices, partial quads and unproven EXEC/control
-flow have separate refusal messages. Implicit mesh derivatives remain refused
+invocations. A lane-dependent branch (typically an EXEC test around the
+sample) is promoted to `BranchKind::Quad` when its region has no scalar side
+effect, no `s_barrier` and no cross-lane operation (`structure::quad_branches`,
+called for compute programs that contain an implicit-derivative sample): every
+invocation of the host subgroup takes it on `any(bit)`, which is exactly the
+console's EXEC branch semantics, so every member of a quad reaches the sample
+while the result write stays under `active`. Each host subgroup decides alone, so
+no exchange between the halves of a wave64 is needed. When a region has such an
+instruction, the branch stays a lane branch and the sample is refused. Bounded
+inexactness: quads that straddle an EXEC boundary (typically the edge of a bounds
+test) take the inactive members' current register values, as the hardware's quad
+does, while complete quads are exact; there is no LOD substitution and there are
+no helper lanes. Measured on base 98e2a94: the corpus had 19 compute programs
+with this first refusal (18 wave64, all starting with `s_wqm_b64 exec, exec`;
+8x8x1 groups map lane `x+8y`, so a console quad is 4 consecutive x of one row,
+which the linear group reproduces). Unsupported devices and partial quads have
+separate refusal messages. Implicit mesh derivatives remain refused
 because mesh derivative support and the console lane mapping are not established.
 Explicit LOD/gradient samples remain independent of this feature.
 

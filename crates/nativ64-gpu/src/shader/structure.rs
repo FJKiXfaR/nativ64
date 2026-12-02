@@ -687,6 +687,12 @@ pub enum BranchKind {
     /// the branch on `any(bit)` and the region's scalar instructions run in all of them. Vector
     /// instructions inside stay guarded by `active`.
     Wave(LaneTest),
+    /// A lane-wise branch made subgroup-wide so that implicit compute derivatives see complete
+    /// quads: every invocation of the host subgroup takes it on `any(bit)` (exactly the
+    /// console's EXEC branch semantics), and vector instructions inside stay guarded by
+    /// `active`. No scalar differs at its join (it was a `Lane` branch), so each host subgroup
+    /// decides alone and no exchange between the halves of a wave64 is needed (unlike `Wave`).
+    Quad(LaneTest),
 }
 
 fn classify_branch(m: &Masks, op: &str, cond: &[(Reg, Src)]) -> BranchKind {
@@ -820,6 +826,73 @@ fn region_is_speculable(f: &Func, d: BlockId, j: BlockId) -> bool {
         stack.extend(f.blocks[b].succs());
     }
     true
+}
+
+/// True for the image instructions the emitter samples with implicit derivatives (the level
+/// comes from the quad): `image_sample`, `image_sample_b` and `image_get_lod`.
+pub fn implicit_derivatives(name: &str) -> bool {
+    matches!(name, "image_sample" | "image_sample_b" | "image_get_lod")
+}
+
+/// The blocks of the region of the branch of block `d`: those reachable from its successors
+/// before its join `j` (everything reachable when there is none), `d` excluded.
+fn region_blocks(f: &Func, d: BlockId, j: Option<BlockId>) -> Vec<BlockId> {
+    let mut seen = HashSet::default();
+    let mut out = vec![];
+    let mut stack = f.blocks[d].succs();
+    while let Some(b) = stack.pop() {
+        if Some(b) == j || b == d || !seen.insert(b) {
+            continue;
+        }
+        out.push(b);
+        stack.extend(f.blocks[b].succs());
+    }
+    out
+}
+
+/// Makes the lane branches of a program with implicit compute derivatives subgroup-wide
+/// (`BranchKind::Quad`) so that every invocation of a host subgroup reaches its samples and
+/// the derivatives see complete quads. A branch stays `Lane` when its region has a scalar
+/// side effect, a barrier or a cross-lane operation.
+pub fn quad_branches(f: &Func, s: &mut Structured) {
+    let pdom = post_idoms(f);
+    let mut any = false;
+    for d in 0..s.branches.len() {
+        let Some(BranchKind::Lane(t)) = &s.branches[d] else {
+            continue;
+        };
+        let t = t.clone();
+        let j = pdom[d].filter(|&j| j < f.blocks.len());
+        let ok = region_blocks(f, d, j).into_iter().all(|b| {
+            f.blocks[b].insts.iter().all(|i| {
+                let n = i.instr.name();
+                let effect = ["s_store", "s_buffer_store", "s_atomic", "s_buffer_atomic"]
+                    .iter()
+                    .any(|p| n.starts_with(p))
+                    || matches!(
+                        n,
+                        "s_sendmsg" | "s_sendmsghalt" | "s_trap" | "s_dcache_wb" | "s_barrier"
+                    );
+                let cross = match s.masks.lanes.get(&i.instr.at) {
+                    None => false,
+                    Some(u) => !matches!(
+                        u,
+                        // Uniform or per-lane reads only: a mask word rebuilt from every
+                        // lane would now include the inactive invocations of the region.
+                        LaneUse::MaskDword | LaneUse::Copy | LaneUse::LaneIndex { .. }
+                    ),
+                };
+                !effect && !cross
+            })
+        });
+        if ok {
+            s.branches[d] = Some(BranchKind::Quad(t));
+            any = true;
+        }
+    }
+    if any {
+        s.guards = guards(f, &s.masks, &s.branches);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1477,7 +1550,7 @@ mod tests;
 /// console waves successively cannot reorder inter-wave communication.
 pub fn cooperate_waves(f: &Func, s: &mut Structured) {
     for branch in &mut s.branches {
-        if let Some(BranchKind::Lane(t)) = branch {
+        if let Some(BranchKind::Lane(t) | BranchKind::Quad(t)) = branch {
             *branch = Some(BranchKind::Wave(t.clone()));
         }
     }

@@ -7324,11 +7324,13 @@ pub(crate) mod stage {
                 vec![
                     "v_cmp_eq_u32 vcc, 0, v0",
                     "s_and_saveexec_b64 s[10:11], vcc",
+                    "s_cbranch_execz 3",
                     sample,
+                    "s_barrier",
                     "s_mov_b64 exec, s[10:11]",
                 ],
                 Host::default(),
-                "complete lane quads",
+                "could not be made subgroup-wide",
             ),
         ] {
             let mut lines = vec!["v_mov_b32 v1, 0"];
@@ -7401,16 +7403,13 @@ pub(crate) mod stage {
             &[
                 "v_cmp_eq_u32 vcc, 0, v0",
                 "s_and_saveexec_b64 s[10:11], vcc",
+                "s_cbranch_execz 3",
                 SAMPLE_2D,
+                "s_barrier",
                 "s_mov_b64 exec, s[10:11]",
             ],
         );
-        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
-        let p = cs_implicit_sample(
-            [4, 4, 1],
-            &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
-        );
-        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
+        assert!(why(&p, Host::default()).contains("could not be made subgroup-wide"));
         // Explicit samples need neither the derivative feature nor complete quads.
         let p = cs_implicit_sample(
             [3, 1, 1],
@@ -7427,6 +7426,64 @@ pub(crate) mod stage {
             &["s_cmp_eq_u32 s8, 0", "s_cbranch_scc0 2", SAMPLE_2D],
         );
         translate_full(&p, None);
+    }
+
+    #[test]
+    fn exec_guarded_compute_sample_makes_its_branch_subgroup_wide() {
+        let body = [
+            "v_cmp_eq_u32 vcc, 0, v0",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 2",
+            SAMPLE_2D,
+            "s_mov_b64 exec, s[10:11]",
+        ];
+        for subgroup in [64, 32] {
+            let p = cs_implicit_sample([8, 8, 1], &body);
+            let t = io::translate_stage(&p, &[], None, subgroup).unwrap();
+            validate(&t.words);
+            // OpGroupNonUniformAny (335)
+            assert!(count_op(&t.words, 335) >= 1);
+            assert!(insts(&t.words)
+                .iter()
+                .any(|(op, a)| *op == 17 && a == &[5350]));
+            assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+        }
+    }
+
+    #[test]
+    fn lane_dependent_loop_around_a_compute_sample_is_accepted() {
+        let p = cs_implicit_sample(
+            [8, 8, 1],
+            &[
+                "v_add_nc_u32_e32 v1, v1, v2",
+                SAMPLE_2D,
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_cbranch_vccz -5",
+            ],
+        );
+        let t = io::translate_stage(&p, &[], None, 64).unwrap();
+        validate(&t.words);
+        assert!(count_op(&t.words, 335) >= 1);
+    }
+
+    #[test]
+    fn pixel_lane_branches_never_become_quad_branches() {
+        let lines = [
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "s_cbranch_execz 2",
+            SAMPLE_2D,
+            "s_mov_b32 exec_lo, s4",
+        ];
+        let f = func(&lines);
+        let mut s = crate::shader::structure::structure_with(&f, true).unwrap();
+        let p = ps_blob(0, &lines);
+        let _ = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap());
+        assert!(s
+            .branches
+            .iter()
+            .flatten()
+            .all(|b| !matches!(b, BranchKind::Quad(_))));
     }
 
     const OP_IMAGE_FETCH: u32 = 95;
