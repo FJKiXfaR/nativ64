@@ -314,6 +314,7 @@ pub struct Spv {
     pub uses: Vec<(u32, u32, u32, bool)>,
 }
 
+#[derive(Clone)]
 pub enum Call {
     Draw {
         vertices: u32,
@@ -335,6 +336,7 @@ pub enum Call {
 }
 
 /// What a compute shader's slot holds.
+#[derive(Clone)]
 pub enum Bind {
     None,
     Tex(View),
@@ -352,6 +354,7 @@ pub struct Dispatch<'a> {
     pub indirect: Option<(BufSrc, u32)>,
 }
 
+#[derive(Clone)]
 pub struct Draw<'a> {
     pub key: PipeKey,
     pub vs: &'a Spv,
@@ -375,6 +378,15 @@ pub struct Draw<'a> {
     pub blend_factor: [f32; 4],
     pub stencil_ref: u32,
     pub call: Call,
+}
+
+/// The resource a binding names (a buffer or texture id).
+fn bind_id(b: &Bind) -> Option<usize> {
+    match b {
+        Bind::None => None,
+        Bind::Tex(v) => Some(v.tex.id),
+        Bind::Buf(s) => Some(s.id),
+    }
 }
 
 fn general(image_view: vk::ImageView) -> vk::DescriptorImageInfo {
@@ -922,6 +934,9 @@ pub struct DxRender {
     free: Vec<Slot>,
     recording: bool,
     rendering: Option<RKey>,
+    /// Resources (buffer or texture ids) the unordered views of draws in the open render pass
+    /// wrote: Direct3D 11 makes them visible to the next draw, a Vulkan render pass does not.
+    pass_writes: Vec<usize>,
     arena_used: u64,
     placed: HashMap<(usize, u64), (vk::Buffer, u64)>,
     glayouts: HashMap<LayoutKey, ([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
@@ -1020,6 +1035,7 @@ impl DxRender {
                 free,
                 recording: false,
                 rendering: None,
+                pass_writes: Vec::new(),
                 arena_used: 0,
                 placed: HashMap::default(),
                 glayouts: HashMap::default(),
@@ -1181,6 +1197,7 @@ impl DxRender {
     }
 
     fn end_render(&mut self) {
+        self.pass_writes.clear();
         if self.rendering.take().is_some() {
             // SAFETY: rendering was begun on this command buffer.
             unsafe { self.gpu.device.cmd_end_rendering(self.s.cb) };
@@ -3141,6 +3158,11 @@ impl DxRender {
             );
         }
         self.begin()?;
+        if self.reads_pass_writes(d) {
+            // A draw of this pass wrote it through an unordered view: end the pass (and its
+            // barrier) so this draw sees the writes.
+            self.end_render();
+        }
         // SAFETY: recording; every handle belongs to this device and lives until the flush.
         unsafe {
             if !writes.is_empty() {
@@ -3281,8 +3303,39 @@ impl DxRender {
             }
         }
         self.wrote(&d.uavs);
+        for (_, b) in &d.uavs {
+            if let Some(id) = bind_id(b) {
+                if !self.pass_writes.contains(&id) {
+                    self.pass_writes.push(id);
+                }
+            }
+        }
         self.draws += 1;
         Ok(())
+    }
+
+    /// Whether draw `d` reads or writes a resource an earlier draw of the open render pass wrote
+    /// through an unordered view.
+    fn reads_pass_writes(&self, d: &Draw) -> bool {
+        if self.pass_writes.is_empty() {
+            return false;
+        }
+        let hit = |id: usize| self.pass_writes.contains(&id);
+        let args = match &d.call {
+            Call::Indirect { args, .. } | Call::IndexedIndirect { args, .. } => Some(args.id),
+            _ => None,
+        };
+        d.vbs.iter().any(|v| hit(v.1.id))
+            || d.ib.as_ref().is_some_and(|i| hit(i.0.id))
+            || args.is_some_and(hit)
+            || d.cbs
+                .iter()
+                .any(|c| c.1.as_ref().is_some_and(|b| hit(b.id)))
+            || d.srvs
+                .iter()
+                .chain(&d.uavs)
+                .any(|(_, b)| bind_id(b).is_some_and(hit))
+            || d.rtvs.iter().flatten().chain(&d.dsv).any(|v| hit(v.tex.id))
     }
 
     /// Descriptors of a draw by (set, binding): buffers, images and samplers, then the vertex and
@@ -4380,6 +4433,18 @@ mod tests {
             },
         };
         assert!(r.draw(&draw));
+        // A draw writing the vertex buffer through an unordered view, then draws reading it:
+        // the first reader starts a new pass (behind a barrier), the next one stays in it.
+        let writer = Draw {
+            uavs: vec![(0, Bind::Buf(draw.vbs[0].1))],
+            ..draw.clone()
+        };
+        assert!(r.draw(&writer));
+        assert_eq!(r.pass_writes, vec![9]);
+        assert!(r.reads_pass_writes(&draw));
+        assert!(r.draw(&draw));
+        assert!(r.pass_writes.is_empty() && r.rendering.is_some());
+        assert!(!r.reads_pass_writes(&draw));
         let mut px = vec![0u8; 8 * 8 * 4];
         assert!(r.sync_to_host(&t, &mut px, "test"));
         assert_eq!(
