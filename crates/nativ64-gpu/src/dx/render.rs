@@ -123,7 +123,7 @@ impl Uav {
     fn set_counter(&self, value: u32) {
         let mut c = self.counter.lock().unwrap_or_else(|e| e.into_inner());
         c[..4].copy_from_slice(&value.to_le_bytes());
-        self.counter_ver.fetch_add(1, Ordering::AcqRel);
+        super::d3d11::bump_ver(&self.counter_ver);
     }
 
     /// The counter's current value (what the GPU counted, brought back first).
@@ -186,7 +186,7 @@ pub unsafe extern "win64" fn c_copy_structure_count(_t: Pv, dst: Pv, offset: u32
     let o = offset as usize;
     if let Some(w) = d.get_mut(o..o + 4) {
         w.copy_from_slice(&value.to_le_bytes());
-        b.ver.fetch_add(1, Ordering::AcqRel);
+        super::d3d11::bump_ver(&b.ver);
     }
 }
 
@@ -555,7 +555,7 @@ pub unsafe extern "win64" fn create_uav(t: Pv, res: Pv, desc: *const u8, out: *m
         first: 0,
         count: 0,
         counter: Mutex::new(vec![0; 16]),
-        counter_ver: std::sync::atomic::AtomicU64::new(1),
+        counter_ver: std::sync::atomic::AtomicU64::new(super::d3d11::next_ver()),
     };
     if let Some(tx) = data_of::<Tex>(res, D3D11_TEXTURE2D) {
         add_ref(res);

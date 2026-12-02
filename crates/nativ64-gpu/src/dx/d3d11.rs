@@ -312,6 +312,19 @@ impl Drop for Rtv {
 
 // ----------------------------------------------------------------------------- pixels
 
+/// A content version never handed out before, process-wide. Caches key buffer copies by
+/// (address, version); a released resource's address can come back for a new one, so a
+/// per-resource count restarting at 1 would let the new one hit the old one's entries.
+pub(super) fn next_ver() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Marks a resource's host bytes as changed (a fresh, never-reused version).
+pub(super) fn bump_ver(v: &AtomicU64) {
+    v.store(next_ver(), Ordering::Release);
+}
+
 pub(super) fn bytes_per_pixel(format: u32) -> usize {
     match format {
         1..=4 => 16,
@@ -534,7 +547,7 @@ unsafe fn make_texture(dev: Pv, d: TexDesc, render: bool) -> *mut Obj<Tex> {
             child: Child::new(dev),
             pixels: Mutex::new(new_pixels(&d, render)),
             desc: Mutex::new(d),
-            ver: AtomicU64::new(1),
+            ver: AtomicU64::new(next_ver()),
             layouts: Mutex::new(None),
         },
     )
@@ -1703,7 +1716,7 @@ unsafe extern "win64" fn c_clear_rtv(_t: Pv, view: Pv, color: *const f32) {
     for chunk in px.chunks_exact_mut(p.len()) {
         chunk.copy_from_slice(&p);
     }
-    tex.ver.fetch_add(1, Ordering::AcqRel);
+    bump_ver(&tex.ver);
 }
 unsafe extern "win64" fn c_clear_state(t: Pv) {
     c_set_rtvs(t, 0, std::ptr::null(), std::ptr::null_mut());
@@ -1793,7 +1806,7 @@ unsafe extern "win64" fn d_create_buffer(
             child: Child::new(t),
             desc: d,
             data: Mutex::new(data),
-            ver: AtomicU64::new(1),
+            ver: AtomicU64::new(next_ver()),
         },
     ) as Pv;
     S_OK
@@ -1821,7 +1834,7 @@ fn locate<'a>(
     match r {
         Res::Tex(t) => {
             super::render::sync_texture(t, site);
-            t.ver.fetch_add(1, Ordering::AcqRel);
+            bump_ver(&t.ver);
             let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
             let &(off, pitch, rows) = sub_layouts(&d).get(sub as usize)?;
             let mut px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
@@ -1836,7 +1849,7 @@ fn locate<'a>(
         }
         Res::Buf(b) if sub == 0 => {
             super::render::sync_buffer(b, site);
-            b.ver.fetch_add(1, Ordering::AcqRel);
+            bump_ver(&b.ver);
             let px = b.data.lock().unwrap_or_else(|e| e.into_inner());
             let n = px.len() as u32;
             Some((px, 0, n, 1))
@@ -1916,10 +1929,10 @@ unsafe extern "win64" fn c_unmap(_t: Pv, resource: Pv, _sub: u32) {
     // The title wrote through the pointer `Map` gave: the bytes changed again.
     match res(resource) {
         Some(Res::Tex(t)) => {
-            t.ver.fetch_add(1, Ordering::AcqRel);
+            bump_ver(&t.ver);
         }
         Some(Res::Buf(b)) => {
-            b.ver.fetch_add(1, Ordering::AcqRel);
+            bump_ver(&b.ver);
         }
         None => {}
     }
@@ -2079,8 +2092,8 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
     let n = px.len().min(bytes.len());
     px[..n].copy_from_slice(&bytes[..n]);
     match &d {
-        Res::Tex(t) => t.ver.fetch_add(1, Ordering::AcqRel),
-        Res::Buf(b) => b.ver.fetch_add(1, Ordering::AcqRel),
+        Res::Tex(t) => bump_ver(&t.ver),
+        Res::Buf(b) => bump_ver(&b.ver),
     };
 }
 
@@ -2570,6 +2583,45 @@ mod tests {
                 1_000_000_000
             );
             assert_eq!(disjoint[8], 0);
+        }
+    }
+
+    #[test]
+    fn recreated_buffer_never_reuses_a_version() {
+        // Backend caches key copies by (address, version): a buffer created where a released
+        // one lived must not share any of its versions.
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    7,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx
+                ),
+                S_OK
+            );
+            let bdesc = [16u32, 0, 1, 0, 0, 0];
+            let cb: unsafe extern "win64" fn(Pv, *const u32, *const usize, *mut Pv) -> HRESULT =
+                std::mem::transmute(slot(dev, 3));
+            let mut seen = HashSet::new();
+            for _ in 0..8 {
+                let mut buf = std::ptr::null_mut();
+                assert_eq!(cb(dev, bdesc.as_ptr(), std::ptr::null(), &mut buf), S_OK);
+                let b = data_of::<Buf>(buf, D3D11_BUFFER).unwrap();
+                assert!(seen.insert(b.ver.load(Ordering::Acquire)));
+                bump_ver(&b.ver);
+                assert!(seen.insert(b.ver.load(Ordering::Acquire)));
+                let release: unsafe extern "win64" fn(Pv) -> u32 =
+                    std::mem::transmute(slot(buf, 2));
+                release(buf);
+            }
         }
     }
 
