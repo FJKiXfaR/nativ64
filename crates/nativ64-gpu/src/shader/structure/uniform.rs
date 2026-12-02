@@ -1219,6 +1219,8 @@ fn restored_entry_exec(f: &Func, v: Val, want: Reg, depth: u8) -> bool {
             if matches!(n, "s_mov_b32" | "s_mov_b64") {
                 return match inst.srcs.first().and_then(|w| w.get(k)) {
                     Some(Src::Val(u)) => restored_entry_exec(f, *u, want, depth - 1),
+                    // `s_mov_b64 exec, -1`: every lane is active
+                    Some(Src::Const(c)) => *c == u32::MAX,
                     _ => false,
                 };
             }
@@ -1227,6 +1229,27 @@ fn restored_entry_exec(f: &Func, v: Val, want: Reg, depth: u8) -> bool {
                 let words: Vec<_> = inst.imps.iter().filter(|(r, _)| is_exec(*r)).collect();
                 return match words.get(k) {
                     Some((_, Src::Val(u))) => restored_entry_exec(f, *u, want, depth - 1),
+                    _ => false,
+                };
+            }
+            // A saveexec that writes EXEC: the new value is the source combined with the old
+            // EXEC by the opcode. `s_or_saveexec ..., -1` makes it all ones whatever it was;
+            // an AND with all ones keeps the old value, so it is whole only when that was.
+            if n.contains("saveexec") && is_exec(inst.dsts[k].0) {
+                let src_all = matches!(inst.srcs.first().and_then(|w| w.get(k)), Some(Src::Const(c)) if *c == u32::MAX);
+                let old_whole = inst
+                    .imps
+                    .iter()
+                    .find(|(r, _)| matches!(*r, Reg::ExecLo | Reg::ExecHi))
+                    .is_some_and(|(_, s)| match *s {
+                        Src::Const(c) => c == u32::MAX,
+                        Src::Val(u) => restored_entry_exec(f, u, want, depth - 1),
+                        _ => false,
+                    });
+                return match n.strip_prefix("s_").and_then(|r| r.split('_').next()) {
+                    Some("or") => src_all || old_whole,
+                    Some("and") => src_all && old_whole,
+                    Some("mov") => src_all,
                     _ => false,
                 };
             }

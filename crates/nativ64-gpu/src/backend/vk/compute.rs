@@ -99,7 +99,10 @@ impl VkBackend<'_> {
                 *n += 1;
                 self.pm.note_skip(&why);
                 super::skiptally::note("dispatch", || self.describe_bound_pipeline(), &why);
-                log_once(format!("dispatch skipped: {why}"));
+                log_once(format!(
+                    "dispatch skipped in {}: {why}",
+                    self.describe_bound_pipeline()
+                ));
             }
         }
     }

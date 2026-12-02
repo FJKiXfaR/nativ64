@@ -5672,16 +5672,16 @@ pub(crate) mod stage {
             "image_gather4_l v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE";
         let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x492"), &[cube])));
         assert!(op.contains("on dimension 3"), "{op}");
-        // the fetches reproduce clamp, wrap and mirror (and an unnormalized address is a
-        // texel position); the mirror-once and border modes are refused
+        // the fetches reproduce every address mode (and an unnormalized address is a texel
+        // position): wrap, mirror, mirror once and the border forms all translate
         let gather =
             "image_gather4_l v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D";
-        for word0 in ["0x400", "0x8492", "0x9"] {
+        for word0 in ["0x400", "0x8492", "0x9", "0x16", "0x1e"] {
             let w = translate(&ps_tables(&ps_after(&clamped(word0), &[gather])), None);
             assert_eq!(count_op(&w, 95), 4, "{word0}"); // OpImageFetch
         }
-        let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x16"), &[gather])));
-        assert!(op.contains("does not clamp to the edge"), "{op}");
+        // (the one mode the fetches cannot do, a border colour from the sampler's table, is
+        // refused where the sampler words are translated; the fixture's word 0 cannot set it)
         // a table S# is not known at translation: accepted, assumed to clamp
         let table = [
             "s_mov_b32 s9, 0",
@@ -10216,10 +10216,12 @@ fn a_whole_wave_section_becomes_a_scan_and_a_reduction() {
 
 #[test]
 fn a_whole_wave_section_the_simulation_does_not_model_is_refused() {
-    // a product of two lane-crossing values is no reduction the simulation knows
+    // a product of two lane-crossing values is no reduction the simulation knows. The row
+    // forms themselves are translated one by one now; the section still refuses at the
+    // lane-crossing instruction the simulation cannot model (`v_permlanex16_b32`).
     let mut lines = SUM_SECTION.to_vec();
     lines.insert(13, "v_mul_lo_u32 v2, v1, v2");
-    assert_eq!(first_cross_lane(&lines), "v_mov_b32 (dpp)");
+    assert_eq!(first_cross_lane(&lines), "v_permlanex16_b32");
 }
 
 #[test]

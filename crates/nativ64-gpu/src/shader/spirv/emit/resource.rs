@@ -3066,9 +3066,9 @@ impl<'a> Tr<'a> {
         let ts = self.t_sampler();
         // a gather at a level fetches texels itself: the clamp/clamp sampler is what those
         // fetches reproduce, and an unnormalized address is a texel position, not a fraction
-        // what a gather's texel fetches reproduce of its sampler: the U/V address modes and
-        // whether the coordinates are texel positions
-        let mut fetch = (false, [2u8, 2]);
+        // what a gather's texel fetches reproduce of its sampler: the U/V address modes, the
+        // border colour and whether the coordinates are texel positions
+        let mut fetch = (false, [2u8, 2], 0u8);
         let sampler = if loaded(self, samp.first()) {
             let arr = self.sampler_array(cmp);
             let si = self.bits_of(c.srcs[ns - 1][0]);
@@ -3076,17 +3076,23 @@ impl<'a> Tr<'a> {
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {
             let mut desc = SamplerDesc::from_words([*a, *b, *c2, *d]);
-            // the texel fetches of a gather with a level clamp to the edge; a table S# is not
-            // known here and stays accepted
-            // the fetches reproduce clamp, wrap and mirror; the mirror-once and border
-            // modes would need the border colour and are refused
-            if fetch4 && (desc.address[0] > 2 || desc.address[1] > 2) {
-                return refuse(&format!(
-                    "{name} with a constant sampler that does not clamp to the edge"
-                ));
-            }
             if fetch4 {
-                fetch = (a >> 15 & 1 != 0, [desc.address[0], desc.address[1]]);
+                // The texel fetches of a gather with a level reproduce every address mode the
+                // ISA has (wrap, mirror, clamp, mirror once, the two border forms); the border
+                // colour is a constant unless it is a table entry, which the fetches cannot
+                // look up. A table S# is not known here and stays accepted.
+                if desc.address.iter().any(|m| *m > 7)
+                    || (desc.border == 3 && desc.address.iter().any(|m| *m >= 3))
+                {
+                    return refuse(&format!(
+                        "{name} with a sampler address mode or border colour outside the fetch forms"
+                    ));
+                }
+                fetch = (
+                    a >> 15 & 1 != 0,
+                    [desc.address[0], desc.address[1]],
+                    desc.border,
+                );
             }
             desc.depth = cmp;
             let var = self.static_sampler(desc);
@@ -3293,7 +3299,7 @@ impl<'a> Tr<'a> {
         lod: u32,
         offset: Option<u32>,
         chan: u32,
-        (unnormalized, address): (bool, [u8; 2]),
+        (unnormalized, address, border_color): (bool, [u8; 2], u8),
     ) -> u32 {
         self.g.m.capability(Capability::ImageQuery);
         let tf = self.g.t_f32();
@@ -3352,6 +3358,8 @@ impl<'a> Tr<'a> {
         let texels: Vec<u32> = [[0, 1], [1, 1], [1, 0], [0, 0]]
             .iter()
             .map(|step| {
+                // the border flag of this texel, set by a border address mode
+                let mut border: Option<u32> = None;
                 let at: Vec<u32> = (0..coords.len())
                     .map(|k| {
                         let x = if k < 2 && step[k] == 1 {
@@ -3360,14 +3368,21 @@ impl<'a> Tr<'a> {
                             base[k]
                         };
                         let max = self.g.op(Op::ISub, ti, &[size[k], one]);
+                        let tb = self.g.t_bool();
                         if k < 2 {
                             let size_k = size[k];
                             let size_k = self.g.op(Op::Bitcast, ti, &[size_k]);
+                            // mirror-once: a negative index reflects through ~index
+                            let mut reflect = || {
+                                let neg = self.g.op(Op::SLessThan, tb, &[x, zero]);
+                                let not_x = self.g.op(Op::Not, ti, &[x]);
+                                let mag = self.g.op(Op::Select, ti, &[neg, not_x, x]);
+                                (neg, mag)
+                            };
                             match address[k] {
                                 // wrap: the texel index modulo the size, kept non-negative
                                 0 => {
                                     let r = self.g.op(Op::SMod, ti, &[x, size_k]);
-                                    let tb = self.g.t_bool();
                                     let lt = self.g.op(Op::SLessThan, tb, &[r, zero]);
                                     let fix = self.g.op(Op::IAdd, ti, &[r, size_k]);
                                     self.g.op(Op::Select, ti, &[lt, fix, r])
@@ -3377,7 +3392,6 @@ impl<'a> Tr<'a> {
                                     let two = self.g.k(2);
                                     let twice = self.g.op(Op::IMul, ti, &[size_k, two]);
                                     let r = self.g.op(Op::SMod, ti, &[x, twice]);
-                                    let tb = self.g.t_bool();
                                     let lt = self.g.op(Op::SLessThan, tb, &[r, zero]);
                                     let fix = self.g.op(Op::IAdd, ti, &[r, twice]);
                                     let r = self.g.op(Op::Select, ti, &[lt, fix, r]);
@@ -3387,7 +3401,31 @@ impl<'a> Tr<'a> {
                                     let upper = self.g.op(Op::ISub, ti, &[upper, one_k]);
                                     self.g.op(Op::Select, ti, &[lower, r, upper])
                                 }
-                                // clamp to the edge
+                                // mirror once (3, 5): reflect negative indices, clamp above;
+                                // no border for 3 and 5
+                                3 | 5 => {
+                                    let (_, mag) = reflect();
+                                    self.g.ext(ti, GL::SClamp, &[mag, zero, max])
+                                }
+                                // clamp with a border (6) or mirror once with a border (7)
+                                6 | 7 => {
+                                    let (_, mag) = reflect();
+                                    let oob = if address[k] == 6 {
+                                        let hi = self.g.op(Op::SGreaterThanEqual, tb, &[x, size_k]);
+                                        let lo = self.g.op(Op::SLessThan, tb, &[x, zero]);
+                                        self.g.op(Op::LogicalOr, tb, &[lo, hi])
+                                    } else {
+                                        self.g.op(Op::SGreaterThanEqual, tb, &[mag, size_k])
+                                    };
+                                    let coord = self.g.ext(ti, GL::SClamp, &[mag, zero, max]);
+                                    let b = match border {
+                                        Some(b) => self.g.op(Op::LogicalOr, tb, &[b, oob]),
+                                        None => oob,
+                                    };
+                                    border = Some(b);
+                                    coord
+                                }
+                                // clamp to the edge (2, 4)
                                 _ => self.g.ext(ti, GL::SClamp, &[x, zero, max]),
                             }
                         } else {
@@ -3398,7 +3436,21 @@ impl<'a> Tr<'a> {
                 let at = self.g.op(Op::CompositeConstruct, tiv, &at);
                 // ImageOperands Lod
                 let t = self.g.op(Op::ImageFetch, v4, &[image, at, 2, level]);
-                self.g.op(Op::CompositeExtract, tf, &[t, chan])
+                let fetched = self.g.op(Op::CompositeExtract, tf, &[t, chan]);
+                match border {
+                    Some(b) => {
+                        // the sampler's border colour: 0 transparent black, 1 opaque black,
+                        // 2 opaque white; alpha is one for 1 and 2, the colours for 2
+                        let white = border_color == 2 || (chan == 3 && border_color == 1);
+                        let value = if white {
+                            self.g.fconst(1.0)
+                        } else {
+                            self.g.fconst(0.0)
+                        };
+                        self.g.op(Op::Select, tf, &[b, value, fetched])
+                    }
+                    None => fetched,
+                }
             })
             .collect();
         self.g.op(Op::CompositeConstruct, v4, &texels)
