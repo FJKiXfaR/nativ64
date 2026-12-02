@@ -174,9 +174,48 @@ fn grow_resident(resident: &[bool], mut first: usize, mut last: usize) -> (usize
     (first, last)
 }
 
+/// What an import's device range is: pages of the host the driver pinned, or (with the xmem pool
+/// in device memory) a run of consecutive slots of a pool chunk, which costs no driver call and
+/// pins nothing.
+enum Source<'g> {
+    Host(HostBuffer<'g>),
+    Pool {
+        buffer: vk::Buffer,
+        address: vk::DeviceAddress,
+    },
+}
+
+impl Source<'_> {
+    fn handle(&self) -> vk::Buffer {
+        match self {
+            Source::Host(h) => h.buffer,
+            Source::Pool { buffer, .. } => *buffer,
+        }
+    }
+
+    fn address(&self) -> vk::DeviceAddress {
+        match self {
+            Source::Host(h) => h.address,
+            Source::Pool { address, .. } => *address,
+        }
+    }
+
+    /// Bytes of host memory the driver pins for it (what the import cap counts).
+    fn pinned(&self) -> usize {
+        match self {
+            Source::Host(h) => h.len,
+            Source::Pool { .. } => 0,
+        }
+    }
+
+    fn is_pool(&self) -> bool {
+        matches!(self, Source::Pool { .. })
+    }
+}
+
 struct Import<'g> {
     end: usize,
-    buffer: HostBuffer<'g>,
+    buffer: Source<'g>,
     /// The `epoch` of the last submission that translated an address in it.
     used: u64,
 }
@@ -271,7 +310,7 @@ impl<'g> GpuMemory<'g> {
 
     /// Bytes imported.
     pub fn imported_bytes(&self) -> usize {
-        self.imports.values().map(|i| i.buffer.len).sum()
+        self.imports.values().map(|i| i.buffer.pinned()).sum()
     }
 
     /// Drops the imports not used for `idle` submissions, then the least recently used while
@@ -284,7 +323,9 @@ impl<'g> GpuMemory<'g> {
         let before = self.imports.len();
         let dropped = &mut self.dropped;
         self.imports.retain(|&s, i| {
-            let keep = epoch - i.used <= idle;
+            // pool spans pin nothing and records may point into them: they go only when the
+            // memory they cover changes
+            let keep = i.buffer.is_pool() || epoch - i.used <= idle;
             if !keep {
                 dropped.push((s, i.end));
             }
@@ -296,13 +337,13 @@ impl<'g> GpuMemory<'g> {
             .imports
             .values()
             .filter(|i| !protected(i))
-            .map(|i| i.buffer.len)
+            .map(|i| i.buffer.pinned())
             .sum();
         if bytes > cap {
             let mut by_age: Vec<(u64, usize)> = self
                 .imports
                 .iter()
-                .filter(|(_, i)| !protected(i))
+                .filter(|(_, i)| !protected(i) && !i.buffer.is_pool())
                 .map(|(&s, i)| (i.used, s))
                 .collect();
             by_age.sort_unstable();
@@ -311,7 +352,7 @@ impl<'g> GpuMemory<'g> {
                     break;
                 }
                 if let Some(i) = self.imports.remove(&s) {
-                    bytes -= i.buffer.len;
+                    bytes -= i.buffer.pinned();
                     self.dropped.push((s, i.end));
                 }
             }
@@ -319,15 +360,19 @@ impl<'g> GpuMemory<'g> {
         let hard = cap.saturating_mul(HARD_CAP_FACTOR);
         let mut all = self.imported_bytes();
         if all > hard {
-            let mut by_age: Vec<(u64, usize)> =
-                self.imports.iter().map(|(&s, i)| (i.used, s)).collect();
+            let mut by_age: Vec<(u64, usize)> = self
+                .imports
+                .iter()
+                .filter(|(_, i)| !i.buffer.is_pool())
+                .map(|(&s, i)| (i.used, s))
+                .collect();
             by_age.sort_unstable();
             for (_, s) in by_age {
                 if all <= hard {
                     break;
                 }
                 if let Some(i) = self.imports.remove(&s) {
-                    all -= i.buffer.len;
+                    all -= i.buffer.pinned();
                     self.dropped.push((s, i.end));
                 }
             }
@@ -392,7 +437,7 @@ impl<'g> GpuMemory<'g> {
         let idle: Vec<(usize, usize)> = self
             .imports
             .iter()
-            .filter(|(_, i)| epoch - i.used > idle)
+            .filter(|(_, i)| epoch - i.used > idle && !i.buffer.is_pool())
             .map(|(&s, i)| (s, i.end))
             .collect();
         if idle.is_empty() {
@@ -416,6 +461,11 @@ impl<'g> GpuMemory<'g> {
             }
             !hit
         });
+        // Pool spans are not kept for good (a bigger one replaces them silently), so a record may
+        // point into pool memory no span covers now: every change is reported.
+        if crate::xmem::chunked() {
+            dropped.extend(changes.iter().map(|&(a, n)| (a, a.saturating_add(n))));
+        }
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
@@ -428,6 +478,12 @@ impl<'g> GpuMemory<'g> {
         }
         if let Some(m) = self.hit(at, end) {
             return Some(m);
+        }
+        if crate::xmem::chunked() {
+            if let Some(done) = self.import_pool(at, end) {
+                done?;
+                return self.hit(at, end);
+            }
         }
         let need = self.plan(at, end)?;
         self.import(need.start, need.end)?;
@@ -459,6 +515,54 @@ impl<'g> GpuMemory<'g> {
         self.translate(va, 1)
     }
 
+    /// Makes `at..end` reachable when it lies in pool pages of device memory (the span of
+    /// consecutive slots around it replaces the spans it overlaps). None when it does not start
+    /// in a pool page; `Some(None)` (logged) when its pages are not consecutive slots.
+    fn import_pool(&mut self, at: usize, end: usize) -> Option<Option<()>> {
+        match crate::xmem::pool_span(at, end) {
+            crate::xmem::PoolSpan::NotPool => None,
+            crate::xmem::PoolSpan::Broken => {
+                log_once(format!(
+                    "GPU memory: {at:#x} (+{:#x}) is in pool pages that are not consecutive \
+                     slots of one chunk",
+                    end - at
+                ));
+                Some(None)
+            }
+            crate::xmem::PoolSpan::Span {
+                start,
+                end: span_end,
+                buffer,
+                address,
+            } => {
+                if !address_fits(address, (span_end - start) as u64) {
+                    log_once(format!(
+                        "GPU memory: the pool address {address:#x} of {start:#x}.. is not a \
+                         48-bit address"
+                    ));
+                    return Some(None);
+                }
+                for (s, _) in self.overlapping(start, span_end) {
+                    if let Some(i) = self.imports.remove(&s) {
+                        if !i.buffer.is_pool() {
+                            self.retired.push((s, i));
+                        }
+                    }
+                }
+                self.imports.insert(
+                    start,
+                    Import {
+                        end: span_end,
+                        buffer: Source::Pool { buffer, address },
+                        used: self.epoch,
+                    },
+                );
+                profile::count(profile::Count::PoolSpans, 1);
+                Some(Some(()))
+            }
+        }
+    }
+
     /// The bytes imported from title address `va` on, in the import holding it (0 if none):
     /// how far a shader may read from its device address.
     pub fn reach(&self, va: u64) -> u64 {
@@ -483,6 +587,10 @@ impl<'g> GpuMemory<'g> {
             .filter_map(|&(va, len)| {
                 let (at, end) = bounds(va, len)?;
                 if self.hit_quiet(at, end) {
+                    return None;
+                }
+                // pool pages of device memory need no import
+                if crate::xmem::chunked() && crate::xmem::is_pool_backed(at) {
                     return None;
                 }
                 self.plan(at, end)
@@ -643,7 +751,7 @@ impl<'g> GpuMemory<'g> {
             start,
             Import {
                 end,
-                buffer,
+                buffer: Source::Host(buffer),
                 used: self.epoch,
             },
         );
@@ -664,9 +772,9 @@ impl<'g> GpuMemory<'g> {
     fn mapped(start: usize, i: &Import<'_>, at: usize) -> Mapped {
         let offset = (at - start) as u64;
         Mapped {
-            buffer: i.buffer.buffer,
+            buffer: i.buffer.handle(),
             offset,
-            address: i.buffer.address + offset,
+            address: i.buffer.address() + offset,
         }
     }
 }
@@ -1184,6 +1292,10 @@ mod tests {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         use crate::xmem::*;
         let Some(g) = gpu_or_skip() else { return };
+        if !g.imports_shared_memory() {
+            println!("skipped: the driver does not import shared memory (device-memory pool)");
+            return;
+        }
         let mut m = GpuMemory::new(&g);
         let n = 64; // 4 MiB of pool pages: 16 windows
         let mut count = n;
@@ -1292,6 +1404,10 @@ mod tests {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         use crate::xmem::*;
         let Some(g) = gpu_or_skip() else { return };
+        if !g.imports_shared_memory() {
+            println!("skipped: the driver does not import shared memory (device-memory pool)");
+            return;
+        }
         let mut m = GpuMemory::new(&g);
         let n = 128; // 8 MiB of pool pages
         let mut count = n;
