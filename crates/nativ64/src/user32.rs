@@ -743,9 +743,9 @@ win32! {
     Native fn GetDoubleClickTime() -> u32 { 500 }
     Native fn GetCaretBlinkTime() -> u32 { 530 }
     Native fn GetMessageExtraInfo() -> isize { 0 }
-    Native fn GetActiveWindow() -> usize { windowing::main_window().unwrap_or(0) }
-    Native fn GetFocus() -> usize { windowing::main_window().unwrap_or(0) }
-    Native fn GetForegroundWindow() -> usize { windowing::main_window().unwrap_or(0) }
+    Native fn GetActiveWindow() -> usize { windowing::focus_window().unwrap_or(0) }
+    Native fn GetFocus() -> usize { windowing::focus_window().unwrap_or(0) }
+    Native fn GetForegroundWindow() -> usize { windowing::focus_window().unwrap_or(0) }
     Native fn SetFocus(_hwnd: usize) -> usize { 0 }
     Native fn SetForegroundWindow(_hwnd: usize) -> i32 { 1 }
     Native fn AllowSetForegroundWindow(_pid: u32) -> i32 { 1 }
