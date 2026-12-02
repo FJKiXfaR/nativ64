@@ -228,7 +228,8 @@ fn wait_for_pins(
         .iter()
         .any(|p| p.start < end && start < p.end && (p.write || !writers_only))
     {
-        t = UNPINNED.wait(t).unwrap_or_else(|e| e.into_inner());
+        t = crate::handles::suspend::blocking(|| UNPINNED.wait(t))
+            .unwrap_or_else(|e| e.into_inner());
     }
     t
 }

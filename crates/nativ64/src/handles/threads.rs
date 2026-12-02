@@ -247,7 +247,7 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
         // The plain lock: a thread waiting on the condvar may be stopped (it holds nothing).
         let mut s = t.state.lock().unwrap_or_else(|e| e.into_inner());
         while s.suspend > 0 {
-            s = t.resume.wait(s).unwrap_or_else(|e| e.into_inner());
+            s = suspend::blocking(|| t.resume.wait(s)).unwrap_or_else(|e| e.into_inner());
         }
         s.started = true;
         // SAFETY: `entry` is the `ThreadStart` `create_thread` stored, possibly replaced by
@@ -442,7 +442,7 @@ pub fn suspend_thread(h: Handle) -> u32 {
         // The plain lock: waiting on the condvar holds nothing, so a stop may land.
         let mut s = t.state.lock().unwrap_or_else(|e| e.into_inner());
         while s.suspend > 0 {
-            s = t.resume.wait(s).unwrap_or_else(|e| e.into_inner());
+            s = suspend::blocking(|| t.resume.wait(s)).unwrap_or_else(|e| e.into_inner());
         }
         return prev;
     }
@@ -789,6 +789,7 @@ mod tests {
     static SPIN_STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     unsafe extern "win64" fn spinner(_: *mut c_void) -> u32 {
+        suspend::code_is_guest();
         while SPIN_STOP.load(SeqCst) == 0 {
             SPIN.fetch_add(1, SeqCst);
         }

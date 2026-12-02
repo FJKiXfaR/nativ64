@@ -52,7 +52,7 @@ pub(crate) fn futex_wait(addr: &AtomicU32, expected: u32, timeout: Option<Durati
         tv_nsec: d.subsec_nanos() as _,
     });
     let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
-    let r = unsafe {
+    let r = crate::handles::suspend::blocking(|| unsafe {
         libc::syscall(
             libc::SYS_futex,
             addr.as_ptr(),
@@ -62,7 +62,7 @@ pub(crate) fn futex_wait(addr: &AtomicU32, expected: u32, timeout: Option<Durati
             std::ptr::null::<u32>(),
             0u32,
         )
-    };
+    });
     if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT) {
         Wait::TimedOut
     } else {
@@ -439,7 +439,9 @@ win32! {
             // what hang detectors tick with (`stall`)
             crate::stall::sleep(std::time::Duration::from_secs(1));
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64));
+            crate::handles::suspend::blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64))
+            });
         }
     }
 

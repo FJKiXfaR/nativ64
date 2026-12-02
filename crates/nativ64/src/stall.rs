@@ -249,9 +249,9 @@ pub fn busy() -> Busy<'static> {
 pub(crate) fn sleep(duration: Duration) {
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| enabled(std::env::var("NATIV64_STALL_SHIM").ok().as_deref())) {
-        STALLS.sleep(duration)
+        crate::handles::suspend::blocking(|| STALLS.sleep(duration))
     } else {
-        thread::sleep(duration)
+        crate::handles::suspend::blocking(|| thread::sleep(duration))
     }
 }
 
