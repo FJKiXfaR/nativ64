@@ -386,8 +386,10 @@ fn get_translated(r: &mut Reader) -> Option<Translated> {
     let n = r.u32()? as usize;
     let raw = r.take(n.checked_mul(4)?)?;
     let words = raw
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
         .collect();
     let count = r.u32()? as usize;
     let mut samplers = Vec::new();
