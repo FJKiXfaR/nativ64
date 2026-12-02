@@ -4,9 +4,12 @@
 //! A save happens off the render thread, once no new pipeline appeared for `SAVE_QUIET` (a
 //! compile burst is never interrupted: drivers lock the cache while they serialise it), and
 //! again when the process leaves through `exit` or the cache is dropped. A run ended by `_exit`
-//! or a crash loses what was built since the last save. A cache larger than `MAX_BYTES` is
-//! deleted instead of loaded or written, so it never grows without bound. The file is written beside itself and renamed over, and only the driver keeps
-//! the data: the copy read from or written to the file is freed at once.
+//! or a crash loses what was built since the last save. The driver's data is opaque, so no entry
+//! can be evicted: a cache grown past `MAX_BYTES` is not written and the previous file (under the
+//! limit) stays, so later runs still find what it held; a file over the limit is not loaded.
+//! The size is asked of the driver before its data, so an oversized cache is never copied. The
+//! file is written beside itself and renamed over, and only the driver keeps the data: the copy
+//! read from or written to the file is freed at once.
 //!
 //! Where: `$XDG_CACHE_HOME` (default `~/.cache`) `/nativ64/<name>/pipelines.bin`, the name
 //! being `NATIV64_APP_ID` or the title's executable stem.
@@ -23,8 +26,9 @@ use std::time::{Duration, Instant};
 
 /// How long no pipeline must have been created before the cache is saved.
 const SAVE_QUIET: Duration = Duration::from_secs(5);
-/// The largest cache file read or written; a bigger one is deleted and the cache restarts.
-const MAX_BYTES: u64 = 256 << 20;
+/// The largest cache file read or written (a title's world needs more than 256 MiB). A bigger
+/// cache is not written, the previous file stays.
+const MAX_BYTES: u64 = 768 << 20;
 /// How often the saver looks.
 const POLL: Duration = Duration::from_secs(1);
 
@@ -76,38 +80,53 @@ fn quiet_enough(new: usize, since_last_new: Duration) -> bool {
     new > 0 && since_last_new >= SAVE_QUIET
 }
 
-/// Reads `file` unless it is larger than `cap` bytes, in which case it is deleted (empty).
+/// Reads `file` unless it is larger than `cap` bytes, in which case the cache starts empty
+/// (the file stays until a save replaces it).
 fn read_capped(file: &Path, cap: u64) -> io::Result<Vec<u8>> {
     let len = std::fs::metadata(file)?.len();
     if len > cap {
         log_once(format!(
-            "the pipeline cache {} is {} MiB, over the {} MiB limit: deleted",
+            "the pipeline cache {} is {} MiB, over the {} MiB limit: not loaded",
             file.display(),
             len >> 20,
             cap >> 20
         ));
-        let _ = std::fs::remove_file(file);
         return Ok(Vec::new());
     }
     std::fs::read(file)
 }
 
-/// Writes `data` over `file` unless it exceeds `cap` bytes, in which case `file` is deleted so
-/// the next run starts empty. Returns whether it was written.
-fn write_capped(file: &Path, data: &[u8], cap: u64) -> io::Result<bool> {
-    if data.len() as u64 > cap {
-        log_once(format!(
-            "the pipeline cache is {} MiB, over the {} MiB limit: {} deleted, not written",
-            data.len() >> 20,
-            cap >> 20,
-            file.display()
-        ));
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => return Ok(false),
+/// Writes the driver's data over `file` when its `size` (asked first) and the data `fetch`
+/// returns fit in `cap` bytes; otherwise `file` is left as it is and nothing is copied (the
+/// data is only fetched once its size fits). Returns the bytes written, `None` if over `cap`.
+fn write_capped(
+    file: &Path,
+    size: usize,
+    cap: u64,
+    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Option<usize>, String> {
+    let over = |len: usize| {
+        let over = len as u64 > cap;
+        if over {
+            log_once(format!(
+                "the pipeline cache is {} MiB, over the {} MiB limit: not written, {} kept",
+                len >> 20,
+                cap >> 20,
+                file.display()
+            ));
         }
+        over
+    };
+    if over(size) {
+        return Ok(None);
     }
-    replace(file, data).map(|()| true)
+    // the cache may have grown since its size was asked
+    let data = fetch()?;
+    if over(data.len()) {
+        return Ok(None);
+    }
+    replace(file, &data).map_err(|e| e.to_string())?;
+    Ok(Some(data.len()))
 }
 
 /// Removes the `<file name>.*.tmp` files a run ended by `_exit` or a crash left beside `file`.
@@ -179,14 +198,25 @@ impl Shared {
             return;
         }
         let t0 = Instant::now();
+        let mut size = 0usize;
         // SAFETY: the cache lives until the saver is joined; it is not externally
-        // synchronised, so creations may use it meanwhile.
-        let data = unsafe { self.device.get_pipeline_cache_data(self.handle) };
-        let result = match data {
-            Ok(data) => write_capped(&self.file, &data, MAX_BYTES)
-                .map(|written| written.then_some(data.len()))
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(format!("vkGetPipelineCacheData: {e}")),
+        // synchronised, so creations may use it meanwhile. A null pointer asks the size only.
+        let asked = unsafe {
+            (self.device.fp_v1_0().get_pipeline_cache_data)(
+                self.device.handle(),
+                self.handle,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        let result = if asked != vk::Result::SUCCESS {
+            Err(format!("vkGetPipelineCacheData: {asked}"))
+        } else {
+            write_capped(&self.file, size, MAX_BYTES, || {
+                // SAFETY: as above.
+                unsafe { self.device.get_pipeline_cache_data(self.handle) }
+                    .map_err(|e| format!("vkGetPipelineCacheData: {e}"))
+            })
         };
         match result {
             Ok(None) => {}
@@ -406,20 +436,33 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_cache_is_deleted_not_loaded_or_written() {
+    fn an_oversized_cache_is_not_loaded_or_written_and_the_file_stays() {
         let dir = dir("cap");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("pipelines.bin");
         std::fs::write(&file, [1u8; 10]).unwrap();
         assert_eq!(read_capped(&file, 10).unwrap().len(), 10);
         assert!(read_capped(&file, 9).unwrap().is_empty());
-        assert!(!file.exists());
+        assert!(
+            file.exists(),
+            "an oversized file is not loaded, not deleted"
+        );
 
-        assert!(write_capped(&file, &[2u8; 10], 10).unwrap());
+        let data = |n: usize, b: u8| move || Ok::<_, String>(vec![b; n]);
+        assert_eq!(write_capped(&file, 10, 10, data(10, 2)), Ok(Some(10)));
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
-        assert!(!write_capped(&file, &[3u8; 11], 10).unwrap());
-        assert!(!file.exists());
-        assert!(!write_capped(&file, &[3u8; 11], 10).unwrap());
+        // over the cap by its size: the data is never fetched, the last file stays
+        let never = || -> Result<Vec<u8>, String> { panic!("fetched an oversized cache") };
+        assert_eq!(write_capped(&file, 11, 10, never), Ok(None));
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
+        // grown past the cap between the size and the data
+        assert_eq!(write_capped(&file, 10, 10, data(11, 3)), Ok(None));
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
+        assert_eq!(
+            write_capped(&file, 1, 10, || Err("lost".into())),
+            Err("lost".into())
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
