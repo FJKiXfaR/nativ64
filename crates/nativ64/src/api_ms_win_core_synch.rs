@@ -32,6 +32,7 @@ use std::time::Duration;
 
 const ERROR_TIMEOUT: u32 = 1460;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_GEN_FAILURE: u32 = 31;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 1;
 
@@ -540,6 +541,73 @@ win32! {
         }
     }
 
+    Native fn InitOnceInitialize(once: *mut usize) {
+        srw(once).store(0, Release);
+    }
+
+    // Begins a one-time initialization the caller completes itself: `*pending` is TRUE when
+    // the caller must initialize (and then call `InitOnceComplete`), FALSE when it is done.
+    Native fn InitOnceBeginInitialize(once: *mut usize, flags: u32, pending: *mut Bool, context: *mut *mut ()) -> Bool {
+        const CHECK_ONLY: u32 = 1;
+        const ASYNC: u32 = 2;
+        if pending.is_null() || flags & !(CHECK_ONLY | ASYNC) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let a = srw(once);
+        loop {
+            let s = a.load(Acquire);
+            if s & ONCE_DONE != 0 {
+                *pending = 0;
+                if !context.is_null() {
+                    *context = (s & !3) as *mut ();
+                }
+                return 1;
+            }
+            if flags & CHECK_ONLY != 0 {
+                *pending = 1;
+                set_last_error(ERROR_GEN_FAILURE);
+                return 0;
+            }
+            if s == 0 {
+                if a.compare_exchange(0, ONCE_RUNNING, Acquire, Relaxed).is_err() {
+                    continue;
+                }
+                *pending = 1;
+                return 1;
+            }
+            if flags & ASYNC != 0 {
+                // another initializer runs: several may race, the first to complete wins
+                *pending = 1;
+                return 1;
+            }
+            if s == ONCE_WAITERS || a.compare_exchange(s, ONCE_WAITERS, Relaxed, Relaxed).is_ok() {
+                futex_wait(low32(a), ONCE_WAITERS as u32, None);
+            }
+        }
+    }
+
+    Native fn InitOnceComplete(once: *mut usize, flags: u32, context: *mut ()) -> Bool {
+        const FAILED: u32 = 4;
+        let a = srw(once);
+        let s = a.load(Acquire);
+        if s & ONCE_DONE != 0 || s == 0 || flags & !(FAILED | 2) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let failed = flags & FAILED != 0;
+        if !failed && (context as usize) & 3 != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let new = if failed { 0 } else { (context as usize) | ONCE_DONE };
+        let old = a.swap(new, Release);
+        if old == ONCE_WAITERS {
+            futex_wake(low32(a), i32::MAX);
+        }
+        1
+    }
+
     Native fn WaitOnAddress(address: *const u8, compare: *const u8, size: usize, ms: u32) -> Bool {
         if !matches!(size, 1 | 2 | 4 | 8) || address.is_null() || compare.is_null() {
             set_last_error(ERROR_INVALID_PARAMETER);
@@ -661,6 +729,9 @@ mod tests {
             "EnterCriticalSection",
             "SleepConditionVariableSRW",
             "InitOnceExecuteOnce",
+            "InitOnceBeginInitialize",
+            "InitOnceComplete",
+            "InitOnceInitialize",
             "WaitOnAddress",
             "WakeByAddressAll",
         ] {
@@ -1049,5 +1120,46 @@ mod tests {
             assert_eq!(ctx as usize, 0x2000);
         }
         assert_eq!(RUNS.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn init_once_begin_complete() {
+        unsafe {
+            let once = Mem::new(0usize);
+            let (mut pending, mut ctx) = (0, std::ptr::null_mut());
+            // check-only before any initialization fails and reports pending
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 1, &mut pending, &mut ctx),
+                0
+            );
+            assert_eq!(pending, 1);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!(pending, 1);
+            // failure resets, a new begin initializes again
+            assert_eq!(InitOnceComplete(once.p(), 4, std::ptr::null_mut()), 1);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!(pending, 1);
+            assert_eq!(InitOnceComplete(once.p(), 0, 0x3000 as *mut ()), 1);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!((pending, ctx as usize), (0, 0x3000));
+            // completing twice, or a misaligned context, is refused
+            assert_eq!(InitOnceComplete(once.p(), 0, 0x4000 as *mut ()), 0);
+            InitOnceInitialize(once.p());
+            assert_eq!(*once.p(), 0);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!(InitOnceComplete(once.p(), 0, 0x4001 as *mut ()), 0);
+        }
     }
 }
