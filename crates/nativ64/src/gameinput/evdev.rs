@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
 const EV_KEY: u16 = 1;
@@ -26,6 +27,8 @@ const KEY_BYTES: usize = 96; // KEY_CNT = 0x300.
 const ABS_COUNT: usize = 64;
 
 static START: Once = Once::new();
+/// A physical pad is selected and open.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
 static PAD: Mutex<PadState> = Mutex::new(PadState {
     buttons: 0,
     left_trigger: 0.0,
@@ -53,6 +56,11 @@ pub(super) fn start() {
             eprintln!("nativ64: cannot start evdev reader: {error}");
         }
     });
+}
+
+/// Whether a physical pad is currently selected (false when disabled or unplugged).
+pub(super) fn connected() -> bool {
+    CONNECTED.load(Ordering::Relaxed)
 }
 
 pub(super) fn snapshot() -> PadState {
@@ -330,6 +338,7 @@ fn discover() -> Option<Device> {
 }
 
 fn publish(state: PadState) {
+    CONNECTED.store(true, Ordering::Relaxed);
     *PAD.lock().unwrap_or_else(|e| e.into_inner()) = state;
 }
 
@@ -406,6 +415,7 @@ fn run() {
             if disconnected {
                 device = None;
                 publish(PadState::default());
+                CONNECTED.store(false, Ordering::Relaxed);
             }
         }
         if fds[0].revents & libc::POLLIN != 0 {

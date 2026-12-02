@@ -89,6 +89,7 @@ pub mod xapu;
 pub mod xasync;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xinput;
 pub mod xuser;
 
 pub use api_ms_win_crt_runtime::{nativ64_set_command_line, set_command_line};
@@ -167,6 +168,7 @@ pub static TABLES: &[&[Export]] = &[
     dwmapi::EXPORTS,
     hid::EXPORTS,
     setupapi::EXPORTS,
+    xinput::EXPORTS,
     xapu::EXPORTS,
     xgameruntime::EXPORTS,
 ];
