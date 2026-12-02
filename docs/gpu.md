@@ -891,7 +891,7 @@ format in `capture/file.rs`) so that a replay tool can run it again without the 
 opens right after the present that brings the presented-frame count to `n` or more and closes
 after the next present; one capture per run, written then. `NATIV64_CAPTURE_DIR=<dir>` names the
 directory (default `nativ64/capture-<n>` under `$XDG_CACHE_HOME`, else `~/.cache`, outside any checkout). Unset, the cost is a
-thread-local flag read per execute and per read of title memory. A capture is derived from the
+thread-local flag read per execute and per read of title memory (the live-object sets, `LIVE` for resources and `LIVE_HEAPS`, are a mutex-guarded hash set updated at each creation and release, with or without a capture). A capture is derived from the
 title's memory: keep it out of the repository.
 
 - `capture.bin`: header (magic, format version, frame, device), then each `execute` (its command
@@ -904,8 +904,8 @@ title's memory: keep it out of the repository.
   signatures and query heaps the commands name, each with its address, and the whole view
   registry.
 - `images.bin`: the GPU-owned images at the start of the window, raw per subresource as
-  `vkCmdCopyImageToBuffer` gives it (depth and stencil apart). Multisampled and block-compressed
-  render images are skipped and logged.
+  `vkCmdCopyImageToBuffer` gives it (depth and stencil apart). Multisampled render images are
+  skipped and logged; block-compressed ones are captured (GPU-written ones too).
 - `live/frame_NNNNN_pK.png` and `live.txt`: the live planes of the closing present and their
   hashes, to compare a replay with.
 

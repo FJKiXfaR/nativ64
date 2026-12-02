@@ -1616,6 +1616,23 @@ mod tests {
         assert_eq!((min.to_bits(), max.to_bits()), (0x7fc0_1234, 0x8000_0000));
     }
 
+    /// The `Command` encoding is part of the capture file: when this fails, the encoding changed,
+    /// so bump `file::FORMAT_VERSION` and set the new digest here.
+    #[test]
+    fn command_encoding_is_tied_to_the_format_version() {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for c in samples() {
+            for b in to_bytes(&c) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        assert_eq!(
+            (super::super::file::FORMAT_VERSION, h),
+            (1, 18_216_155_413_482_201_797),
+            "Command encoding changed: bump FORMAT_VERSION and update this digest"
+        );
+    }
+
     #[test]
     fn unknown_tags_are_errors() {
         assert!(matches!(

@@ -463,13 +463,26 @@ pub struct CaptureReader {
     index: Vec<GranuleAt>,
 }
 
+/// A length read from a file as a `usize`, refused when the file cannot hold that many more bytes
+/// (a corrupt length would otherwise allocate that much before the read fails).
+fn bounded(f: &mut BufReader<File>, n: u64, what: &str) -> FileResult<usize> {
+    let size = f.get_ref().metadata()?.len();
+    if n > size {
+        return Err(CaptureError::Format(format!(
+            "{what}: a length of {n} bytes in a file of {size}"
+        )));
+    }
+    Ok(n as usize)
+}
+
 impl CaptureReader {
     /// Opens `dir`: checks the header of every file and indexes the granules (without reading
     /// their bytes).
     pub fn open(dir: &Path) -> FileResult<CaptureReader> {
         let mut f = BufReader::new(File::open(dir.join("capture.bin"))?);
         check_header(&mut f, CAPTURE_MAGIC, "capture.bin")?;
-        let n = read_u64(&mut f)? as usize;
+        let n = read_u64(&mut f)?;
+        let n = bounded(&mut f, n, "capture.bin header")?;
         let mut h = vec![0u8; n];
         f.read_exact(&mut h)
             .map_err(|_| CaptureError::Format("capture.bin ends inside its header".into()))?;
@@ -618,7 +631,8 @@ impl Iterator for Events {
             Err(e) => return Some(Err(e)),
         }
         let read = |f: &mut BufReader<File>| -> FileResult<Event> {
-            let n = read_u64(f)? as usize;
+            let n = read_u64(f)?;
+            let n = bounded(f, n, "capture.bin event")?;
             let mut payload = vec![0u8; n];
             f.read_exact(&mut payload)
                 .map_err(|_| CaptureError::Format("capture.bin ends inside an event".into()))?;
@@ -644,7 +658,8 @@ impl Images {
                 "images.bin: an image should start".into(),
             ));
         }
-        let n = read_u64(&mut self.f)? as usize;
+        let n = read_u64(&mut self.f)?;
+        let n = bounded(&mut self.f, n, "images.bin image header")?;
         let mut h = vec![0u8; n];
         self.f
             .read_exact(&mut h)
@@ -664,8 +679,16 @@ impl Images {
                     let aspect = read_u32(&mut self.f)?;
                     let mip = read_u32(&mut self.f)?;
                     let layer = read_u32(&mut self.f)?;
-                    let raw = read_u64(&mut self.f)? as usize;
-                    let clen = read_u64(&mut self.f)? as usize;
+                    let raw = read_u64(&mut self.f)?;
+                    let clen = read_u64(&mut self.f)?;
+                    let clen = bounded(&mut self.f, clen, "images.bin subresource")?;
+                    // deflate cannot expand more than about 1032 times
+                    let raw = usize::try_from(raw)
+                        .ok()
+                        .filter(|&r| r as u64 <= (clen as u64 + 1).saturating_mul(1032))
+                        .ok_or_else(|| {
+                            CaptureError::Format("images.bin: a subresource is too long".into())
+                        })?;
                     let mut packed = vec![0u8; clen];
                     self.f.read_exact(&mut packed).map_err(|_| {
                         CaptureError::Format("images.bin ends inside a subresource".into())
