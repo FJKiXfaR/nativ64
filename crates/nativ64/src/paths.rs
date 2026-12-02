@@ -66,14 +66,18 @@ pub fn write_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
         .unwrap_or_else(|| PathBuf::from("."));
-    let stem = crate::process::main_module()
+    base.join("nativ64").join(title_name())
+}
+
+/// The title's name: the file stem of the main module (`title` before one is registered).
+pub fn title_name() -> String {
+    crate::process::main_module()
         .and_then(|m| {
             Path::new(&m.path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| "title".to_string());
-    base.join("nativ64").join(stem)
+        .unwrap_or_else(|| "title".to_string())
 }
 
 /// `win` without a Win32 namespace prefix in front of a drive letter: `\\?\C:\x` (the long-path
