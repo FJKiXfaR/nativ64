@@ -21,7 +21,7 @@ use crate::shader::gfx10::Enc;
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
-use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
+use crate::shader::spirv::alu::{Backend, Ctx, ICmp, Unsupported};
 use crate::shader::spirv::builder::inst;
 use crate::shader::structure::{BranchKind, Guard, LaneUse};
 
@@ -1213,6 +1213,27 @@ impl<'a> Tr<'a> {
         Ok(self.g.op(Op::Load, t64, &[a, 2, 8]))
     }
 
+    /// `windows` (root block member 6): the device address of the window table, a sorted array
+    /// of `{u64 start, u64 end, u64 device}` records (`GpuMemory::windows`).
+    fn windows_base(&mut self) -> u32 {
+        let t = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t);
+        let root = self.root();
+        let six = self.g.k(6);
+        let a = self.g.op(Op::AccessChain, p, &[root, six]);
+        self.g.op(Op::Load, t, &[a, 2, 8])
+    }
+
+    /// `window_count` (root block member 7): the records of the window table in use.
+    fn window_count(&mut self) -> u32 {
+        let tu = self.g.t_u32();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let root = self.root();
+        let seven = self.g.k(7);
+        let a = self.g.op(Op::AccessChain, p, &[root, seven]);
+        self.g.op(Op::Load, tu, &[a, 2, 4])
+    }
+
     /// A `u32` at a device address.
     fn bda_u32(&mut self, addr: u32) -> u32 {
         let tu = self.g.t_u32();
@@ -1222,11 +1243,84 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Load, tu, &[ptr, 2, 4])
     }
 
+    /// A `u64` at a device address.
+    fn bda_u64(&mut self, addr: u32) -> u32 {
+        let t = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
+        // MemoryAccess Aligned, 8
+        self.g.op(Op::Load, t, &[ptr, 2, 8])
+    }
+
     fn bda_store_u32(&mut self, addr: u32, v: u32) {
         let tu = self.g.t_u32();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
         let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
         self.g.op0(Op::Store, &[ptr, v, 2, 4]);
+    }
+
+    /// The device address a title virtual `addr` (u64) maps to through the window table, or 0
+    /// when no window holds it. A loop over the (few) records in use; the last matching window
+    /// wins, and the windows are disjoint, so at most one matches.
+    fn window_lookup(&mut self, addr: u32) -> R<u32> {
+        let (tu, t64) = (self.g.t_u32(), self.t64());
+        let windows = self.windows_base();
+        let count = self.window_count();
+        // a function variable for the loop index and for the resolved device address
+        let (i_var, dev_var) = {
+            let pi = self.g.t_ptr(StorageClass::Function, tu);
+            let i_v = self.g.m.id();
+            self.g.locals.extend(inst(
+                Op::Variable,
+                &[pi, i_v, StorageClass::Function as u32],
+            ));
+            let pd = self.g.t_ptr(StorageClass::Function, t64);
+            let d_v = self.g.m.id();
+            self.g.locals.extend(inst(
+                Op::Variable,
+                &[pd, d_v, StorageClass::Function as u32],
+            ));
+            (i_v, d_v)
+        };
+        let (zero, one, twenty_four) = (self.g.k(0), self.g.k(1), self.k64(24));
+        let zero64 = self.k64(0);
+        self.g.store(i_var, zero);
+        self.g.store(dev_var, zero64);
+        let (head, body, cont, merge) =
+            (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.branch(head);
+        self.g.label(head);
+        let i = self.g.load(tu, i_var);
+        let more = self.g.icmp(ICmp::ULt, i, count);
+        self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
+        self.g.term(Op::BranchConditional, &[more, body, merge]);
+        self.g.label(body);
+        let idx = self.zext(i);
+        let byte = self.g.op(Op::IMul, t64, &[idx, twenty_four]);
+        let rec = self.g.op(Op::IAdd, t64, &[windows, byte]);
+        let start = self.bda_u64(rec);
+        let k8 = self.k64(8);
+        let rec = self.g.op(Op::IAdd, t64, &[rec, k8]);
+        let end = self.bda_u64(rec);
+        let rec = self.g.op(Op::IAdd, t64, &[rec, k8]);
+        let device = self.bda_u64(rec);
+        let tb = self.g.t_bool();
+        let ge = self.g.op(Op::UGreaterThanEqual, tb, &[addr, start]);
+        let lt = self.g.op(Op::ULessThan, tb, &[addr, end]);
+        let inside = self.g.op(Op::LogicalAnd, tb, &[ge, lt]);
+        let offset = self.g.op(Op::ISub, t64, &[addr, start]);
+        let mapped = self.g.op(Op::IAdd, t64, &[device, offset]);
+        self.guarded(Some(inside), |t| {
+            t.g.store(dev_var, mapped);
+            Ok(())
+        })?;
+        self.g.branch(cont);
+        self.g.label(cont);
+        let i = self.g.op(Op::IAdd, tu, &[i, one]);
+        self.g.store(i_var, i);
+        self.g.branch(head);
+        self.g.label(merge);
+        Ok(self.g.load(t64, dev_var))
     }
 
     /// `table_base[n]` (member 1 of the root block).
@@ -2007,7 +2101,90 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
+            Enc::Flat => self.flat(c),
             _ => Ok(None),
+        }
+    }
+
+    /// `global_load_dword*` / `global_store_dword*`: the flat (title virtual) address is the
+    /// sum of the VGPR address, the SGPR base when given, and the immediate offset. The window
+    /// table turns that into a device address in the shader (`window_lookup`).
+    fn flat(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let name = c.inst.instr.name();
+        let (load, n): (bool, usize) = match name {
+            "global_load_dword" => (true, 1),
+            "global_load_dwordx2" => (true, 2),
+            "global_load_dwordx3" => (true, 3),
+            "global_load_dwordx4" => (true, 4),
+            "global_store_dword" => (false, 1),
+            "global_store_dwordx2" => (false, 2),
+            "global_store_dwordx3" => (false, 3),
+            "global_store_dwordx4" => (false, 4),
+            _ => return Ok(None),
+        };
+        // srcs: [FlatAddr (1 or 2 dwords)] then, for a store, Vdata (n), then FlatSaddr (1 or 2).
+        let has_saddr = c.srcs.len() == if load { 2 } else { 3 };
+        let Some(addr) = c.srcs.first() else {
+            return bad("a flat instruction without its address");
+        };
+        let a0 = self.bits_of(addr[0]);
+        let base0 = self.zext(a0);
+        let t64 = self.t64();
+        let mut base = base0;
+        if addr.len() >= 2 {
+            let a1 = self.bits_of(addr[1]);
+            let hi = self.zext(a1);
+            let sh = self.g.k(32);
+            let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, sh]);
+            base = self.g.op(Op::BitwiseOr, t64, &[base, hi]);
+        }
+        if has_saddr {
+            let Some(sa) = c.srcs.last() else {
+                return bad("a flat instruction without its scalar base");
+            };
+            let s0 = self.bits_of(sa[0]);
+            let lo = self.zext(s0);
+            base = self.g.op(Op::IAdd, t64, &[base, lo]);
+            if sa.len() >= 2 {
+                let s1 = self.bits_of(sa[1]);
+                let hi = self.zext(s1);
+                let sh = self.g.k(32);
+                let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, sh]);
+                base = self.g.op(Op::IAdd, t64, &[base, hi]);
+            }
+        }
+        base = self.add_k64(base, u64::from(c.inst.instr.mem.offset as u32));
+        let tb = self.g.t_bool();
+        let zero64 = self.k64(0);
+        if load {
+            let mut out = Vec::new();
+            for j in 0..n {
+                let a = self.add_k64(base, 4 * j as u64);
+                let dev = self.window_lookup(a)?;
+                // an address no window holds reads 0: the title never dereferences it there
+                let valid = self.g.op(Op::INotEqual, tb, &[dev, zero64]);
+                out.push(Opd::V(self.guarded_load(dev, valid)?));
+            }
+            Ok(Some(out))
+        } else {
+            if c.srcs.len() < 2 {
+                return bad("a flat store without its data");
+            }
+            let data = &c.srcs[1];
+            for j in 0..n {
+                let Some(&d) = data.get(j) else {
+                    return bad("a flat store whose data does not match its width");
+                };
+                let d = self.bits_of(d);
+                let a = self.add_k64(base, 4 * j as u64);
+                let dev = self.window_lookup(a)?;
+                let valid = self.g.op(Op::INotEqual, tb, &[dev, zero64]);
+                self.guarded(Some(valid), |t| {
+                    t.bda_store_u32(dev, d);
+                    Ok(())
+                })?;
+            }
+            Ok(Some(Vec::new()))
         }
     }
 

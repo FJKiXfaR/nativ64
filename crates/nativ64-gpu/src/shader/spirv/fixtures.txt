@@ -1403,3 +1403,5 @@ f7ff85bf	s_cbranch_scc1 -9
 090065d700020002	[w64] v_mbcnt_lo_u32_b32 v9, s0, s1
 0a0066d700020002	[w64] v_mbcnt_hi_u32_b32 v10, s0, s1
 0380d4d500010102	v_rcp_f16 v3, v0 clamp
+008030dc00007d04	global_load_dword v4, v[0:1], off
+008034dc00007d05	global_load_dwordx2 v[5:6], v[0:1], off

@@ -6453,23 +6453,16 @@ pub(crate) mod stage {
 
     #[test]
     fn chunk_9b_operations_stay_unsupported_by_name() {
-        for (line, name) in [
-            ("global_load_dword v4, v[2:3], off", "global_load_dword"),
-            (
-                "image_sample v[4:8], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe",
-                "tfe",
-            ),
-        ] {
-            let pre = [
-                "s_mov_b32 s9, 0",
-                "s_load_dwordx8 s[0:7], s[8:9], 0x20",
-                "s_load_dwordx4 s[12:15], s[8:9], 0x40",
-            ];
-            let lines = ps_after(&pre, &[line]);
-            let (chunk, op) = refused(&ps_tables(&lines));
-            assert_eq!(chunk, 9, "{line}");
-            assert!(op.contains(name), "{line}: {op}");
-        }
+        let line = "image_sample v[4:8], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe";
+        let pre = [
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_load_dwordx4 s[12:15], s[8:9], 0x40",
+        ];
+        let lines = ps_after(&pre, &[line]);
+        let (chunk, op) = refused(&ps_tables(&lines));
+        assert_eq!(chunk, 9, "{line}");
+        assert!(op.contains("tfe"), "{line}: {op}");
     }
 
     #[test]
@@ -10889,6 +10882,34 @@ fn console_exchange_arrays_do_not_inherit_the_root_layout() {
         let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
         validate(&t.words);
     }
+}
+
+#[test]
+fn global_loads_resolve_through_the_window_table() {
+    use crate::shader::io::{CsIo, StageIo};
+
+    // A compute program that reads a flat (title virtual) address built from its thread id:
+    // the window table turns it into a device address in the shader.
+    let lines = [
+        "global_load_dword v4, v[0:1], off",
+        "global_load_dwordx2 v[5:6], v[0:1], off",
+    ];
+    let regs = EntryRegs::new().with_vgprs(0..2);
+    let f = build(&code(&lines), 0, true, &regs).unwrap();
+    let st = structure(&f).unwrap();
+    let io = StageIo::Compute(CsIo {
+        user: 0..0,
+        tables: Default::default(),
+        group: [64, 1, 1],
+        group_ids: Vec::new(),
+        thread_ids: 2,
+        used: Vec::new(),
+        lds_bytes: 0,
+        spill: false,
+    });
+    // A real compute entry point has the root block holding the window table.
+    let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
+    validate(&t.words);
 }
 
 #[test]
