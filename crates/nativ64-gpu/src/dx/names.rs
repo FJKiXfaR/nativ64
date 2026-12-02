@@ -47,15 +47,15 @@ pub static IFACES: &[Iface] = &[
     },
     Iface {
         name: "IDXGIAdapter",
-        slots: "QueryInterface AddRef Release SetPrivateData SetPrivateDataInterface GetPrivateData GetParent EnumOutputs GetDesc CheckInterfaceSupport GetDesc1 GetDesc2 RegisterHardwareContentProtectionTeardownStatusEvent UnregisterHardwareContentProtectionTeardownStatus QueryVideoMemoryInfo SetVideoMemoryReservation RegisterVideoMemoryBudgetChangeNotificationEvent UnregisterVideoMemoryBudgetChangeNotification",
+        slots: "QueryInterface AddRef Release SetPrivateData SetPrivateDataInterface GetPrivateData GetParent EnumOutputs GetDesc CheckInterfaceSupport GetDesc1 GetDesc2 RegisterHardwareContentProtectionTeardownStatusEvent UnregisterHardwareContentProtectionTeardownStatus QueryVideoMemoryInfo SetVideoMemoryReservation RegisterVideoMemoryBudgetChangeNotificationEvent UnregisterVideoMemoryBudgetChangeNotification GetDesc3",
     },
     Iface {
         name: "IDXGIOutput",
-        slots: "QueryInterface AddRef Release SetPrivateData SetPrivateDataInterface GetPrivateData GetParent GetDesc GetDisplayModeList FindClosestMatchingMode WaitForVBlank TakeOwnership ReleaseOwnership GetGammaControlCapabilities SetGammaControl GetGammaControl SetDisplaySurface GetDisplaySurfaceData GetFrameStatistics GetDisplayModeList1 FindClosestMatchingMode1 GetDisplaySurfaceData1 DuplicateOutput",
+        slots: "QueryInterface AddRef Release SetPrivateData SetPrivateDataInterface GetPrivateData GetParent GetDesc GetDisplayModeList FindClosestMatchingMode WaitForVBlank TakeOwnership ReleaseOwnership GetGammaControlCapabilities SetGammaControl GetGammaControl SetDisplaySurface GetDisplaySurfaceData GetFrameStatistics GetDisplayModeList1 FindClosestMatchingMode1 GetDisplaySurfaceData1 DuplicateOutput SupportsOverlays CheckOverlaySupport CheckOverlayColorSpaceSupport DuplicateOutput1 GetDesc1 CheckHardwareCompositionSupport",
     },
     Iface {
         name: "IDXGIDevice",
-        slots: "QueryInterface AddRef Release SetPrivateData SetPrivateDataInterface GetPrivateData GetParent GetAdapter CreateSurface QueryResourceResidency SetGPUThreadPriority GetGPUThreadPriority SetMaximumFrameLatency GetMaximumFrameLatency",
+        slots: "QueryInterface AddRef Release SetPrivateData SetPrivateDataInterface GetPrivateData GetParent GetAdapter CreateSurface QueryResourceResidency SetGPUThreadPriority GetGPUThreadPriority SetMaximumFrameLatency GetMaximumFrameLatency OfferResources ReclaimResources EnqueueSetEvent Trim OfferResources1 ReclaimResources1",
     },
     Iface {
         name: "IDXGISwapChain",

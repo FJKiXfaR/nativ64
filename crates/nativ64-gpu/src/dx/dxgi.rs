@@ -591,6 +591,7 @@ fn output_vt() -> &'static [usize] {
             ("GetDesc", o_get_desc as *const () as usize),
             ("GetDisplayModeList", o_mode_list as *const () as usize),
             ("FindClosestMatchingMode", o_find_mode as *const () as usize),
+            ("GetDesc1", o_get_desc1 as *const () as usize),
             ("WaitForVBlank", ok0 as *const () as usize),
             ("TakeOwnership", o_take as *const () as usize),
             (
@@ -626,6 +627,30 @@ unsafe extern "win64" fn o_get_desc(_t: Pv, p: *mut u8) -> HRESULT {
     w32(p, 84, 1); // DXGI_MODE_ROTATION_IDENTITY
     w64(p, 88, 0x10001); // HMONITOR
     S_OK
+}
+
+/// `IDXGIOutput6::GetDesc1`: the same output, SDR in sRGB primaries.
+unsafe extern "win64" fn o_get_desc1(t: Pv, p: *mut u8) -> HRESULT {
+    if p.is_null() {
+        return E_POINTER;
+    }
+    let hr = o_get_desc(t, p);
+    std::ptr::write_bytes(p.add(96), 0, 52);
+    w32(p, 96, 8); // BitsPerColor
+    w32(p, 100, 0); // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    let f = |off: usize, v: f32| w32(p, off, v.to_bits());
+    f(104, 0.64);
+    f(108, 0.33);
+    f(112, 0.30);
+    f(116, 0.60);
+    f(120, 0.15);
+    f(124, 0.06);
+    f(128, 0.3127);
+    f(132, 0.3290);
+    f(136, 0.5); // MinLuminance
+    f(140, 270.0); // MaxLuminance
+    f(144, 270.0); // MaxFullFrameLuminance
+    hr
 }
 
 unsafe fn fill_mode(p: *mut u8, w: u32, h: u32, hz: u32, format: u32) {
@@ -1233,5 +1258,6 @@ mod tests {
         assert_eq!(pos(DXGI_SWAPCHAIN, "Present1"), Some(22));
         assert_eq!(pos(DXGI_ADAPTER, "GetDesc"), Some(8));
         assert_eq!(pos(DXGI_OUTPUT, "GetDisplayModeList"), Some(8));
+        assert_eq!(pos(DXGI_OUTPUT, "GetDesc1"), Some(27));
     }
 }

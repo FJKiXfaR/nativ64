@@ -260,7 +260,8 @@ pub fn stub(iface: usize, slot: usize) -> usize {
 pub fn vtable(iface: usize, over: &[(&str, usize)]) -> &'static [usize] {
     vtable_n(
         iface,
-        iface_of(iface).slots.split_ascii_whitespace().count(),
+        // a few thunks past the last known method: a revision of the interface newer than ours
+        iface_of(iface).slots.split_ascii_whitespace().count() + 8,
         over,
     )
 }
