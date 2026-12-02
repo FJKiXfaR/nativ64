@@ -189,7 +189,6 @@ pub fn window_surface(hwnd: usize) -> Option<RawSurface> {
     with_backend(|b| b.surface(hwnd))
 }
 
-/// The title's main window: the oldest live top-level window (None before the first).
 /// Whether the window system has the keyboard focus on the title (it starts with it).
 static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -248,6 +247,7 @@ pub fn size_message(hwnd: usize, minimize: bool) -> Option<Msg> {
     })
 }
 
+/// The title's main window: the oldest live top-level window (None before the first).
 pub fn main_window() -> Option<usize> {
     windows(|t| {
         t.iter()

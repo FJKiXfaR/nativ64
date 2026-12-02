@@ -491,19 +491,37 @@ pub(super) fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
     let layers = if d.dim == 3 { 1 } else { d.array.max(1) };
     for _ in 0..layers {
         for m in 0..mips {
-            let w = (d.width >> m).max(1).div_ceil(bw);
-            let h = (d.height >> m).max(1).div_ceil(bw) * slices(d, m);
-            let pitch = w * bytes as u32;
-            out.push((off, pitch, h));
-            off += pitch as usize * h as usize;
+            let w = (d.width >> m).max(1).div_ceil(bw) as usize;
+            let h = (d.height >> m).max(1).div_ceil(bw) as usize * slices(d, m) as usize;
+            let pitch = w.saturating_mul(bytes);
+            // `checked_size` refuses at creation what does not fit; saturate the rest
+            let narrow = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+            out.push((off, narrow(pitch), narrow(h)));
+            off = off.saturating_add(pitch.saturating_mul(h));
         }
     }
     out
 }
 
-/// The bytes `d` takes, or `None` when its mip count exceeds the full chain or a row pitch or
-/// the total overflows (a description Windows refuses, which would wrap `sub_layouts`).
+/// Whether `d`'s extents fit the Direct3D 11 limits (`D3D11_REQ_TEXTURE*_DIMENSION`):
+/// 1D/2D edges up to 16384 and arrays up to 2048 slices, 3D edges up to 2048.
+fn within_limits(d: &TexDesc) -> bool {
+    const EDGE: u32 = 16384;
+    const ARRAY: u32 = 2048;
+    const EDGE_3D: u32 = 2048;
+    match d.dim {
+        3 => d.width <= EDGE_3D && d.height <= EDGE_3D && d.depth <= EDGE_3D,
+        _ => d.width <= EDGE && d.height <= EDGE && d.array <= ARRAY,
+    }
+}
+
+/// The bytes `d` takes, or `None` when an extent is over the Direct3D 11 limits, its mip count
+/// exceeds the full chain or a row pitch or the total overflows (descriptions Windows refuses
+/// with `E_INVALIDARG`).
 fn checked_size(d: &TexDesc) -> Option<usize> {
+    if !within_limits(d) {
+        return None;
+    }
     let full = 32 - d.width.max(d.height).max(d.depth).max(1).leading_zeros();
     if mip_count(d) > full {
         return None;
@@ -2473,10 +2491,73 @@ mod tests {
             misc: 0,
         };
         assert_eq!(checked_size(&d(4, 1, 28)), Some(32));
-        // RGBA32F: the row pitch wraps a u32.
+        // RGBA32F: the row pitch would wrap a u32 (and the width is over the limit).
         assert_eq!(checked_size(&d(0x1000_0000, 1, 2)), None);
         // More mips than the chain has.
         assert_eq!(checked_size(&d(4, 40, 28)), None);
+        // The Direct3D 11 limits: 2D edges 16384, arrays 2048, 3D edges 2048.
+        assert_eq!(checked_size(&d(16384, 1, 28)), Some(16384 * 2 * 4));
+        assert_eq!(checked_size(&d(16385, 1, 28)), None);
+        assert_eq!(
+            checked_size(&TexDesc {
+                height: 16385,
+                ..d(4, 1, 28)
+            }),
+            None
+        );
+        assert!(checked_size(&TexDesc {
+            array: 2048,
+            ..d(4, 1, 28)
+        })
+        .is_some());
+        assert_eq!(
+            checked_size(&TexDesc {
+                array: 2049,
+                ..d(4, 1, 28)
+            }),
+            None
+        );
+        let vol = |edge| TexDesc {
+            dim: 3,
+            height: edge,
+            depth: edge,
+            ..d(edge, 1, 61)
+        };
+        assert_eq!(checked_size(&vol(2048)), Some(2048 * 2048 * 2048));
+        assert_eq!(checked_size(&vol(2049)), None);
+        assert_eq!(
+            checked_size(&TexDesc {
+                dim: 1,
+                height: 1,
+                array: 2049,
+                ..d(4, 1, 28)
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn sub_layouts_does_not_wrap_a_u32() {
+        // A 3D R32G32B32A32 texture at the limit: 2048 * 16 bytes per row, 2048 * 2048 rows,
+        // 128 GiB in all, far past a u32 once multiplied.
+        let d = TexDesc {
+            width: 2048,
+            height: 2048,
+            depth: 2048,
+            dim: 3,
+            mips: 2,
+            array: 1,
+            format: 2,
+            samples: 1,
+            usage: 0,
+            bind: 0,
+            cpu: 0,
+            misc: 0,
+        };
+        let l = sub_layouts(&d);
+        assert_eq!(l[0], (0, 2048 * 16, 2048 * 2048));
+        assert_eq!(l[1], (2048 * 16 * 2048 * 2048, 1024 * 16, 1024 * 1024));
+        assert_eq!(total_size(&d), checked_size(&d).unwrap());
     }
 
     #[test]
