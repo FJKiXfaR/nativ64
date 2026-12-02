@@ -434,7 +434,9 @@ that almost every use has a size-independent reading:
    `s_ff1` (first active lane, then only fed to `v_readlane`, which becomes `BroadcastFirst`),
    `mbcnt` of a mask (`BallotExclusiveBitCount`), comparing a mask with 0 or with EXEC. Lane
    numbers from a ballot are host lanes: they must never meet a console lane index (item 4)
-   in the same program; refused by name if they do.
+   in the same program; refused by name if they do. HLSL `WaveIsFirstLane` (`s_ff1(exec)` ==
+   console lane index) is recognised in wave32 and wave64 and is exchanged through workgroup
+   memory on a narrower host.
 8. **The rest is refused by name**: `v_readlane` at a computed lane outside 7, `v_writelane`
    outside 2, `ds_bpermute`, DPP or `v_permlanex16` outside a whole-wave section. If the corpus
    count after items 1–7 shows such programs on the first screen's path, the split form (XCL) is

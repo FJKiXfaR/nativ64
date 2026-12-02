@@ -14,6 +14,105 @@ fn cooperative_program(lines: &[&str]) -> (Func, Structured, Structured) {
     (f, reference, cooperative)
 }
 
+/// HLSL `WaveIsFirstLane` as the console compiler writes it for a wave64, the elected lane
+/// writing a value under the compare's EXEC.
+const WAVE64_FIRST_ACTIVE: [&str; 10] = [
+    "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    "[w64] s_and_saveexec_b64 s[2:3], vcc",
+    "v_mbcnt_lo_u32_b32 v1, -1, 0",
+    "[w64] s_ff1_i32_b64 s4, exec",
+    "v_mbcnt_hi_u32_b32 v1, -1, v1",
+    "v_mov_b32 v2, 0",
+    "[w64] v_cmpx_eq_u32 s4, v1",
+    "v_mov_b32 v2, 1",
+    "[w64] s_mov_b64 exec, s[2:3]",
+    "v_mov_b32 v3, v2",
+];
+
+fn first_active_counts(st: &Structured) -> (usize, usize) {
+    let n = |want: LaneUse| st.masks.lanes.values().filter(|u| **u == want).count();
+    (n(LaneUse::FirstActive), n(LaneUse::Unused))
+}
+
+#[test]
+fn wave64_first_active_compare_elects_the_first_console_lane() {
+    let f = func(&WAVE64_FIRST_ACTIVE);
+    let st = structure(&f).unwrap();
+    assert_eq!(first_active_counts(&st), (1, 1));
+    validate(&translate(&f, &st).unwrap().words);
+    assert!(crate::shader::io::refuse_wave(&f, &st, 64, false).is_ok());
+    let exchange = crate::shader::io::refuse_wave(&f, &st, 32, false).unwrap();
+    let at = *st
+        .masks
+        .lanes
+        .iter()
+        .find(|(_, u)| **u == LaneUse::FirstActive)
+        .unwrap()
+        .0;
+    assert!(exchange.contains(&at));
+    let mut st32 = st.clone();
+    st32.exchange.extend(exchange);
+    // first running lane: low half, upper half only, none at all
+    for first in [4u32, 17, 31, 32, 40, 63, 64] {
+        let input = |l: u32| vec![(Reg::V(0), if l % 64 >= first { 100 } else { 0 })];
+        for (host, st) in [(64, &st), (32, &st32)] {
+            let out = lock(&f, st, 128, host, input);
+            for (l, o) in out.iter().enumerate() {
+                let want = u32::from(l as u32 % 64 == first.max(4) && first < 64);
+                assert_eq!(
+                    get(o, Reg::V(3)),
+                    want,
+                    "first {first}, host {host}, lane {l}"
+                );
+            }
+        }
+    }
+    // the cooperative form builds and validates
+    let (f, _, s) = cooperative_program(&WAVE64_FIRST_ACTIVE);
+    for lanes in [64, 128, 256] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+#[test]
+fn wave64_first_active_compare_refuses_other_shapes() {
+    let swap = |from: &str, to: &str| -> Vec<String> {
+        WAVE64_FIRST_ACTIVE
+            .iter()
+            .map(|l| l.replace(from, to))
+            .collect()
+    };
+    let none = |lines: Vec<String>| {
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let f = func(&lines);
+        let uses = structure(&f).map_or((0, 0), |st| first_active_counts(&st));
+        assert_eq!(uses, (0, 0), "{lines:?}");
+    };
+    // the first set bit of VCC, not of EXEC
+    none(swap("s_ff1_i32_b64 s4, exec", "s_ff1_i32_b64 s4, vcc"));
+    // the console index needs both counts
+    none(
+        swap("v_mbcnt_hi_u32_b32 v1, -1, v1", "v_mov_b32 v1, v1")
+            .into_iter()
+            .collect(),
+    );
+    none(swap(
+        "v_mbcnt_hi_u32_b32 v1, -1, v1",
+        "v_mbcnt_hi_u32_b32 v1, -1, 0",
+    ));
+    // halves swapped
+    let mut halved: Vec<String> = WAVE64_FIRST_ACTIVE.iter().map(|l| l.to_string()).collect();
+    halved[3] = "[w64] s_ff1_i32_b64 s4, exec".into();
+    halved.insert(3, "s_mov_b32 s8, exec_hi".into());
+    halved.insert(4, "s_mov_b32 s9, exec_lo".into());
+    halved[5] = "[w64] s_ff1_i32_b64 s4, s[8:9]".into();
+    none(halved);
+    // the index read elsewhere
+    let mut more: Vec<String> = WAVE64_FIRST_ACTIVE.iter().map(|l| l.to_string()).collect();
+    more.push("v_mov_b32 v4, s4".into());
+    none(more);
+}
+
 #[test]
 fn cooperative_wave64_has_uniform_scalar_flow_and_bounded_console_storage() {
     let lines = [
@@ -111,6 +210,7 @@ fn cooperative_wave64_operations_match_console_waves_on_a_device() {
             "[w64] s_ff1_i32_b64 s5, vcc",
             "v_mov_b32_e32 v2, s5",
         ],
+        WAVE64_FIRST_ACTIVE.to_vec(),
         vec![
             "[w64] v_cmp_lt_u32 vcc, 31, v0",
             "s_cmp_eq_u64 vcc, 0",

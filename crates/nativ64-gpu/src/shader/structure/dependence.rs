@@ -465,7 +465,10 @@ fn dependences<'a>(
             if let Some(what) = needs_the_wave(f, m, inst, u) {
                 let exchange = matches!(
                     u,
-                    LaneUse::FirstLane | LaneUse::MaskFirst | LaneUse::MaskWord { .. }
+                    LaneUse::FirstLane
+                        | LaneUse::FirstActive
+                        | LaneUse::MaskFirst
+                        | LaneUse::MaskWord { .. }
                 ) && flow.is_some_and(|flow| flow[b]);
                 let what = if u == LaneUse::MaskFirst && !exchange {
                     "the first lane of a mask without proved workgroup convergence"

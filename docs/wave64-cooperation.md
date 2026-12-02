@@ -38,6 +38,7 @@ inter-wave scheduling restriction and retain their console barriers.
 |---|---|
 | `v_readfirstlane_b32` | First set EXEC bit in console order; lane zero's source for empty EXEC. |
 | `s_cbranch_execz/execnz`, `s_cbranch_vccz/vccnz` | Selected wave's full-mask vote, followed by the instruction's polarity. |
+| `v_cmp(x)_eq` of `s_ff1_i32_b64 exec` and `v_mbcnt_hi(-1, v_mbcnt_lo(-1, 0))` | First set EXEC bit in console order compared with the console lane (HLSL `WaveIsFirstLane`); exchanged through workgroup memory on a 32-lane host. |
 | `s_ff1_i32_b64` | First bit in the reconstructed low/high words, or `0xffffffff` for zero. |
 | `s_bcnt1_i32_b64` | Sum of the two reconstructed word popcounts. |
 | `v_readlane_b32` | Source at the console address's low six bits, including EXEC-disabled lanes. |

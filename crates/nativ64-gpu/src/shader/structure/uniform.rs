@@ -72,10 +72,10 @@ pub enum LaneUse {
     /// The instruction of a whole-wave section that defines a value the program reads
     /// afterwards: the reduction or prefix (`scan`) by `op` of `leaf` over the lanes.
     WaveOut { op: WaveOp, scan: Scan, leaf: Val },
-    /// `v_cmp(x)_eq` of `s_ff1(EXEC)` and `v_mbcnt_lo(-1, 0)`, EXEC the compare's own, in a
-    /// wave32 program: "this lane is the first EXEC lets run" (HLSL `WaveIsFirstLane`): the
-    /// lowest console lane index among the subgroup's invocations whose EXEC bit is set
-    /// (`first_active_compares`).
+    /// `v_cmp(x)_eq` of `s_ff1(EXEC)` and the console lane index (`v_mbcnt_lo(-1, 0)` in wave32,
+    /// `v_mbcnt_hi(-1, v_mbcnt_lo(-1, 0))` in wave64), EXEC the compare's own: "this lane is
+    /// the first EXEC lets run" (HLSL `WaveIsFirstLane`): the lowest console lane index among
+    /// the wave's invocations whose EXEC bit is set (`first_active_compares`).
     FirstActive,
     /// The `s_ff1` of `FirstActive` compares, read by nothing else: no value.
     Unused,
@@ -1393,9 +1393,11 @@ pub(super) fn eq_compares(f: &Func) -> Vec<Vec<Src>> {
 }
 
 /// The compares that ask whether the lane is the first EXEC lets run, and the `s_ff1`
-/// instructions read only by them (byte offsets): `v_cmp(x)_eq_{i32,u32}` of
-/// `s_ff1_i32_b32(e)` and `v_mbcnt_lo_u32_b32(-1, 0)`, where `e` is the EXEC the compare runs
-/// under. Only in wave32 programs (a wave64 index needs `v_mbcnt_hi` and both mask halves).
+/// instructions read only by them (byte offsets): `v_cmp(x)_eq_{i32,u32}` of the first set bit
+/// of the EXEC the compare runs under and the console lane index. In wave32 programs that is
+/// `s_ff1_i32_b32(e)` against `v_mbcnt_lo_u32_b32(-1, 0)`; in wave64 programs
+/// `s_ff1_i32_b64(e_lo, e_hi)` (the compare's own halves, in that order) against
+/// `v_mbcnt_hi_u32_b32(-1, v_mbcnt_lo_u32_b32(-1, 0))` (`v_mbcnt_lo` alone stops at 32).
 fn first_active_compares(f: &Func) -> (Vec<usize>, Vec<usize>) {
     let def = |s: &Src| match s {
         Src::Val(v) => match f.vals[v.0 as usize].def {
@@ -1404,34 +1406,52 @@ fn first_active_compares(f: &Func) -> (Vec<usize>, Vec<usize>) {
         },
         _ => None,
     };
+    let mbcnt_lo = |mb: &Inst| {
+        mb.instr.name() == "v_mbcnt_lo_u32_b32"
+            && mb.srcs.len() == 2
+            && mb.srcs[0].first() == Some(&Src::Const(u32::MAX))
+            && mb.srcs[1].first() == Some(&Src::Const(0))
+    };
     // (compare, its s_ff1 value, the s_ff1's offset)
     let mut pairs: Vec<(usize, Val, usize)> = Vec::new();
-    if !f.wave32 {
-        return (Vec::new(), Vec::new());
-    }
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         let n = inst.instr.name();
         let eq = n.starts_with("v_cmp_eq_") || n.starts_with("v_cmpx_eq_");
         if !eq || !(n.contains("_i32") || n.contains("_u32")) || inst.instr.sdwa.is_some() {
             continue;
         }
-        let exec = inst
-            .imps
-            .iter()
-            .find(|(r, _)| *r == Reg::ExecLo)
-            .map(|p| p.1);
+        let exec = |r: Reg| inst.imps.iter().find(|(x, _)| *x == r).map(|p| p.1);
+        let want: Option<Vec<Src>> = if f.wave32 {
+            exec(Reg::ExecLo).map(|lo| vec![lo])
+        } else {
+            exec(Reg::ExecLo)
+                .zip(exec(Reg::ExecHi))
+                .map(|(lo, hi)| vec![lo, hi])
+        };
         let [Some(a), Some(b)] = [0, 1].map(|k| inst.srcs.get(k).and_then(|d| d.first())) else {
             continue;
         };
         let pick = |x: &Src, y: &Src| {
             let (fv, ff1) = def(x)?;
             let (_, mb) = def(y)?;
-            let ff1_ok = ff1.instr.name() == "s_ff1_i32_b32"
-                && ff1.srcs.first().map(Vec::as_slice) == exec.as_ref().map(std::slice::from_ref);
-            let mb_ok = mb.instr.name() == "v_mbcnt_lo_u32_b32"
-                && mb.srcs.len() == 2
-                && mb.srcs[0].first() == Some(&Src::Const(u32::MAX))
-                && mb.srcs[1].first() == Some(&Src::Const(0));
+            let ff1_ok = ff1.instr.name()
+                == if f.wave32 {
+                    "s_ff1_i32_b32"
+                } else {
+                    "s_ff1_i32_b64"
+                }
+                && ff1.srcs.first().map(Vec::as_slice) == want.as_deref();
+            let mb_ok = if f.wave32 {
+                mbcnt_lo(mb)
+            } else {
+                mb.instr.name() == "v_mbcnt_hi_u32_b32"
+                    && mb.srcs.len() == 2
+                    && mb.srcs[0].first() == Some(&Src::Const(u32::MAX))
+                    && mb.srcs[1]
+                        .first()
+                        .and_then(def)
+                        .is_some_and(|(_, lo)| mbcnt_lo(lo))
+            };
             (ff1_ok && mb_ok).then_some((fv, ff1.instr.at))
         };
         if let Some((fv, at)) = pick(a, b).or_else(|| pick(b, a)) {

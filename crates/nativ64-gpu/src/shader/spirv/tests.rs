@@ -331,6 +331,12 @@ fn interp_wave(
                         .map(|st| rd(&st.env, e).map(nonzero))
                         .collect::<Result<_, _>>()?;
                     let wave = if f.wave32 { 32 } else { 64 };
+                    // an exchanged compare covers the console wave whatever the host's width
+                    let host = if s.exchange.contains(&i.instr.at) {
+                        wave as usize
+                    } else {
+                        host
+                    };
                     for n in 0..sts.len() {
                         let g0 = n / host * host;
                         let end = (g0 + host).min(sts.len());

@@ -1694,3 +1694,13 @@ ff00081600000001	v_mul_u32_u24 v4, 0x1000000, v0
 82000a34	v_lshlrev_b32 v5, 2, v0
 001070e005030380	buffer_store_dword v3, v5, s[12:15], 0 offen
 060087bf	s_cbranch_vccnz 6
+7e1484be	[w64] s_ff1_i32_b64 s4, exec
+6a1484be	[w64] s_ff1_i32_b64 s4, vcc
+081484be	[w64] s_ff1_i32_b64 s4, s[8:9]
+010066d7c1020202	v_mbcnt_hi_u32_b32 v1, -1, v1
+010066d7c1000102	v_mbcnt_hi_u32_b32 v1, -1, 0
+0402a47d	[w64] v_cmpx_eq_u32 s4, v1
+0203067e	v_mov_b32 v3, v2
+0103027e	v_mov_b32 v1, v1
+7f0388be	s_mov_b32 s8, exec_hi
+7e0389be	s_mov_b32 s9, exec_lo
