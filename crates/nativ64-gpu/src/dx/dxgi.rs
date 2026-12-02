@@ -10,7 +10,7 @@ use super::names::*;
 use super::show;
 use nativ64::windowing::window_client_size;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 type Pv = *mut c_void;
@@ -823,6 +823,8 @@ pub struct SwapChain {
     desc: Mutex<SwapDesc>,
     buffer: usize,
     presents: AtomicU32,
+    /// Performance-counter time (100 ns ticks) of the last present.
+    presented_at: AtomicU64,
     latency: AtomicU32,
     waitable: Mutex<usize>,
 }
@@ -853,6 +855,7 @@ fn swap_vt() -> &'static [usize] {
             ("ResizeBuffers", s_resize as *const () as usize),
             ("ResizeTarget", s_resize_target as *const () as usize),
             ("GetContainingOutput", s_output as *const () as usize),
+            ("GetFrameStatistics", s_frame_stats as *const () as usize),
             ("GetLastPresentCount", s_last_present as *const () as usize),
             ("GetDesc1", s_get_desc1 as *const () as usize),
             ("GetFullscreenDesc", s_get_full_desc as *const () as usize),
@@ -932,6 +935,7 @@ pub unsafe fn create_swapchain(device: Pv, mut d: SwapDesc, out: *mut Pv) -> HRE
             desc: Mutex::new(d),
             buffer: buffer as usize,
             presents: AtomicU32::new(0),
+            presented_at: AtomicU64::new(0),
             latency: AtomicU32::new(1),
             waitable: Mutex::new(0),
         },
@@ -954,6 +958,7 @@ unsafe fn do_present(t: Pv, flags: u32) -> HRESULT {
         return S_OK;
     }
     c.presents.fetch_add(1, Ordering::Relaxed);
+    c.presented_at.store(qpc_now(), Ordering::Relaxed);
     let d = *c.desc.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("NATIV64_D3D11_LOG").is_some() && c.presents.load(Ordering::Relaxed) <= 2 {
         eprintln!("nativ64-gpu: DXGI present of back buffer {:#x}", c.buffer);
@@ -1121,6 +1126,34 @@ unsafe extern "win64" fn s_output(_t: Pv, out: *mut Pv) -> HRESULT {
     *out = new_output();
     S_OK
 }
+/// The performance counter as `QueryPerformanceCounter` gives it (monotonic, 10 MHz).
+fn qpc_now() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) / 100
+}
+
+/// `GetFrameStatistics(DXGI_FRAME_STATISTICS *)`: every present is taken as shown at the next
+/// refresh, so the present, refresh and sync counts are the number of presents; the sync time is
+/// when the last present happened (no GPU time).
+unsafe extern "win64" fn s_frame_stats(t: Pv, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(c) = chain(t) else { return E_POINTER };
+    let n = c.presents.load(Ordering::Relaxed);
+    std::ptr::write_bytes(out, 0, 32);
+    for i in 0..3 {
+        (out.add(i * 4) as *mut u32).write_unaligned(n);
+    }
+    (out.add(16) as *mut u64).write_unaligned(c.presented_at.load(Ordering::Relaxed));
+    S_OK
+}
+
 unsafe extern "win64" fn s_last_present(t: Pv, n: *mut u32) -> HRESULT {
     if n.is_null() {
         return E_POINTER;
@@ -1246,6 +1279,53 @@ mod tests {
             );
             release(a);
             release(o);
+        }
+    }
+
+    #[test]
+    fn frame_statistics_count_presents() {
+        unsafe {
+            let sc = Obj::new(
+                DXGI_SWAPCHAIN,
+                swap_vt(),
+                &SWAPCHAIN_IIDS,
+                SwapChain {
+                    device: 0,
+                    desc: Mutex::new(SwapDesc {
+                        width: 8,
+                        height: 8,
+                        format: 28,
+                        usage: 0,
+                        buffers: 2,
+                        hwnd: 0,
+                        effect: 0,
+                        flags: 0,
+                        windowed: true,
+                    }),
+                    buffer: 0,
+                    presents: AtomicU32::new(3),
+                    presented_at: AtomicU64::new(1234),
+                    latency: AtomicU32::new(1),
+                    waitable: Mutex::new(0),
+                },
+            ) as Pv;
+            // IDXGISwapChain::GetFrameStatistics is slot 16.
+            let stats: unsafe extern "win64" fn(Pv, *mut u8) -> HRESULT =
+                std::mem::transmute(slot(sc, 16));
+            let mut st = [0xffu8; 32];
+            assert_eq!(stats(sc, st.as_mut_ptr()), S_OK);
+            assert_eq!(
+                (
+                    r32(st.as_ptr(), 0),
+                    r32(st.as_ptr(), 4),
+                    r32(st.as_ptr(), 8)
+                ),
+                (3, 3, 3)
+            );
+            assert_eq!(u64::from_le_bytes(st[16..24].try_into().unwrap()), 1234);
+            assert_eq!(&st[24..32], &[0; 8]);
+            assert_eq!(stats(sc, std::ptr::null_mut()), E_POINTER);
+            // No device or buffer to release: leak the object.
         }
     }
 
