@@ -218,6 +218,7 @@ impl<'g> VkBackend<'g> {
         {
             let line = self.memory_line();
             eprintln!("{line}");
+            super::pipeline::report_stats();
         }
         self.pass_map_present(planes);
         if std::env::var_os("NATIV64_DUMP_PLANES").is_some() && dump_wanted(self.frames) {

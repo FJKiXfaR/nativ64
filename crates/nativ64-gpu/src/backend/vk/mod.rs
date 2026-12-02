@@ -24,6 +24,7 @@ mod mesh;
 mod mesh_tests;
 mod parallel;
 mod passmap;
+mod pdump;
 mod pipecache;
 mod pipeline;
 #[cfg(test)]
@@ -214,4 +215,184 @@ mod tests {
         };
         assert!(e.to_string().contains("0x1000"));
     }
+}
+
+/// Builds every pipeline description in `dir` into the driver's pipeline cache, without a title:
+/// the offline prewarm for `nativ64-precompile <dir>` (the descriptions come from a run that had
+/// `NATIV64_DUMP_PIPELINES=<dir>`). Prints the build statistics, including how many of the built
+/// pipelines read their own code (`s_getpc`: the FSPX upscaler/frame-generation programs), and
+/// saves the cache the game then starts warm from.
+pub fn precompile(dir: &std::path::Path) -> std::result::Result<usize, String> {
+    let gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
+    let mut draw = draw::DrawState::new(&gpu);
+    let built = pdump::build_all(&gpu, &mut draw, dir)?;
+    pipeline::report_stats();
+    gpu.save_pipeline_cache();
+    Ok(built)
+}
+
+/// What [`precompile_shaders`] found and translated.
+#[derive(Default, Debug)]
+pub struct ShaderWarm {
+    pub files: u64,
+    pub containers: u64,
+    /// Containers with an `ACCC` part: the console's own FSPX programs (the upscaler's compute
+    /// passes among them).
+    pub fspx: u64,
+    /// Containers of a kind whose translation is not render-target dependent and was attempted
+    /// (compute).
+    pub compute: u64,
+    pub translated: u64,
+    /// Already in the shader cache.
+    pub cached: u64,
+    pub failed: u64,
+    /// Containers whose translation needs the pipeline (render targets, link) and was skipped.
+    pub skipped: u64,
+    /// The first failures, as `(what, error)`.
+    pub errors: Vec<(String, String)>,
+}
+
+/// Scans the game files under `root` for DXBC shader containers and translates the compute ones
+/// into the shader cache, without opening the title and without any memory dump: the console
+/// program is in the game files themselves (raw `DXBC` containers in the executable and package
+/// DLLs, and the ones the archives store whole). A later run finds them in the cache instead of
+/// translating each at its first dispatch. Offline, a compute program's cache key is the same as
+/// in the title (no render targets, no link), so the entry is a hit there; vertex/pixel programs
+/// depend on the pipeline's targets and are left to the run that creates the pipeline.
+///
+/// `max_file` skips larger files (archives are tens of GiB); `limit` stops after that many
+/// seconds. Requires the host GPU for its subgroup size and host capabilities (the translation's
+/// cache key holds both), and `NATIV64_SHADER_CACHE` set or `1` for the default folder.
+pub fn precompile_shaders(
+    root: &std::path::Path,
+    max_file: u64,
+    limit: Option<std::time::Duration>,
+) -> std::result::Result<ShaderWarm, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
+    let host = gpu.host();
+    let subgroup = gpu.subgroups.size;
+    if !crate::shader::cache::enabled() {
+        std::env::set_var("NATIV64_SHADER_CACHE", "1");
+    }
+    let began = std::time::Instant::now();
+    let mut w = ShaderWarm::default();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if limit.is_some_and(|l| began.elapsed() >= l) {
+                return Ok(w);
+            }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() || meta.len() > max_file {
+                continue;
+            }
+            w.files += 1;
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            // Read in chunks with an overlap a container cannot exceed: a shader blob is far
+            // smaller than this, so every magic at a chunk's start has its whole container.
+            const CHUNK: u64 = 64 << 20;
+            const OVERLAP: u64 = 8 << 20;
+            let mut at = 0u64;
+            while at < meta.len() {
+                let want = (meta.len() - at).min(CHUNK + OVERLAP) as usize;
+                let mut chunk = vec![0u8; want];
+                if f.seek(SeekFrom::Start(at)).is_err() {
+                    break;
+                }
+                let Ok(read) = f.read(&mut chunk) else { break };
+                chunk.truncate(read);
+                let mut pos = 0;
+                while let Some(off) = find_magic(&chunk[pos..], b"DXBC") {
+                    let start = pos + off;
+                    // The container's own bytes: read from the magic with a generous cap; the
+                    // chunk may end inside it.
+                    let mut bytes = chunk[start..].to_vec();
+                    if bytes.len() < 1 << 20 {
+                        let mut more = vec![0u8; (1 << 20) - bytes.len()];
+                        if let Ok(n) = f.read(&mut more) {
+                            bytes.extend_from_slice(&more[..n]);
+                        }
+                    }
+                    let Ok(parsed) = crate::shader::parse(&bytes) else {
+                        pos = start + 4;
+                        continue;
+                    };
+                    // The container's real length: parse succeeded, so cut the read-ahead.
+                    let len = match crate::shader::container::Container::parse(&bytes) {
+                        Ok(c) => c.total_size.min(bytes.len()),
+                        Err(_) => bytes.len(),
+                    };
+                    let bytes = &bytes[..len];
+                    w.containers += 1;
+                    if parsed.parts.iter().any(|(fourcc, _)| fourcc == b"ACCC") {
+                        w.fspx += 1;
+                    }
+                    if !matches!(parsed.kind, crate::shader::container::ProgramKind::Compute) {
+                        w.skipped += 1;
+                        pos = start + 4;
+                        continue;
+                    }
+                    w.compute += 1;
+                    let (hits, misses) = crate::shader::cache::counts();
+                    match crate::shader::cache::translate_stage(
+                        bytes,
+                        &parsed,
+                        &[],
+                        None,
+                        subgroup,
+                        host,
+                    ) {
+                        Ok(_) => {
+                            if crate::shader::cache::counts() == (hits, misses) {
+                                w.cached += 1;
+                            } else if crate::shader::cache::counts().1 > misses {
+                                w.translated += 1;
+                            } else {
+                                w.cached += 1;
+                            }
+                        }
+                        Err(e) => {
+                            w.failed += 1;
+                            if w.errors.len() < 24 {
+                                w.errors.push((
+                                    format!("{}@{}", path.display(), at + start as u64),
+                                    e.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    pos = start + 4;
+                }
+                let advance = CHUNK.min(meta.len() - at);
+                if advance == 0 {
+                    break;
+                }
+                at += advance;
+            }
+        }
+    }
+    eprintln!(
+        "nativ64-precompile: shaders: {} file(s), {} container(s) ({} FSPX/ACCC); compute {}: {} translated, {} cached, {} failed, {} skipped (pipeline-dependent stage)",
+        w.files, w.containers, w.fspx, w.compute, w.translated, w.cached, w.failed, w.skipped
+    );
+    for (what, why) in &w.errors {
+        eprintln!("nativ64-precompile: {what}: {why}");
+    }
+    Ok(w)
+}
+
+/// The first occurrence of `needle` in `hay`.
+fn find_magic(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }

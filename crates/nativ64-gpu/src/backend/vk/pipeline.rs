@@ -147,6 +147,40 @@ pub struct Pipelines<'g> {
     map: HashMap<(u64, bool, Vec<u32>, u32), Outcome>,
 }
 
+/// How pipelines were obtained in this process: cache hits from `self.map`, new builds, and of
+/// those the ones whose translation read its own code (the FSPX upscaler/frame-generation
+/// programs, which need the code buffer import).
+#[derive(Default)]
+struct Stats {
+    hits: u64,
+    built: u64,
+    built_code_reading: u64,
+}
+
+static STATS: Mutex<Stats> = Mutex::new(Stats {
+    hits: 0,
+    built: 0,
+    built_code_reading: 0,
+});
+
+fn stats_add(built: u64, code_reading: u64) {
+    let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    s.built += built;
+    s.built_code_reading += code_reading;
+}
+
+/// Prints the pipeline statistics (requested from the present path every few frames).
+pub fn report_stats() {
+    let s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.built == 0 && s.hits == 0 {
+        return;
+    }
+    eprintln!(
+        "nativ64-gpu: pipelines: {} already built, {} new ({} code-reading: FSPX-style)",
+        s.hits, s.built, s.built_code_reading
+    );
+}
+
 impl<'g> Pipelines<'g> {
     /// Pipelines built or refused so far.
     pub fn len(&self) -> usize {
@@ -159,6 +193,20 @@ impl<'g> Pipelines<'g> {
             code: Vec::new(),
             map: HashMap::default(),
         }
+    }
+
+    /// `NATIV64_PIPELINE_LIBRARY=<dir>`: every pipeline description this process builds is written
+    /// there once (one file per serial, so later runs overwrite their own). The folder accumulates
+    /// across runs and is what `nativ64-precompile pipelines <dir>` builds offline, without a fresh
+    /// memory dump.
+    fn pipeline_library() -> Option<std::path::PathBuf> {
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            std::env::var_os("NATIV64_PIPELINE_LIBRARY")
+                .filter(|d| !d.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .clone()
     }
 
     /// The outcome for `pd`, building it the first time. `rect` asks for the variant that
@@ -176,7 +224,9 @@ impl<'g> Pipelines<'g> {
     ) -> &Outcome {
         let gpu = self.gpu;
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
-        if !self.map.contains_key(&key) {
+        if self.map.contains_key(&key) {
+            STATS.lock().unwrap_or_else(|e| e.into_inner()).hits += 1;
+        } else {
             // the title waits for this compile (`nativ64::stall`)
             let _busy = nativ64::stall::busy();
             let _step = profile::step(profile::Step::Pipeline);
@@ -205,6 +255,14 @@ impl<'g> Pipelines<'g> {
                 }
                 b
             });
+            let reads_code = match &built {
+                Ok(b) => u64::from(b.code.iter().any(|&a| a != 0)),
+                Err(_) => 0,
+            };
+            stats_add(1, reads_code);
+            if let Some(dir) = Self::pipeline_library() {
+                super::pdump::dump(&dir, pd, rect, formats);
+            }
             self.map.insert(key.clone(), outcome(pd, rect, built));
         }
         self.map.get(&key).expect("just inserted")
@@ -267,6 +325,7 @@ impl<'g> Pipelines<'g> {
                 t0.elapsed().as_millis()
             );
         }
+        let mut code_reading = 0u64;
         for (job, built) in jobs.iter().zip(built) {
             let built = built.map(|mut b| {
                 for (slot, bytes) in std::mem::take(&mut b.code_needs) {
@@ -276,9 +335,13 @@ impl<'g> Pipelines<'g> {
                 }
                 b
             });
+            if let Ok(b) = &built {
+                code_reading += u64::from(b.code.iter().any(|&a| a != 0));
+            }
             self.map
                 .insert(key(job.pd, job.rect), outcome(job.pd, job.rect, built));
         }
+        stats_add(jobs.len() as u64, code_reading);
     }
 
     /// How many pipelines were built (tests).

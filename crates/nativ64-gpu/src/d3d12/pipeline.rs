@@ -335,6 +335,28 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [
 ];
 
 impl PipelineData {
+    /// A description decoded from a pipeline dump, for the offline precompile: same layout and
+    /// accounting as a title-made one, with the serial the dump recorded.
+    pub(crate) fn for_precompile(
+        serial: u64,
+        root: Option<RootSignature>,
+        stages: Vec<Stage>,
+        graphics: Option<GraphicsState>,
+    ) -> PipelineData {
+        let d = PipelineData {
+            bits: 0,
+            console_refs: 0,
+            packet: [0; 8],
+            root,
+            stages,
+            graphics,
+            serial,
+        };
+        LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LIVE[1].fetch_add(d.copied_bytes(), std::sync::atomic::Ordering::Relaxed);
+        d
+    }
+
     fn copied_bytes(&self) -> u64 {
         self.graphics.as_ref().map_or(0, |g| g.raw.len()) as u64
     }

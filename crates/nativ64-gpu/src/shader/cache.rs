@@ -39,6 +39,11 @@ fn log_lookups() -> bool {
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Translations found in the cache and made since the start (offline prewarm counts them).
+pub(crate) fn counts() -> (u64, u64) {
+    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
 /// The directory entries live in, or `None` when the cache is off.
 fn dir() -> Option<PathBuf> {
     match std::env::var_os("NATIV64_SHADER_CACHE") {

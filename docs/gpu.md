@@ -858,3 +858,32 @@ that address so the translated program can add its PC offset to it.
 
 With this, the upscaler's compute programs no longer appear as `the program's own address outside
 a proven PC-relative constant load` in the skip list: the pipeline is built and dispatched.
+
+## Offline prewarm, without opening the title
+
+`nativ64-precompile` builds both halves of what a title pays for on its first frames, from files
+only: no title run and no memory dump are needed while it works.
+
+- `nativ64-precompile shaders <game-dir> [--max-file-mb N] [--seconds N]` walks the game folder,
+  finds `DXBC` shader containers in the executable, the package DLLs and the archive blocks that
+  store them whole, and translates the **compute** ones into the shader cache
+  (`NATIV64_SHADER_CACHE`, default `$XDG_CACHE_HOME/nativ64/shaders`). A compute translation does
+  not depend on the pipeline's render targets or a vertex/pixel link, so its cache key is the
+  same as the title's and the first dispatch is a hit. That covers the console FSPX programs: in
+  this dump 91 containers were found, 29 of them `ACCC` FSPX, 46 compute programs were translated
+  and cached (30 MiB) and 35 were refused by name (`global_load`, `s_ff1` provenance, wave64 lane
+  reads...); vertex/pixel containers are counted and skipped (their key needs the pipeline's
+  targets - the pipeline prewarm below covers them).
+- `nativ64-precompile pipelines <dir> [--seconds N]` builds the pipeline descriptions in `dir`
+  into the driver's pipeline cache (`$XDG_CACHE_HOME/nativ64/<title>/pipelines.bin`), one `pbin`
+  per serial. Run it with `NATIV64_APP_ID=<title name>` (or the same app id the title's runs use)
+  so it writes the cache file the title loads. Two catalogs from earlier runs built 455 of 611
+  and 441 of 596 pipelines; the rest are refused with their reason.
+- To collect a catalog, a normal run with `NATIV64_PIPELINE_LIBRARY=<dir>` writes every pipeline
+  description it builds there (one file per serial, only ever added to), so later prewarm runs
+  need no fresh dump. `NATIV64_DUMP_PIPELINES=<dir>` does the same for one run without the
+  library's deduplication.
+
+Order: run once with `NATIV64_SHADER_CACHE=1 NATIV64_PIPELINE_LIBRARY=<dir>`; then any time after,
+`nativ64-precompile shaders <game-dir>` and `nativ64-precompile pipelines <dir>` warm both caches
+offline. The run then starts with the translations and host pipelines already made.
