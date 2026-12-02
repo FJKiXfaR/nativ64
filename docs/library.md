@@ -81,9 +81,15 @@ serializes commits; callbacks run after it is released. Quota is the minimum of
 and copy directly into the caller's buffer; the provider keeps no payload cache.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
-`debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its
+`debug` echoes the strings passed to `OutputDebugString*` and the `LoadLibrary*` calls that fail, `seh` prints each exception as its
 dispatch starts (software ones too), `crt` prints each invalid parameter the C runtime rejects
 with the nativ64 function that raised it, `all` turns on every channel.
+
+`steam_api64` (`src/steam_api64.rs`) is an offline Steamworks client: `SteamAPI_Init` succeeds, the title is
+reported as started by Steam, interface getters return a zeroed object, `GetSteamID` returns one fixed local account,
+name/language/country getters return text, and any other `Steam*` function `GetProcAddress` asks for is a no-op
+returning 0 (no result, false, empty). Callbacks never fire. A shipped `steam_api64.dll` is not mapped unless
+`NATIV64_PRELOAD_DLLS` names it.
 
 `NATIV64_OUTPUT=WxH` selects the virtual output size (default `1920x1080`), read once on
 the first display query. Both dimensions must be decimal integers in `1..=16384`, separated

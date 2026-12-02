@@ -80,6 +80,7 @@ pub mod setupapi;
 pub mod shell32;
 mod slots;
 pub mod stall;
+pub mod steam_api64;
 mod topology;
 pub mod user32;
 pub mod vcruntime140;
@@ -174,6 +175,7 @@ pub static TABLES: &[&[Export]] = &[
     xinput::EXPORTS,
     xapu::EXPORTS,
     xgameruntime::EXPORTS,
+    steam_api64::EXPORTS,
 ];
 
 /// Every registered export (each function appears once per module name it is known under).

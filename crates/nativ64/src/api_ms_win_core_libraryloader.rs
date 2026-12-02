@@ -263,12 +263,22 @@ unsafe fn proc_address(h: usize, name: *const c_char) -> *const c_void {
     };
     match crate::lookup(&module, n) {
         Some(e) => e.addr as *const c_void,
+        // An offline Steamworks client answers every function of its flat API.
+        None if module == "steam_api64" && n.starts_with("Steam") => {
+            if crate::log::on(crate::log::DEBUG) {
+                eprintln!("nativ64: steam_api64!{n}: offline fallback");
+            }
+            crate::steam_api64::fallback(n) as *const c_void
+        }
         None => fail(ERROR_PROC_NOT_FOUND),
     }
 }
 
 fn load_library(name: String) -> usize {
     find_module(&name).unwrap_or_else(|| {
+        if crate::log::on(crate::log::DEBUG) {
+            eprintln!("nativ64: LoadLibrary({name:?}) failed: module not found");
+        }
         set_last_error(ERROR_MOD_NOT_FOUND);
         0
     })

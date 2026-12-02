@@ -1,7 +1,8 @@
 //! `NATIV64_LOG`: optional diagnostics on stderr, as a comma-separated list of channels read
 //! once from the environment.
 //!
-//! - `debug`: the strings the title passes to `OutputDebugString*`;
+//! - `debug`: the strings the title passes to `OutputDebugString*` and the `LoadLibrary*` calls
+//!   that fail;
 //! - `seh`: every exception as its dispatch starts (software ones included, which
 //!   `NATIV64_TRACE_FAULTS` does not see);
 //! - `crt`: every invalid parameter the C runtime rejects;
