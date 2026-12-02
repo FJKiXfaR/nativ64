@@ -1448,6 +1448,15 @@ impl Tr<'_> {
                     srcs[0][0] = Opd::V(shifted);
                     wave = Wave::Source;
                 }
+                Some(LaneUse::PermLane16 { x16 }) => {
+                    let (Some(x), Some(lo), Some(hi)) =
+                        (dword(&srcs, 0), dword(&srcs, 1), dword(&srcs, 2))
+                    else {
+                        return bad("a permlane of something that is not a dword");
+                    };
+                    let lane = self.perm_lane16(lo, hi, x16);
+                    wave = Wave::Result(Opd::V(self.g.shuffle(x, lane)));
+                }
                 Some(LaneUse::MaskDword) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));

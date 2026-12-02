@@ -536,6 +536,30 @@ fn interp_wave(
                         lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
                     }
                 }
+                Some(LaneUse::PermLane16 { x16 }) => {
+                    // lane `l` of the 32-lane half permuted by 4-bit selector fields
+                    let xs: Vec<_> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    let sel: Vec<(u32, u32)> = sts
+                        .iter()
+                        .map(|st| {
+                            let lo = rd(&st.env, i.srcs[1][0]).map(as_u32)?;
+                            let hi = rd(&st.env, i.srcs[2][0]).map(as_u32)?;
+                            Ok((lo, hi))
+                        })
+                        .collect::<Result<_, SpirvError>>()?;
+                    for (n, st) in sts.iter_mut().enumerate() {
+                        let lane = n as u32;
+                        let (lo, hi) = sel[n];
+                        let w = if lane & 15 < 8 { lo } else { hi };
+                        let nsel = (w >> (4 * (lane & 7))) & 15;
+                        let row = (lane & 16) ^ if x16 { 16 } else { 0 };
+                        let src = ((lane & !31) | (row & 16) | nsel) as usize;
+                        lane_inst(f, s, at, st, Some(Swap::Result(xs[src])))?;
+                    }
+                }
                 Some(LaneUse::RowOp {
                     ctrl,
                     zero,
@@ -9936,6 +9960,40 @@ fn full_exec_dpp_right_shifts_keep_their_16_lane_rows() {
         for host in [4, 8] {
             assert!(crate::shader::io::refuse_wave(&fun, &st, host, false).is_err());
         }
+    }
+}
+
+#[test]
+fn a_permlane16_permutes_within_its_32_lane_half() {
+    // selectors -1: every lane reads lane 15 of its row (the other row for `x16`)
+    let lines = ["v_permlanex16_b32 v2, v1, -1, -1"];
+    let (fun, st) = wave_ok(&lines);
+    match lane_uses(&lines)[0] {
+        LaneUse::PermLane16 { x16: true } => {}
+        other => panic!("{other:?}"),
+    }
+    module_of(&fun).unwrap();
+    for (n, out) in lock(&fun, &st, 32, 32, |l| vec![(Reg::V(1), 100 + l)])
+        .iter()
+        .enumerate()
+    {
+        let expect = if n < 16 { 131 } else { 115 };
+        assert_eq!(get(out, Reg::V(2)), expect, "lane {n}");
+    }
+    // the plain form keeps the row: selector 0 reads lane 0 of the lane's own row
+    let lines = ["v_permlane16_b32 v2, v1, 0, 0"];
+    let (fun, st) = wave_ok(&lines);
+    match lane_uses(&lines)[0] {
+        LaneUse::PermLane16 { x16: false } => {}
+        other => panic!("{other:?}"),
+    }
+    module_of(&fun).unwrap();
+    for (n, out) in lock(&fun, &st, 32, 32, |l| vec![(Reg::V(1), 100 + l)])
+        .iter()
+        .enumerate()
+    {
+        let expect = if n < 16 { 100 } else { 116 };
+        assert_eq!(get(out, Reg::V(2)), expect, "lane {n}");
     }
 }
 

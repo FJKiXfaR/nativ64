@@ -35,6 +35,10 @@ pub enum LaneUse {
         row_mask: u8,
         bank_mask: u8,
     },
+    /// `v_permlane16_b32` / `v_permlanex16_b32` under a whole-wave EXEC: lane `l` of each
+    /// 32-lane half reads the lane its selector names from its own row of 16 (`x16`: the other
+    /// row). The host shuffle needs every invocation to reach it, which a whole EXEC gives.
+    PermLane16 { x16: bool },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
@@ -1346,6 +1350,20 @@ pub(super) fn lane_use(
         }
         return None;
     }
+    // `v_permlane16_b32` / `v_permlanex16_b32`: a permutation within the 32-lane half, read
+    // with a host shuffle. The selectors are values, so the host lane it reads is dynamic;
+    // under a whole EXEC the read is always in execution.
+    if matches!(n, "v_permlane16_b32" | "v_permlanex16_b32") {
+        // `op_sel[0]` is the ISA's `fi`: the read is forced in execution, so the lanes it
+        // names need not be active; without it the host shuffle needs the whole wave running,
+        // because a lane the EXEC leaves out may hold a clobbered value.
+        if inst.instr.mods.opsel & 1 == 0 && !exec_whole(f, inst) {
+            return None;
+        }
+        return Some(LaneUse::PermLane16 {
+            x16: n == "v_permlanex16_b32",
+        });
+    }
     let src = |k: usize| inst.srcs.get(k).and_then(|v| v.first()).copied();
     if n == "v_mov_b32"
         && matches!(src(0), Some(Src::Val(v)) if m.masks.contains(&v)
@@ -1642,6 +1660,7 @@ pub(super) fn lane_uses(
                     u,
                     LaneUse::RowShift { .. }
                         | LaneUse::RowOp { .. }
+                        | LaneUse::PermLane16 { .. }
                         | LaneUse::MaskWord { .. }
                         | LaneUse::Swizzle { .. }
                 ) {

@@ -506,6 +506,37 @@ impl<'a> Tr<'a> {
         (enabled, row_mask != 15 || bank_mask != 15)
     }
 
+    /// The lane `v_permlane16_b32` / `v_permlanex16_b32` reads, from its two selector dwords:
+    /// the selector is taken in four-bit fields per lane (source 1 for the low half of the row,
+    /// source 2 for the high half), and names a lane of the same 32-lane half in the reading
+    /// lane's row of 16 (`x16`: the other row).
+    pub(super) fn perm_lane16(&mut self, sel_lo: u32, sel_hi: u32, x16: bool) -> u32 {
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let id = self.subgroup_id();
+        let fifteen = self.g.k(15);
+        let row_lane = self.g.op(Op::BitwiseAnd, tu, &[id, fifteen]);
+        let eight = self.g.k(8);
+        let lo_half = self.g.op(Op::ULessThan, tb, &[row_lane, eight]);
+        let w = self.g.select(lo_half, sel_lo, sel_hi);
+        let seven = self.g.k(7);
+        let q = self.g.op(Op::BitwiseAnd, tu, &[id, seven]);
+        let two = self.g.k(2);
+        let q = self.g.op(Op::ShiftLeftLogical, tu, &[q, two]);
+        let nsel = self.g.op(Op::ShiftRightLogical, tu, &[w, q]);
+        let nsel = self.g.op(Op::BitwiseAnd, tu, &[nsel, fifteen]);
+        let not31 = self.g.k(!31u32);
+        let base = self.g.op(Op::BitwiseAnd, tu, &[id, not31]);
+        let sixteen = self.g.k(16);
+        let row = self.g.op(Op::BitwiseAnd, tu, &[id, sixteen]);
+        let row = if x16 {
+            self.g.op(Op::BitwiseXor, tu, &[row, sixteen])
+        } else {
+            row
+        };
+        let at = self.g.op(Op::BitwiseOr, tu, &[base, row]);
+        self.g.op(Op::BitwiseOr, tu, &[at, nsel])
+    }
+
     pub(super) fn row_shift(
         &mut self,
         x: u32,
