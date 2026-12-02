@@ -83,6 +83,7 @@ mod topology;
 pub mod user32;
 pub mod vcruntime140;
 pub mod windowing;
+pub mod winhttp;
 pub mod winrt;
 pub mod ws2_32;
 pub mod xapu;
@@ -166,6 +167,7 @@ pub static TABLES: &[&[Export]] = &[
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
     dwmapi::EXPORTS,
+    winhttp::EXPORTS,
     hid::EXPORTS,
     setupapi::EXPORTS,
     xinput::EXPORTS,
