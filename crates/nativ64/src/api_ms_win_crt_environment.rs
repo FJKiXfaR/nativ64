@@ -1,7 +1,7 @@
 //! `api-ms-win-crt-environment`: `_putenv_s` and `_wgetcwd`, on the process environment and
 //! working directory.
 //!
-//! Deviation: `_wgetcwd` returns the Linux path as is (no drive letter).
+//! `_wgetcwd` returns the title's current directory, the one `GetCurrentDirectoryW` reports.
 
 use crate::api_ms_win_crt_runtime::{invalid_parameter_err, set_errno};
 use std::ffi::{c_char, CStr};
@@ -44,11 +44,10 @@ win32! {
             invalid_parameter_err(EINVAL);
             return std::ptr::null_mut();
         }
-        let Ok(dir) = std::env::current_dir() else {
-            set_errno(2); // ENOENT
-            return std::ptr::null_mut();
-        };
-        let wide: Vec<u16> = dir.to_string_lossy().encode_utf16().chain([0]).collect();
+        let wide: Vec<u16> = crate::api_ms_win_core_processenvironment::current_dir()
+            .encode_utf16()
+            .chain([0])
+            .collect();
         if (size as usize) != 0 && wide.len() > size as usize {
             set_errno(ERANGE);
             return std::ptr::null_mut();
@@ -114,9 +113,11 @@ mod tests {
 
     #[test]
     fn wgetcwd_fills_and_allocates() {
-        let want: Vec<u16> = std::env::current_dir()
-            .unwrap()
-            .to_string_lossy()
+        let _g = crate::paths::MAIN_MODULE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::api_ms_win_core_processenvironment::reset_current_dir_for_tests();
+        let want: Vec<u16> = crate::api_ms_win_core_processenvironment::current_dir()
             .encode_utf16()
             .collect();
         unsafe {

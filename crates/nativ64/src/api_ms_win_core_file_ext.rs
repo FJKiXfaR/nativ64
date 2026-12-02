@@ -49,6 +49,16 @@ fn is_absolute(p: &str) -> bool {
         || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
+/// `path` unchanged when it is absolute (a drive, a root, a host path, a namespace), else made
+/// absolute against the current directory: how every file API sees a relative name.
+pub(crate) fn resolve_relative(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.is_empty() || is_absolute(path) {
+        path.into()
+    } else {
+        full_path(path).into()
+    }
+}
+
 /// `path` made absolute against the current directory, with `.` and `..` resolved and
 /// repeated separators collapsed. A host path keeps `/`, a Windows path gets `\`.
 pub(crate) fn full_path(path: &str) -> String {
@@ -249,7 +259,7 @@ win32! {
             set_last_error(missing_error(&p));
             return 0;
         }
-        let Some(host) = crate::paths::map_write_path(&p).filter(|h| h.exists()) else {
+        let Some(host) = crate::paths::map_write_path(&resolve_relative(&p)).filter(|h| h.exists()) else {
             return 1;
         };
         let Ok(m) = std::fs::metadata(&host) else {
@@ -758,5 +768,43 @@ mod tests {
                 n + 1
             );
         }
+    }
+
+    #[test]
+    fn relative_files_follow_the_current_directory() {
+        let _g = crate::paths::MAIN_MODULE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("n64-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), b"x").unwrap();
+        unsafe {
+            let d = w(dir.to_str().unwrap());
+            assert_eq!(
+                crate::api_ms_win_core_processenvironment::SetCurrentDirectoryW(d.as_ptr()),
+                1
+            );
+            assert!(crate::api_ms_win_core_file::stat_path("marker.txt").is_ok());
+            assert!(crate::api_ms_win_core_file::open_path("marker.txt", 0x8000_0000, 3).is_ok());
+            let rel = w("marker.txt");
+            assert_ne!(
+                crate::api_ms_win_core_file::GetFileAttributesW(rel.as_ptr()),
+                u32::MAX
+            );
+            assert!(crate::api_ms_win_core_file::stat_path("nothing-here.txt").is_err());
+            // The CRT and the Win32 call agree on the directory.
+            let mut buf = [0u16; 512];
+            let n = crate::api_ms_win_core_processenvironment::GetCurrentDirectoryW(
+                512,
+                buf.as_mut_ptr(),
+            ) as usize;
+            let mut c = [0u16; 512];
+            let r = crate::api_ms_win_crt_environment::_wgetcwd(c.as_mut_ptr(), 512);
+            assert!(!r.is_null());
+            assert_eq!(&c[..n], &buf[..n]);
+            assert_eq!(c[n], 0);
+        }
+        crate::api_ms_win_core_processenvironment::reset_current_dir_for_tests();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
