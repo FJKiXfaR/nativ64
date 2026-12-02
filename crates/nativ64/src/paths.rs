@@ -1,8 +1,10 @@
 //! The file path rule for the file APIs (see docs/library.md, "File paths").
 //!
-//! A title's path is a Windows path: `\` becomes `/`, a drive prefix (`C:`) is dropped and the
-//! rest is relative to the package root, the directory of the main executable. A path that
-//! starts with `/` as written is a host path and is kept (our tests and tools use it). When no
+//! A title's path is a Windows path: a Win32 namespace prefix (`\\?\`, `\??\`, `\\.\`) before
+//! a drive is dropped (see [`strip_namespace`]), `\` becomes `/`, a drive prefix (`C:`) is
+//! dropped and the rest is relative to the package root, the directory of the main executable.
+//! A path that starts with `/` as written is a host path and is kept (our tests and tools use
+//! it). When no
 //! exact match exists, each component is looked up ignoring case, as the title expects from a
 //! Windows file system. The package directory is never written: writes go under
 //! [`write_dir`].
@@ -74,6 +76,21 @@ pub fn write_dir() -> PathBuf {
     base.join("nativ64").join(stem)
 }
 
+/// `win` without a Win32 namespace prefix in front of a drive letter: `\\?\C:\x` (the long-path
+/// form .NET and the CRT produce), `\??\C:\x` (the NT form) and `\\.\C:\x` all name `C:\x`.
+/// Any other path, devices (`\\.\pipe\x`) and UNC shares included, is returned unchanged.
+pub fn strip_namespace(win: &str) -> &str {
+    for prefix in [r"\\?\", r"\??\", r"\\.\", "//?/", "//./"] {
+        if let Some(rest) = win.strip_prefix(prefix) {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return rest;
+            }
+        }
+    }
+    win
+}
+
 /// Maps a title path to the host path to read: `\` to `/`, searched in [`package_dirs`] (first
 /// existing wins, else the package-root mapping), with a case-insensitive fallback per component.
 pub fn map_read_path(win: &str) -> PathBuf {
@@ -82,6 +99,7 @@ pub fn map_read_path(win: &str) -> PathBuf {
 
 /// [`map_read_path`] over an explicit list of directories (the first is the default).
 pub fn map_read_path_in(dirs: &[PathBuf], win: &str) -> PathBuf {
+    let win = strip_namespace(win);
     let unified = win.replace('\\', "/");
     if win.starts_with('/') {
         return resolve_in(Path::new("/"), &unified);
@@ -125,6 +143,7 @@ fn resolve_in(start: &Path, rest: &str) -> PathBuf {
 /// Maps a title path to the host path to write: the same relative path under [`write_dir`] (a
 /// drive prefix and `..` components are dropped, so nothing escapes). `None` for an empty path.
 pub fn map_write_path(win: &str) -> Option<PathBuf> {
+    let win = strip_namespace(win);
     let unified = win.replace('\\', "/");
     let mut rest = unified.as_str();
     let bytes = rest.as_bytes();
@@ -159,6 +178,7 @@ const VIRTUAL_DIRS: &[&str] = &[
 
 /// Whether `win` (a drive path, not a host path) is one of [`VIRTUAL_DIRS`] or a parent of one.
 pub fn is_virtual_dir(win: &str) -> bool {
+    let win = strip_namespace(win);
     if win.starts_with('/') {
         return false;
     }
@@ -237,6 +257,25 @@ mod tests {
         // No directory at all falls back to the package root.
         assert_eq!(map_read_path_in(&[], "x.bin"), package_root().join("x.bin"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn namespace_prefixes_before_a_drive_are_dropped() {
+        assert_eq!(strip_namespace("\\\\?\\C:\\a\\b"), "C:\\a\\b");
+        assert_eq!(strip_namespace("\\??\\d:\\x"), "d:\\x");
+        assert_eq!(strip_namespace("\\\\.\\C:\\x"), "C:\\x");
+        assert_eq!(strip_namespace("//?/C:/x"), "C:/x");
+        // Devices, UNC shares and plain paths are left alone.
+        assert_eq!(strip_namespace("\\\\.\\pipe\\p"), "\\\\.\\pipe\\p");
+        assert_eq!(strip_namespace("\\\\?\\UNC\\h\\s"), "\\\\?\\UNC\\h\\s");
+        assert_eq!(strip_namespace("C:\\x"), "C:\\x");
+        assert_eq!(
+            map_write_path("\\\\?\\C:\\Users\\Player\\x"),
+            map_write_path("C:\\Users\\Player\\x")
+        );
+        assert!(is_virtual_dir(
+            "\\\\?\\C:\\Users\\Player\\AppData\\LocalLow"
+        ));
     }
 
     #[test]

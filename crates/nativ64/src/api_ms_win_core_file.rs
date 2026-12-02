@@ -243,6 +243,7 @@ pub(crate) fn exists_in_view(path: &str) -> bool {
 /// top-level name, `/` for a host path at the root, `C:/` for the root of a drive and `\\` for
 /// the root of the current drive (both the package root).
 pub(crate) fn split_path(path: &str) -> (String, String) {
+    let path = crate::paths::strip_namespace(path);
     let u = path.replace('\\', "/");
     let b = u.as_bytes();
     // The drive stays on the parent (`C:/dir`), or the parent would read as a host path.
@@ -1137,6 +1138,14 @@ pub(crate) mod tests {
                 GetFileAttributesW(w("C:\\Users\\Player\\Documents").as_ptr()),
                 FILE_ATTRIBUTE_DIRECTORY
             );
+            // The long-path form names the same directories: a missing child is made under a
+            // virtual parent, and an existing one reads back as a directory.
+            let long = w("\\\\?\\C:\\Users\\Player\\AppData\\LocalLow\\Vendor");
+            assert_eq!(CreateDirectoryW(long.as_ptr(), std::ptr::null()), 1);
+            assert!(crate::paths::write_dir()
+                .join("Users/Player/AppData/LocalLow/Vendor")
+                .is_dir());
+            assert_eq!(GetFileAttributesW(long.as_ptr()), FILE_ATTRIBUTE_DIRECTORY);
             std::fs::remove_dir_all(pkg).unwrap();
         }
     }

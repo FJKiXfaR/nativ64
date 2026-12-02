@@ -208,7 +208,8 @@ The host seam is the `WindowBackend` trait (`on_create`, `on_show`, `on_destroy`
 
 ## File paths (rule for the file APIs)
 
-`\` maps to `/`; a drive prefix (`G:`) is dropped. Reads search a list of directories: the package
+A Win32 namespace prefix before a drive (`\\?\C:\`, `\??\C:\`, `\\.\C:\`) is dropped first (devices and UNC
+paths keep theirs). `\` maps to `/`; a drive prefix (`G:`) is dropped. Reads search a list of directories: the package
 root (the exe's directory) first, then the extra directories set with
 `nativ64::paths::set_extra_package_dirs` (`nativ64-run --data DIR`, repeatable), then those of the
 environment variable `NATIV64_PACKAGE_DIRS` (colon-separated, empty entries ignored). The first
