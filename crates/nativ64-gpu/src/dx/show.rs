@@ -198,12 +198,13 @@ fn profile_tick(frame: u64) {
     }
     let secs = now.duration_since(w.start).as_secs_f64().max(1e-9);
     let n = PROFILE_EVERY as f64;
-    let [flushes, wait, draws, disp, buf, tex, pipes, pipe_ns, reads, statics] = stats::take();
+    let [flushes, wait, draws, disp, buf, tex, pipes, pipe_ns, reads, statics, read_wait, gpu, passes] =
+        stats::take();
     let mib = |b: u64| b as f64 / n / (1 << 20) as f64;
     let (rss, hwm) = memory_kib();
     eprintln!(
         "nativ64-profile: d3d11 frame {frame}: {:.1} fps, frame avg {:.1} ms max {:.1} ms; \
-         per frame: {:.1} batches, wait {:.1} ms, {:.0} draws, {:.0} dispatches, copied \
+         per frame: {:.1} batches, wait {:.1} ms (read-backs {:.1}), gpu {:.1} ms, {:.0} draws in {:.0} passes, {:.0} dispatches, copied \
          {:.1} MiB (textures {:.1}), {:.1} read-backs, {:.1} static uploads; {pipes} pipelines in {:.0} ms; \
          rss {} MiB, peak {} MiB",
         n / secs,
@@ -211,7 +212,10 @@ fn profile_tick(frame: u64) {
         w.worst,
         flushes as f64 / n,
         wait as f64 / 1e6 / n,
+        read_wait as f64 / 1e6 / n,
+        gpu as f64 / 1e6 / n,
         draws as f64 / n,
+        passes as f64 / n,
         disp as f64 / n,
         mib(buf),
         mib(tex),
@@ -221,6 +225,13 @@ fn profile_tick(frame: u64) {
         rss >> 10,
         hwm >> 10,
     );
+    for (site, count, ns) in stats::take_sites().iter().take(6) {
+        eprintln!(
+            "nativ64-profile:   read-back {:.2}/frame, {:.2} ms/frame: {site}",
+            *count as f64 / n,
+            *ns as f64 / 1e6 / n
+        );
+    }
     *w = Window {
         start: now,
         last: now,

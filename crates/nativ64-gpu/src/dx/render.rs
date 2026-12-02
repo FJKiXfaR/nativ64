@@ -131,7 +131,7 @@ impl Uav {
         let mut c = self.counter.lock().unwrap_or_else(|e| e.into_inner());
         let ver = self.counter_ver.load(Ordering::Acquire);
         let id = self.counter_id();
-        dr::existing(|r| r.buffer_to_host(id, ver, &mut c[..]));
+        dr::existing(|r| r.buffer_to_host(id, ver, &mut c[..], "UAV counter"));
         u32::from_le_bytes(c[..4].try_into().unwrap())
     }
 }
@@ -164,8 +164,24 @@ pub unsafe extern "win64" fn c_copy_structure_count(_t: Pv, dst: Pv, offset: u32
     let Some(b) = data_of::<Buf>(dst, D3D11_BUFFER) else {
         return;
     };
+    // A counter the GPU moved is copied there: reading it here would wait for the batch.
+    if let Bind::Buf(c) = u.counter_bind() {
+        let d = b.data.lock().unwrap_or_else(|e| e.into_inner());
+        let ds = BufSrc {
+            id: buf_id(b),
+            ver: b.ver.load(Ordering::Acquire),
+            data: d.as_ptr(),
+            len: d.len(),
+            fmt: 0,
+            view: (0, 0),
+            stable: false,
+        };
+        if dr::existing(|r| r.copy_buffer(&c, &ds, 0, offset as u64, 4)).unwrap_or(false) {
+            return;
+        }
+    }
     let value = u.read_counter();
-    sync_buffer(b);
+    sync_buffer(b, "CopyStructureCount");
     let mut d = b.data.lock().unwrap_or_else(|e| e.into_inner());
     let o = offset as usize;
     if let Some(w) = d.get_mut(o..o + 4) {
@@ -1174,7 +1190,7 @@ pub fn tex_src(t: &Tex, px: &[u8]) -> TexSrc {
 }
 
 /// Brings the host copy of `t` up to date with what the GPU drew (before any host access).
-pub fn sync_texture(t: &Tex) {
+pub fn sync_texture(t: &Tex, site: &str) {
     let id = tex_id(t);
     let dirty = dr::existing(|r| r.has_gpu_content(id)).unwrap_or(false);
     if !dirty {
@@ -1182,7 +1198,7 @@ pub fn sync_texture(t: &Tex) {
     }
     let mut px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
     let src = tex_src(t, &px);
-    dr::existing(|r| r.sync_to_host(&src, &mut px[..]));
+    dr::existing(|r| r.sync_to_host(&src, &mut px[..], site));
 }
 
 /// Copies texture `src` into `dst` on the GPU (see `DxRender::copy_texture`); false when the
@@ -1198,7 +1214,16 @@ pub fn copy_texture_gpu(
     let sp = src.pixels.lock().unwrap_or_else(|e| e.into_inner());
     let dp = dst.pixels.lock().unwrap_or_else(|e| e.into_inner());
     let (s, d) = (tex_src(src, &sp), tex_src(dst, &dp));
-    dr::existing(|r| r.copy_texture(&s, &d, region)).unwrap_or(false)
+    // D3D11_CPU_ACCESS_READ: the title will map it; the GPU starts on it now.
+    let read = dst.desc.lock().unwrap_or_else(|e| e.into_inner()).cpu & 0x2_0000 != 0;
+    dr::existing(|r| {
+        let ok = r.copy_texture(&s, &d, region);
+        if ok && read {
+            r.flush();
+        }
+        ok
+    })
+    .unwrap_or(false)
 }
 
 /// The textures the last draws rendered into, most recent last (for `NATIV64_DUMP_FRAMES`).
@@ -1214,7 +1239,7 @@ pub fn dump_last_target(dir: &std::path::Path, frame: u64) {
     for (k, p) in ids.iter().rev().enumerate() {
         // SAFETY: `forget_texture` removes the pointer before a texture goes away.
         let t = unsafe { &*(*p as *const Tex) };
-        sync_texture(t);
+        sync_texture(t, "frame dump");
         let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
         let px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
         if px.is_empty() {
@@ -1268,14 +1293,14 @@ fn buf_id(b: &Buf) -> usize {
 }
 
 /// Brings the host copy of `b` up to date with what shaders wrote into it (before any host access).
-pub fn sync_buffer(b: &Buf) {
+pub fn sync_buffer(b: &Buf, site: &str) {
     let id = buf_id(b);
     if !dr::existing(|r| r.buffer_dirty(id)).unwrap_or(false) {
         return;
     }
     let mut d = b.data.lock().unwrap_or_else(|e| e.into_inner());
     let ver = b.ver.load(Ordering::Acquire);
-    dr::existing(|r| r.buffer_to_host(id, ver, &mut d[..]));
+    dr::existing(|r| r.buffer_to_host(id, ver, &mut d[..], site));
 }
 
 /// Copies bytes of buffer `src` into `dst` on the GPU when shaders wrote `src` (see
@@ -1296,7 +1321,32 @@ pub fn copy_buffer_gpu(dst: &Buf, src: &Buf, src_off: u64, dst_off: u64, len: u6
         stable: false,
     };
     let (s, d) = (bs(src, &sd), bs(dst, &dd));
-    dr::existing(|r| r.copy_buffer(&s, &d, src_off, dst_off, len)).unwrap_or(false)
+    // D3D11_CPU_ACCESS_READ: the title will map it; the GPU starts on it now.
+    let read = dst.desc[3] & 0x2_0000 != 0;
+    dr::existing(|r| {
+        let ok = r.copy_buffer(&s, &d, src_off, dst_off, len);
+        if ok && read {
+            r.flush();
+        }
+        ok
+    })
+    .unwrap_or(false)
+}
+
+/// The GPU batch that holds every command issued so far (None: nothing was issued).
+pub fn work_point() -> Option<u64> {
+    dr::existing(|r| r.work_point()).flatten()
+}
+
+/// Whether the GPU finished batch `n`; `submit`: send it if it is still being recorded.
+pub fn work_done(n: u64, submit: bool) -> bool {
+    dr::existing(|r| r.point_done(n, submit)).unwrap_or(true)
+}
+
+/// Whether a `Map` of `t` can read it now (no GPU copy into it still running).
+pub fn texture_ready(t: &Tex) -> bool {
+    let id = tex_id(t);
+    dr::existing(|r| r.texture_ready(id)).unwrap_or(true)
 }
 
 /// Whether a `Map` of `b` can read it now (no GPU write to it still running).

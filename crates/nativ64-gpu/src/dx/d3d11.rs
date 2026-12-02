@@ -575,8 +575,8 @@ pub unsafe fn new_backbuffer(
 /// The back buffer as R, G, B, A bytes.
 pub unsafe fn backbuffer_rgba(tex: Pv) -> Option<(u32, u32, Vec<u8>)> {
     let t = data_of::<Tex>(tex, D3D11_TEXTURE2D)?;
-    super::render::sync_texture(t);
-    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    super::render::sync_texture(t, "back buffer");
+    if super::render::d3d11_log() {
         eprintln!(
             "nativ64-gpu: D3D11 back buffer {:#x} synced, version {}",
             t as *const Tex as usize,
@@ -770,7 +770,6 @@ macro_rules! dummies {
 
 dummies! {
     CreateClassLinkage() => D3D11_CLASSLINKAGE;
-    CreateQuery(d) => D3D11_QUERY;
     CreatePredicate(d) => D3D11_PREDICATE;
     CreateCounter(d) => D3D11_COUNTER;
 }
@@ -865,7 +864,7 @@ fn device_vt() -> &'static [usize] {
                 "CreateSamplerState",
                 super::render::create_sampler as *const () as usize,
             ),
-            ("CreateQuery", CreateQuery as *const () as usize),
+            ("CreateQuery", d_create_query as *const () as usize),
             ("CreatePredicate", CreatePredicate as *const () as usize),
             ("CreateCounter", CreateCounter as *const () as usize),
             ("CheckFormatSupport", d_check_format as *const () as usize),
@@ -914,7 +913,7 @@ fn device_vt() -> &'static [usize] {
                 "CreateRenderTargetView1",
                 d_create_rtv as *const () as usize,
             ),
-            ("CreateQuery1", CreateQuery as *const () as usize),
+            ("CreateQuery1", d_create_query as *const () as usize),
             ("GetImmediateContext3", d_immediate as *const () as usize),
             ("CreateFence", d_create_fence as *const () as usize),
         ];
@@ -1049,6 +1048,7 @@ fn context_vt() -> &'static [usize] {
             }
         }
         o.push(("GetData", c_get_data as *const () as usize));
+        o.push(("End", c_end as *const () as usize));
         o.push((
             "OMSetRenderTargetsAndUnorderedAccessViews",
             c_set_rtvs_uavs as *const () as usize,
@@ -1103,15 +1103,121 @@ unsafe extern "win64" fn c_set_rtvs_uavs(
     super::render::set_uav_counts(uavs, n_uavs, counts);
 }
 
-/// `GetData(query, data, size, flags)`: every query is finished at once. An event reads TRUE, a
-/// timestamp the host clock in ns, a disjoint query 1 GHz and not disjoint; the rest read zero.
+/// `ID3D11DeviceChild`, `ID3D11Asynchronous`, `ID3D11Query`, `ID3D11Query1`.
+static QUERY_IIDS: [Guid; 4] = [
+    IID_CHILD,
+    g(
+        0x4b35d0cd,
+        0x1e15,
+        0x4258,
+        [0x9c, 0x98, 0x1b, 0x13, 0x33, 0xf6, 0xdd, 0x3b],
+    ),
+    g(
+        0xd6c00747,
+        0x87b7,
+        0x425e,
+        [0xb8, 0x4d, 0x44, 0xd1, 0x08, 0x56, 0x0a, 0xfd],
+    ),
+    g(
+        0x631b4766,
+        0x36dc,
+        0x461d,
+        [0x8d, 0xb6, 0xc4, 0x7e, 0x13, 0xe6, 0x09, 0x16],
+    ),
+];
+
+/// A query: its `D3D11_QUERY_DESC` and, once `End` was called, the GPU batch that holds the
+/// work before it (`u64::MAX`: none, the query is complete).
+pub struct Query {
+    _child: Child,
+    desc: [u32; 2],
+    batch: AtomicU64,
+}
+
+/// `GetDataSize` of each `D3D11_QUERY` type.
+fn query_size(kind: u32) -> u32 {
+    match kind {
+        0 | 5 | 7..=15 => 4, // event, occlusion predicate, stream-output overflow predicates
+        1 | 2 => 8,          // occlusion, timestamp
+        3 => 16,             // timestamp disjoint
+        4 => 88,             // pipeline statistics
+        _ => 16,             // stream-output statistics
+    }
+}
+
+unsafe extern "win64" fn q_data_size(t: Pv) -> u32 {
+    data_of::<Query>(t, D3D11_QUERY).map_or(0, |q| query_size(q.desc[0]))
+}
+unsafe extern "win64" fn q_get_desc(t: Pv, out: *mut u32) {
+    if let (Some(q), false) = (data_of::<Query>(t, D3D11_QUERY), out.is_null()) {
+        out.write_unaligned(q.desc[0]);
+        out.add(1).write_unaligned(q.desc[1]);
+    }
+}
+
+/// `CreateQuery(const D3D11_QUERY_DESC *, ID3D11Query **)` (also `CreateQuery1`, whose
+/// description starts the same way).
+unsafe extern "win64" fn d_create_query(t: Pv, desc: *const u32, out: *mut Pv) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let o = Obj::new(
+        D3D11_QUERY,
+        {
+            static T: Table = Table::new();
+            T.get(|| {
+                let mut o = child_methods();
+                o.extend_from_slice(&[
+                    ("GetDataSize", q_data_size as *const () as usize),
+                    ("GetDesc", q_get_desc as *const () as usize),
+                    ("GetDesc1", q_get_desc as *const () as usize),
+                ]);
+                vtable(D3D11_QUERY, &o)
+            })
+        },
+        &QUERY_IIDS,
+        Query {
+            _child: Child::new(t),
+            desc: [desc.read_unaligned(), desc.add(1).read_unaligned()],
+            batch: AtomicU64::new(u64::MAX),
+        },
+    );
+    *out = o as Pv;
+    S_OK
+}
+
+/// `End(ID3D11Asynchronous *)`: the query completes when the GPU finished what was issued so far.
+unsafe extern "win64" fn c_end(_t: Pv, q: Pv) {
+    if let Some(q) = data_of::<Query>(q, D3D11_QUERY) {
+        let at = super::render::work_point().unwrap_or(u64::MAX);
+        q.batch.store(at, Ordering::Release);
+    }
+}
+
+/// `GetData(query, data, size, flags)`. A query whose work the GPU has not finished answers
+/// S_FALSE and submits that work (even with `D3D11_ASYNC_GETDATA_DONOTFLUSH`: a title spinning
+/// on it would never see it complete, drivers flush on their own too). Then an event reads
+/// TRUE, a timestamp the host clock in ns, a disjoint query 1 GHz and not disjoint; the rest
+/// read zero.
 unsafe extern "win64" fn c_get_data(
     _t: Pv,
-    _q: Pv,
+    q: Pv,
     data: *mut u8,
     size: u32,
     _flags: u32,
 ) -> HRESULT {
+    if let Some(q) = data_of::<Query>(q, D3D11_QUERY) {
+        let at = q.batch.load(Ordering::Acquire);
+        if at != u64::MAX {
+            if !super::render::work_done(at, true) {
+                return S_FALSE;
+            }
+            q.batch.store(u64::MAX, Ordering::Release);
+        }
+    }
     if data.is_null() {
         return S_OK;
     }
@@ -1710,10 +1816,11 @@ unsafe fn res<'a>(p: Pv) -> Option<Res<'a>> {
 fn locate<'a>(
     r: &'a Res,
     sub: u32,
+    site: &str,
 ) -> Option<(std::sync::MutexGuard<'a, Vec<u8>>, usize, u32, u32)> {
     match r {
         Res::Tex(t) => {
-            super::render::sync_texture(t);
+            super::render::sync_texture(t, site);
             t.ver.fetch_add(1, Ordering::AcqRel);
             let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
             let &(off, pitch, rows) = sub_layouts(&d).get(sub as usize)?;
@@ -1728,7 +1835,7 @@ fn locate<'a>(
             Some((px, off, pitch, rows))
         }
         Res::Buf(b) if sub == 0 => {
-            super::render::sync_buffer(b);
+            super::render::sync_buffer(b, site);
             b.ver.fetch_add(1, Ordering::AcqRel);
             let px = b.data.lock().unwrap_or_else(|e| e.into_inner());
             let n = px.len() as u32;
@@ -1772,13 +1879,15 @@ unsafe extern "win64" fn c_map(
         note_once("Map (resource kind not stored)");
         return E_FAIL;
     };
-    // D3D11_MAP_FLAG_DO_NOT_WAIT on a read: a buffer the GPU is still writing answers
+    // D3D11_MAP_FLAG_DO_NOT_WAIT on a read: a resource the GPU is still writing answers
     // DXGI_ERROR_WAS_STILL_DRAWING, so the title polls instead of stalling the pipeline.
     if flags & 0x10_0000 != 0 && matches!(kind, 1 | 3) {
-        if let Res::Buf(b) = &r {
-            if !super::render::buffer_ready(b) {
-                return 0x887A_000A_u32 as HRESULT;
-            }
+        let ready = match &r {
+            Res::Buf(b) => super::render::buffer_ready(b),
+            Res::Tex(t) => super::render::texture_ready(t),
+        };
+        if !ready {
+            return 0x887A_000A_u32 as HRESULT;
         }
     }
     if super::render::d3d11_log() {
@@ -1790,7 +1899,8 @@ unsafe extern "win64" fn c_map(
         }
     }
     let n = slices_of(&r, sub);
-    let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
+    let site = format!("Map(type {kind}, flags {flags:#x})");
+    let Some((mut px, off, pitch, rows)) = locate(&r, sub, &site) else {
         return E_FAIL;
     };
     if off > px.len() {
@@ -1845,7 +1955,7 @@ unsafe extern "win64" fn c_update(
     }
     let fmt = format_of(&r);
     let n_slices = slices_of(&r, sub);
-    let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
+    let Some((mut px, off, pitch, rows)) = locate(&r, sub, "UpdateSubresource") else {
         return;
     };
     let (bw, bytes) = block_info(fmt);
@@ -1949,8 +2059,8 @@ unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
         }
     }
     match &s {
-        Res::Tex(t) => super::render::sync_texture(t),
-        Res::Buf(b) => super::render::sync_buffer(b),
+        Res::Tex(t) => super::render::sync_texture(t, "CopyResource on the host"),
+        Res::Buf(b) => super::render::sync_buffer(b, "CopyResource on the host"),
     }
     let bytes: Vec<u8> = match &s {
         Res::Tex(t) => t.pixels.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -2015,7 +2125,9 @@ unsafe extern "win64" fn c_copy_region(
     }
     let fmt = format_of(&s);
     let (bw, bytes) = block_info(fmt);
-    let Some((spx, soff, spitch, srows)) = locate(&s, src_sub) else {
+    let Some((spx, soff, spitch, srows)) =
+        locate(&s, src_sub, "CopySubresourceRegion source on the host")
+    else {
         return;
     };
     let (l, t, rgt, bot) = if bx.is_null() {
@@ -2023,7 +2135,9 @@ unsafe extern "win64" fn c_copy_region(
     } else {
         (*bx, *bx.add(1), *bx.add(3), *bx.add(4))
     };
-    let Some((mut dpx, doff, dpitch, drows)) = locate(&d, dst_sub) else {
+    let Some((mut dpx, doff, dpitch, drows)) =
+        locate(&d, dst_sub, "CopySubresourceRegion target on the host")
+    else {
         return;
     };
     if matches!(s, Res::Buf(_)) {
@@ -2433,9 +2547,8 @@ mod tests {
             // Dropped calls share one no-op (compared with each other: the address of a function
             // taken in two places may differ once identical functions are merged).
             let noop = slot(ctx, pos("Begin"));
-            for n in ["End", "SetPredication"] {
-                assert_eq!(slot(ctx, pos(n)), noop, "{n}");
-            }
+            assert_eq!(slot(ctx, pos("SetPredication")), noop);
+            assert_ne!(slot(ctx, pos("End")), noop);
             assert_ne!(slot(ctx, pos("GenerateMips")), noop);
             assert_ne!(slot(ctx, pos("ClearRenderTargetView")), noop);
             assert_ne!(slot(ctx, pos("DrawIndexedInstancedIndirect")), noop);
@@ -2728,6 +2841,58 @@ mod tests {
         let h = clear_pixel(10, [1.0, 0.0, 0.5, 1.0]).unwrap();
         assert_eq!(u16::from_le_bytes([h[0], h[1]]), 0x3c00);
         assert!((f16_to_f32(f32_to_f16(0.25)) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn event_queries_complete_with_the_work_before_them() {
+        let at = |i: usize, n: &str| {
+            IFACES[i]
+                .slots
+                .split_ascii_whitespace()
+                .position(|s| s == n)
+                .unwrap()
+        };
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    7,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx
+                ),
+                S_OK
+            );
+            let create: unsafe extern "win64" fn(Pv, *const u32, *mut Pv) -> HRESULT =
+                std::mem::transmute(slot(dev, at(D3D11_DEVICE, "CreateQuery")));
+            let mut q = std::ptr::null_mut();
+            assert_eq!(create(dev, [0u32, 0].as_ptr(), &mut q), S_OK);
+            let size: unsafe extern "win64" fn(Pv) -> u32 =
+                std::mem::transmute(slot(q, at(D3D11_QUERY, "GetDataSize")));
+            assert_eq!(size(q), 4);
+            let end: unsafe extern "win64" fn(Pv, Pv) =
+                std::mem::transmute(slot(ctx, at(D3D11_CONTEXT, "End")));
+            let get: unsafe extern "win64" fn(Pv, Pv, *mut u8, u32, u32) -> HRESULT =
+                std::mem::transmute(slot(ctx, at(D3D11_CONTEXT, "GetData")));
+            end(ctx, q);
+            // Nothing was recorded since: the GPU has nothing left to do before it.
+            let mut done = 0u32;
+            let mut r = S_FALSE;
+            for _ in 0..1000 {
+                r = get(ctx, q, &mut done as *mut u32 as *mut u8, 4, 0);
+                if r == S_OK {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!((r, done), (S_OK, 1));
+        }
     }
 
     #[test]

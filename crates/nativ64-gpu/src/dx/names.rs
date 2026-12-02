@@ -151,7 +151,7 @@ pub static IFACES: &[Iface] = &[
     },
     Iface {
         name: "ID3D11Query",
-        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface GetDataSize GetDesc GetDesc1",
     },
     Iface {
         name: "ID3D11Predicate",

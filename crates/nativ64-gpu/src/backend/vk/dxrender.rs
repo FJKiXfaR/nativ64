@@ -39,13 +39,41 @@ pub mod stats {
     pub static READBACKS: AtomicU64 = AtomicU64::new(0);
     /// Stable buffers uploaded to video memory.
     pub static STATIC_UPLOADS: AtomicU64 = AtomicU64::new(0);
+    /// Part of `WAIT_NS` spent in read-backs (the host waiting for what the GPU wrote).
+    pub static READ_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    /// GPU time of the batches that finished, in ns (timestamps; profiling only).
+    pub static GPU_NS: AtomicU64 = AtomicU64::new(0);
+    /// Render passes begun (each ends with a full barrier).
+    pub static PASSES: AtomicU64 = AtomicU64::new(0);
+
+    /// Read-backs by call site and resource: count and wait in ns, since `take_sites`.
+    static SITES: std::sync::Mutex<Vec<(String, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Counts a read-back from `site` that waited `ns`.
+    pub(crate) fn read_back(site: String, ns: u64) {
+        let mut v = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|e| e.0 == site) {
+            Some(e) => {
+                e.1 += 1;
+                e.2 += ns;
+            }
+            None => v.push((site, 1, ns)),
+        }
+    }
+
+    /// The read-backs since the last call, the longest wait first.
+    pub fn take_sites() -> Vec<(String, u64, u64)> {
+        let mut v = std::mem::take(&mut *SITES.lock().unwrap_or_else(|e| e.into_inner()));
+        v.sort_by_key(|e| std::cmp::Reverse(e.2));
+        v
+    }
 
     pub(crate) fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Every counter, in declaration order, reset to zero.
-    pub fn take() -> [u64; 10] {
+    pub fn take() -> [u64; 13] {
         [
             &FLUSHES,
             &WAIT_NS,
@@ -57,6 +85,9 @@ pub mod stats {
             &PIPE_NS,
             &READBACKS,
             &STATIC_UPLOADS,
+            &READ_WAIT_NS,
+            &GPU_NS,
+            &PASSES,
         ]
         .map(|c| c.swap(0, Ordering::Relaxed))
     }
@@ -67,6 +98,11 @@ pub fn profiling() -> bool {
     super::profile::enabled()
 }
 const MAX_DRAWS: u32 = 2048;
+/// Batches the GPU may have queued while the next is recorded.
+const IN_FLIGHT: usize = 3;
+/// Draws after which a batch is submitted, so the GPU works while the frame is recorded (a
+/// read-back later in the frame then waits for the tail of it only).
+const SUBMIT_EVERY: u32 = 512;
 /// Bindings per set: vertex stage first, pixel stage after (`dxbc::translate::PS_*_BASE`).
 const N_CB: u32 = 28;
 const N_TEX: u32 = 256;
@@ -675,6 +711,10 @@ struct GImg {
     uploaded: u64,
     dirty: bool,
     views: HashMap<ViewKey, vk::ImageView>,
+    /// A staging texture's host-visible copy (buffer, memory, mapping, size) and the batch
+    /// whose last command fills it from the image (None: not filled since the last read).
+    host: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
+    host_batch: Option<u64>,
 }
 
 type RetiredImage = (vk::Image, vk::DeviceMemory, Vec<vk::ImageView>);
@@ -759,6 +799,11 @@ struct Slot {
     freed: Vec<super::dxstatic::Range>,
     /// Submitted and not yet waited for.
     pending: bool,
+    /// The number of the batch it holds (`DxRender::batch` when submitted).
+    no: u64,
+    /// Two timestamps around the batch when profiling (null otherwise), ns per tick.
+    ts: vk::QueryPool,
+    ts_period: f64,
 }
 
 impl Slot {
@@ -795,6 +840,18 @@ impl Slot {
                 | vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
         let dpool = DxRender::make_dpool(gpu)?;
+        let (ts_period, ts_bits) = gpu.timestamps();
+        let ts = if profiling() && ts_bits > 0 {
+            d.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+            .unwrap_or(vk::QueryPool::null())
+        } else {
+            vk::QueryPool::null()
+        };
         Ok(Slot {
             pool,
             cb,
@@ -808,6 +865,9 @@ impl Slot {
             retired: Retired { images: Vec::new() },
             freed: Vec::new(),
             pending: false,
+            no: 0,
+            ts,
+            ts_period,
         })
     }
 
@@ -823,6 +883,15 @@ impl Slot {
             stats::add(&stats::WAIT_NS, t.elapsed().as_nanos() as u64);
             let _ = d.reset_fences(&[self.fence]);
             self.pending = false;
+            if self.ts != vk::QueryPool::null() {
+                let mut t = [0u64; 2];
+                if d.get_query_pool_results(self.ts, 0, &mut t, vk::QueryResultFlags::TYPE_64)
+                    .is_ok()
+                {
+                    let ns = t[1].saturating_sub(t[0]) as f64 * self.ts_period;
+                    stats::add(&stats::GPU_NS, ns as u64);
+                }
+            }
         }
         let _ = d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty());
         let _ = d.reset_descriptor_pool(self.dpool, vk::DescriptorPoolResetFlags::empty());
@@ -847,8 +916,10 @@ pub struct DxRender {
     gpu: &'static Gpu,
     /// The batch being recorded.
     s: Slot,
-    /// The batch submitted before it (maybe still running on the GPU).
-    spare: Slot,
+    /// Batches submitted and not yet waited for, oldest first (at most `IN_FLIGHT`).
+    inflight: std::collections::VecDeque<Slot>,
+    /// Slots ready to record into.
+    free: Vec<Slot>,
     recording: bool,
     rendering: Option<RKey>,
     arena_used: u64,
@@ -874,6 +945,8 @@ pub struct DxRender {
     /// Device minimum offset alignments of storage buffer and texel buffer views.
     storage_align: u64,
     texel_align: u64,
+    /// The number of the batch being recorded (each flush moves to the next).
+    batch: u64,
 }
 
 // SAFETY: the raw pointers (the arena's mapping) are only used under the renderer's mutex.
@@ -926,7 +999,7 @@ impl DxRender {
         // SAFETY: handles are owned by the renderer, which lives for the process.
         unsafe {
             let slot = Slot::new(gpu)?;
-            let spare = Slot::new(gpu)?;
+            let free = vec![Slot::new(gpu)?];
             let dummy_sampler = vk_try(
                 "vkCreateSampler",
                 d.create_sampler(
@@ -943,7 +1016,8 @@ impl DxRender {
             Ok(DxRender {
                 gpu,
                 s: slot,
-                spare,
+                inflight: std::collections::VecDeque::new(),
+                free,
                 recording: false,
                 rendering: None,
                 arena_used: 0,
@@ -965,6 +1039,7 @@ impl DxRender {
                 statics: super::dxstatic::Statics::new(),
                 storage_align: limits.min_storage_buffer_offset_alignment.max(1),
                 texel_align: limits.min_texel_buffer_offset_alignment.max(1),
+                batch: 0,
             })
         }
     }
@@ -1081,6 +1156,10 @@ impl DxRender {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 ),
             )?;
+            if self.s.ts != vk::QueryPool::null() {
+                d.cmd_reset_query_pool(self.s.cb, self.s.ts, 0, 2);
+                d.cmd_write_timestamp(self.s.cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.s.ts, 0);
+            }
         }
         self.recording = true;
         Ok(())
@@ -1141,6 +1220,14 @@ impl DxRender {
                 self.s.cb,
                 &vk::DependencyInfo::default().memory_barriers(&m),
             );
+            if self.s.ts != vk::QueryPool::null() {
+                d.cmd_write_timestamp(
+                    self.s.cb,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    self.s.ts,
+                    1,
+                );
+            }
             if let Err(e) = d.end_command_buffer(self.s.cb) {
                 self.note(format!("vkEndCommandBuffer: {e}"));
             } else {
@@ -1152,6 +1239,7 @@ impl DxRender {
                         drop(q);
                         stats::add(&stats::FLUSHES, 1);
                         self.s.pending = true;
+                        self.s.no = self.batch;
                     }
                     Err(e) => {
                         drop(q);
@@ -1159,12 +1247,37 @@ impl DxRender {
                     }
                 }
             }
-            std::mem::swap(&mut self.s, &mut self.spare);
-            self.s.recycle(d);
         }
-        for r in self.s.freed.drain(..) {
-            self.statics.release(self.gpu, r);
+        // The next slot: a free one, a new one while fewer than `IN_FLIGHT` run, else the
+        // oldest batch's once it finished.
+        let next = match self.free.pop() {
+            Some(n) => Some(n),
+            // SAFETY: `gpu` lives for the process.
+            None if self.inflight.len() < IN_FLIGHT => unsafe { Slot::new(self.gpu) }.ok(),
+            None => None,
+        };
+        let next = match next {
+            Some(n) => n,
+            None => {
+                let mut old = self.inflight.pop_front().unwrap();
+                // SAFETY: a submitted slot, not recorded into.
+                unsafe { old.recycle(&self.gpu.device) };
+                for r in old.freed.drain(..) {
+                    self.statics.release(self.gpu, r);
+                }
+                old
+            }
+        };
+        let done = std::mem::replace(&mut self.s, next);
+        if done.pending {
+            self.inflight.push_back(done);
+        } else {
+            // SAFETY: not submitted (the submission failed): nothing runs on it.
+            let mut done = done;
+            unsafe { done.recycle(&self.gpu.device) };
+            self.free.push(done);
         }
+        self.batch += 1;
         self.recording = false;
         self.arena_used = 0;
         self.placed.clear();
@@ -1176,18 +1289,33 @@ impl DxRender {
     /// shaders wrote, or writes memory a batch may still read).
     pub fn finish(&mut self) {
         self.flush();
-        self.wait_spare();
+        self.wait_all();
     }
 
-    /// Waits for the batch submitted last, if it is still running.
-    fn wait_spare(&mut self) {
-        if self.spare.pending {
-            // SAFETY: the spare slot is never recorded into.
-            unsafe { self.spare.recycle(&self.gpu.device) };
-            for r in self.spare.freed.drain(..) {
+    /// Waits for every submitted batch.
+    fn wait_all(&mut self) {
+        self.wait_through(u64::MAX);
+    }
+
+    /// Waits for the submitted batches numbered `n` or less (the GPU runs them in order).
+    fn wait_through(&mut self, n: u64) {
+        while self.inflight.front().is_some_and(|f| f.no <= n) {
+            let mut f = self.inflight.pop_front().unwrap();
+            // SAFETY: a submitted slot, not recorded into.
+            unsafe { f.recycle(&self.gpu.device) };
+            for r in f.freed.drain(..) {
                 self.statics.release(self.gpu, r);
             }
+            self.free.push(f);
         }
+    }
+
+    /// Whether every submitted batch finished.
+    fn all_done(&self) -> bool {
+        self.inflight.back().is_none_or(|b| {
+            // SAFETY: a status query on our fence.
+            (unsafe { self.gpu.device.get_fence_status(b.fence) }) == Ok(true)
+        })
     }
 
     /// Makes `b` a resident buffer (it is about to be written by a shader).
@@ -1310,12 +1438,7 @@ impl DxRender {
             self.flush();
             return false;
         }
-        if self.spare.pending {
-            // SAFETY: a status query on our fence.
-            let done = unsafe { self.gpu.device.get_fence_status(self.spare.fence) };
-            return done == Ok(true);
-        }
-        true
+        self.all_done()
     }
 
     /// Marks the resident buffers among `binds` as written by the GPU.
@@ -1336,21 +1459,24 @@ impl DxRender {
 
     /// Copies what the GPU wrote into the host copy `dst` (after finishing the batch that wrote
     /// it); the host copy is then current, `ver` its version.
-    pub fn buffer_to_host(&mut self, id: usize, ver: u64, dst: &mut [u8]) {
+    pub fn buffer_to_host(&mut self, id: usize, ver: u64, dst: &mut [u8], site: &str) {
         if !self.buffer_dirty(id) {
             return;
         }
+        let t0 = std::time::Instant::now();
         if self.gbufs.get(&id).is_some_and(|g| g.used) {
             self.flush();
         }
-        self.wait_spare();
+        self.wait_all();
         stats::add(&stats::READBACKS, 1);
         if profiling() {
-            self.note(format!("read-back of a {}-byte buffer", dst.len()));
+            let ns = t0.elapsed().as_nanos() as u64;
+            stats::add(&stats::READ_WAIT_NS, ns);
+            stats::read_back(format!("{site}: {}-byte buffer", dst.len()), ns);
         }
         let g = self.gbufs.get_mut(&id).unwrap();
         let n = g.len.min(dst.len());
-        // SAFETY: the batch that wrote it finished (wait_spare above); the mapping holds `len` bytes.
+        // SAFETY: the batch that wrote it finished (wait_all above); the mapping holds `len` bytes.
         unsafe { std::ptr::copy_nonoverlapping(g.ptr, dst.as_mut_ptr(), n) };
         g.dirty = false;
         g.uploaded = ver;
@@ -1363,7 +1489,7 @@ impl DxRender {
             self.s.freed.push(e.range);
         }
         if let Some(g) = self.gbufs.remove(&id) {
-            if self.recording || self.spare.pending {
+            if self.recording || !self.inflight.is_empty() {
                 self.s.temps.push((g.buffer, g.memory));
             } else {
                 // SAFETY: no batch is recorded or in flight.
@@ -1435,9 +1561,9 @@ impl DxRender {
     /// taking in what the host changed since).
     fn place(&mut self, b: &BufSrc, align: u64) -> FR<(vk::Buffer, u64)> {
         let stale = |g: &GBuf| g.uploaded != b.ver && !b.data.is_null();
-        if self.spare.pending && self.gbufs.get(&b.id).is_some_and(|g| stale(g) && !g.used) {
+        if !self.inflight.is_empty() && self.gbufs.get(&b.id).is_some_and(|g| stale(g) && !g.used) {
             // The host bytes change and the batch submitted last may still read the old ones.
-            self.wait_spare();
+            self.wait_all();
         }
         if let Some(g) = self.gbufs.get_mut(&b.id) {
             if stale(g) {
@@ -1534,10 +1660,7 @@ impl DxRender {
                 return Ok(());
             }
             let g = self.images.remove(&t.id).unwrap();
-            self.s
-                .retired
-                .images
-                .push((g.image, g.memory, g.views.into_values().collect()));
+            self.retire(g);
         }
         let format = if depth {
             self.pick_depth(t.format)
@@ -1660,6 +1783,8 @@ impl DxRender {
                 uploaded: u64::MAX,
                 dirty: false,
                 views: HashMap::default(),
+                host: None,
+                host_batch: None,
             },
         );
         Ok(())
@@ -1836,10 +1961,124 @@ impl DxRender {
     /// Forgets a texture the title released.
     pub fn forget_texture(&mut self, id: usize) {
         if let Some(g) = self.images.remove(&id) {
-            self.s
-                .retired
-                .images
-                .push((g.image, g.memory, g.views.into_values().collect()));
+            self.retire(g);
+        }
+    }
+
+    /// Frees an image (and its host copy) once the batches that may use it are done.
+    fn retire(&mut self, g: GImg) {
+        if let Some((b, m, _, _)) = g.host {
+            self.s.temps.push((b, m));
+        }
+        self.s
+            .retired
+            .images
+            .push((g.image, g.memory, g.views.into_values().collect()));
+    }
+
+    /// The batch that holds every command recorded so far (None: none was).
+    pub fn work_point(&self) -> Option<u64> {
+        if self.recording {
+            Some(self.batch)
+        } else {
+            self.batch.checked_sub(1)
+        }
+    }
+
+    /// Whether batch `n` finished; `submit`: a batch still being recorded is sent first.
+    pub fn point_done(&mut self, n: u64, submit: bool) -> bool {
+        if n >= self.batch && submit {
+            self.flush();
+        }
+        self.batch_done(n)
+    }
+
+    /// Whether batch `n` finished (a batch still being recorded did not).
+    fn batch_done(&mut self, n: u64) -> bool {
+        if n >= self.batch {
+            return false;
+        }
+        match self.inflight.iter().find(|s| s.no == n) {
+            // SAFETY: a status query on our fence.
+            Some(s) => (unsafe { self.gpu.device.get_fence_status(s.fence) }) == Ok(true),
+            None => true,
+        }
+    }
+
+    /// Waits until batch `n` finished (submitting it first if it is being recorded).
+    fn wait_batch(&mut self, n: u64) {
+        if n >= self.batch {
+            self.flush();
+        }
+        self.wait_through(n);
+    }
+
+    /// After a copy into staging texture `t` (bound nowhere): its bytes go on to a host-visible
+    /// buffer in the same batch, so the title's `Map` reads them as soon as the batch is done
+    /// instead of submitting a read-back of its own.
+    fn stage_to_host(&mut self, t: &TexSrc) {
+        let Some(g) = self.images.get(&t.id) else {
+            return;
+        };
+        if t.bind != 0 || g.aspect != vk::ImageAspectFlags::COLOR || t.len == 0 {
+            return;
+        }
+        let size = (t.len as u64).max(16);
+        let Some(regions) = t.regions(0, g.aspect) else {
+            return;
+        };
+        let image = g.image;
+        let host = match g.host {
+            Some(h) if h.3 >= size => h,
+            old => {
+                // SAFETY: a host-visible buffer owned by the image entry from now on.
+                let Ok((b, m, ptr)) = (unsafe {
+                    Self::host_buffer(self.gpu, size, vk::BufferUsageFlags::TRANSFER_DST)
+                }) else {
+                    return;
+                };
+                if let Some((ob, om, _, _)) = old {
+                    self.s.temps.push((ob, om));
+                }
+                (b, m, ptr, size)
+            }
+        };
+        // SAFETY: recording outside rendering (the copy before ended it); the regions lie in
+        // the buffer, which holds the whole host layout.
+        unsafe {
+            self.gpu.device.cmd_copy_image_to_buffer(
+                self.s.cb,
+                image,
+                vk::ImageLayout::GENERAL,
+                host.0,
+                &regions,
+            );
+        }
+        self.barrier();
+        let batch = self.batch;
+        let g = self.images.get_mut(&t.id).unwrap();
+        g.host = Some(host);
+        g.host_batch = Some(batch);
+    }
+
+    /// Whether a `Map` of texture `id` can read it without waiting for the GPU. A copy still
+    /// being recorded is submitted.
+    pub fn texture_ready(&mut self, id: usize) -> bool {
+        let Some(g) = self.images.get(&id) else {
+            return true;
+        };
+        if !g.dirty {
+            return true;
+        }
+        match g.host_batch {
+            Some(n) => {
+                if n >= self.batch {
+                    self.flush();
+                    return false;
+                }
+                self.batch_done(n)
+            }
+            None => true,
         }
     }
 
@@ -1978,7 +2217,9 @@ impl DxRender {
         self.barrier();
         if let Some(g) = self.images.get_mut(&dst.id) {
             g.dirty = true;
+            g.host_batch = None;
         }
+        self.stage_to_host(dst);
         true
     }
 
@@ -2079,7 +2320,7 @@ impl DxRender {
 
     /// The GPU's version of the texture into `dst` (laid out like the host copy), when the
     /// GPU wrote it since the host last did. Returns whether `dst` changed.
-    pub fn sync_to_host(&mut self, t: &TexSrc, dst: &mut [u8]) -> bool {
+    pub fn sync_to_host(&mut self, t: &TexSrc, dst: &mut [u8], site: &str) -> bool {
         let Some(g) = self.images.get(&t.id) else {
             return false;
         };
@@ -2087,11 +2328,41 @@ impl DxRender {
         {
             return false;
         }
+        let t0 = std::time::Instant::now();
+        let r = self.sync_to_host_now(t, dst);
         if profiling() {
-            self.note(format!(
-                "read-back of a {}x{} format {} texture (bind {:#x})",
-                t.w, t.h, t.format, t.bind
-            ));
+            let ns = t0.elapsed().as_nanos() as u64;
+            stats::add(&stats::READ_WAIT_NS, ns);
+            stats::read_back(
+                format!(
+                    "{site}: {}x{} format {} texture (bind {:#x})",
+                    t.w, t.h, t.format, t.bind
+                ),
+                ns,
+            );
+        }
+        r
+    }
+
+    fn sync_to_host_now(&mut self, t: &TexSrc, dst: &mut [u8]) -> bool {
+        if let Some(g) = self.images.get(&t.id) {
+            if let (Some(n), Some(h)) = (g.host_batch, g.host) {
+                if h.3 >= dst.len() as u64 {
+                    if !self.batch_done(n) {
+                        let w = std::time::Instant::now();
+                        self.wait_batch(n);
+                        stats::add(&stats::WAIT_NS, w.elapsed().as_nanos() as u64);
+                    }
+                    stats::add(&stats::READBACKS, 1);
+                    // SAFETY: the batch that filled the buffer finished; it holds `h.3` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(h.2, dst.as_mut_ptr(), dst.len()) };
+                    let g = self.images.get_mut(&t.id).unwrap();
+                    g.dirty = false;
+                    g.host_batch = None;
+                    g.uploaded = t.ver;
+                    return true;
+                }
+            }
         }
         self.finish();
         if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
@@ -2758,7 +3029,7 @@ impl DxRender {
             .last()
             .map_or(0, |&(o, p, r)| o + p as usize * r as usize);
         let mut px = vec![0u8; total];
-        let ok = self.sync_to_host(&v.tex, &mut px);
+        let ok = self.sync_to_host(&v.tex, &mut px, "probe");
         let nz = px.iter().filter(|&&b| b != 0).count();
         eprintln!(
             "nativ64-gpu: D3D11 probe: vs {:016x} ps {:016x} target {:#x} {}x{} read {ok} nonzero {nz}/{total}",
@@ -2768,7 +3039,7 @@ impl DxRender {
 
     fn try_draw(&mut self, d: &Draw) -> FR<()> {
         self.texels.clear();
-        if self.draws >= MAX_DRAWS || self.sets_used + 4 > MAX_DRAWS * 4 {
+        if self.draws >= MAX_DRAWS.min(SUBMIT_EVERY) || self.sets_used + 4 > MAX_DRAWS * 4 {
             self.flush();
         }
         let gpu: &'static Gpu = self.gpu;
@@ -2918,6 +3189,7 @@ impl DxRender {
                     }
                 }
                 dev.cmd_begin_rendering(self.s.cb, &info);
+                stats::add(&stats::PASSES, 1);
                 self.rendering = Some(rk);
             }
             for id in touched {
@@ -3667,7 +3939,7 @@ mod tests {
         r.clear_color(&v, [1.0, 0.5, 0.0, 1.0]);
         let mut px = vec![0u8; 8 * 4 * 4];
         assert!(r.has_gpu_content(1));
-        assert!(r.sync_to_host(&t, &mut px));
+        assert!(r.sync_to_host(&t, &mut px, "test"));
         assert_eq!(&px[..4], &[255, 127, 0, 255]);
         assert_eq!(&px[px.len() - 4..], &[255, 127, 0, 255]);
         assert!(!r.has_gpu_content(1));
@@ -3710,7 +3982,7 @@ mod tests {
         assert!(r.view(&v, false).is_ok());
         r.images.get_mut(&11).unwrap().dirty = true;
         let mut back = vec![0u8; 48];
-        assert!(r.sync_to_host(&t, &mut back));
+        assert!(r.sync_to_host(&t, &mut back, "test"));
         assert_eq!(back, px);
         r.forget_texture(11);
         r.flush();
@@ -3785,14 +4057,64 @@ mod tests {
             .is_ok());
         assert!(r.copy_texture(&src, &dst, None));
         let mut back = vec![0u8; 64];
-        assert!(r.sync_to_host(&dst, &mut back));
+        assert!(r.sync_to_host(&dst, &mut back, "test"));
         assert_eq!(back, px);
         // Texel (1, 1) of the source into texel (3, 0) of the destination.
         assert!(r.copy_texture(&src, &dst, Some((0, 0, [3, 0, 0], [1, 1, 0, 2, 2, 1]))));
-        assert!(r.sync_to_host(&dst, &mut back));
+        assert!(r.sync_to_host(&dst, &mut back, "test"));
         assert_eq!(&back[12..16], &px[20..24]);
         r.forget_texture(21);
         r.forget_texture(22);
+        r.flush();
+    }
+
+    #[test]
+    fn staging_copies_reach_the_host_with_their_batch() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let gpu: &'static Gpu = Box::leak(Box::new(gpu));
+        let mut r = DxRender::new(gpu).unwrap();
+        let px: Vec<u8> = (0..64).collect();
+        let tex = |id, bind, data: &[u8]| TexSrc {
+            id,
+            ver: 1,
+            w: 4,
+            h: 4,
+            depth: 1,
+            dim: 2,
+            mips: 1,
+            layers: 1,
+            format: 28,
+            bind,
+            misc: 0,
+            data: data.as_ptr(),
+            len: data.len(),
+            subs: vec![(0, 16, 4)].into(),
+        };
+        let src = tex(31, 0x28, &px);
+        let zero = vec![0u8; 64];
+        let staging = tex(32, 0, &zero);
+        let v = View {
+            tex: src.clone(),
+            fmt: 28,
+            dim: 1,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+        };
+        assert!(r.view(&v, false).is_ok());
+        assert!(r.copy_texture(&src, &staging, None));
+        // The copy is still being recorded: a DO_NOT_WAIT map is refused and submits it.
+        assert!(!r.texture_ready(32));
+        assert!(!r.recording);
+        let mut back = vec![0u8; 64];
+        let reads = stats::READBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(r.sync_to_host(&staging, &mut back, "test"));
+        assert_eq!(back, px);
+        assert!(stats::READBACKS.load(std::sync::atomic::Ordering::Relaxed) > reads);
+        assert!(r.texture_ready(32));
+        r.forget_texture(31);
+        r.forget_texture(32);
         r.flush();
     }
 
@@ -3834,7 +4156,7 @@ mod tests {
         assert!(r.generate_mips(&v));
         assert!(r.has_gpu_content(12));
         let mut back = vec![0u8; px.len()];
-        assert!(r.sync_to_host(&t, &mut back));
+        assert!(r.sync_to_host(&t, &mut back, "test"));
         assert_eq!(&back[64..68], &[200, 100, 50, 255]);
         assert_eq!(&back[80..84], &[200, 100, 50, 255]);
         r.forget_texture(12);
@@ -3870,7 +4192,7 @@ mod tests {
         let g = r.gbufs.get(&21).unwrap();
         assert_eq!(unsafe { *g.ptr }, 7);
         // The host copy catches up on demand.
-        r.buffer_to_host(21, 1, &mut host);
+        r.buffer_to_host(21, 1, &mut host, "test");
         assert!(host.iter().all(|&x| x == 7));
         assert!(!r.buffer_dirty(21));
         // A host change while the batch uses the buffer asks for a flush first.
@@ -3915,7 +4237,7 @@ mod tests {
         assert!(!r.buffer_ready(32));
         r.finish();
         assert!(r.buffer_ready(32));
-        r.buffer_to_host(32, 1, &mut b);
+        r.buffer_to_host(32, 1, &mut b, "test");
         assert_eq!(&b[..4], &[0; 4]);
         assert!(b[4..20].iter().all(|&x| x == 5));
         assert_eq!(&b[20..], &[0; 12]);
@@ -4059,7 +4381,7 @@ mod tests {
         };
         assert!(r.draw(&draw));
         let mut px = vec![0u8; 8 * 8 * 4];
-        assert!(r.sync_to_host(&t, &mut px));
+        assert!(r.sync_to_host(&t, &mut px, "test"));
         assert_eq!(
             &px[(4 * 8 + 4) * 4..][..4],
             &[255, 0, 0, 255],
@@ -4279,7 +4601,7 @@ mod tests {
         };
         assert!(r.draw(&draw));
         let mut px = vec![0u8; 8 * 8 * 4];
-        assert!(r.sync_to_host(&t, &mut px));
+        assert!(r.sync_to_host(&t, &mut px, "test"));
         assert_eq!(
             &px[(4 * 8 + 4) * 4..][..4],
             &[255, 0, 0, 255],
