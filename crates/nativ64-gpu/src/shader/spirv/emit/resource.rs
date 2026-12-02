@@ -123,7 +123,7 @@ fn user_derived_in(
 /// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
-fn reads_memory_addresses(f: &Func, a: &Analysis) -> bool {
+fn reads_memory_addresses(f: &Func, a: &Analysis, code: &super::code_data::CodeValues) -> bool {
     let (loaded, table_loads) = (&a.loaded, &a.table_loads);
     // the words of a view's V# and the dwords read from the root block are user data
     let device: HashSet<Val> = a.device_words.union(&a.spilled).copied().collect();
@@ -136,10 +136,9 @@ fn reads_memory_addresses(f: &Func, a: &Analysis) -> bool {
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k))
                         || a.spill_loads.contains_key(&(b, k))
-                        || matches!(
-                            i.srcs.first().map(Vec::as_slice),
-                            Some([Src::CodeLo(_), Src::CodeHi])
-                        )
+                        // These loads must pass code_load's complete proof before a
+                        // module can be returned. They never issue a device-address read.
+                        || i.srcs.first().is_some_and(|s| s.iter().any(|s| code.has(*s)))
                     {
                         None
                     } else {
@@ -727,6 +726,7 @@ pub(in crate::shader::spirv) fn analyze(
     tables: &BTreeSet<u16>,
     spill: bool,
     lanes: &HashMap<usize, LaneUse>,
+    code: &super::code_data::CodeValues,
 ) -> Result<Analysis, SpirvError> {
     let spill_loads = super::user_data::loads(f, spill)?;
     let spilled = spill_loads
@@ -791,7 +791,7 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
-        a.memory_addresses = reads_memory_addresses(f, &a);
+        a.memory_addresses = reads_memory_addresses(f, &a, code);
         return Ok(a);
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
@@ -999,7 +999,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
-    a.memory_addresses = reads_memory_addresses(f, &a);
+    a.memory_addresses = reads_memory_addresses(f, &a, code);
     Ok(a)
 }
 

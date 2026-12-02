@@ -918,6 +918,367 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
     }
 }
 
+/// These synthetic programs are a fixture survey, not a frequency claim about the corpus.
+fn pc_address_shapes() -> Vec<(&'static str, Func)> {
+    let bounded = ["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"];
+    let add = ["[w64] s_add_u32 s0, s0, s6", "[w64] s_addc_u32 s1, s1, 0"];
+    let mut cases = Vec::new();
+    for (name, construction, load) in [
+        (
+            "bounded add/carry",
+            add.to_vec(),
+            "[w64] s_load_dword s4, s[0:1], 0",
+        ),
+        (
+            "commuted add",
+            vec!["[w64] s_add_u32 s0, s6, s0", add[1]],
+            "[w64] s_load_dword s4, s[0:1], 0",
+        ),
+        (
+            "pair copy",
+            vec![add[0], add[1], "[w64] s_mov_b64 s[2:3], s[0:1]"],
+            "[w64] s_load_dword s4, s[2:3], 0",
+        ),
+        (
+            "split copies",
+            vec![
+                add[0],
+                add[1],
+                "[w64] s_mov_b32 s2, s0",
+                "[w64] s_mov_b32 s3, s1",
+            ],
+            "[w64] s_load_dword s4, s[2:3], 0",
+        ),
+    ] {
+        let mut lines = bounded.to_vec();
+        lines.extend(construction);
+        cases.push((name, pc_func(&lines, &[load], 32)));
+    }
+    let branch = [
+        "[w64] s_cmp_eq_u32 s8, 0",
+        "[w64] s_cbranch_scc0 3",
+        "[w64] s_add_u32 s0, s0, 4",
+        "[w64] s_addc_u32 s1, s1, 0",
+        "[w64] s_branch 2",
+        "[w64] s_add_u32 s0, s0, 8",
+        "[w64] s_addc_u32 s1, s1, 0",
+    ];
+    let mut lines = bounded.to_vec();
+    lines.extend(branch);
+    cases.push((
+        "constant address phi",
+        pc_func(&lines, &["[w64] s_load_dword s4, s[0:1], s6"], 34),
+    ));
+    let mut lines = bounded.to_vec();
+    lines.extend(add);
+    lines.extend(branch);
+    cases.push((
+        "paired dynamic address phis",
+        pc_func(&lines, &["[w64] s_load_dword s4, s[0:1], 0"], 34),
+    ));
+    cases
+}
+
+#[test]
+fn pc_relative_address_shapes() {
+    let mut refused = Vec::new();
+    for (name, f) in pc_address_shapes() {
+        let p = match translate(&f, &structure(&f).unwrap()) {
+            Ok(p) => p,
+            Err(e) => {
+                refused.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        validate(&p.words);
+        assert!(
+            !p.outputs.iter().any(|a| matches!(a.0, Reg::S(0..=3))),
+            "code addresses must not become numeric probe outputs: {name}"
+        );
+        let run = runner(&p);
+        for input in [0, 1, 3, 31, 63, u32::MAX] {
+            let index = (input & 31)
+                + if name.contains("phi") {
+                    if input == 0 {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+            let want = [((Reg::S(4), false), 0x80000000 | index)].into();
+            on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
+        }
+        let io = crate::shader::io::StageIo::Compute(crate::shader::io::CsIo {
+            user: 8..12,
+            tables: Default::default(),
+            group: [64, 1, 1],
+            group_ids: Vec::new(),
+            thread_ids: 0,
+            used: Vec::new(),
+            lds_bytes: 0,
+            spill: false,
+        });
+        let t = super::emit::translate_io(&f, &structure(&f).unwrap(), &io, Default::default())
+            .unwrap();
+        validate(&t.words);
+        assert!(!t.memory_addresses, "{name}");
+    }
+    eprintln!("PC address fixtures: {}/6 refused", refused.len());
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+#[test]
+fn pc_relative_dynamic_bases_preserve_alignment_and_load_widths() {
+    let add = [
+        "[w64] s_and_b32 s6, s8, 31",
+        "[w64] s_lshl_b32 s6, s6, 2",
+        "[w64] s_add_u32 s0, s0, s6",
+        "[w64] s_addc_u32 s1, s1, 0",
+    ];
+    for (load, n, first) in [
+        ("[w64] s_load_dword s4, s[0:1], 0", 1, 4),
+        ("[w64] s_load_dwordx2 s[4:5], s[0:1], 0", 2, 4),
+        ("[w64] s_load_dwordx4 s[16:19], s[0:1], 0", 4, 16),
+        ("[w64] s_load_dwordx8 s[16:23], s[0:1], 0", 8, 16),
+        ("[w64] s_load_dwordx16 s[16:31], s[0:1], 0", 16, 16),
+    ] {
+        let f = pc_func(&add, &[load], 31 + n);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        let run = runner(&p);
+        for input in [0, 1, 31, u32::MAX] {
+            let want = (0..n)
+                .map(|j| {
+                    (
+                        (Reg::S((first + j) as u16), false),
+                        0x80000000 | ((input & 31) + j as u32),
+                    )
+                })
+                .collect();
+            on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
+        }
+        let f = pc_func(&add, &[load], 30 + n);
+        let e = module_of(&f).unwrap_err().to_string();
+        assert!(
+            e.contains("complete load range") || e.contains("missing bounded scalar address proof"),
+            "{e}"
+        );
+    }
+    // Low bits of the computed base and the SGPR offset are discarded separately.
+    let f = pc_func(
+        &[add[0], add[2], add[3]],
+        &["[w64] s_load_dword s4, s[0:1], s6 offset:0x4"],
+        16,
+    );
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let run = runner(&p);
+    for input in [0, 3, 7, 31] {
+        let want = [(
+            (Reg::S(4), false),
+            0x80000000 | (2 * ((input & 31) / 4) + 1),
+        )]
+        .into();
+        on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
+    }
+}
+
+#[test]
+fn pc_relative_address_construction_refusal_edges() {
+    let mask = "[w64] s_and_b32 s6, s8, 31";
+    let add = "[w64] s_add_u32 s0, s0, s6";
+    let carry = "[w64] s_addc_u32 s1, s1, 0";
+    let load = "[w64] s_load_dword s4, s[0:1], 0";
+    for (lines, loads, reason) in [
+        (
+            vec!["[w64] s_add_u32 s0, s0, s8", carry],
+            vec![load],
+            "s_add_u32",
+        ),
+        (
+            vec![mask, "[w64] s_lshl_b32 s6, s6, 31", add, carry],
+            vec![load],
+            "s_add_u32",
+        ),
+        (vec![mask, add], vec![load], "high address does not match"),
+        (
+            vec![mask, add, "[w64] s_addc_u32 s1, s1, 1"],
+            vec![load],
+            "s_addc_u32",
+        ),
+        (
+            vec![mask, add, "[w64] s_cmp_eq_u32 s8, 0", carry],
+            vec![load],
+            "s_addc_u32",
+        ),
+        (
+            vec![mask, "[w64] s_sub_u32 s0, s0, s6"],
+            vec![load],
+            "s_sub_u32",
+        ),
+        (
+            vec![
+                mask,
+                add,
+                carry,
+                "[w64] s_mov_b64 s[2:3], s[0:1]",
+                "[w64] s_mov_b32 s0, s8",
+            ],
+            vec![load],
+            "low address has no proven",
+        ),
+        (
+            vec![
+                mask,
+                add,
+                carry,
+                "[w64] s_mov_b32 s2, s0",
+                "[w64] s_mov_b32 s3, s1",
+                "[w64] s_add_u32 s2, s0, s6",
+            ],
+            vec!["[w64] s_load_dword s4, s[2:3], 0"],
+            "high address does not match",
+        ),
+        (
+            vec![mask, add, "[w64] s_mov_b32 s6, scc", carry],
+            vec!["[w64] s_load_dword s4, s[0:1], s6"],
+            "no proven unsigned bounds",
+        ),
+    ] {
+        let f = pc_func(&lines, &loads, 32);
+        let e = module_of(&f).unwrap_err();
+        assert!(matches!(e, SpirvError::Unsupported(_)), "{e}");
+        assert!(
+            e.to_string().contains(reason) && e.to_string().contains(" at +0x"),
+            "{e}"
+        );
+    }
+    // A code/numeric phi and a loop-carried code recurrence cannot establish a proof.
+    for lines in [
+        vec![
+            "[w64] s_cmp_eq_u32 s8, 0",
+            "[w64] s_cbranch_scc0 3",
+            "[w64] s_add_u32 s0, s0, 4",
+            carry,
+            "[w64] s_branch 2",
+            "[w64] s_mov_b32 s0, s8",
+            "[w64] s_mov_b32 s1, 0",
+        ],
+        vec![
+            mask,
+            add,
+            carry,
+            "[w64] s_cmp_eq_u32 s8, 0",
+            "[w64] s_cbranch_scc1 -4",
+        ],
+    ] {
+        let f = pc_func(&lines, &[load], 32);
+        let e = module_of(&f).unwrap_err();
+        assert!(e.to_string().contains("PC-relative phi"), "{e}");
+    }
+}
+
+#[test]
+fn pc_relative_copies_after_paired_phis() {
+    let f = pc_func(
+        &[
+            "[w64] s_and_b32 s6, s8, 31",
+            "[w64] s_lshl_b32 s6, s6, 2",
+            "[w64] s_add_u32 s0, s0, s6",
+            "[w64] s_addc_u32 s1, s1, 0",
+            "[w64] s_cmp_eq_u32 s8, 0",
+            "[w64] s_cbranch_scc0 3",
+            "[w64] s_add_u32 s0, s0, 4",
+            "[w64] s_addc_u32 s1, s1, 0",
+            "[w64] s_branch 2",
+            "[w64] s_add_u32 s0, s0, 8",
+            "[w64] s_addc_u32 s1, s1, 0",
+            "[w64] s_mov_b64 s[2:3], s[0:1]",
+        ],
+        &["[w64] s_load_dword s4, s[2:3], 0"],
+        34,
+    );
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let run = runner(&p);
+    for input in [0, 1, 31, u32::MAX] {
+        let want = [(
+            (Reg::S(4), false),
+            0x80000000 | ((input & 31) + if input == 0 { 1 } else { 2 }),
+        )]
+        .into();
+        on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
+    }
+}
+
+#[test]
+fn pc_relative_jumps_keep_constant_targets_only() {
+    let lines = [
+        "[w64] s_getpc_b64 s[0:1]",
+        "[w64] s_add_u32 s0, s0, 16",
+        "[w64] s_addc_u32 s1, s1, 0",
+        "[w64] s_mov_b64 s[2:3], s[0:1]",
+        "[w64] s_setpc_b64 s[2:3]",
+        "v_mov_b32 v0, 1.0",
+    ];
+    let f = func(&lines);
+    let Term::Jump(target) = f.blocks[0].term else {
+        panic!("{f}");
+    };
+    assert_eq!(f.blocks[target].at, 20);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let want = [((Reg::V(0), false), 1.0f32.to_bits())].into();
+    on_gpu(&runner(&p), &p, &lines, &[], &want);
+
+    let dynamic = code(&[
+        lines[0],
+        "[w64] s_and_b32 s6, s8, 31",
+        "[w64] s_add_u32 s0, s0, s6",
+        lines[2],
+        "[w64] s_setpc_b64 s[0:1]",
+    ]);
+    let e = build(&dynamic, 0, false, &EntryRegs::new().with_sgprs(8..12)).unwrap_err();
+    assert_eq!(e.at, 16);
+    assert_eq!(e.kind, crate::shader::ir::IrErrorKind::Indirect);
+}
+
+#[test]
+fn pc_relative_offsets_cannot_read_instructions_or_control_flow() {
+    let c = code(&[
+        "[w64] s_getpc_b64 s[0:1]",
+        "[w64] s_and_b32 s6, s8, 3",
+        "[w64] s_add_u32 s0, s0, s6",
+        "[w64] s_addc_u32 s1, s1, 0",
+        "[w64] s_load_dword s4, s[0:1], 0",
+    ]);
+    let f = build(&c, 0, false, &EntryRegs::new().with_sgprs(8..12)).unwrap();
+    let e = module_of(&f).unwrap_err();
+    assert!(
+        e.to_string().contains("s_load_dword at +0x10")
+            && e.to_string().contains("complete load range"),
+        "{e}"
+    );
+    let f = pc_func(
+        &[
+            "[w64] s_and_b32 s6, s8, 31",
+            "[w64] s_add_u32 s0, s0, s6",
+            "[w64] s_cbranch_scc0 1",
+            "[w64] s_addc_u32 s1, s1, 0",
+        ],
+        &[],
+        32,
+    );
+    let e = module_of(&f).unwrap_err();
+    assert!(
+        e.to_string().contains("s_cbranch_scc0")
+            && e.to_string().contains("symbolic code address or carry"),
+        "{e}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // Optional: the same vectors on a Vulkan device (`NATIV64_SPIRV_RUN=1`), compared with the
 // evaluator register by register

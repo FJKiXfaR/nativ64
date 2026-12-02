@@ -3,9 +3,9 @@
 
 use spirv::{Op, StorageClass};
 
-use super::{Tr, R};
+use super::{SpirvError, Tr, R};
 use crate::shader::gfx10::Enc;
-use crate::shader::ir::{Func, Inst, Src, ValDef};
+use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::spirv::alu::{Backend, IBin, Unsupported};
 
 /// Inclusive unsigned bounds. Only simple scalar expressions are understood; in particular
@@ -67,6 +67,443 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// PC dwords are never ordinary integers. Low halves use a separate register bank
+/// containing byte offsets into the program; high halves and carries stay symbolic.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CodeKind {
+    Low(u32, u32),
+    High,
+    Carry,
+}
+
+pub(super) struct CodeValues {
+    tainted: Vec<bool>,
+    kinds: Vec<Option<CodeKind>>,
+    visited: Vec<bool>,
+}
+
+fn refusal(name: &str, at: usize, reason: &str) -> SpirvError {
+    SpirvError::Unsupported(Unsupported {
+        chunk: 9,
+        op: format!("PC-relative {name} at +{at:#x}: {reason}"),
+    })
+}
+
+impl CodeValues {
+    pub(super) fn has(&self, s: Src) -> bool {
+        match s {
+            Src::CodeLo(_) | Src::CodeHi => true,
+            Src::Val(v) => self.tainted.get(v.0 as usize).copied().unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    pub(super) fn kind(&self, s: Src) -> Option<CodeKind> {
+        match s {
+            Src::CodeLo(o) => Some(CodeKind::Low(o, o)),
+            Src::CodeHi => Some(CodeKind::High),
+            Src::Val(v) => self.kinds.get(v.0 as usize).copied().flatten(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn new(f: &Func) -> R<Self> {
+        let symbolic = |s: &Src| matches!(s, Src::CodeLo(_) | Src::CodeHi);
+        if !f.blocks.iter().any(|b| {
+            b.phis.iter().any(|p| p.args.iter().any(|a| symbolic(&a.1)))
+                || b.insts.iter().any(|i| {
+                    i.srcs
+                        .iter()
+                        .flatten()
+                        .chain(i.imps.iter().map(|a| &a.1))
+                        .any(symbolic)
+                })
+                || matches!(&b.term, Term::Branch { cond, .. } if cond.iter().any(|a| symbolic(&a.1)))
+        }) {
+            return Ok(Self {
+                tainted: Vec::new(),
+                kinds: Vec::new(),
+                visited: Vec::new(),
+            });
+        }
+        let mut this = Self {
+            tainted: vec![false; f.vals.len()],
+            kinds: vec![None; f.vals.len()],
+            visited: vec![false; f.vals.len()],
+        };
+        // Propagate provenance even through unsupported instructions. Otherwise a copy,
+        // phi or SCC use could disguise a code address as an ordinary numeric operand.
+        let mut users = vec![Vec::new(); f.vals.len()];
+        let mut work = Vec::new();
+        let mut edges = |dst: Val, srcs: Vec<Src>| {
+            for s in srcs {
+                match s {
+                    Src::Val(v) => users[v.0 as usize].push(dst),
+                    Src::CodeLo(_) | Src::CodeHi if !this.tainted[dst.0 as usize] => {
+                        this.tainted[dst.0 as usize] = true;
+                        work.push(dst);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        for b in &f.blocks {
+            for p in &b.phis {
+                edges(p.dst, p.args.iter().map(|a| a.1).collect());
+            }
+            for i in &b.insts {
+                // A proven load consumes an address and produces numeric data.
+                if i.instr.enc == Enc::Smem && i.instr.name().starts_with("s_load_dword") {
+                    continue;
+                }
+                for (_, dst) in &i.dsts {
+                    edges(
+                        *dst,
+                        i.srcs
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .chain(i.imps.iter().map(|a| a.1))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        while let Some(v) = work.pop() {
+            for &u in &users[v.0 as usize] {
+                if !this.tainted[u.0 as usize] {
+                    this.tainted[u.0 as usize] = true;
+                    work.push(u);
+                }
+            }
+        }
+        for n in 0..f.vals.len() {
+            if this.tainted[n] {
+                this.prove(f, Src::Val(Val(n as u32)), 0);
+            }
+        }
+        for b in &f.blocks {
+            for p in &b.phis {
+                if this.has(Src::Val(p.dst)) && this.kind(Src::Val(p.dst)).is_none() {
+                    return Err(refusal(
+                        "phi",
+                        b.at,
+                        "code address has mixed, cyclic or unproved incoming values",
+                    ));
+                }
+            }
+            for i in &b.insts {
+                if !i
+                    .srcs
+                    .iter()
+                    .flatten()
+                    .chain(i.imps.iter().map(|a| &a.1))
+                    .any(|s| this.has(*s))
+                {
+                    continue;
+                }
+                if i.instr.enc == Enc::Smem && i.instr.name().starts_with("s_load_dword") {
+                    if i.srcs.iter().skip(1).flatten().any(|s| this.has(*s))
+                        || i.imps.iter().any(|a| this.has(a.1))
+                    {
+                        return Err(refusal(
+                            i.instr.name(),
+                            i.instr.at,
+                            "a symbolic scalar offset has no proven unsigned bounds",
+                        ));
+                    }
+                    // Validate the entire address in code_load, including its high half.
+                    continue;
+                }
+                if i.dsts.is_empty()
+                    || i.dsts
+                        .iter()
+                        .any(|(_, v)| this.has(Src::Val(*v)) && this.kind(Src::Val(*v)).is_none())
+                {
+                    return Err(refusal(i.instr.name(), i.instr.at,
+                        "the program's own address outside a proven PC-relative construction; missing bounded scalar address proof"));
+                }
+            }
+            if let Term::Branch { op, cond, .. } = &b.term {
+                if cond.iter().any(|a| this.has(a.1)) {
+                    return Err(refusal(
+                        op,
+                        b.at,
+                        "a symbolic code address or carry controls a branch",
+                    ));
+                }
+            }
+        }
+        Ok(this)
+    }
+
+    fn prove(&mut self, f: &Func, s: Src, depth: u32) -> Option<CodeKind> {
+        if depth > 24 {
+            return None;
+        }
+        let Src::Val(v) = s else {
+            return self.kind(s);
+        };
+        if !self.has(s) {
+            return None;
+        }
+        if let Some(k) = self.kind(s) {
+            return Some(k);
+        }
+        if self.visited[v.0 as usize] {
+            return None;
+        }
+        self.visited[v.0 as usize] = true;
+        let k = match f.vals[v.0 as usize].def {
+            ValDef::Arg => return None,
+            ValDef::Phi { block, index } => {
+                let mut merged = None;
+                for (_, a) in &f.blocks[block].phis[index].args {
+                    let k = self.prove(f, *a, depth + 1)?;
+                    merged = Some(match (merged, k) {
+                        (None, k) => k,
+                        (Some(CodeKind::Low(a, b)), CodeKind::Low(c, d)) => {
+                            CodeKind::Low(a.min(c), b.max(d))
+                        }
+                        (Some(CodeKind::High), CodeKind::High) => CodeKind::High,
+                        _ => return None,
+                    });
+                }
+                merged?
+            }
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                let dst = i.dsts.iter().position(|a| a.1 == v)?;
+                match i.instr.name() {
+                    "s_mov_b32" | "s_mov_b64" => {
+                        self.prove(f, *i.srcs.first()?.get(dst)?, depth + 1)?
+                    }
+                    "s_add_u32" => {
+                        let (a, b) = (i.srcs[0][0], i.srcs[1][0]);
+                        let (base, offset) = if self.has(a) && !self.has(b) {
+                            (a, b)
+                        } else if self.has(b) && !self.has(a) {
+                            (b, a)
+                        } else {
+                            return None;
+                        };
+                        let CodeKind::Low(lo, hi) = self.prove(f, base, depth + 1)? else {
+                            return None;
+                        };
+                        let (a, b) = bounds(f, offset, 0)?;
+                        let (lo, hi) = (lo.checked_add(a)?, hi.checked_add(b)?);
+                        let data = f.code_data.as_ref()?;
+                        let end = u64::from(data.at) + 4 * data.words.len() as u64;
+                        if u64::from(hi) >= end {
+                            return None;
+                        }
+                        if i.dsts[dst].0 == Reg::Scc {
+                            CodeKind::Carry
+                        } else {
+                            CodeKind::Low(lo, hi)
+                        }
+                    }
+                    "s_addc_u32" => {
+                        let carry = i.imps.iter().find(|a| a.0 == Reg::Scc)?.1;
+                        if !matches!(self.prove(f, i.srcs[0][0], depth + 1)?, CodeKind::High)
+                            || i.srcs[1] != [Src::Const(0)]
+                            || !matches!(self.prove(f, carry, depth + 1)?, CodeKind::Carry)
+                        {
+                            return None;
+                        }
+                        // The high result's SCC is deliberately not a numeric zero.
+                        if i.dsts[dst].0 == Reg::Scc {
+                            CodeKind::Carry
+                        } else {
+                            CodeKind::High
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        self.kinds[v.0 as usize] = Some(k);
+        Some(k)
+    }
+}
+
+/// Copies and phis must preserve the matching high half. In particular, a carry
+/// from another add, an omitted addc, or independently selected halves are not a pair.
+fn paired(f: &Func, low: Src, high: Src) -> bool {
+    paired_in(f, low, high, 0, &mut 1024)
+}
+
+fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> bool {
+    if depth > 24 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    for (s, other, is_low) in [(low, high, true), (high, low, false)] {
+        let Src::Val(v) = s else {
+            continue;
+        };
+        if let ValDef::Inst { block, index } = f.vals[v.0 as usize].def {
+            let i = &f.blocks[block].insts[index];
+            if matches!(i.instr.name(), "s_mov_b32" | "s_mov_b64") {
+                let Some(dst) = i.dsts.iter().position(|a| a.1 == v) else {
+                    return false;
+                };
+                let src = i.srcs[0][dst];
+                return if is_low {
+                    paired_in(f, src, other, depth + 1, budget)
+                } else {
+                    paired_in(f, other, src, depth + 1, budget)
+                };
+            }
+        }
+    }
+    // Unwrap copies on BOTH halves before matching phis by predecessor. Expanding
+    // a low phi before a copied high phi would incorrectly compare unrelated edges.
+    for (s, other, is_low) in [(low, high, true), (high, low, false)] {
+        let Src::Val(v) = s else {
+            continue;
+        };
+        let ValDef::Phi { block, index } = f.vals[v.0 as usize].def else {
+            continue;
+        };
+        let other_phi = if let Src::Val(v) = other {
+            match f.vals[v.0 as usize].def {
+                ValDef::Phi { block: b, index } if b == block => Some(&f.blocks[b].phis[index]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        return f.blocks[block].phis[index].args.iter().all(|(pred, src)| {
+            let other = if let Some(p) = other_phi {
+                let Some((_, src)) = p.args.iter().find(|a| a.0 == *pred) else {
+                    return false;
+                };
+                *src
+            } else {
+                other
+            };
+            if is_low {
+                paired_in(f, *src, other, depth + 1, budget)
+            } else {
+                paired_in(f, other, *src, depth + 1, budget)
+            }
+        });
+    }
+    if matches!((low, high), (Src::CodeLo(_), Src::CodeHi)) {
+        return true;
+    }
+    let (Src::Val(lo), Src::Val(hi)) = (low, high) else {
+        return false;
+    };
+    let (
+        ValDef::Inst {
+            block: lb,
+            index: li,
+        },
+        ValDef::Inst {
+            block: hb,
+            index: hi_i,
+        },
+    ) = (f.vals[lo.0 as usize].def, f.vals[hi.0 as usize].def)
+    else {
+        return false;
+    };
+    let (add, carry) = (&f.blocks[lb].insts[li], &f.blocks[hb].insts[hi_i]);
+    if add.instr.name() != "s_add_u32"
+        || carry.instr.name() != "s_addc_u32"
+        || carry.srcs[1] != [Src::Const(0)]
+    {
+        return false;
+    }
+    let scc = add
+        .dsts
+        .iter()
+        .find(|a| a.0 == Reg::Scc)
+        .map(|a| Src::Val(a.1));
+    if scc.is_none() || carry.imps.iter().find(|a| a.0 == Reg::Scc).map(|a| a.1) != scc {
+        return false;
+    }
+    paired_in(f, add.srcs[0][0], carry.srcs[0][0], depth + 1, budget)
+        || paired_in(f, add.srcs[1][0], carry.srcs[0][0], depth + 1, budget)
+}
+
+impl Tr<'_> {
+    fn code_var(&mut self, reg: Reg) -> u32 {
+        if let Some(&v) = self.code_vars.get(&reg) {
+            return v;
+        }
+        let tu = self.g.t_u32();
+        let ptr = self.g.t_ptr(StorageClass::Private, tu);
+        let v = self.g.m.global_var(ptr, StorageClass::Private, None);
+        self.g.m.name(v, &format!("code_offset_{reg}"));
+        self.extra_iface.push(v);
+        self.code_vars.insert(reg, v);
+        v
+    }
+
+    fn code_read(&mut self, s: Src) -> R<u32> {
+        match s {
+            Src::CodeLo(o) => Ok(self.g.k(o)),
+            Src::Val(v) if matches!(self.code_values.kind(s), Some(CodeKind::Low(..))) => {
+                let var = self.code_var(self.f.vals[v.0 as usize].reg);
+                let tu = self.g.t_u32();
+                Ok(self.g.load(tu, var))
+            }
+            _ => super::bad("a code offset without a proof"),
+        }
+    }
+
+    pub(super) fn code_address(&mut self, i: &Inst) -> R<bool> {
+        if !i.dsts.iter().any(|a| self.code_values.has(Src::Val(a.1))) {
+            return Ok(false);
+        }
+        for (dst, (reg, val)) in i.dsts.iter().enumerate() {
+            match self.code_values.kind(Src::Val(*val)) {
+                Some(CodeKind::Low(..)) => {
+                    let value = if i.instr.name() == "s_add_u32" {
+                        let (a, b) = (i.srcs[0][0], i.srcs[1][0]);
+                        let (base, off) = if self.code_values.has(a) {
+                            (a, b)
+                        } else {
+                            (b, a)
+                        };
+                        let a = self.code_read(base)?;
+                        let b = self.read(off)?;
+                        let b = self.bits_of(b);
+                        self.g.ibin(IBin::Add, a, b)
+                    } else {
+                        self.code_read(i.srcs[0][dst])?
+                    };
+                    let var = self.code_var(*reg);
+                    self.g.store(var, value);
+                }
+                Some(CodeKind::High | CodeKind::Carry) => {}
+                None => {
+                    let value = self.read(i.srcs[0][dst])?;
+                    self.write(*reg, *val, value)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn code_phi(&mut self, reg: Reg, dst: Val, src: Src) -> R<bool> {
+        if !self.code_values.has(Src::Val(dst)) {
+            return Ok(false);
+        }
+        if matches!(
+            self.code_values.kind(Src::Val(dst)),
+            Some(CodeKind::Low(..))
+        ) {
+            let value = self.code_read(src)?;
+            let var = self.code_var(reg);
+            self.g.store(var, value);
+        }
+        Ok(true)
+    }
+}
+
 impl Tr<'_> {
     /// Intercept the load before the ordinary operand reader encounters its symbolic PC.
     pub(super) fn code_load(&mut self, i: &Inst) -> R<Option<Vec<u32>>> {
@@ -74,15 +511,26 @@ impl Tr<'_> {
         if i.instr.enc != Enc::Smem || !name.starts_with("s_load_dword") {
             return Ok(None);
         }
-        let Some([Src::CodeLo(base), Src::CodeHi]) = i.srcs.first().map(Vec::as_slice) else {
+        let Some([base, high]) = i.srcs.first().map(Vec::as_slice) else {
             return Ok(None);
         };
+        if !self.code_values.has(*base) && !self.code_values.has(*high) {
+            return Ok(None);
+        }
         let refuse = |reason: &str| {
             super::SpirvError::Unsupported(Unsupported {
                 chunk: 9,
                 op: format!("PC-relative {name} at +{:#x}: {reason}", i.instr.at),
             })
         };
+        let Some(CodeKind::Low(base_lo, base_hi)) = self.code_values.kind(*base) else {
+            return Err(refuse("the low address has no proven code bounds"));
+        };
+        if !paired(self.f, *base, *high) {
+            return Err(refuse(
+                "the high address does not match the low address and its carry",
+            ));
+        }
         let n = match name {
             "s_load_dword" => 1,
             "s_load_dwordx2" => 2,
@@ -109,8 +557,8 @@ impl Tr<'_> {
         if imm + i64::from(lo) < 0 {
             return Err(refuse("the combined offset may be negative"));
         }
-        let start = i64::from(base & !3) + imm + i64::from(lo);
-        let end = i64::from(base & !3) + imm + i64::from(hi) + i64::from(4 * n);
+        let start = i64::from(base_lo & !3) + imm + i64::from(lo);
+        let end = i64::from(base_hi & !3) + imm + i64::from(hi) + i64::from(4 * n);
         let data = self
             .f
             .code_data
@@ -151,8 +599,11 @@ impl Tr<'_> {
         let value = self.read(off)?;
         let value = self.bits_of(value);
         let two = self.g.k(2);
-        let index = self.g.op(Op::ShiftRightLogical, tu, &[value, two]);
-        let first = self.g.k(lo / 4);
+        let offset = self.g.op(Op::ShiftRightLogical, tu, &[value, two]);
+        let base = self.code_read(*base)?;
+        let base = self.g.op(Op::ShiftRightLogical, tu, &[base, two]);
+        let index = self.g.ibin(IBin::Add, base, offset);
+        let first = self.g.k((base_lo & !3) / 4 + lo / 4);
         let index = self.g.ibin(IBin::Sub, index, first);
         let ptr = self.g.t_ptr(StorageClass::Private, tu);
         let mut result = Vec::new();

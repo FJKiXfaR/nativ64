@@ -685,6 +685,8 @@ struct Tr<'a> {
     extra_iface: Vec<u32>,
     /// Read-only native constant arrays, shared by loads of the same byte range.
     code_arrays: HashMap<(u32, u32), u32>,
+    code_values: code_data::CodeValues,
+    code_vars: HashMap<Reg, u32>,
 }
 
 /// The enabled compute-derivative extension; NV and KHR use the same linear quad layout.
@@ -797,11 +799,12 @@ fn build<'a>(
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);
     let (zero, fls) = (g.k(0), g.kb(false));
+    let code_values = code_data::CodeValues::new(f)?;
     let mut vars = BTreeMap::new();
     // every (register, kind) a value of the program has
     let mut kinds: Vec<(Reg, bool)> = Vec::new();
     for (n, info) in f.vals.iter().enumerate() {
-        if info.reg != Reg::Null {
+        if info.reg != Reg::Null && !code_values.has(Src::Val(Val(n as u32))) {
             kinds.push((info.reg, s.masks.is_mask(Val(n as u32))));
         }
     }
@@ -849,7 +852,7 @@ fn build<'a>(
     let stage = match io {
         Some(io) => Some(stage::Stage::new(
             io,
-            resource::analyze(f, io.tables(), io.spill(), &s.masks.lanes)?,
+            resource::analyze(f, io.tables(), io.spill(), &s.masks.lanes, &code_values)?,
         )),
         None => None,
     };
@@ -906,6 +909,8 @@ fn build<'a>(
         cooperative_wave,
         extra_iface: Vec::new(),
         code_arrays: HashMap::default(),
+        code_values,
+        code_vars: HashMap::default(),
     };
     let entry = t.g.m.id();
     t.g.label(entry);
@@ -1062,6 +1067,9 @@ impl Tr<'_> {
     fn read(&mut self, s: Src) -> R<Opd<Gen>> {
         Ok(match s {
             Src::Val(v) => {
+                if self.code_values.has(s) {
+                    return bad("a symbolic code address escaped its proven use");
+                }
                 let reg = self.f.vals[v.0 as usize].reg;
                 let mask = self.s.masks.is_mask(v);
                 let var = self.var(reg, mask)?;
@@ -1151,6 +1159,9 @@ impl Tr<'_> {
                 // not read before the other half's preceding memory operation retires.
                 let (wg, semantics) = (self.g.k(2), self.g.k(0x948));
                 self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
+            }
+            if self.code_address(i)? {
+                continue;
             }
             if let Some(values) = self.code_load(i)? {
                 for ((reg, val), value) in i.dsts.iter().zip(values) {
@@ -1560,7 +1571,13 @@ impl Tr<'_> {
         for succ in blk.succs() {
             for phi in &f.blocks[succ].phis {
                 for (p, s) in &phi.args {
-                    if *p == b && matches!(s, Src::Const(_)) {
+                    if *p != b {
+                        continue;
+                    }
+                    if self.code_phi(phi.reg, phi.dst, *s)? {
+                        continue;
+                    }
+                    if matches!(s, Src::Const(_)) {
                         let o = self.read(*s)?;
                         self.write(phi.reg, phi.dst, o)?;
                     }

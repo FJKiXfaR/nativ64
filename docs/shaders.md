@@ -1204,26 +1204,59 @@ one computed value) to a `Source`:
 | `Code(offset)` | `s_getpc` + offset | constant data, folded at translation |
 
 **PC-relative constants.** Literal-offset `s_load_dword*` already fold in the IR.
-For a surviving `{CodeLo, CodeHi}` base, the emitter also supports scalar offsets whose
-inclusive unsigned bounds it proves from constants, copies, agreeing ranges of phis,
-constant masks, non-overflowing left shifts/adds and logical right shifts. Per AMD RDNA2
-sections 7.2.1 and 12.6, each address component ignores its two low bits independently;
-the combined immediate/SGPR offset must stay nonnegative. Every possible byte of the load
-must lie after the last reachable instruction and within the record's code slice. An
-unbounded offset, a wrapping expression, a read beyond that slice or dynamic arithmetic
-on the PC itself is refused with the instruction and missing proof; no title address is
-invented. This is synthetic coverage, not evidence that every reported PC refusal has
-this shape.
+The emitter also proves inclusive unsigned bounds for scalar offsets from constants,
+copies, unions of phi ranges, constant masks, non-overflowing left shifts/adds and logical
+right shifts. It accepts these additional address constructions:
 
-Only programs retaining symbolic code operands keep a temporary copy of the trailing
-dwords in the IR. Each distinct proven read range becomes a read-only Private array with
-a constant initializer, capped at 16384 dwords and shared by identical ranges. It has its
-own undecorated array type, distinct from buffer arrays with explicit strides. No new
-descriptor, buffer upload or persistent CPU cache is needed; the temporary IR data is
-dropped after translation. Driver memory usage and execution have not been measured.
-Tests validate all five scalar load widths, numeric bit preservation, stage address
-classification, reuse, alignment and refusals; optional device vectors use the existing
-`NATIV64_SPIRV_RUN` harness.
+| Construction after `s_getpc_b64` | Required proof |
+|---|---|
+| `s_add_u32 low, low, offset`; `s_addc_u32 high, high, 0` | Bounded unsigned addend, no offset wrap, every resulting offset inside the code slice; reversed low-add operands also work |
+| `s_mov_b64` or separate `s_mov_b32` copies of that pair | Preserve symbolic provenance and the matching high half |
+| Acyclic phis of constant code addresses | All incoming values are code offsets; union of the load ranges stays in trailing data |
+| Acyclic phis of computed code-address pairs | Match low/high operands on each predecessor, including the exact low add's SCC input to `s_addc` |
+
+Per AMD RDNA2 sections 7.2.1 and 12.6, the computed base, immediate and SGPR offset each
+ignore their two low bits independently; the combined immediate/SGPR offset must stay
+nonnegative. Every possible byte of the complete load must lie after the last reachable
+instruction and within the record's code slice. This includes the last dword of every
+supported width (`s_load_dword`, x2, x4, x8, x16).
+
+Address provenance propagates through SSA, including implicit SCC operands. Only the
+listed constructions consume it: numerical uses of code halves or carries, mixed
+code/numeric phis, recurrences, unbounded or wrapping additions, mismatched halves,
+missing/overwritten carries and out-of-slice reads remain refused. Diagnostics name the
+instruction (or phi), its byte offset and the missing proof. These conservative analyses
+have a depth limit of 24; pair matching additionally permits at most 1024 visits per load.
+The IR's existing constant, aligned, in-slice `s_setpc_b64` targets remain direct jumps,
+including copies and literal add/subtract pairs. Runtime-indexed jump tables and unproved
+indirect targets remain refused; this extension does not add dynamic indirect branches.
+
+Low halves are emitted into a separate bank of Private byte-offset variables. High halves
+and carries remain symbolic; none is replaced by a device address or an arbitrary numeric
+zero; code-only registers are omitted from numeric probe results. Proven constant-data
+reads do not set the stage's external-memory-address flag. Only programs retaining symbolic
+code operands (including phi inputs) keep a temporary copy of trailing dwords in the IR. Each
+distinct proven read range becomes a read-only Private array with a constant initializer,
+capped at 16384 dwords and shared by identical ranges. It has its own undecorated array
+type, distinct from buffer arrays with explicit strides. Provenance analysis uses temporary
+storage linear in SSA values and dependencies, with at most one Private offset variable
+per involved scalar register; programs without symbolic operands allocate no analysis
+vectors. No descriptor, buffer upload or persistent CPU cache is added. Temporary analysis
+and native data are dropped after translation. The eight PC-relative tests executed with
+llvmpipe peaked at 101012 KiB RSS, measured on the test process with Python
+`resource.getrusage(RUSAGE_CHILDREN).ru_maxrss`, excluding compilation. This is a test-process
+measurement, not per-shader allocation or hardware VRAM use.
+
+**Synthetic comparison against `dee2a7e`.** Six constructed programs cover bounded add/carry,
+commuted add, pair copy, split copies, constant-address phis and paired computed-address
+phis. Refusals on those same fixtures: **6/6 before, 0/6 after**. Accepted probe and compute
+stage modules pass `spirv-val`; llvmpipe execution checks numeric results at the bounds and
+with large input values. Further tests cover all five widths, independent component
+alignment, reuse, overwritten halves/carries, code-range boundaries, mixed phis and loops.
+The supplied fixture files contain synthetic single-instruction encodings, not a private
+corpus frequency survey. No private DXBC corpus was available for this change: the real
+frequency ranking of these shapes and any reduction of the reported pipeline refusals
+still require the remote corpus run. No corpus gain is inferred from this fixture count.
 | `Memory` | address loaded from memory or root constants | raw BDA at the computed address |
 
 The layout and used tables say which root slot each user SGPR range is and how many dwords a

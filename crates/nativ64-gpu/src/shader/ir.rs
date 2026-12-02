@@ -1609,8 +1609,12 @@ pub fn build(code: &[u8], entry: usize, wave32: bool, regs: &EntryRegs) -> Resul
                 let symbolic = f
                     .blocks
                     .iter()
-                    .flat_map(|b| &b.insts)
-                    .flat_map(|i| i.srcs.iter().flatten())
+                    .flat_map(|b| {
+                        b.insts
+                            .iter()
+                            .flat_map(|i| i.srcs.iter().flatten().copied())
+                            .chain(b.phis.iter().flat_map(|p| p.args.iter().map(|a| a.1)))
+                    })
                     .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi));
                 if symbolic {
                     let end = prog

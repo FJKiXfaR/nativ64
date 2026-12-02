@@ -1641,3 +1641,30 @@ f902007e03140600	v_mov_b32_sdwa v0, v3 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE
 c40386be	s_mov_b32 s6, -4
 020420f4100000fa	s_buffer_load_dword s16, s[4:7], 0x10
 06840680	s_add_u32 s6, s6, 4
+# Synthetic bounded PC-address construction and refusal edges (LLVM gfx1013, wave64).
+00060080	[w64] s_add_u32 s0, s0, s6
+06000080	[w64] s_add_u32 s0, s6, s0
+00840080	[w64] s_add_u32 s0, s0, 4
+00880080	[w64] s_add_u32 s0, s0, 8
+000382be	[w64] s_mov_b32 s2, s0
+010383be	[w64] s_mov_b32 s3, s1
+010100f4000000fa	[w64] s_load_dword s4, s[2:3], 0
+000100f4000000fa	[w64] s_load_dword s4, s[0:1], 0
+000104f4000000fa	[w64] s_load_dwordx2 s[4:5], s[0:1], 0
+000408f4000000fa	[w64] s_load_dwordx4 s[16:19], s[0:1], 0
+00040cf4000000fa	[w64] s_load_dwordx8 s[16:23], s[0:1], 0
+000410f4000000fa	[w64] s_load_dwordx16 s[16:31], s[0:1], 0
+088006bf	[w64] s_cmp_eq_u32 s8, 0
+030084bf	[w64] s_cbranch_scc0 3
+020082bf	[w64] s_branch 2
+01810182	[w64] s_addc_u32 s1, s1, 1
+800381be	[w64] s_mov_b32 s1, 0
+080380be	[w64] s_mov_b32 s0, s8
+fd0386be	[w64] s_mov_b32 s6, scc
+00060280	[w64] s_add_u32 s2, s0, s6
+002080be	[w64] s_setpc_b64 s[0:1]
+fcff85bf	[w64] s_cbranch_scc1 -4
+00068080	[w64] s_sub_u32 s0, s0, s6
+00900080	[w64] s_add_u32 s0, s0, 16
+022080be	[w64] s_setpc_b64 s[2:3]
+010084bf	[w64] s_cbranch_scc0 1
