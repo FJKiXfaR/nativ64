@@ -211,6 +211,13 @@ pub(super) fn current_thread() -> Arc<Object> {
     o
 }
 
+/// The stack pointer the thread `tid` had when `SuspendThread` stopped it; `None` when it is not
+/// stopped.
+pub fn parked_rsp(tid: u32) -> Option<usize> {
+    let o = kernel().threads.get(&tid).and_then(Weak::upgrade)?;
+    as_thread(&o).park.parked_rsp()
+}
+
 /// Resolves a thread handle (or the pseudo handle); sets `ERROR_INVALID_HANDLE` otherwise.
 fn thread_arg(h: Handle) -> Option<Arc<Object>> {
     if h == CURRENT_THREAD {
