@@ -109,6 +109,7 @@ enum Object {
     File(FileObj),
     Find(FindObj),
     Section(SectionObj),
+    Timer(timers::TimerObj),
 }
 
 /// An open file: the descriptor and the current position (for calls without an offset). A file
@@ -154,6 +155,7 @@ impl Object {
             Object::File(o) => &o.waiters,
             Object::Find(o) => &o.waiters,
             Object::Section(o) => &o.waiters,
+            Object::Timer(o) => o.waiters(),
         }
     }
 
@@ -171,6 +173,7 @@ impl Object {
             }
             Object::Semaphore(o) => lock(&o.state).count > 0,
             Object::Thread(o) => lock(&o.state).exited,
+            Object::Timer(o) => o.signaled(),
             Object::File(_) | Object::Find(_) | Object::Section(_) => false,
         }
     }
@@ -202,6 +205,10 @@ impl Object {
             Object::Semaphore(o) => {
                 let mut s = lock(&o.state);
                 s.count = (s.count - 1).max(0);
+                Taken::Normal
+            }
+            Object::Timer(o) => {
+                o.taken();
                 Taken::Normal
             }
             // A thread stays signaled for good.
@@ -257,7 +264,9 @@ fn abandon(list: Vec<Weak<Object>>) {
 
 mod suspend;
 mod threads;
+mod timers;
 pub use threads::*;
+pub use timers::*;
 
 // ---------------------------------------------------------------- table
 

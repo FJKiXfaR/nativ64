@@ -104,6 +104,36 @@ pub fn set_keyboard_buttons(mask: u32) {
     KEYBOARD_BUTTONS.store(mask, Ordering::Relaxed);
 }
 
+/// The physical pad as a plain struct, for other input APIs (XInput): `None` when no pad is
+/// selected. Starts the reader thread on first use. Keyboard and script input are not included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+pub fn physical_pad() -> Option<PhysicalPad> {
+    evdev::start();
+    if !evdev::connected() {
+        return None;
+    }
+    let p = evdev::snapshot();
+    Some(PhysicalPad {
+        buttons: p.buttons,
+        left_trigger: p.left_trigger,
+        right_trigger: p.right_trigger,
+        left_x: p.left_x,
+        left_y: p.left_y,
+        right_x: p.right_x,
+        right_y: p.right_y,
+    })
+}
+
 /// Frames presented so far, set by the graphics side at each present (0 before the first).
 static PRESENTED_FRAME: AtomicU64 = AtomicU64::new(0);
 

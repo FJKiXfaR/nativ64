@@ -56,12 +56,14 @@ pub mod winmm;
 pub mod bcrypt;
 pub mod chad;
 pub mod com;
+pub mod dwmapi;
 pub mod file_mapping;
 mod filetime;
 pub mod format_message;
 pub mod gameinput;
 pub mod gdi32;
 pub mod handles;
+pub mod hid;
 pub mod imm32;
 mod log;
 pub mod mmdevapi;
@@ -73,6 +75,7 @@ pub mod process;
 mod scanf;
 pub mod secur32;
 pub mod seh;
+pub mod setupapi;
 pub mod shell32;
 mod slots;
 pub mod stall;
@@ -80,12 +83,14 @@ mod topology;
 pub mod user32;
 pub mod vcruntime140;
 pub mod windowing;
+pub mod winhttp;
 pub mod winrt;
 pub mod ws2_32;
 pub mod xapu;
 pub mod xasync;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xinput;
 pub mod xuser;
 
 pub use api_ms_win_crt_runtime::{nativ64_set_command_line, set_command_line};
@@ -161,6 +166,11 @@ pub static TABLES: &[&[Export]] = &[
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
+    dwmapi::EXPORTS,
+    winhttp::EXPORTS,
+    hid::EXPORTS,
+    setupapi::EXPORTS,
+    xinput::EXPORTS,
     xapu::EXPORTS,
     xgameruntime::EXPORTS,
 ];
