@@ -13,3 +13,8 @@ pub mod decode;
 pub mod disasm;
 pub mod dump;
 pub mod translate;
+
+#[cfg(test)]
+mod exec_tests;
+#[cfg(test)]
+mod harness;

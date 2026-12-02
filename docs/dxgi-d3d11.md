@@ -83,10 +83,24 @@ follow the declarations and signatures (location = register, system values as bu
 shadow registers copied out before each return. Control flow is structured (`if`/`else`, `loop`, `switch`
 with fall-through, `break[c]`, `continue[c]`, `ret[c]`, `discard`). Bit operations (`bfi`, `ubfe`, `ibfe`,
 `bfrev`, `countbits`, `firstbit_*`), `f16tof32`/`f32tof16`, `udiv`, `imul`/`umul` high halves, `swapc`,
-`resinfo`, `bufinfo`, `ld_ms` and `samplepos` (standard positions table) are translated.
-Refused with a reason: geometry/hull/domain programs, SM5.1, subroutines, MS sampling other than `ld_ms`,
-clip/cull distances, indexed inputs/outputs, doubles, `gather4_*` variants but `gather4`, `uaddc`/`usubb`,
-`sampleinfo`, `lod`. Out-of-range buffer accesses are left to the device's robust buffer access.
+`resinfo` (a level past the chain gives zero sizes; `rcpfloat` leaves the level count alone), `bufinfo`,
+`ld_ms`, `samplepos` (standard positions table), `uaddc`/`usubb` (carry and borrow are 0 or 1), `lod`
+(pixel shaders; `(clamped, unclamped)` picked by the texture swizzle), `sampleinfo` (a multisampled
+texture's count, 0 for another texture, the rasterizer's count is specialization constant 0, default 1) and
+the `gather4`, `gather4_c`, `gather4_po`, `gather4_po_c` family are translated. `f32tof16` rounds to nearest
+even (`PackHalf2x16` may truncate and clamp), and out-of-range raw/structured buffer words read as zero and
+drop their writes and atomics (checked against `OpArrayLength`, so no device robustness is needed).
+Float arithmetic follows the device for denormals; `translate_with(.., true)` asks for `DenormFlushToZero`
+(the RTX 2070 reports no support for it).
+Refused with a reason: geometry/hull/domain programs, SM5.1 (register ranges and spaces need descriptor
+arrays), subroutines, MS sampling other than `ld_ms`, clip/cull distances, indexed inputs/outputs, doubles.
+
+Execution tests (`dxbc/exec_tests.rs`, `NATIV64_SPIRV_RUN=1 NATIV64_SPIRV_DEVICE=<name>`): hand-assembled
+programs run on a Vulkan device through `dxbc/harness.rs` (compute dispatch, or a full-screen triangle into an
+RGBA32F target for pixel shaders) and are compared bit for bit with the D3D11 rules computed on the host:
+ALU edge cases, conversions, bit fields, raw/structured/typed UAV access with bounds, atomics, group-shared
+memory, control flow, constant buffers, textures (`ld`, `sample_*`, gathers, offsets, `resinfo`, `lod`) and
+pixel derivatives.
 
 Corpus check (625 carved blobs of one title, 619 compute): parsed 625, translated 625, `spirv-val` clean 625
 (cs 619/619, vs 3/3, ps 3/3).

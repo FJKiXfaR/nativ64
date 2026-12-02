@@ -328,6 +328,7 @@ pub mod ty {
     pub const IMMEDIATE_CONSTANT_BUFFER: u32 = 9;
     pub const OUTPUT_DEPTH: u32 = 12;
     pub const NULL: u32 = 13;
+    pub const RASTERIZER: u32 = 14;
     pub const UAV: u32 = 30;
     pub const TGSM: u32 = 31;
     pub const THREAD_ID: u32 = 32;
