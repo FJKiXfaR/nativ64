@@ -4,8 +4,7 @@
 //! A save happens off the render thread, once no new pipeline appeared for `SAVE_QUIET` (a
 //! compile burst is never interrupted: drivers lock the cache while they serialise it), and
 //! again when the process leaves through `exit` or the cache is dropped. A run ended by `_exit`
-//! or a crash loses what was built since the last save. A cache larger than `MAX_BYTES` is
-//! deleted instead of loaded or written, so it never grows without bound. The file is written beside itself and renamed over, and only the driver keeps
+//! or a crash loses what was built since the last save. The file is written beside itself and renamed over, and only the driver keeps
 //! the data: the copy read from or written to the file is freed at once.
 //!
 //! Where: `$XDG_CACHE_HOME` (default `~/.cache`) `/nativ64/<name>/pipelines.bin`, the name
@@ -23,8 +22,24 @@ use std::time::{Duration, Instant};
 
 /// How long no pipeline must have been created before the cache is saved.
 const SAVE_QUIET: Duration = Duration::from_secs(5);
-/// The largest cache file read or written; a bigger one is deleted and the cache restarts.
-const MAX_BYTES: u64 = 256 << 20;
+/// The largest cache file read, from `NATIV64_PIPELINE_CACHE_MB` (MiB; 8192 when unset).
+///
+/// The cap bounds two costs: the disk the file takes, and reading it at startup (the driver
+/// copies what it is handed). A title's whole pipeline catalog is a few GiB — this title's
+/// offline precompile built 2,726 of its recorded pipelines into 590 MiB, and a playthrough
+/// keeps discovering more — so the old 256 MiB cap deleted a cache the title had itself grown
+/// past it (one run then loaded 0 KiB and recompiled 20–40 s pipelines). The default leaves
+/// room for a whole catalog; set `NATIV64_PIPELINE_CACHE_MB` to bound it as a machine needs.
+fn max_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_PIPELINE_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map_or(8 << 30, |mb| mb << 20)
+    })
+}
 /// How often the saver looks.
 const POLL: Duration = Duration::from_secs(1);
 
@@ -92,20 +107,19 @@ fn read_capped(file: &Path, cap: u64) -> io::Result<Vec<u8>> {
     std::fs::read(file)
 }
 
-/// Writes `data` over `file` unless it exceeds `cap` bytes, in which case `file` is deleted so
-/// the next run starts empty. Returns whether it was written.
+/// Writes `data` over `file` unless it exceeds `cap` bytes. An over-cap cache is not written
+/// (the cap bounds the disk and the load), but the file that is there stays: it is the last
+/// good cache, and deleting it would throw away the compiles already paid for.
 fn write_capped(file: &Path, data: &[u8], cap: u64) -> io::Result<bool> {
     if data.len() as u64 > cap {
         log_once(format!(
-            "the pipeline cache is {} MiB, over the {} MiB limit: {} deleted, not written",
+            "the pipeline cache is {} MiB, over the {} MiB limit (NATIV64_PIPELINE_CACHE_MB): \
+             {} kept as it was, not written",
             data.len() >> 20,
             cap >> 20,
             file.display()
         ));
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => return Ok(false),
-        }
+        return Ok(false);
     }
     replace(file, data).map(|()| true)
 }
@@ -183,7 +197,7 @@ impl Shared {
         // synchronised, so creations may use it meanwhile.
         let data = unsafe { self.device.get_pipeline_cache_data(self.handle) };
         let result = match data {
-            Ok(data) => write_capped(&self.file, &data, MAX_BYTES)
+            Ok(data) => write_capped(&self.file, &data, max_bytes())
                 .map(|written| written.then_some(data.len()))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(format!("vkGetPipelineCacheData: {e}")),
@@ -247,7 +261,7 @@ impl PipelineCache {
         file: PathBuf,
     ) -> Result<PipelineCache, vk::Result> {
         remove_stale_tmp(&file);
-        let mut data = match read_capped(&file, MAX_BYTES) {
+        let mut data = match read_capped(&file, max_bytes()) {
             Ok(d) => d,
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
@@ -406,20 +420,24 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_cache_is_deleted_not_loaded_or_written() {
+    fn an_oversized_cache_is_not_loaded_and_a_save_keeps_the_last_one() {
         let dir = dir("cap");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("pipelines.bin");
         std::fs::write(&file, [1u8; 10]).unwrap();
         assert_eq!(read_capped(&file, 10).unwrap().len(), 10);
+        // reading an over-cap file drops it: the device cannot use it within the cap
         assert!(read_capped(&file, 9).unwrap().is_empty());
         assert!(!file.exists());
 
         assert!(write_capped(&file, &[2u8; 10], 10).unwrap());
         assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
+        // a save that does not fit is skipped, and the last good cache stays (deleting it
+        // would throw away every compile it holds)
         assert!(!write_capped(&file, &[3u8; 11], 10).unwrap());
-        assert!(!file.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         assert!(!write_capped(&file, &[3u8; 11], 10).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

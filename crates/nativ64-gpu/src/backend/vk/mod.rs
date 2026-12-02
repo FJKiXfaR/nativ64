@@ -242,7 +242,9 @@ mod tests {
 /// pipelines read their own code (`s_getpc`: the FSPX upscaler/frame-generation programs), and
 /// saves the cache the game then starts warm from.
 pub fn precompile(dir: &std::path::Path) -> std::result::Result<usize, String> {
-    let gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
+    let mut gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
+    // Load the cache the title's runs use, so the pipelines built here join it.
+    gpu.persist_pipelines();
     let mut draw = draw::DrawState::new(&gpu);
     let built = pdump::build_all(&gpu, &mut draw, dir)?;
     pipeline::report_stats();
