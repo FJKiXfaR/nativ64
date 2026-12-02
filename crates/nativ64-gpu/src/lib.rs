@@ -7,6 +7,7 @@ compile_error!("nativ64-gpu supports Linux x86_64 only");
 pub mod backend;
 pub mod d3d12;
 pub mod d3d12_xs;
+pub mod dx;
 pub mod fx;
 pub mod shader;
 pub mod texture;
@@ -21,6 +22,8 @@ use nativ64::{normalize_module, Export};
 /// One table per Windows module file. Add a new module file here.
 pub static TABLES: &[&[Export]] = &[
     d3d12_xs::EXPORTS,
+    dx::d3d11::EXPORTS,
+    dx::dxgi::EXPORTS,
     xcrdapi::EXPORTS,
     xg_xs::EXPORTS,
     xmem::EXPORTS,
