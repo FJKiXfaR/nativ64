@@ -9936,15 +9936,34 @@ fn full_exec_dpp_right_shifts_keep_their_16_lane_rows() {
 }
 
 #[test]
-fn dpp_row_shifts_under_partial_exec_or_divergence_stay_refused() {
+fn dpp_row_shifts_under_divergence_stay_refused_but_a_narrowed_exec_does_not() {
+    // A narrowed EXEC outside a lane branch is data: every invocation still reaches the row
+    // form, and the lanes the mask leaves out keep their write, so the shift translates and
+    // its enabled lanes read the previous lane.
+    let narrowed = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s4, vcc_lo",
+        "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+    ];
+    assert_eq!(first_cross_lane(&narrowed), "");
+    let (fun, st) = wave_ok(&narrowed);
+    match lane_uses(&narrowed)[0] {
+        LaneUse::RowShift { amount: 1, .. } => {}
+        other => panic!("{other:?}"),
+    }
+    module_of(&fun).unwrap();
+    // In a lane branch the wave diverges and the subgroup shuffle would not be uniform.
     assert_eq!(
         first_cross_lane(&[
             "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
             "s_and_saveexec_b32 s4, vcc_lo",
+            "s_cbranch_execz 3",
+            "s_mov_b32 exec_lo, -1",
             "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
         ]),
         "v_mov_b32 (dpp)"
     );
+    let _ = st;
     // A partial row mask is accepted: the lanes it disables keep their old value, which the
     // emitter selects, and the enabled rows shift as usual.
     let lines = ["v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf"];

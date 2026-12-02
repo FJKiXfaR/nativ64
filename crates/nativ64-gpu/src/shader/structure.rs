@@ -452,7 +452,20 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
     (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m, &spans);
     let sections = wave::sections(f, &spans, &m.slots);
     m.uniform_vals = uniform::uniform_vals(f, &m, &sections);
-    m.lanes = uniform::lane_uses(f, &m, &m.slots);
+    // the instructions a whole-wave section covers: their cooperation is modelled as a
+    // section, so the lane rules do not apply to them individually
+    let in_section: HashSet<usize> = spans
+        .iter()
+        .flat_map(|&(b, a, e)| {
+            let insts = &f.blocks[b].insts;
+            insts
+                .get(a..=e.min(insts.len().saturating_sub(1)))
+                .unwrap_or(&[])
+                .iter()
+                .map(|i| i.instr.at)
+        })
+        .collect();
+    m.lanes = uniform::lane_uses(f, &m, &m.slots, &in_section);
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
     m.lanes.extend(sections);

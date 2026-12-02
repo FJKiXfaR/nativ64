@@ -1260,6 +1260,7 @@ pub(super) fn lane_use(
     inst: &Inst,
     eq_cmps: &[Vec<Src>],
     first_set: &HashSet<Val>,
+    in_section: &HashSet<usize>,
 ) -> Option<LaneUse> {
     let i = &inst.instr;
     let n = i.name();
@@ -1277,14 +1278,23 @@ pub(super) fn lane_use(
             .iter()
             .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
             .collect();
-        // A DPP16 right shift of source 0 by 1..15 lanes within each row of 16 lanes, every
-        // lane of the wave active: any ALU instruction of that form reads its permuted
-        // source 0 and leaves source 1 alone, so the table can run it on the shifted value.
+        // A DPP16 right shift of source 0 by 1..15 lanes within each row of 16 lanes: any ALU
+        // instruction of that form reads its permuted source 0 and leaves source 1 alone, so
+        // the table can run it on the shifted value.
+        //
+        // The row forms used to require the entry EXEC. That is only needed inside a
+        // whole-wave section, whose instructions have to be taken as the section's
+        // cooperation; elsewhere EXEC is data in this translation (every invocation reaches
+        // the instruction) and a lane the mask leaves out only keeps its write, which is what
+        // the console does with a narrowed EXEC. The divergence check below still refuses a
+        // row form under a per-lane branch, where the subgroup shuffle would not be uniform.
+        let whole_or_plain = exec.len() == if f.wave32 { 1 } else { 2 }
+            && exec.iter().all(|(_, s)| exec_word_whole(f, *s));
+        let plain = !in_section.contains(&inst.instr.at);
         if d.kind == crate::shader::gfx10::DppKind::Dpp16
             && (0x111..=0x11f).contains(&d.ctrl)
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
-            && exec.len() == if f.wave32 { 1 } else { 2 }
-            && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
+            && (whole_or_plain || plain)
         {
             return Some(LaneUse::RowShift {
                 amount: (d.ctrl & 15) as u8,
@@ -1302,8 +1312,7 @@ pub(super) fn lane_use(
                 0x101..=0x10f | 0x121..=0x12f | 0x140 | 0x141 | 0x150..=0x15f | 0x160..=0x16f
             )
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
-            && exec.len() == if f.wave32 { 1 } else { 2 }
-            && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
+            && (whole_or_plain || plain)
         {
             return Some(LaneUse::RowOp {
                 ctrl: d.ctrl,
@@ -1560,7 +1569,12 @@ fn reaches_only(f: &Func, v: Val, ok: &HashSet<usize>) -> bool {
 
 /// Items 1-4 for every instruction that is cross-lane by nature: the `LaneUse`s found, by the
 /// byte offset of the instruction.
-pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<usize, LaneUse> {
+pub(super) fn lane_uses(
+    f: &Func,
+    m: &Masks,
+    slots: &HashSet<u16>,
+    in_section: &HashSet<usize>,
+) -> HashMap<usize, LaneUse> {
     let eq = eq_compares(f);
     // `s_ff1` of a mask whose result is only ever the lane of a `v_readlane`
     let reads = count_reads(f);
@@ -1582,7 +1596,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
-            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, in_section) {
                 // a read of a value the lanes of its loop agree on is a copy there
                 if matches!(u, LaneUse::FirstLane)
                     && inst.instr.name().starts_with("v_readfirstlane")
