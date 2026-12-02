@@ -3240,6 +3240,27 @@ fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
 }
 
 #[test]
+fn a_dpp_row_shift_of_a_non_move_source_is_accepted() {
+    // A DPP16 row shift of source 0 on an ALU instruction (not only `v_mov_b32`): every lane
+    // of the wave is active, so the emitter shifts source 0 within each row of 16 and the
+    // table runs the instruction on it (source 1 untouched).
+    for asm in [
+        "v_add_nc_u32 v3, v0, v1 row_shr:1",
+        "v_add_nc_u32 v3, v0, v1 row_shr:1 bound_ctrl:1",
+    ] {
+        let (fun, st) = wave_ok(&[asm]);
+        match lane_uses(&[asm])[0] {
+            LaneUse::RowShift { amount, .. } => assert_eq!(amount, 1, "{asm}"),
+            other => panic!("{asm}: {other:?}"),
+        }
+        // the SPIR-V for the shifted source validates (the value is covered by the wave64
+        // DPP tests of the row shift itself)
+        module_of(&fun).unwrap();
+        let _ = &st;
+    }
+}
+
+#[test]
 fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
     let lines = ["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"];
     let (fun, st) = wave_ok(&lines);

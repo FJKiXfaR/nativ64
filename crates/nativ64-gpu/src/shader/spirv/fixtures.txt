@@ -1405,3 +1405,5 @@ f7ff85bf	s_cbranch_scc1 -9
 0380d4d500010102	v_rcp_f16 v3, v0 clamp
 008030dc00007d04	global_load_dword v4, v[0:1], off
 008034dc00007d05	global_load_dwordx2 v[5:6], v[0:1], off
+fa02064a001101ff	v_add_nc_u32 v3, v0, v1 row_shr:1
+fa02064a001109ff	v_add_nc_u32 v3, v0, v1 row_shr:1 bound_ctrl:1

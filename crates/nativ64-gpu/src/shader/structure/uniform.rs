@@ -1233,8 +1233,10 @@ pub(super) fn lane_use(
             .iter()
             .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
             .collect();
-        if n == "v_mov_b32"
-            && d.kind == crate::shader::gfx10::DppKind::Dpp16
+        // A DPP16 right shift of source 0 by 1..15 lanes within each row of 16 lanes, every
+        // lane of the wave active: any ALU instruction of that form reads its permuted
+        // source 0 and leaves source 1 alone, so the table can run it on the shifted value.
+        if d.kind == crate::shader::gfx10::DppKind::Dpp16
             && (0x111..=0x11f).contains(&d.ctrl)
             && d.row_mask == 15
             && d.bank_mask == 15

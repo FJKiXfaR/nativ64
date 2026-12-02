@@ -1395,21 +1395,29 @@ impl Tr<'_> {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a DPP row shift of something that is not a dword");
                     };
-                    let Some(old) = i
-                        .imps
-                        .iter()
-                        .find(|(r, _)| *r == i.dsts[0].0)
-                        .map(|(_, s)| *s)
-                    else {
-                        return bad("a DPP row shift without its old destination");
+                    // Lanes outside the row keep the destination's previous value unless the
+                    // shift zero-fills (bound_ctrl): read it from its own variable, which is
+                    // always there (a whole-wave instruction has no guard to supply it).
+                    let old = if zero {
+                        self.g.k(0)
+                    } else {
+                        let (reg, val) = i.dsts[0];
+                        let ptr = self.var(reg, self.s.masks.is_mask(val))?;
+                        let tu = self.g.t_u32();
+                        self.g.load(tu, ptr)
                     };
-                    let old = self.read(old)?;
-                    let old = self.bits_of(old);
-                    wave = Wave::Result(Opd::V(if self.s.cooperative {
+                    let shifted = if self.s.cooperative {
                         self.cooperative_row(x, old, amount, zero)?
                     } else {
                         self.row_shift(x, old, amount, zero)?
-                    }));
+                    };
+                    // the table runs the instruction on the permuted source 0 (source 1, if
+                    // any, is untouched by the shift)
+                    if srcs.is_empty() || srcs[0].is_empty() {
+                        return bad("a DPP row shift without a source");
+                    }
+                    srcs[0][0] = Opd::V(shifted);
+                    wave = Wave::Source;
                 }
                 Some(LaneUse::MaskDword) => {
                     let bit = self.mask_bit(&srcs[0]);
