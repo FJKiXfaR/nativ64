@@ -327,6 +327,13 @@ pub mod ty {
     pub const CONSTANT_BUFFER: u32 = 8;
     pub const IMMEDIATE_CONSTANT_BUFFER: u32 = 9;
     pub const OUTPUT_DEPTH: u32 = 12;
+    pub const OUTPUT_CONTROL_POINT_ID: u32 = 22;
+    pub const FORK_INSTANCE_ID: u32 = 23;
+    pub const JOIN_INSTANCE_ID: u32 = 24;
+    pub const INPUT_CONTROL_POINT: u32 = 25;
+    pub const OUTPUT_CONTROL_POINT: u32 = 26;
+    pub const INPUT_PATCH_CONSTANT: u32 = 27;
+    pub const DOMAIN_POINT: u32 = 28;
     pub const NULL: u32 = 13;
     pub const RASTERIZER: u32 = 14;
     pub const UAV: u32 = 30;

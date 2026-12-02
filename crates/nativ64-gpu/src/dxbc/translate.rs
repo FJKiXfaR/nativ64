@@ -1,4 +1,4 @@
-//! SM4/SM5 vertex, pixel and compute programs to SPIR-V (Vulkan 1.2), through the module builder
+//! SM4/SM5 vertex, pixel, compute, hull and domain programs to SPIR-V (Vulkan 1.2), through the module builder
 //! of `shader::spirv`.
 //!
 //! The D3D11 binding model is mapped onto fixed descriptor sets: constant buffers `b#` are
@@ -12,7 +12,7 @@
 //! inputs and interstage values are locations = register numbers; system values are built-ins).
 //! Outputs are written through shadow registers copied out before every return.
 //!
-//! Not translated (refused with the first reason): geometry/hull/domain programs, shader model
+//! Not translated (refused with the first reason): geometry programs, shader model
 //! 5.1, subroutines, multisampled sampling other than `ld_ms`, clip/cull distances, indexed
 //! inputs and outputs, doubles, and the opcodes not listed in `alu`.
 
@@ -46,6 +46,14 @@ pub const SET_SAMPLER: u32 = 2;
 pub const PS_CBUFFER_BASE: u32 = 14;
 pub const PS_TEXTURE_BASE: u32 = 128;
 pub const PS_SAMPLER_BASE: u32 = 16;
+/// Hull and domain programs sit above the pixel stage: 14 constant buffers, 128 resources and
+/// 16 samplers each.
+pub const HS_CBUFFER_BASE: u32 = 28;
+pub const HS_TEXTURE_BASE: u32 = 256;
+pub const HS_SAMPLER_BASE: u32 = 32;
+pub const DS_CBUFFER_BASE: u32 = 42;
+pub const DS_TEXTURE_BASE: u32 = 384;
+pub const DS_SAMPLER_BASE: u32 = 48;
 pub const SET_UAV: u32 = 3;
 /// Binding of the hidden counter of `u#` in `SET_UAV` is `COUNTER_BASE + #`.
 pub const COUNTER_BASE: u32 = 64;
@@ -76,8 +84,75 @@ struct Input {
     kind: InKind,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Vertex,
+    Pixel,
+    Compute,
+    Hull,
+    Domain,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PhaseKind {
+    ControlPoint,
+    Fork,
+    Join,
+}
+
+/// A hull program's phase: a SPIR-V function the entry point calls.
+struct Phase {
+    kind: PhaseKind,
+    fid: u32,
+    instances: u32,
+}
+
+/// Where a patch constant output goes.
+#[derive(Clone, Copy)]
+enum PcOut {
+    /// `TessLevelOuter[i]` (`false`) or `TessLevelInner[i]` (`true`).
+    Level(bool, u32),
+    /// A per-patch `Output` variable of this component type.
+    Loc(u32, K),
+}
+
+/// Tessellation state of a hull or domain program.
+#[derive(Default)]
+struct Tess {
+    in_count: u32,
+    out_count: u32,
+    /// 1 isoline, 2 triangle, 3 quad.
+    domain: u32,
+    /// 1 integer, 2 power of two, 3 fractional odd, 4 fractional even.
+    partition: u32,
+    /// 1 point, 2 line, 3 clockwise triangles, 4 counter-clockwise triangles.
+    prim: u32,
+    /// Control point arrays by register: inputs and (hull) outputs.
+    cp_in: HashMap<u32, (u32, K)>,
+    cp_out: HashMap<u32, (u32, K)>,
+    /// Patch constant inputs of a domain program by register.
+    pc_in: HashMap<u32, (u32, K)>,
+    /// Patch constant outputs of the hull's fork and join phases: a Private `vec4[pc_n]` indexed by
+    /// register (the phases index outputs dynamically), copied out at the end.
+    pc_n: u32,
+    pc_arr: Option<u32>,
+    pc_outs: HashMap<u32, PcOut>,
+    outer: Option<u32>,
+    inner: Option<u32>,
+    inst_var: Option<u32>,
+    invocation: Option<u32>,
+    coord: Option<u32>,
+    phase: Option<PhaseKind>,
+    open: bool,
+    phases: Vec<Phase>,
+    void: u32,
+    fnty: u32,
+}
+
 #[derive(Clone, Copy)]
 enum OutKind {
+    /// An element of a per-control-point output array, at the invocation's index.
+    CpArray(K),
     Vec(K),
     Position,
     /// A scalar built-in (layer, viewport index) written from component x.
@@ -174,6 +249,9 @@ struct Tx<'a> {
     depth_var: Option<u32>,
     pixel: bool,
     compute: bool,
+    stage: Stage,
+    tess: Tess,
+    sig_pc: Vec<SigElement>,
     local_size: [u32; 3],
     /// Instruction being translated.
     cur: usize,
@@ -205,10 +283,12 @@ pub fn translate_with(
     p: &Program,
     flush_denorms: bool,
 ) -> Result<Vec<u32>, Unsupported> {
-    let (pixel, compute) = match p.kind {
-        ProgramKind::Vertex => (false, false),
-        ProgramKind::Pixel => (true, false),
-        ProgramKind::Compute => (false, true),
+    let (pixel, compute, stage) = match p.kind {
+        ProgramKind::Vertex => (false, false, Stage::Vertex),
+        ProgramKind::Pixel => (true, false, Stage::Pixel),
+        ProgramKind::Compute => (false, true, Stage::Compute),
+        ProgramKind::Hull => (false, false, Stage::Hull),
+        ProgramKind::Domain => (false, false, Stage::Domain),
         k => return un(format!("stage {}", k.name())),
     };
     if p.major != 4 && !(p.major == 5 && p.minor == 0) {
@@ -279,6 +359,12 @@ pub fn translate_with(
         depth_var: None,
         pixel,
         compute,
+        stage,
+        tess: Tess::default(),
+        sig_pc: c
+            .signature(b"PCSG")
+            .or_else(|| c.signature(b"PSG1"))
+            .unwrap_or_default(),
         local_size: [1; 3],
         cur: 0,
         bufs: HashMap::default(),
@@ -295,6 +381,33 @@ pub fn translate_with(
 
 impl Tx<'_> {
     // ------------------------------------------------------------------ types and constants
+
+    fn cb_base(&self) -> u32 {
+        match self.stage {
+            Stage::Pixel => PS_CBUFFER_BASE,
+            Stage::Hull => HS_CBUFFER_BASE,
+            Stage::Domain => DS_CBUFFER_BASE,
+            _ => 0,
+        }
+    }
+
+    fn tex_base(&self) -> u32 {
+        match self.stage {
+            Stage::Pixel => PS_TEXTURE_BASE,
+            Stage::Hull => HS_TEXTURE_BASE,
+            Stage::Domain => DS_TEXTURE_BASE,
+            _ => 0,
+        }
+    }
+
+    fn smp_base(&self) -> u32 {
+        match self.stage {
+            Stage::Pixel => PS_SAMPLER_BASE,
+            Stage::Hull => HS_SAMPLER_BASE,
+            Stage::Domain => DS_SAMPLER_BASE,
+            _ => 0,
+        }
+    }
 
     fn scalar(&mut self, k: K) -> u32 {
         match k {
@@ -433,6 +546,9 @@ impl Tx<'_> {
     }
 
     fn declare_input(&mut self, i: &Inst) -> R<()> {
+        if matches!(self.stage, Stage::Hull | Stage::Domain) {
+            return self.declare_tess_input(i);
+        }
         let name = i.name().unwrap_or("");
         let o = &i.operands[0];
         if let (true, ty::THREAD_ID | ty::GROUP_ID | ty::ID_IN_GROUP | ty::ID_IN_GROUP_FLAT) =
@@ -490,7 +606,7 @@ impl Tx<'_> {
                         4 | 7 => self.m.decorate(var, Decoration::NoPerspective, &[]),
                         _ => {}
                     }
-                    if k != K::F {
+                    if k != K::F && i.control & 0xf != 1 {
                         self.m.decorate(var, Decoration::Flat, &[]);
                     }
                 }
@@ -540,6 +656,9 @@ impl Tx<'_> {
     }
 
     fn declare_output(&mut self, i: &Inst) -> R<()> {
+        if self.stage == Stage::Hull {
+            return self.declare_hull_output(i);
+        }
         let name = i.name().unwrap_or("");
         let o = &i.operands[0];
         if o.ty == ty::OUTPUT_DEPTH {
@@ -630,7 +749,7 @@ impl Tx<'_> {
         let var = self.m.global_var(pt, StorageClass::Uniform, None);
         self.m
             .decorate(var, Decoration::DescriptorSet, &[SET_CBUFFER]);
-        let base = if self.pixel { PS_CBUFFER_BASE } else { 0 };
+        let base = self.cb_base();
         self.m.decorate(var, Decoration::Binding, &[slot + base]);
         self.iface.push(var);
         self.cbs.insert(slot, var);
@@ -684,7 +803,7 @@ impl Tx<'_> {
         let var = self.m.global_var(pt, StorageClass::UniformConstant, None);
         self.m
             .decorate(var, Decoration::DescriptorSet, &[SET_TEXTURE]);
-        let base = if self.pixel { PS_TEXTURE_BASE } else { 0 };
+        let base = self.tex_base();
         self.m.decorate(var, Decoration::Binding, &[reg + base]);
         self.iface.push(var);
         self.img_types.insert(var, img);
@@ -744,11 +863,7 @@ impl Tx<'_> {
             0
         };
         let uav = o.ty == ty::UAV;
-        let base = if self.pixel && !uav {
-            PS_TEXTURE_BASE
-        } else {
-            0
-        };
+        let base = if uav { 0 } else { self.tex_base() };
         let var = self.storage_buffer(uav, if uav { SET_UAV } else { SET_TEXTURE }, reg + base);
         self.bufs.insert(
             (o.ty, reg),
@@ -864,7 +979,7 @@ impl Tx<'_> {
         let var = self.m.global_var(pt, StorageClass::UniformConstant, None);
         self.m
             .decorate(var, Decoration::DescriptorSet, &[SET_SAMPLER]);
-        let base = if self.pixel { PS_SAMPLER_BASE } else { 0 };
+        let base = self.smp_base();
         self.m.decorate(var, Decoration::Binding, &[reg + base]);
         self.iface.push(var);
         self.samplers.insert(reg, var);
@@ -950,6 +1065,15 @@ impl Tx<'_> {
                 Some(Index::Imm(r)) => self.temp(*r as u32),
                 _ => return un("indexed temp"),
             },
+            ty::OUTPUT
+                if self.stage == Stage::Hull
+                    && matches!(self.tess.phase, Some(PhaseKind::Fork | PhaseKind::Join)) =>
+            {
+                let Some(ix) = o.indices.first() else {
+                    return un("patch constant output without index");
+                };
+                self.pc_ptr(ix)?
+            }
             ty::OUTPUT => match o.indices.first() {
                 Some(Index::Imm(r)) => match self.outputs.get(&(*r as u32)) {
                     Some(out) => out.shadow,
@@ -1008,6 +1132,13 @@ impl Tx<'_> {
                 };
                 Ok(self.bitcast(v, K::U, K::F, 4))
             }
+            ty::OUTPUT_CONTROL_POINT_ID
+            | ty::FORK_INSTANCE_ID
+            | ty::JOIN_INSTANCE_ID
+            | ty::DOMAIN_POINT
+            | ty::INPUT_CONTROL_POINT
+            | ty::OUTPUT_CONTROL_POINT
+            | ty::INPUT_PATCH_CONSTANT => self.load_tess(o),
             ty::INPUT => {
                 let Some(Index::Imm(r)) = o.indices.first() else {
                     return un("indexed input");
@@ -1798,6 +1929,9 @@ impl Tx<'_> {
     // ------------------------------------------------------------------ control flow
 
     fn epilogue(&mut self) {
+        if self.stage == Stage::Hull && self.tess.phase != Some(PhaseKind::ControlPoint) {
+            return;
+        }
         let v4f = self.vecty(K::F, 4);
         let mut regs: Vec<u32> = self.outputs.keys().copied().collect();
         regs.sort_unstable();
@@ -1807,7 +1941,15 @@ impl Tx<'_> {
                 (o.shadow, o.var, o.kind)
             };
             let v = self.def(Op::Load, v4f, &[shadow]);
+            let mut var = var;
             let v = match kind {
+                OutKind::CpArray(k) => {
+                    let inv = self.invocation_id();
+                    let vt = self.vec_of(k);
+                    let pt = self.ptr(StorageClass::Output, vt);
+                    var = self.def(Op::AccessChain, pt, &[var, inv]);
+                    self.bitcast(v, K::F, k, 4)
+                }
                 OutKind::Vec(k) => self.bitcast(v, K::F, k, 4),
                 OutKind::Position => v,
                 OutKind::Scalar(k) => {
@@ -2003,9 +2145,13 @@ impl Tx<'_> {
         let fnty = self.m.global(Op::TypeFunction, None, &[void]);
         let fid = self.m.id();
         let entry = self.m.id();
-        self.code.extend(inst(Op::Label, &[entry]));
+        let hull = self.stage == Stage::Hull;
+        if hull {
+            self.start_hull(void, fnty);
+        } else {
+            self.code.extend(inst(Op::Label, &[entry]));
+        }
         let prog = self.prog;
-        let mut finished = false;
         for (idx, i) in prog.insts.iter().enumerate() {
             self.cur = idx;
             if !i.valid {
@@ -2014,7 +2160,30 @@ impl Tx<'_> {
             let Some(name) = i.name() else {
                 return un(format!("unknown opcode {}", i.opcode));
             };
+            if hull
+                && !self.tess.open
+                && !name.starts_with("dcl_")
+                && !name.starts_with("hs_")
+                && name != "nop"
+                && name != "customdata"
+            {
+                return un("code outside a hull phase");
+            }
             match name {
+                "hs_decls" | "dcl_hs_max_tessfactor" => {}
+                "hs_control_point_phase" => self.begin_phase(PhaseKind::ControlPoint)?,
+                "hs_fork_phase" => self.begin_phase(PhaseKind::Fork)?,
+                "hs_join_phase" => self.begin_phase(PhaseKind::Join)?,
+                "dcl_input_control_point_count" => self.tess.in_count = i.control & 0x3f,
+                "dcl_output_control_point_count" => self.tess.out_count = i.control & 0x3f,
+                "dcl_tessellator_domain" => self.tess.domain = i.control & 7,
+                "dcl_tessellator_partitioning" => self.tess.partition = i.control & 7,
+                "dcl_tessellator_output_primitive" => self.tess.prim = i.control & 7,
+                "dcl_hs_fork_phase_instance_count" | "dcl_hs_join_phase_instance_count" => {
+                    if let Some(p) = self.tess.phases.last_mut() {
+                        p.instances = i.imm.first().copied().unwrap_or(1).clamp(1, 256);
+                    }
+                }
                 "dcl_globalFlags" | "nop" | "dcl_index_range" => {}
                 "dcl_temps" => self.declare_temps(i.imm.first().copied().unwrap_or(0)),
                 "dcl_indexableTemp" => self.declare_indexable(i)?,
@@ -2061,33 +2230,41 @@ impl Tx<'_> {
                 | "continuec" | "ret" | "retc" | "discard" | "switch" | "case" | "default"
                 | "endswitch" => {
                     if self.control(i)? {
-                        finished = true;
-                        break;
+                        if hull {
+                            self.end_phase()?;
+                        } else {
+                            break;
+                        }
                     }
                 }
                 n if n.starts_with("dcl_") => return un(format!("declaration {n}")),
                 _ => self.alu(i)?,
             }
         }
-        let _ = finished;
-        if !self.term {
-            self.epilogue();
-            self.terminate(Op::Return, &[]);
-        }
-        if !self.frames.is_empty() {
-            return un("unbalanced control flow");
-        }
-        let mut f = Vec::new();
-        f.extend(inst(Op::Function, &[void, fid, 0, fnty]));
-        f.extend(std::mem::take(&mut self.code));
-        f.extend(inst(Op::FunctionEnd, &[]));
-        self.m.add_function(&f);
-        let model = if self.pixel {
-            ExecutionModel::Fragment
-        } else if self.compute {
-            ExecutionModel::GLCompute
+        let fid = if hull {
+            self.end_phase()?;
+            self.hull_main()?
         } else {
-            ExecutionModel::Vertex
+            if !self.term {
+                self.epilogue();
+                self.terminate(Op::Return, &[]);
+            }
+            if !self.frames.is_empty() {
+                return un("unbalanced control flow");
+            }
+            let mut f = Vec::new();
+            f.extend(inst(Op::Function, &[void, fid, 0, fnty]));
+            f.extend(std::mem::take(&mut self.code));
+            f.extend(inst(Op::FunctionEnd, &[]));
+            self.m.add_function(&f);
+            fid
+        };
+        let model = match self.stage {
+            Stage::Pixel => ExecutionModel::Fragment,
+            Stage::Compute => ExecutionModel::GLCompute,
+            Stage::Hull => ExecutionModel::TessellationControl,
+            Stage::Domain => ExecutionModel::TessellationEvaluation,
+            Stage::Vertex => ExecutionModel::Vertex,
         };
         let iface = self.iface.clone();
         self.m.entry_point(model, fid, "main", &iface);
@@ -2102,6 +2279,9 @@ impl Tx<'_> {
             let ls = self.local_size;
             self.m.exec_mode(fid, ExecutionMode::LocalSize, &ls);
         }
+        if matches!(self.stage, Stage::Hull | Stage::Domain) {
+            self.tess_modes(fid)?;
+        }
         if self.pixel {
             self.m.exec_mode(fid, ExecutionMode::OriginUpperLeft, &[]);
             if self.depth_var.is_some() {
@@ -2110,6 +2290,521 @@ impl Tx<'_> {
         }
         let m = std::mem::take(&mut self.m);
         Ok(m.finish())
+    }
+}
+
+// ---------------------------------------------------------------------- tessellation
+
+impl Tx<'_> {
+    /// An `Input`/`Output` array of `n` `vec4` of `k` at `loc` (per control point).
+    fn io_array(&mut self, k: K, n: u32, class: StorageClass, loc: u32) -> u32 {
+        let vt = self.vecty(k, 4);
+        let nc = self.cu(n.max(1));
+        let arr = self.m.global(Op::TypeArray, None, &[vt, nc]);
+        let pt = self.ptr(class, arr);
+        let var = self.m.global_var(pt, class, None);
+        self.m.decorate(var, Decoration::Location, &[loc]);
+        self.iface.push(var);
+        var
+    }
+
+    /// A per-patch `vec4` of `k` at `loc`.
+    fn patch_var(&mut self, k: K, class: StorageClass, loc: u32) -> u32 {
+        let vt = self.vecty(k, 4);
+        let pt = self.ptr(class, vt);
+        let var = self.m.global_var(pt, class, None);
+        self.m.decorate(var, Decoration::Location, &[loc]);
+        self.m.decorate(var, Decoration::Patch, &[]);
+        self.iface.push(var);
+        var
+    }
+
+    fn builtin_input(&mut self, vt: u32, b: BuiltIn) -> u32 {
+        let pt = self.ptr(StorageClass::Input, vt);
+        let var = self.m.global_var(pt, StorageClass::Input, None);
+        self.m.decorate(var, Decoration::BuiltIn, &[b as u32]);
+        self.iface.push(var);
+        var
+    }
+
+    /// The tessellation control invocation index (`gl_InvocationID`), loaded.
+    fn invocation_id(&mut self) -> u32 {
+        let var = match self.tess.invocation {
+            Some(v) => v,
+            None => {
+                let u = self.scalar(K::U);
+                let v = self.builtin_input(u, BuiltIn::InvocationId);
+                self.tess.invocation = Some(v);
+                v
+            }
+        };
+        let u = self.scalar(K::U);
+        self.def(Op::Load, u, &[var])
+    }
+
+    fn tess_level_var(&mut self, inner: bool) -> u32 {
+        if let Some(v) = if inner {
+            self.tess.inner
+        } else {
+            self.tess.outer
+        } {
+            return v;
+        }
+        let f = self.scalar(K::F);
+        let n = self.cu(if inner { 2 } else { 4 });
+        let arr = self.m.global(Op::TypeArray, None, &[f, n]);
+        let pt = self.ptr(StorageClass::Output, arr);
+        let var = self.m.global_var(pt, StorageClass::Output, None);
+        let b = if inner {
+            BuiltIn::TessLevelInner
+        } else {
+            BuiltIn::TessLevelOuter
+        };
+        self.m.decorate(var, Decoration::BuiltIn, &[b as u32]);
+        self.m.decorate(var, Decoration::Patch, &[]);
+        self.iface.push(var);
+        if inner {
+            self.tess.inner = Some(var);
+        } else {
+            self.tess.outer = Some(var);
+        }
+        var
+    }
+
+    fn start_hull(&mut self, void: u32, fnty: u32) {
+        self.tess.void = void;
+        self.tess.fnty = fnty;
+        let u = self.scalar(K::U);
+        let pt = self.ptr(StorageClass::Private, u);
+        let zero = self.cu(0);
+        let v = self.m.global_var(pt, StorageClass::Private, Some(zero));
+        self.iface.push(v);
+        self.tess.inst_var = Some(v);
+        // patch constant outputs are the ones the fork and join phases declare
+        let mut phase = None;
+        let mut n = 0;
+        for i in &self.prog.insts {
+            match i.name() {
+                Some("hs_control_point_phase") => phase = Some(PhaseKind::ControlPoint),
+                Some("hs_fork_phase" | "hs_join_phase") => phase = Some(PhaseKind::Fork),
+                Some("dcl_output" | "dcl_output_siv" | "dcl_output_sgv")
+                    if phase == Some(PhaseKind::Fork) =>
+                {
+                    if let Some(r) = i.operands.first().and_then(|o| o.reg()) {
+                        n = n.max(r + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.tess.pc_n = n;
+    }
+
+    /// The Private `vec4[pc_n]` of the fork and join phases' outputs.
+    fn pc_array(&mut self) -> u32 {
+        if let Some(a) = self.tess.pc_arr {
+            return a;
+        }
+        let v4f = self.vecty(K::F, 4);
+        let n = self.cu(self.tess.pc_n.max(1));
+        let arr = self.m.global(Op::TypeArray, None, &[v4f, n]);
+        let pt = self.ptr(StorageClass::Private, arr);
+        let null = self.m.global(Op::ConstantNull, Some(arr), &[]);
+        let var = self.m.global_var(pt, StorageClass::Private, Some(null));
+        self.iface.push(var);
+        self.tess.pc_arr = Some(var);
+        var
+    }
+
+    /// A pointer to the patch constant register an index names.
+    fn pc_ptr(&mut self, ix: &Index) -> R<u32> {
+        let arr = self.pc_array();
+        let e = self.index_value(ix)?;
+        let v4f = self.vecty(K::F, 4);
+        let pt = self.ptr(StorageClass::Private, v4f);
+        Ok(self.def(Op::AccessChain, pt, &[arr, e]))
+    }
+
+    fn declare_tess_input(&mut self, i: &Inst) -> R<()> {
+        let o = &i.operands[0];
+        match o.ty {
+            ty::INPUT_CONTROL_POINT => {
+                let (Some(Index::Imm(n)), Some(Index::Imm(reg))) =
+                    (o.indices.first(), o.indices.get(1))
+                else {
+                    return un("control point input declaration");
+                };
+                let (n, reg) = (*n as u32, *reg as u32);
+                if !self.tess.cp_in.contains_key(&reg) {
+                    let k = Self::comp_kind(Self::sig(&self.sig_in, reg));
+                    let var = self.io_array(k, n, StorageClass::Input, reg);
+                    self.tess.cp_in.insert(reg, (var, k));
+                }
+            }
+            ty::DOMAIN_POINT => {
+                let t3 = self.vecty(K::F, 3);
+                let v = self.builtin_input(t3, BuiltIn::TessCoord);
+                self.tess.coord = Some(v);
+            }
+            ty::OUTPUT_CONTROL_POINT_ID => {
+                self.invocation_id();
+            }
+            ty::FORK_INSTANCE_ID | ty::JOIN_INSTANCE_ID => {}
+            ty::INPUT_PATCH_CONSTANT if self.stage == Stage::Domain => {
+                let Some(reg) = o.reg() else {
+                    return un("patch constant input declaration");
+                };
+                if !self.tess.pc_in.contains_key(&reg) {
+                    let k = Self::comp_kind(Self::sig(&self.sig_pc, reg));
+                    let var = self.patch_var(k, StorageClass::Input, reg);
+                    self.tess.pc_in.insert(reg, (var, k));
+                }
+            }
+            ty::INPUT_PATCH_CONSTANT => {}
+            n => return un(format!("tessellation input operand type {n}")),
+        }
+        Ok(())
+    }
+
+    fn declare_hull_output(&mut self, i: &Inst) -> R<()> {
+        let name = i.name().unwrap_or("");
+        let o = &i.operands[0];
+        if o.ty != ty::OUTPUT {
+            return un(format!("hull output operand type {}", o.type_name()));
+        }
+        let Some(reg) = o.reg() else {
+            return un("indexed output declaration");
+        };
+        let sv = if name == "dcl_output_siv" || name == "dcl_output_sgv" {
+            i.imm.first().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        match self.tess.phase {
+            Some(PhaseKind::ControlPoint) => {
+                if sv != 0 {
+                    return un(format!("control point output system value {sv}"));
+                }
+                let k = Self::comp_kind(Self::sig(&self.sig_out, reg));
+                let n = self.tess.out_count;
+                let var = self.io_array(k, n, StorageClass::Output, reg);
+                self.tess.cp_out.insert(reg, (var, k));
+                let shadow = self.private_v4();
+                self.outputs.insert(
+                    reg,
+                    Output {
+                        shadow,
+                        var,
+                        kind: OutKind::CpArray(k),
+                    },
+                );
+            }
+            Some(_) => {
+                self.pc_array();
+                let out = match sv {
+                    // quad edges, quad inside, triangle edges, triangle inside, line detail/density
+                    11..=14 => PcOut::Level(false, sv - 11),
+                    15 | 16 => PcOut::Level(true, sv - 15),
+                    17..=19 => PcOut::Level(false, sv - 17),
+                    20 => PcOut::Level(true, 0),
+                    21 => PcOut::Level(false, 1),
+                    22 => PcOut::Level(false, 0),
+                    0 => {
+                        let k = Self::comp_kind(Self::sig(&self.sig_pc, reg));
+                        PcOut::Loc(self.patch_var(k, StorageClass::Output, reg), k)
+                    }
+                    n => return un(format!("patch constant system value {n}")),
+                };
+                if let PcOut::Level(inner, _) = out {
+                    self.tess_level_var(inner);
+                }
+                self.tess.pc_outs.insert(reg, out);
+            }
+            None => return un("output declared outside a hull phase"),
+        }
+        Ok(())
+    }
+
+    /// Control point, patch constant, instance id and domain point operands as a `vec4` of float bits.
+    fn load_tess(&mut self, o: &Operand) -> R<u32> {
+        let v4f = self.vecty(K::F, 4);
+        match o.ty {
+            ty::OUTPUT_CONTROL_POINT_ID | ty::FORK_INSTANCE_ID | ty::JOIN_INSTANCE_ID => {
+                let x = if o.ty == ty::OUTPUT_CONTROL_POINT_ID {
+                    self.invocation_id()
+                } else {
+                    let Some(var) = self.tess.inst_var else {
+                        return un("instance id outside a hull program");
+                    };
+                    let u = self.scalar(K::U);
+                    self.def(Op::Load, u, &[var])
+                };
+                let z = self.cu(0);
+                let v = self.construct(K::U, &[x, z, z, z]);
+                Ok(self.bitcast(v, K::U, K::F, 4))
+            }
+            ty::DOMAIN_POINT => {
+                let Some(var) = self.tess.coord else {
+                    return un("undeclared domain point");
+                };
+                let t3 = self.vecty(K::F, 3);
+                let v = self.def(Op::Load, t3, &[var]);
+                let z = self.cf(0.0);
+                let (x, y, w) = (
+                    self.extract(v, K::F, 0),
+                    self.extract(v, K::F, 1),
+                    self.extract(v, K::F, 2),
+                );
+                Ok(self.construct(K::F, &[x, y, w, z]))
+            }
+            ty::INPUT_CONTROL_POINT | ty::OUTPUT_CONTROL_POINT => {
+                let out = o.ty == ty::OUTPUT_CONTROL_POINT;
+                let (Some(cp), Some(Index::Imm(reg))) = (o.indices.first(), o.indices.get(1))
+                else {
+                    return un("control point operand");
+                };
+                let reg = *reg as u32;
+                let map = if out {
+                    &self.tess.cp_out
+                } else {
+                    &self.tess.cp_in
+                };
+                let Some(&(var, k)) = map.get(&reg) else {
+                    return un("undeclared control point register");
+                };
+                let ix = self.index_value(cp)?;
+                let vt = self.vecty(k, 4);
+                let pt = self.ptr(
+                    if out {
+                        StorageClass::Output
+                    } else {
+                        StorageClass::Input
+                    },
+                    vt,
+                );
+                let p = self.def(Op::AccessChain, pt, &[var, ix]);
+                let v = self.def(Op::Load, vt, &[p]);
+                Ok(self.bitcast(v, k, K::F, 4))
+            }
+            _ => {
+                // a patch constant input
+                if self.stage == Stage::Hull {
+                    let Some(ix) = o.indices.first() else {
+                        return un("patch constant operand");
+                    };
+                    let p = self.pc_ptr(ix)?;
+                    return Ok(self.def(Op::Load, v4f, &[p]));
+                }
+                let Some(reg) = o.reg() else {
+                    return un("indexed patch constant input");
+                };
+                let Some(&(var, k)) = self.tess.pc_in.get(&reg) else {
+                    return un("undeclared patch constant input");
+                };
+                let vt = self.vecty(k, 4);
+                let v = self.def(Op::Load, vt, &[var]);
+                Ok(self.bitcast(v, k, K::F, 4))
+            }
+        }
+    }
+
+    /// Opens a hull phase: its own function, registers fresh.
+    fn begin_phase(&mut self, kind: PhaseKind) -> R<()> {
+        self.end_phase()?;
+        let fid = self.m.id();
+        let entry = self.m.id();
+        self.code = inst(Op::Label, &[entry]);
+        self.term = false;
+        self.temps.clear();
+        self.indexable.clear();
+        self.tess.phase = Some(kind);
+        self.tess.open = true;
+        self.tess.phases.push(Phase {
+            kind,
+            fid,
+            instances: 1,
+        });
+        Ok(())
+    }
+
+    fn end_phase(&mut self) -> R<()> {
+        if !self.tess.open {
+            return Ok(());
+        }
+        if !self.term {
+            self.epilogue();
+            self.terminate(Op::Return, &[]);
+        }
+        if !self.frames.is_empty() {
+            return un("unbalanced control flow");
+        }
+        let fid = self.tess.phases.last().map_or(0, |p| p.fid);
+        let mut f = Vec::new();
+        f.extend(inst(
+            Op::Function,
+            &[self.tess.void, fid, 0, self.tess.fnty],
+        ));
+        f.extend(std::mem::take(&mut self.code));
+        f.extend(inst(Op::FunctionEnd, &[]));
+        self.m.add_function(&f);
+        self.tess.open = false;
+        self.term = false;
+        Ok(())
+    }
+
+    /// With no control point phase the hull passes its input control points through.
+    fn passthrough(&mut self) {
+        let elems = self.sig_out.clone();
+        let (n_in, n_out) = (self.tess.in_count, self.tess.out_count);
+        let inv = self.invocation_id();
+        let last = self.cu(n_in.saturating_sub(1));
+        let u = self.scalar(K::U);
+        let src = self.ext(u, GLSL_UMIN, &[inv, last]);
+        let mut done = HashSet::default();
+        for e in elems {
+            let reg = e.register;
+            if !done.insert(reg) {
+                continue;
+            }
+            let k = Self::comp_kind(Some(&e));
+            let vin = match self.tess.cp_in.get(&reg) {
+                Some(&(v, _)) => v,
+                None => {
+                    let v = self.io_array(k, n_in, StorageClass::Input, reg);
+                    self.tess.cp_in.insert(reg, (v, k));
+                    v
+                }
+            };
+            let vout = self.io_array(k, n_out, StorageClass::Output, reg);
+            self.tess.cp_out.insert(reg, (vout, k));
+            let vt = self.vecty(k, 4);
+            let (pi, po) = (
+                self.ptr(StorageClass::Input, vt),
+                self.ptr(StorageClass::Output, vt),
+            );
+            let a = self.def(Op::AccessChain, pi, &[vin, src]);
+            let v = self.def(Op::Load, vt, &[a]);
+            let b = self.def(Op::AccessChain, po, &[vout, inv]);
+            self.push(Op::Store, &[b, v]);
+        }
+    }
+
+    /// The entry point: the control point phase (or the pass-through), a barrier, then the fork and
+    /// join phases and the patch constants by invocation 0.
+    fn hull_main(&mut self) -> R<u32> {
+        let void = self.tess.void;
+        let fid = self.m.id();
+        let entry = self.m.id();
+        self.code = inst(Op::Label, &[entry]);
+        self.term = false;
+        let phases: Vec<(PhaseKind, u32, u32)> = self
+            .tess
+            .phases
+            .iter()
+            .map(|p| (p.kind, p.fid, p.instances))
+            .collect();
+        if let Some(&(_, f, _)) = phases.iter().find(|p| p.0 == PhaseKind::ControlPoint) {
+            self.def(Op::FunctionCall, void, &[f]);
+        } else if self.tess.out_count > 0 {
+            self.passthrough();
+        }
+        let later: Vec<_> = phases
+            .iter()
+            .filter(|p| p.0 != PhaseKind::ControlPoint)
+            .copied()
+            .collect();
+        if !later.is_empty() {
+            let (exec, mem, sem) = (self.cu(2), self.cu(4), self.cu(0));
+            self.push(Op::ControlBarrier, &[exec, mem, sem]);
+            let inv = self.invocation_id();
+            let zero = self.cu(0);
+            let b = self.boolty(1);
+            let c = self.def(Op::IEqual, b, &[inv, zero]);
+            let (then, merge) = (self.m.id(), self.m.id());
+            self.push(Op::SelectionMerge, &[merge, 0]);
+            self.terminate(Op::BranchConditional, &[c, then, merge]);
+            self.label(then);
+            let inst_var = self.tess.inst_var.unwrap_or(0);
+            for (_, f, n) in &later {
+                for k in 0..*n {
+                    let kc = self.cu(k);
+                    self.push(Op::Store, &[inst_var, kc]);
+                    self.def(Op::FunctionCall, void, &[*f]);
+                }
+            }
+            self.copy_patch_constants();
+            self.label(merge);
+        }
+        self.terminate(Op::Return, &[]);
+        let mut f = Vec::new();
+        f.extend(inst(Op::Function, &[void, fid, 0, self.tess.fnty]));
+        f.extend(std::mem::take(&mut self.code));
+        f.extend(inst(Op::FunctionEnd, &[]));
+        self.m.add_function(&f);
+        Ok(fid)
+    }
+
+    fn copy_patch_constants(&mut self) {
+        let Some(arr) = self.tess.pc_arr else { return };
+        let mut regs: Vec<(u32, PcOut)> = self.tess.pc_outs.iter().map(|(r, o)| (*r, *o)).collect();
+        regs.sort_unstable_by_key(|r| r.0);
+        let v4f = self.vecty(K::F, 4);
+        let pp = self.ptr(StorageClass::Private, v4f);
+        for (r, out) in regs {
+            let idx = self.cu(r);
+            let p = self.def(Op::AccessChain, pp, &[arr, idx]);
+            let v = self.def(Op::Load, v4f, &[p]);
+            match out {
+                PcOut::Level(inner, i) => {
+                    let var = self.tess_level_var(inner);
+                    let x = self.extract(v, K::F, 0);
+                    let f = self.scalar(K::F);
+                    let pt = self.ptr(StorageClass::Output, f);
+                    let ci = self.cu(i);
+                    let dst = self.def(Op::AccessChain, pt, &[var, ci]);
+                    self.push(Op::Store, &[dst, x]);
+                }
+                PcOut::Loc(var, k) => {
+                    let v = self.bitcast(v, K::F, k, 4);
+                    self.push(Op::Store, &[var, v]);
+                }
+            }
+        }
+    }
+
+    /// Capability and execution modes of a hull or domain program.
+    fn tess_modes(&mut self, fid: u32) -> R<()> {
+        self.m.capability(Capability::Tessellation);
+        let t = &self.tess;
+        let dom = match t.domain {
+            1 => ExecutionMode::Isolines,
+            2 => ExecutionMode::Triangles,
+            3 => ExecutionMode::Quads,
+            n => return un(format!("tessellator domain {n}")),
+        };
+        let mut modes: Vec<(ExecutionMode, Vec<u32>)> = vec![(dom, vec![])];
+        if self.stage == Stage::Hull {
+            modes.push((ExecutionMode::OutputVertices, vec![t.out_count.max(1)]));
+            modes.push((
+                match t.partition {
+                    1 | 2 => ExecutionMode::SpacingEqual,
+                    3 => ExecutionMode::SpacingFractionalOdd,
+                    4 => ExecutionMode::SpacingFractionalEven,
+                    n => return un(format!("tessellator partitioning {n}")),
+                },
+                vec![],
+            ));
+            match t.prim {
+                1 => modes.push((ExecutionMode::PointMode, vec![])),
+                3 => modes.push((ExecutionMode::VertexOrderCw, vec![])),
+                4 => modes.push((ExecutionMode::VertexOrderCcw, vec![])),
+                _ => {}
+            }
+        }
+        for (m, a) in modes {
+            self.m.exec_mode(fid, m, &a);
+        }
+        Ok(())
     }
 }
 
@@ -3522,6 +4217,155 @@ mod tests {
             op(62, 0, &[], &[]),
         ]);
         run(5, 5, &p).unwrap();
+    }
+
+    /// (execution model, execution modes with their operands) of the first entry point.
+    fn entry_of(w: &[u32]) -> (u32, Vec<(u32, Vec<u32>)>) {
+        let (mut model, mut modes) = (u32::MAX, Vec::new());
+        let mut at = 5;
+        while at < w.len() {
+            let (n, o) = ((w[at] >> 16) as usize, w[at] & 0xffff);
+            match o {
+                15 => model = w[at + 1],
+                16 => modes.push((w[at + 2], w[at + 3..at + n].to_vec())),
+                _ => {}
+            }
+            at += n.max(1);
+        }
+        (model, modes)
+    }
+
+    fn has_capability(w: &[u32], cap: u32) -> bool {
+        let mut at = 5;
+        while at < w.len() {
+            let (n, o) = ((w[at] >> 16) as usize, w[at] & 0xffff);
+            if o == 17 && w[at + 1] == cap {
+                return true;
+            }
+            at += n.max(1);
+        }
+        false
+    }
+
+    fn hull_decls(domain: u32, partition: u32, prim: u32) -> Vec<Vec<u32>> {
+        vec![
+            op(113, 0, &[], &[]),
+            op(147, 3, &[], &[]),
+            op(148, 3, &[], &[]),
+            op(149, domain, &[], &[]),
+            op(150, partition, &[], &[]),
+            op(151, prim, &[], &[]),
+        ]
+    }
+
+    #[test]
+    fn hull_fork_phase_writes_tessellation_levels() {
+        let mut p = hull_decls(2, 3, 4);
+        p.extend([
+            op(115, 0, &[], &[]),
+            op(153, 0, &[], &[3]),
+            op(95, 0, &[&mask(23, 1, &[])], &[]),
+            op(103, 0, &[&mask(2, 1, &[0])], &[17]),
+            op(103, 0, &[&mask(2, 1, &[1])], &[18]),
+            op(103, 0, &[&mask(2, 1, &[2])], &[19]),
+            op(103, 0, &[&mask(2, 1, &[3])], &[20]),
+            op(104, 0, &[], &[1]),
+            // mov r0.x, vForkInstanceID.x ; mov o0.x, l(2.0) ; mov o3.x, l(3.0)
+            op(54, 0, &[&mask(0, 1, &[0]), &swz(23, [0; 4], &[])], &[]),
+            op(54, 0, &[&mask(2, 1, &[0]), &imm4([2f32.to_bits(); 4])], &[]),
+            op(54, 0, &[&mask(2, 1, &[3]), &imm4([3f32.to_bits(); 4])], &[]),
+            op(62, 0, &[], &[]),
+        ]);
+        let w = run(3, 5, &p).unwrap();
+        assert!(has_capability(&w, 3)); // Tessellation
+        let (model, modes) = entry_of(&w);
+        assert_eq!(model, 1); // TessellationControl
+        let has = |m: u32, a: &[u32]| modes.iter().any(|x| x.0 == m && x.1 == a);
+        assert!(has(22, &[])); // Triangles
+        assert!(has(26, &[3])); // OutputVertices 3
+        assert!(has(3, &[])); // SpacingFractionalOdd
+        assert!(has(5, &[])); // VertexOrderCcw
+    }
+
+    #[test]
+    fn hull_control_point_phase_and_quad_levels() {
+        let mut p = hull_decls(3, 1, 3);
+        p.extend([
+            op(114, 0, &[], &[]),
+            op(95, 0, &[&mask(25, 0xf, &[3, 0])], &[]),
+            op(101, 0, &[&mask(2, 0xf, &[0])], &[]),
+            // mov o0.xyzw, vicp[1][0].xyzw
+            op(
+                54,
+                0,
+                &[&mask(2, 0xf, &[0]), &swz(25, [0, 1, 2, 3], &[1, 0])],
+                &[],
+            ),
+            op(62, 0, &[], &[]),
+            op(115, 0, &[], &[]),
+            op(103, 0, &[&mask(2, 1, &[0])], &[11]),
+            op(103, 0, &[&mask(2, 1, &[1])], &[12]),
+            op(103, 0, &[&mask(2, 1, &[2])], &[13]),
+            op(103, 0, &[&mask(2, 1, &[3])], &[14]),
+            op(103, 0, &[&mask(2, 1, &[4])], &[15]),
+            op(103, 0, &[&mask(2, 1, &[5])], &[16]),
+            // mov o4.x, vocp[0][0].x
+            op(54, 0, &[&mask(2, 1, &[4]), &swz(26, [0; 4], &[0, 0])], &[]),
+            op(62, 0, &[], &[]),
+        ]);
+        let w = run(3, 5, &p).unwrap();
+        let (model, modes) = entry_of(&w);
+        assert_eq!(model, 1);
+        assert!(modes.iter().any(|m| m.0 == 24)); // Quads
+        assert!(modes.iter().any(|m| m.0 == 1)); // SpacingEqual
+        assert!(modes.iter().any(|m| m.0 == 4)); // VertexOrderCw
+    }
+
+    #[test]
+    fn domain_program_reads_control_points_and_the_domain_point() {
+        let p = vec![
+            op(149, 3, &[], &[]),
+            op(147, 3, &[], &[]),
+            op(95, 0, &[&mask(28, 7, &[])], &[]),
+            op(95, 0, &[&mask(25, 0xf, &[3, 0])], &[]),
+            op(103, 0, &[&mask(2, 0xf, &[0])], &[1]),
+            // mov o0.xyzw, vicp[1][0].xyzw ; mov o0.x, vDomain.y
+            op(
+                54,
+                0,
+                &[&mask(2, 0xf, &[0]), &swz(25, [0, 1, 2, 3], &[1, 0])],
+                &[],
+            ),
+            op(54, 0, &[&mask(2, 1, &[0]), &swz(28, [1; 4], &[])], &[]),
+            op(62, 0, &[], &[]),
+        ];
+        let w = run(4, 5, &p).unwrap();
+        assert!(has_capability(&w, 3));
+        let (model, modes) = entry_of(&w);
+        assert_eq!(model, 2); // TessellationEvaluation
+        assert!(modes.iter().any(|m| m.0 == 24)); // Quads
+    }
+
+    #[test]
+    fn tessellation_stages_use_their_own_binding_bases() {
+        // dcl_constantbuffer cb1[4] in a hull and a domain program: bindings 29 and 43
+        let cb = op(89, 0, &[&swz(8, [0, 1, 2, 3], &[1, 4])], &[]);
+        let mut hull = hull_decls(2, 1, 3);
+        hull.extend([cb.clone(), op(115, 0, &[], &[]), op(62, 0, &[], &[])]);
+        let w = run(3, 5, &hull).unwrap();
+        assert!(crate::backend::vk::dxrender::scan_bindings(&w)
+            .iter()
+            .any(|u| u.0 == 0 && u.1 == 29));
+        let dom = vec![
+            op(149, 2, &[], &[]),
+            op(147, 3, &[], &[]),
+            cb,
+            op(62, 0, &[], &[]),
+        ];
+        let w = run(4, 5, &dom).unwrap();
+        assert!(crate::backend::vk::dxrender::scan_bindings(&w)
+            .iter()
+            .any(|u| u.0 == 0 && u.1 == 43));
     }
 
     #[test]
