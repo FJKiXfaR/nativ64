@@ -19,7 +19,7 @@ pub fn enter_replay_mode() {
     REPLAY.store(true, Ordering::Relaxed);
 }
 
-pub(super) fn replay_mode() -> bool {
+pub fn replay_mode() -> bool {
     REPLAY.load(Ordering::Relaxed)
 }
 

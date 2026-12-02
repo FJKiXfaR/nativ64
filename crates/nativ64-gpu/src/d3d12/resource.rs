@@ -141,10 +141,18 @@ pub(crate) unsafe fn info_of(ptr: *mut c_void) -> Option<(ResourceDesc, u64)> {
     Some((d.desc, d.address))
 }
 
-/// Whether 8 bytes at `ptr` are readable (so reading them cannot fault). `mincore` is not enough:
-/// it also accepts a reserved `PROT_NONE` range (the frame replay reserves the title's address
-/// ranges before filling them), so the read itself is tried, through the kernel.
+/// Whether 8 bytes at `ptr` can be read without faulting. Live, a page that `mincore` reports
+/// is enough: the pointers come from our own allocations, never from a range the title
+/// decommitted. In replay mode the title's address ranges are reserved `PROT_NONE` before they
+/// are filled, which `mincore` accepts, so the read itself is tried through the kernel (a
+/// syscall that copies, so kept off the live path).
 fn mapped(ptr: *mut c_void) -> bool {
+    if !crate::backend::vk::replay_mode() {
+        let page = ptr as usize & !4095;
+        let mut v = 0u8;
+        // SAFETY: `mincore` only reports on the page, whatever its address.
+        return unsafe { libc::mincore(page as *mut c_void, 1, &mut v) == 0 };
+    }
     let mut word = 0u64;
     let local = libc::iovec {
         iov_base: std::ptr::addr_of_mut!(word).cast(),
