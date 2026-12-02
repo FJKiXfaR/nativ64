@@ -334,7 +334,7 @@ impl Live {
 }
 
 /// Bytes of one texel of the depth aspect of a depth format.
-fn depth_bytes(f: vk::Format) -> u32 {
+pub(super) fn depth_bytes(f: vk::Format) -> u32 {
     match f {
         vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => 2,
         _ => 4,

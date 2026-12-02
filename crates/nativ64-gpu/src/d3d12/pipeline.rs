@@ -344,6 +344,11 @@ pub fn snapshot_pipeline(obj: usize) -> Option<PipelineCapture> {
     })
 }
 
+/// The bytes [`restore_pipeline`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<PipelineData>::block_size()
+}
+
 /// Recreates a pipeline at its captured address with its captured serial; never released.
 /// NULL when the address cannot hold an object. (The shader log is not told of it: that is
 /// for the title's own creations.)

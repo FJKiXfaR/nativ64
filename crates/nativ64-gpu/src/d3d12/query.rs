@@ -80,6 +80,11 @@ pub fn snapshot_query_heap(obj: usize) -> Option<QueryHeapCapture> {
     Some(QueryHeapCapture { obj, desc: d.desc })
 }
 
+/// The bytes [`restore_query_heap`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<QueryHeapData>::block_size()
+}
+
 /// Recreates a query heap at its captured address; never released. NULL when the address
 /// cannot hold an object.
 ///

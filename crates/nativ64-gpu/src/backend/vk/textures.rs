@@ -1359,7 +1359,8 @@ impl<'g> VkBackend<'g> {
             if self.tex.wanted.contains(&i) {
                 continue;
             }
-            let room = !self.extra_full && self.tex.staged - start < EXTRA_UPLOAD;
+            let room = !self.extra_full
+                && (super::restore::replay_mode() || self.tex.staged - start < EXTRA_UPLOAD);
             match self.tex.entries.get(i as usize) {
                 Some(&Entry::Texture { res, .. }) if done.insert(res) => {
                     let Some((desc, address)) = info_of_checked(res as *mut _) else {

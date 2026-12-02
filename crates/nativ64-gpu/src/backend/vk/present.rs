@@ -196,6 +196,9 @@ pub fn note_timed_dump(frame: u64) {
 /// `NATIV64_DUMP_EVERY_S=<s>` the 1, 2, 4, ... and every 60th frame schedule gives way to one
 /// frame every `s` seconds of wall time (runs on a hidden workspace still get pictures).
 pub fn dump_wanted(frame: u64) -> bool {
+    if super::restore::replay_mode() {
+        return true;
+    }
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("NATIV64_DUMP_EVERY")

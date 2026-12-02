@@ -220,6 +220,11 @@ pub fn snapshot_resource(obj: usize) -> Option<ResourceCapture> {
     })
 }
 
+/// The bytes [`restore_resource`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<ResourceData>::block_size()
+}
+
 /// Recreates a resource at its captured address (see [`XObject::create_at`]); it owns no
 /// memory and is never released. NULL when the address cannot hold an object.
 ///

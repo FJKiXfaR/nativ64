@@ -12,7 +12,8 @@
 //! [`MAX_BYTES`] per submission.
 //!
 //! The arm file may hold pass numbers (`12,40`): those passes keep every row and also write
-//! each of their images as a PNG (values clamped to 0..1, alpha ignored).
+//! each of their images as a PNG (values clamped to 0..1, alpha ignored). `all` does it for
+//! every pass.
 
 use ash::{vk, Device};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -270,6 +271,8 @@ struct Group {
 pub(super) struct PassMap {
     active: bool,
     full: HashSet<u32>,
+    /// Every pass keeps every row and writes its images (the arm file says `all`).
+    full_all: bool,
     next: u32,
     lines: Vec<Line>,
     group: Option<Group>,
@@ -724,7 +727,7 @@ impl VkBackend<'_> {
         } else {
             4
         };
-        let full = self.pm.full.contains(&pass);
+        let full = self.pm.full_all || self.pm.full.contains(&pass);
         let rows = sample_rows(h, full);
         let stride = (u64::from(w) * u64::from(bytes)).next_multiple_of(u64::from(bytes) * 4);
         let size = stride * rows.len() as u64;
@@ -1156,11 +1159,19 @@ impl VkBackend<'_> {
         let arm = dir.join("arm");
         if let Ok(text) = std::fs::read_to_string(&arm) {
             if std::fs::remove_file(&arm).is_ok() {
-                let _ = std::fs::create_dir_all(dir);
-                self.pm.active = true;
-                self.pm.full = parse_full(&text);
+                self.pass_map_arm_now(&text);
             }
         }
+    }
+
+    /// Maps the next frame whole, as an arm file holding `text` would: pass numbers, or `all`.
+    /// Does nothing without `NATIV64_PASS_MAP`.
+    pub(super) fn pass_map_arm_now(&mut self, text: &str) {
+        let Some(dir) = dir() else { return };
+        let _ = std::fs::create_dir_all(dir);
+        self.pm.active = true;
+        self.pm.full = parse_full(text);
+        self.pm.full_all = text.contains("all");
     }
 
     #[cfg(test)]

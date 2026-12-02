@@ -98,6 +98,11 @@ pub fn snapshot_command_signature(obj: usize) -> Option<CommandSignatureCapture>
     })
 }
 
+/// The bytes [`restore_command_signature`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<CommandSignatureData>::block_size()
+}
+
 /// Recreates a command signature at its captured address; never released. NULL when the
 /// address cannot hold an object.
 ///

@@ -263,6 +263,12 @@ impl<T> XObject<T> {
         unsafe { std::ptr::addr_of_mut!((*block).vtbl) as *mut c_void }
     }
 
+    /// The bytes of the whole block (prefix, table pointer, data) of an object of this type:
+    /// what [`XObject::create_at`] writes, from `obj_addr - PREFIX_SIZE`.
+    pub const fn block_size() -> usize {
+        size_of::<Block<T>>()
+    }
+
     /// Whether [`XObject::create_at`] can build an object at `obj_addr`: the block would start
     /// aligned. Callers whose data has a destructor check this before making the data.
     pub fn placeable(obj_addr: usize) -> bool {

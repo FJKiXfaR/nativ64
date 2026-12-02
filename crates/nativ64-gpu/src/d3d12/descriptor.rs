@@ -208,6 +208,11 @@ pub fn snapshot_heap(obj: usize) -> Option<HeapCapture> {
     })
 }
 
+/// The bytes [`restore_heap`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<DescriptorHeapData>::block_size()
+}
+
 /// Recreates a descriptor heap at its captured address, over memory it does not own: `start`
 /// unchanged (the replay has mapped it), registered in [`heap_ranges`] with its captured
 /// memory range, and, for views and samplers, as a root of the sweep. Never released. NULL

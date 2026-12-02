@@ -89,6 +89,11 @@ pub fn snapshot_root_signature(obj: usize) -> Option<RootSignatureCapture> {
     })
 }
 
+/// The bytes [`restore_root_signature`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<RootSignatureData>::block_size()
+}
+
 /// Recreates a root signature at its captured address; never released. NULL when the address
 /// cannot hold an object.
 ///
