@@ -4375,7 +4375,15 @@ impl<'a> Tr<'a> {
                 .barrier_flow
                 .get_or_insert_with(|| crate::shader::structure::workgroup_flow(f, s));
             if !flow.get(self.cur_block).copied().unwrap_or(false) {
-                return refuse("s_barrier under a per-lane branch");
+                let branch = self.lane_if_blocks.last().copied();
+                let at = branch.map_or(0, |b| self.f.blocks[b].at);
+                let why = branch
+                    .and_then(|b| s.quad_blockers.get(&b))
+                    .or(s.quad_blocker.as_ref())
+                    .map_or("none recorded", String::as_str);
+                return refuse(&format!(
+                    "s_barrier under a per-lane branch (at +{at:#x}) that could not be made group-wide: {why}"
+                ));
             }
         }
         // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory

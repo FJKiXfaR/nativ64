@@ -2687,7 +2687,7 @@ and linear execution mode once per entry point. The older ash NV feature struct
 is an ABI alias of the KHR struct. The group must contain a multiple of four
 invocations. A lane-dependent branch (typically an EXEC test around the
 sample) is promoted to `BranchKind::Quad` when its region has no scalar side
-effect, no `s_barrier` and no cross-lane operation (`structure::quad_branches`,
+effect, no `s_barrier` and no cross-lane operation (`structure::subgroup_branches`,
 called for compute programs that contain an implicit-derivative sample): every
 invocation of the host subgroup takes it on `any(bit)`, which is exactly the
 console's EXEC branch semantics, so every member of a quad reaches the sample
@@ -2704,6 +2704,42 @@ which the linear group reproduces). Unsupported devices and partial quads have
 separate refusal messages. Implicit mesh derivatives remain refused
 because mesh derivative support and the console lane mapping are not established.
 Explicit LOD/gradient samples remain independent of this feature.
+
+#### Barriers and first-lane reads under an EXEC branch
+
+The same promotion serves an `s_barrier` that `workgroup_flow` cannot prove in
+group-uniform flow (typically `v_cmpx gid < count; s_cbranch_execz <end>`
+around a whole compute or mesh program). On the console that branch is an EXEC
+branch: a wave enters when one lane is active, and a wave that skips to its end
+no longer holds the barrier back. `subgroup_branches` takes, in order:
+
+- `BranchKind::Quad` when the workgroup is one console wave and one host
+  subgroup (`group <= min(wave, subgroup)`): `any(bit)` over the subgroup is the
+  whole group's decision, so the barrier is in uniform flow (`workgroup_flow`
+  counts such a branch as uniform).
+- `BranchKind::Enter` for a compute program in a group of several subgroups,
+  host subgroup = console wave, when the branch is a forward skip to its join
+  and nothing from the join to the end writes memory, exports or meets a
+  barrier: every invocation enters (the branch is never taken), vector work
+  stays under `active`, and an invocation whose whole console wave skipped only
+  computes values nobody reads, then meets the barrier like the console's
+  finished wave would not hold it.
+
+Either way the region must have no scalar side effect (scalar store or atomic,
+`s_sendmsg`, `s_trap`, `s_dcache_wb`); a waterfall `v_readfirstlane` (the
+invocation's own value) is accepted. When the host subgroup is the console wave,
+first-lane reads are exact too: `v_readfirstlane` of a lane-varying value takes
+the first invocation whose console EXEC bit is set (`subgroupBallot` +
+`findLSB` over the tracked EXEC predicate, even where the instruction itself
+needs no guard), `s_ff1` of a lane mask takes the first set bit of the mask
+(VOPC results are written 0 for EXEC-off lanes as on the console), and
+`v_readlane` with a uniform lane reads that lane. Mask words rebuilt from every
+lane (`MaskFirst`, `MaskWord`) stay refused. Otherwise the barrier refusal names
+the branch and its blocker: `s_barrier under a per-lane branch (at +0x..) that
+could not be made group-wide: <instruction> at +0x.. (<why>)`. Bounded
+inexactness: in an invocation of a skipped console wave, a first-lane read with
+no EXEC bit set returns the first host invocation's register (its result is
+never visible).
 
 Sources: [SPV_KHR_compute_shader_derivatives](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_compute_shader_derivatives.html),
 [Vulkan derivative feature aliases](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.html)

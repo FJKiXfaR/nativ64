@@ -7324,9 +7324,10 @@ pub(crate) mod stage {
                 vec![
                     "v_cmp_eq_u32 vcc, 0, v0",
                     "s_and_saveexec_b64 s[10:11], vcc",
-                    "s_cbranch_execz 3",
+                    "s_cbranch_execz 4",
                     sample,
-                    "s_barrier",
+                    "s_mov_b32 m0, s10",
+                    "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
                     "s_mov_b64 exec, s[10:11]",
                 ],
                 Host::default(),
@@ -7403,9 +7404,10 @@ pub(crate) mod stage {
             &[
                 "v_cmp_eq_u32 vcc, 0, v0",
                 "s_and_saveexec_b64 s[10:11], vcc",
-                "s_cbranch_execz 3",
+                "s_cbranch_execz 4",
                 SAMPLE_2D,
-                "s_barrier",
+                "s_mov_b32 m0, s10",
+                "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
                 "s_mov_b64 exec, s[10:11]",
             ],
         );
@@ -8770,10 +8772,167 @@ pub(crate) mod stage {
         let vs = vs_with(&["s_barrier"], |_| {});
         let (_, op) = refused_cs(&vs);
         assert!(op.contains("outside a compute or mesh"), "{op}");
-        let c = CsSpec::new(4 << 1, [64, 1, 1]);
-        let lines = ["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 1", "s_barrier"];
+        // Several subgroups, and the code after the join writes: the waves that skip the
+        // barrier would write too, so the branch cannot be made to enter everywhere.
+        let c = CsSpec::new(4 << 1, [256, 1, 1]);
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_cmp_eq_u32 vcc, 0, v0",
+            "s_cbranch_vccz 1",
+            "s_barrier",
+            "buffer_store_dword v0, v0, s[12:15], 0 offen",
+        ]);
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("per-lane branch"), "{op}");
+        assert!(op.contains("writes after the join"), "{op}");
+    }
+
+    /// A wave32 or wave64 compute program that skips to its end unless `v0 < 8`: `body`, a
+    /// barrier and `tail` are in the skipped region. `wave32` programs use the `_lo` forms.
+    fn cs_checked_barrier(wave32: bool, group: u32, body: &[&str], tail: &[&str]) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend(["v_lshlrev_b32 v1, 1, v0"]);
+        let (cmp, save, skip) = if wave32 {
+            (
+                "v_cmp_gt_u32 vcc_lo, 8, v0",
+                "s_and_saveexec_b32 s10, vcc_lo",
+                "s_cbranch_execz",
+            )
+        } else {
+            (
+                "[w64] v_cmp_gt_u32 vcc, 8, v0",
+                "s_and_saveexec_b64 s[10:11], vcc",
+                "s_cbranch_execz",
+            )
+        };
+        lines.extend([cmp, save]);
+        let dwords = body.iter().chain(tail).map(|l| dwords_of(l)).sum::<u32>() + 1;
+        let skip = format!("{skip} {dwords}");
+        lines.push(&skip);
+        lines.extend(body);
+        lines.push("s_barrier");
+        lines.extend(tail);
+        let mut c = CsSpec::new(4 << 1, [group, 1, 1]);
+        if wave32 {
+            c.flags |= 0x20;
+        }
+        cs_blob(&lines, &c)
+    }
+
+    /// The size in dwords of one instruction of these programs.
+    fn dwords_of(line: &str) -> u32 {
+        let line = line.trim_start_matches("[w64] ");
+        if ["buffer_", "image_", "v_readlane"]
+            .iter()
+            .any(|p| line.starts_with(p))
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn translate_on(p: &ParsedShader, subgroup: u32) -> Result<Translated, String> {
+        match io::translate_stage(p, &[], None, subgroup) {
+            Ok(t) => {
+                validate(&t.words);
+                Ok(t)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    const STORE_V1: &str = "buffer_store_dword v1, v0, s[12:15], 0 offen";
+
+    #[test]
+    fn a_barrier_under_a_bounds_check_in_a_single_wave_group_is_taken_by_the_group() {
+        for (wave32, group, subgroup) in [(true, 32, 32), (false, 64, 64), (true, 16, 64)] {
+            let p = cs_checked_barrier(wave32, group, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+            let t = translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{wave32} {group}: {e}"));
+            assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+            // the branch is taken on any(bit) over the subgroup, which is the whole group
+            assert!(count_op(&t.words, 335) >= 1, "{wave32} {group}");
+        }
+    }
+
+    #[test]
+    fn a_barrier_under_a_skip_to_end_bounds_check_enters_everywhere() {
+        // 256 invocations: several subgroups, nothing after the join
+        for (wave32, subgroup) in [(true, 32), (false, 64)] {
+            let p = cs_checked_barrier(wave32, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+            let t = translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{wave32}: {e}"));
+            assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+            // never taken: no subgroup vote
+            assert_eq!(count_op(&t.words, 335), 0);
+        }
+        // a store after the join is what the waves that skipped would run too
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v1, 1",
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "s_cbranch_execz 1",
+            "s_barrier",
+            "s_mov_b32 exec_lo, s10",
+            STORE_V1,
+        ]);
+        let mut c = CsSpec::new(4 << 1, [256, 1, 1]);
+        c.flags |= 0x20;
+        let e = translate_on(&cs_blob(&lines, &c), 32).unwrap_err();
+        assert!(
+            e.contains("per-lane branch") && e.contains("writes after the join"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn first_lane_reads_and_first_set_bits_run_in_subgroup_wide_regions() {
+        let body32 = [
+            "v_readfirstlane_b32 s5, v1",
+            "s_ff1_i32_b32 s6, vcc_lo",
+            "v_readlane_b32 s7, v1, s6",
+            "v_mov_b32 v1, s5",
+            "v_add_nc_u32 v1, s7, v1",
+        ];
+        let body64 = [
+            "[w64] v_readfirstlane_b32 s5, v1",
+            "[w64] s_ff1_i32_b64 s6, vcc",
+            "[w64] v_readlane_b32 s7, v1, s6",
+            "v_mov_b32 v1, s5",
+            "v_add_nc_u32 v1, s7, v1",
+        ];
+        let p = cs_checked_barrier(true, 32, &body32, &[STORE_V1]);
+        let t = translate_on(&p, 32).unwrap();
+        // Ballot (339), BallotFindLSB (343) and Shuffle (345): the console's EXEC bit gives
+        // the first lane, the mask bit the first set one
+        assert!(count_op(&t.words, 343) >= 2);
+        let p = cs_checked_barrier(false, 64, &body64, &[STORE_V1]);
+        translate_on(&p, 64).unwrap();
+        // several subgroups: the region is entered everywhere
+        let p = cs_checked_barrier(true, 256, &body32, &[STORE_V1]);
+        translate_on(&p, 32).unwrap();
+        // a wave64 on two subgroups of 32 does not see the whole wave in one of them
+        let p = cs_checked_barrier(false, 32, &body64, &[STORE_V1]);
+        assert!(translate_on(&p, 32).is_err());
+        // an implicit sample in a compute program: the same regions are subgroup-wide
+        let sample_region = [
+            "v_cmp_eq_u32 vcc, 0, v0",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 7",
+            SAMPLE_2D,
+            "v_readfirstlane_b32 s5, v0",
+            "s_ff1_i32_b64 s6, vcc",
+            "v_readlane_b32 s7, v0, s6",
+            "v_mov_b32 v6, s5",
+            "s_mov_b64 exec, s[10:11]",
+        ];
+        let p = cs_implicit_sample([8, 8, 1], &sample_region);
+        translate_on(&p, 64).unwrap();
+        // on subgroups of 32 the lane branch stays `Lane` (the subgroup is not the wave), but
+        // the cooperative fallback makes it a wave-wide branch and exchanges the first-lane
+        // reads through workgroup memory, so every invocation still reaches the sample
+        let t = translate_on(&p, 32).unwrap();
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
     }
 
     // ---- Typed buffers (chunk 9b) ----

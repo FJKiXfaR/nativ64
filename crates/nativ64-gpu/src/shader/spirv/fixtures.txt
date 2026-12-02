@@ -1747,3 +1747,28 @@ f5ff85bf	[w64] s_cbranch_scc1 -11
 f4ff84bf	[w64] s_cbranch_scc0 -12
 0a0389be	[w64] s_mov_b32 s9, s10
 fbff86bf	s_cbranch_vccz -5
+81000234	v_lshlrev_b32 v1, 1, v0
+001070e000000380	buffer_store_dword v0, v0, s[12:15], 0 offen
+001070e000010380	buffer_store_dword v1, v0, s[12:15], 0 offen
+8800887d	v_cmp_gt_u32 vcc_lo, 8, v0
+8800887d	[w64] v_cmp_gt_u32 vcc, 8, v0
+6a3c8abe	s_and_saveexec_b32 s10, vcc_lo
+040088bf	s_cbranch_execz 4
+050088bf	s_cbranch_execz 5
+080088bf	s_cbranch_execz 8
+090088bf	s_cbranch_execz 9
+0a0088bf	s_cbranch_execz 10
+0b0088bf	s_cbranch_execz 11
+8102027e	v_mov_b32 v1, 1
+01050a7e	v_readfirstlane_b32 s5, v1
+6a1386be	s_ff1_i32_b32 s6, vcc_lo
+070060d7010d0002	v_readlane_b32 s7, v1, s6
+0502027e	v_mov_b32 v1, s5
+0702024a	v_add_nc_u32 v1, s7, v1
+6a1486be	[w64] s_ff1_i32_b64 s6, vcc
+070060d7010d0002	[w64] v_readlane_b32 s7, v1, s6
+6a1486be	s_ff1_i32_b64 s6, vcc
+05020c7e	v_mov_b32 v6, s5
+000084f400000000	s_dcache_wb
+0a03febe	s_mov_b32 exec_lo, s10
+070060d7000d0002	v_readlane_b32 s7, v0, s6

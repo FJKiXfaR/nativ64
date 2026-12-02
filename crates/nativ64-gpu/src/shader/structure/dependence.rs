@@ -415,6 +415,10 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                 continue;
             }
             let same = match &s.branches[b] {
+                // every invocation of the workgroup enters, or the group is one subgroup that
+                // decides together
+                Some(BranchKind::Enter(_)) => true,
+                Some(BranchKind::Quad(_)) if s.single_group => true,
                 Some(BranchKind::Lane(t) | BranchKind::Wave(t) | BranchKind::Quad(t)) => {
                     t.vals.iter().all(|v| values[v.0 as usize])
                 }
