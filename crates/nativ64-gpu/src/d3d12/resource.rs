@@ -141,13 +141,21 @@ pub(crate) unsafe fn info_of(ptr: *mut c_void) -> Option<(ResourceDesc, u64)> {
     Some((d.desc, d.address))
 }
 
-/// Whether the page of `ptr` is mapped (so reading 8 bytes at it cannot fault; 8-byte aligned
-/// pointers do not straddle a page).
+/// Whether 8 bytes at `ptr` are readable (so reading them cannot fault). `mincore` is not enough:
+/// it also accepts a reserved `PROT_NONE` range (the frame replay reserves the title's address
+/// ranges before filling them), so the read itself is tried, through the kernel.
 fn mapped(ptr: *mut c_void) -> bool {
-    let page = ptr as usize & !4095;
-    let mut v = 0u8;
-    // SAFETY: `mincore` only reports on the page, whatever its address.
-    unsafe { libc::mincore(page as *mut c_void, 1, &mut v) == 0 }
+    let mut word = 0u64;
+    let local = libc::iovec {
+        iov_base: std::ptr::addr_of_mut!(word).cast(),
+        iov_len: 8,
+    };
+    let remote = libc::iovec {
+        iov_base: ptr,
+        iov_len: 8,
+    };
+    // SAFETY: the kernel copies from our own address space and reports a fault as an error.
+    unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == 8 }
 }
 
 /// As [`info_of`], for a pointer that may be anything: a view the title made of a resource
