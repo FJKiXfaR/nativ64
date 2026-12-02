@@ -156,14 +156,15 @@ impl Port {
         let tasks = lock(&self.tasks);
         let wait = |t: &mut VecDeque<Task>| t.is_empty();
         let mut tasks = if timeout_ms == u32::MAX {
-            self.ready
-                .wait_while(tasks, wait)
+            crate::handles::suspend::blocking(|| self.ready.wait_while(tasks, wait))
                 .unwrap_or_else(|e| e.into_inner())
         } else {
-            self.ready
-                .wait_timeout_while(tasks, Duration::from_millis(timeout_ms.into()), wait)
-                .unwrap_or_else(|e| e.into_inner())
-                .0
+            crate::handles::suspend::blocking(|| {
+                self.ready
+                    .wait_timeout_while(tasks, Duration::from_millis(timeout_ms.into()), wait)
+            })
+            .unwrap_or_else(|e| e.into_inner())
+            .0
         };
         let task = tasks.pop_front();
         drop(tasks);

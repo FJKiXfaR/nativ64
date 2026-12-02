@@ -4,9 +4,10 @@
 //! `HKEY_USERS`, `HKEY_CURRENT_CONFIG`) exist, plus HKLM's OEM key with the console's
 //! `ConsoleMode` DWORD that the linked GDK `XSystemGetDeviceType` thunk reads. Titles can create
 //! keys and set, query, enumerate and delete values (`W` and `A` forms). Everything lives in
-//! memory; the HKCU tree is also written to `$XDG_DATA_HOME/nativ64/registry-hkcu.txt` (default
-//! `~/.local/share`) after each change under it and read back at the first use, so settings such
-//! as a game engine's preferences survive a restart. Registry functions return their error and
+//! memory; the HKCU tree is also written to `$XDG_DATA_HOME/nativ64/registry-hkcu/<title>.txt`
+//! (default `~/.local/share`; `<title>` is the main module's name, so each title has its own
+//! file) after each change under it and read back at the first use, so settings such as a game
+//! engine's preferences survive a restart. Registry functions return their error and
 //! do not set last error.
 //!
 //! Functions are registered under their API set and under `advapi32`, which forwards to them.
@@ -255,7 +256,13 @@ fn persist_path() -> Option<std::path::PathBuf> {
         Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
         _ => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
     };
-    Some(base.join("nativ64/registry-hkcu.txt"))
+    Some(persist_path_in(&base, &crate::paths::title_name()))
+}
+
+/// One file per title (its main module's name), so two titles never share settings.
+fn persist_path_in(base: &std::path::Path, title: &str) -> std::path::PathBuf {
+    base.join("nativ64/registry-hkcu")
+        .join(format!("{title}.txt"))
 }
 
 fn reg() -> MutexGuard<'static, Registry> {
@@ -823,6 +830,16 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_title_persists_to_its_own_file() {
+        let base = std::path::Path::new("/data");
+        let a = persist_path_in(base, "first");
+        let b = persist_path_in(base, "second");
+        assert_ne!(a, b);
+        assert_eq!(a, base.join("nativ64/registry-hkcu/first.txt"));
+        assert!(a.starts_with(base) && !a.ends_with("registry-hkcu.txt"));
+    }
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()

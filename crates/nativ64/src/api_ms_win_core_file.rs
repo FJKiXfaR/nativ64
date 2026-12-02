@@ -54,6 +54,7 @@ pub(crate) fn errno() -> i32 {
 }
 
 pub(crate) fn open_path(path: &str, access: u32, disposition: u32) -> Result<(OwnedFd, bool), u32> {
+    let path = &*crate::api_ms_win_core_file_ext::resolve_relative(path);
     let write = access & WRITE_ACCESS != 0
         || matches!(
             disposition,
@@ -213,6 +214,7 @@ pub(crate) fn attrs_of(m: &std::fs::Metadata) -> u32 {
 /// Metadata of a title path: what the title saved first, then the package. The folders a
 /// Windows install always has (known folders, temp) exist: made under the write directory.
 pub(crate) fn stat_path(path: &str) -> std::io::Result<std::fs::Metadata> {
+    let path = &*crate::api_ms_win_core_file_ext::resolve_relative(path);
     if !path.starts_with('/') {
         if let Some(m) = crate::paths::map_write_path(path).and_then(|p| std::fs::metadata(p).ok())
         {
@@ -337,6 +339,7 @@ fn find_record(name: &str, m: &std::fs::Metadata) -> Option<Vec<u8>> {
 /// The records matching `path` (its last component is the pattern), the directory's entries
 /// of the write directory first, then of each package directory; `.` and `..` included.
 fn find_entries(path: &str, dirs_only: bool) -> Result<Vec<Vec<u8>>, u32> {
+    let path = &*crate::api_ms_win_core_file_ext::resolve_relative(path);
     let (parent, pattern) = split_path(path);
     if pattern.is_empty() {
         return Err(ERROR_PATH_NOT_FOUND);
@@ -418,7 +421,8 @@ unsafe fn find_first(path: *const u16, data: *mut u8, level: u32, op: u32) -> us
 
 /// Maps a write target: refuses what is only in the package (never written).
 pub(crate) fn write_target(path: &str) -> Result<std::path::PathBuf, u32> {
-    crate::paths::map_write_path(path).ok_or(ERROR_PATH_NOT_FOUND)
+    crate::paths::map_write_path(&crate::api_ms_win_core_file_ext::resolve_relative(path))
+        .ok_or(ERROR_PATH_NOT_FOUND)
 }
 
 /// Creates the write-side parent of `path`; the parent must exist in the view.

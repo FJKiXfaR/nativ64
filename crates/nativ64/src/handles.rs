@@ -262,7 +262,7 @@ fn abandon(list: Vec<Weak<Object>>) {
     }
 }
 
-mod suspend;
+pub(crate) mod suspend;
 mod threads;
 mod timers;
 pub use threads::*;

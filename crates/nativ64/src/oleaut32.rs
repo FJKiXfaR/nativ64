@@ -98,7 +98,17 @@ crate::win32! {
         if b.is_null() {
             return 0;
         }
-        let n = SysAllocStringLen(s, len);
+        // Growing a string from itself: only its own characters are there to read.
+        let n = if !s.is_null() && std::ptr::eq(s, *b) {
+            let keep = (len as usize).min(byte_len(s) as usize / 2);
+            let n = alloc(std::ptr::null(), len as usize * 2);
+            if !n.is_null() {
+                std::ptr::copy_nonoverlapping(s, n, keep);
+            }
+            n
+        } else {
+            SysAllocStringLen(s, len)
+        };
         if n.is_null() {
             return 0;
         }
@@ -171,6 +181,24 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn growing_a_string_from_itself_reads_only_its_characters() {
+        unsafe {
+            let t = w("abc");
+            let mut b = SysAllocString(t.as_ptr());
+            // Bytes right after the 3 characters and their NUL would be read by a copy of 4096.
+            assert_eq!(SysReAllocStringLen(&mut b, b, 4096), 1);
+            assert_eq!(SysStringLen(b), 4096);
+            let v = std::slice::from_raw_parts(b, 4096);
+            assert_eq!(&v[..3], &t[..3]);
+            assert!(v[3..].iter().all(|&c| c == 0));
+            assert_eq!(SysReAllocStringLen(&mut b, b, 2), 1);
+            assert_eq!(std::slice::from_raw_parts(b, 2), &t[..2]);
+            assert_eq!(*b.add(2), 0);
+            SysFreeString(b);
+        }
     }
 
     #[test]

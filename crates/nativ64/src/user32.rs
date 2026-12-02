@@ -179,7 +179,9 @@ unsafe fn get_message(msg: *mut Msg, hwnd: usize, min: u32, max: u32) -> i32 {
         if hwnd != 0 && hwnd != usize::MAX && windowing::window_info(hwnd).is_none() {
             return -1;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        crate::handles::suspend::blocking(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1))
+        });
     }
 }
 
@@ -201,7 +203,9 @@ unsafe fn msg_wait(count: u32, handles: *const usize, wait_all: i32, ms: u32, ma
         if ms != 0xFFFF_FFFF && start.elapsed().as_millis() >= ms as u128 {
             return WAIT_TIMEOUT;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        crate::handles::suspend::blocking(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1))
+        });
     }
 }
 

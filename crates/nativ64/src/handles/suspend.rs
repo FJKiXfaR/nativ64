@@ -13,8 +13,16 @@
 //! (the suspender needs them to resume it). Those locks are taken through [`Held`], which counts
 //! the thread as "in a host section"; the handler then only records a pending request, and the
 //! section's end re-raises the signal to the thread itself, which stops outside any lock.
-//! A lock of the libc heap is not covered: a collector that allocates through it while the
-//! world is stopped can still deadlock.
+//!
+//! Every other host lock (the memory table, the stacks table, the vectored handlers, the stderr
+//! lock, the libc heap...) is covered by position instead: the handler only parks a thread whose
+//! interrupted `rip` is outside the host's own code (the executable and the libraries it loaded:
+//! [`host_ranges`]), i.e. in guest code. A thread caught inside any host function (an export, libc,
+//! a lock slow path) is left alone and the suspender sends the signal again until it is back in
+//! guest code. Host code that waits for something without holding a lock is marked with
+//! [`blocking`], which allows the stop there; a thread found sitting on a system call for more than
+//! [`FORCE_AFTER`] is stopped anyway (a wait nobody marked). The world is therefore never stopped
+//! with a host lock held, so the suspender may allocate or take those locks.
 //!
 //! Limits: a thread inside a system call is interrupted by the signal (the call restarts, or fails with `EINTR` as for any
 //! signal); only the integer, control and floating-point (`fxsave` area) parts of the `CONTEXT`
@@ -26,8 +34,9 @@ use crate::seh::{
 };
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering::*};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 /// The signal is `SIGRTMIN() + SIGNAL_OFFSET` (offset 2 is the GPU fault report, 1 is free).
 const SIGNAL_OFFSET: i32 = 3;
@@ -52,6 +61,8 @@ struct Ctx([u8; CONTEXT_SIZE]);
 /// Per-thread record of a stop.
 pub struct Parked {
     state: AtomicU32,
+    /// The suspender gave up waiting for the thread to leave host code: stop it on a system call.
+    force: AtomicBool,
     ctx: Box<UnsafeCell<Ctx>>,
 }
 
@@ -63,6 +74,7 @@ impl Parked {
     pub fn new() -> Parked {
         Parked {
             state: AtomicU32::new(RUNNING),
+            force: AtomicBool::new(false),
             ctx: Box::new(UnsafeCell::new(Ctx([0; CONTEXT_SIZE]))),
         }
     }
@@ -70,6 +82,81 @@ impl Parked {
     pub fn is_parked(&self) -> bool {
         self.state.load(Acquire) == PARKED
     }
+
+    /// The stack pointer the thread had when it stopped, `None` unless it is parked.
+    pub fn parked_rsp(&self) -> Option<usize> {
+        // SAFETY: while PARKED the context is only read.
+        self.is_parked().then(|| unsafe {
+            ((*self.ctx.get()).0.as_ptr().add(CONTEXT_RAX_OFF + 8 * 4) as *const u64).read()
+                as usize
+        })
+    }
+}
+
+/// After this long a stop request stops a thread that sits on a system call in host code.
+const FORCE_AFTER: Duration = Duration::from_millis(300);
+/// How long a stop request waits for the thread before giving up.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const MAX_RANGES: usize = 256;
+/// Executable ranges of the host (`start`, `end`), published by [`refresh_host_ranges`]; read by
+/// the signal handler, so a fixed table without a lock.
+static RANGES: [(AtomicUsize, AtomicUsize); MAX_RANGES] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_RANGES];
+static N_RANGES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn add_ranges(
+    info: *mut libc::dl_phdr_info,
+    _size: usize,
+    _data: *mut libc::c_void,
+) -> i32 {
+    let info = &*info;
+    for i in 0..info.dlpi_phnum as usize {
+        let ph = &*info.dlpi_phdr.add(i);
+        if ph.p_type == libc::PT_LOAD && ph.p_flags & libc::PF_X != 0 {
+            let start = info.dlpi_addr as usize + ph.p_vaddr as usize;
+            add_range(start, start + ph.p_memsz as usize);
+        }
+    }
+    0
+}
+
+fn add_range(start: usize, end: usize) {
+    let n = N_RANGES.load(Acquire);
+    if RANGES[..n]
+        .iter()
+        .any(|(s, e)| s.load(Relaxed) == start && e.load(Relaxed) == end)
+        || n == MAX_RANGES
+    {
+        return;
+    }
+    RANGES[n].0.store(start, Relaxed);
+    RANGES[n].1.store(end, Relaxed);
+    N_RANGES.store(n + 1, Release);
+}
+
+/// Records the executable segments of every object the host has loaded so far (the executable,
+/// libc, the graphics libraries...). Called before each stop, so a library loaded later counts.
+pub fn refresh_host_ranges() {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the callback only reads the program headers it is given.
+    unsafe { libc::dl_iterate_phdr(Some(add_ranges), std::ptr::null_mut()) };
+}
+
+/// True when `rip` lies in the host's own code.
+fn in_host_code(rip: usize) -> bool {
+    let n = N_RANGES.load(Acquire);
+    RANGES[..n]
+        .iter()
+        .any(|(s, e)| (s.load(Relaxed)..e.load(Relaxed)).contains(&rip))
+}
+
+/// True when `rip` is at, or just after, a `syscall` instruction (a thread waiting in the kernel:
+/// the kernel rewinds `rip` onto the instruction when it restarts the call).
+unsafe fn at_syscall(rip: usize) -> bool {
+    let w = |a: usize| (a as *const [u8; 2]).read_unaligned() == [0x0f, 0x05];
+    w(rip) || (in_host_code(rip - 2) && w(rip - 2))
 }
 
 thread_local! {
@@ -79,6 +166,26 @@ thread_local! {
     static IN_HOST: Cell<u32> = const { Cell::new(0) };
     /// A stop request arrived inside a host section.
     static PENDING: Cell<bool> = const { Cell::new(false) };
+    /// The thread waits for something and holds no host lock: it may be stopped here.
+    static BLOCKING: Cell<bool> = const { Cell::new(false) };
+    /// Test threads whose Rust code stands for guest code.
+    #[cfg(test)]
+    static GUEST_LIKE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`, a wait that holds no host lock (a futex, a sleep), during which the thread may be
+/// stopped even though it is in host code.
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    let old = BLOCKING.with(|c| c.replace(true));
+    let r = f();
+    BLOCKING.with(|c| c.set(old));
+    r
+}
+
+/// Test only: the calling thread's Rust code counts as guest code (it may be stopped anywhere).
+#[cfg(test)]
+pub fn code_is_guest() {
+    GUEST_LIKE.with(|c| c.set(true));
 }
 
 /// Makes `p` the record the signal handler of this thread fills in. Null: the thread is
@@ -271,6 +378,19 @@ unsafe extern "C" fn on_signal(_sig: i32, _info: *mut libc::siginfo_t, uc: *mut 
         return;
     }
     let uc = uc as *mut libc::ucontext_t;
+    let rip = (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+    #[cfg(test)]
+    let guest_like = GUEST_LIKE.with(|c| c.get());
+    #[cfg(not(test))]
+    let guest_like = false;
+    if !guest_like
+        && in_host_code(rip)
+        && !BLOCKING.with(|c| c.get())
+        && !(park.force.load(Relaxed) && at_syscall(rip))
+    {
+        // In a host function that may hold a lock of the host: the suspender asks again.
+        return;
+    }
     let g = &mut (*uc).uc_mcontext.gregs;
     let c = (*park.ctx.get()).0.as_mut_ptr();
     let fp = (*uc).uc_mcontext.fpregs;
@@ -309,9 +429,11 @@ fn install() {
     });
 }
 
-/// Stops the thread `tid`, whose record is `park`; true once it is parked.
+/// Stops the thread `tid`, whose record is `park`; true once it is parked. The request is sent
+/// again until the thread is in a place where it may stop (see the module comment).
 pub fn stop(park: &Parked, tid: u32) -> bool {
     install();
+    refresh_host_ranges();
     let mut cur = park.state.load(Acquire);
     loop {
         if cur == GONE {
@@ -322,32 +444,43 @@ pub fn stop(park: &Parked, tid: u32) -> bool {
             Err(c) => cur = c,
         }
     }
-    // SAFETY: tgkill on a thread of this process.
-    let r = unsafe {
-        libc::syscall(
-            libc::SYS_tgkill,
-            libc::getpid(),
-            tid as libc::c_long,
-            libc::SIGRTMIN() + SIGNAL_OFFSET,
-        )
-    };
-    if r != 0 {
-        let _ = park
-            .state
-            .compare_exchange(REQUESTED, RUNNING, AcqRel, Acquire);
-        return false;
-    }
-    let ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 50_000_000,
-    };
-    for _ in 0..200 {
+    park.force.store(false, Relaxed);
+    let t0 = Instant::now();
+    let mut nap = Duration::from_micros(100);
+    loop {
+        // SAFETY: tgkill on a thread of this process.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                libc::getpid(),
+                tid as libc::c_long,
+                libc::SIGRTMIN() + SIGNAL_OFFSET,
+            )
+        };
+        if r != 0 {
+            let _ = park
+                .state
+                .compare_exchange(REQUESTED, RUNNING, AcqRel, Acquire);
+            return false;
+        }
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: nap.as_nanos() as _,
+        };
+        futex(&park.state, libc::FUTEX_WAIT, REQUESTED, &ts);
         match park.state.load(Acquire) {
             PARKED => return true,
             GONE => return false,
             _ => {}
         }
-        futex(&park.state, libc::FUTEX_WAIT, REQUESTED, &ts);
+        let waited = t0.elapsed();
+        if waited >= FORCE_AFTER {
+            park.force.store(true, Relaxed);
+        }
+        if waited >= STOP_TIMEOUT {
+            break;
+        }
+        nap = (nap * 2).min(Duration::from_millis(5));
     }
     // The thread never answered (blocked signal, exiting): withdraw, unless it just parked.
     match park
@@ -452,6 +585,7 @@ mod tests {
         let (p2, t2) = (park.clone(), tid.clone());
         let th = std::thread::spawn(move || {
             register_current(&*p2);
+            code_is_guest();
             let s = Section::enter();
             t2.store(gettid() as usize, SeqCst);
             // Wait for the request, which must not park the thread yet.
@@ -466,6 +600,129 @@ mod tests {
         while tid.load(SeqCst) == 0 {
             std::thread::yield_now();
         }
+        assert!(stop(&park, tid.load(SeqCst) as u32));
+        assert!(go(&park));
+        th.join().unwrap();
+    }
+
+    /// An executable page outside the host: `jmp .` at +0, `ret` at +2.
+    fn guest_page() -> usize {
+        // SAFETY: a fresh private mapping.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        unsafe {
+            std::slice::from_raw_parts_mut(p as *mut u8, 3).copy_from_slice(&[0xeb, 0xfe, 0xc3])
+        };
+        p
+    }
+
+    /// Lets a stopped thread that spins at `page` return.
+    fn release(park: &Parked, page: usize) {
+        #[repr(align(16))]
+        struct C([u8; CONTEXT_SIZE]);
+        let mut c = C([0; CONTEXT_SIZE]);
+        c.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4].copy_from_slice(&0x10_0001u32.to_le_bytes());
+        unsafe {
+            assert!(get_context(park, c.0.as_mut_ptr()));
+            let rip = u64::from_le_bytes(
+                c.0[CONTEXT_RIP_OFF..CONTEXT_RIP_OFF + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(rip as usize, page, "stopped in the guest loop");
+            c.0[CONTEXT_RIP_OFF..CONTEXT_RIP_OFF + 8]
+                .copy_from_slice(&(page as u64 + 2).to_le_bytes());
+            assert!(set_context(park, c.0.as_ptr()));
+        }
+        assert!(go(park));
+    }
+
+    static PLAIN: Mutex<u32> = Mutex::new(0);
+
+    #[test]
+    fn a_thread_in_host_code_is_not_stopped_holding_any_host_lock() {
+        let page = guest_page();
+        let park = Arc::new(Parked::new());
+        let tid = Arc::new(AtomicUsize::new(0));
+        let (p2, t2) = (park.clone(), tid.clone());
+        let th = std::thread::spawn(move || {
+            register_current(&*p2);
+            t2.store(gettid() as usize, SeqCst);
+            // A host lock the suspender also needs (as the table of VirtualAlloc), no `Held`.
+            for _ in 0..200 {
+                let mut g = PLAIN.lock().unwrap();
+                for _ in 0..200_000 {
+                    *g = std::hint::black_box(*g).wrapping_add(1);
+                }
+            }
+            let f: extern "C" fn() = unsafe { std::mem::transmute(page) };
+            f();
+            register_current(std::ptr::null());
+        });
+        while tid.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        assert!(stop(&park, tid.load(SeqCst) as u32));
+        // The target is parked in guest code, so it holds nothing: the lock is free and the
+        // suspender may allocate.
+        assert!(PLAIN.try_lock().is_ok(), "stopped with a host lock held");
+        let _v: Vec<u8> = vec![0; 1 << 16];
+        release(&park, page);
+        th.join().unwrap();
+    }
+
+    #[test]
+    fn a_marked_wait_is_stopped_at_once() {
+        let park = Arc::new(Parked::new());
+        let tid = Arc::new(AtomicUsize::new(0));
+        let word = Arc::new(AtomicU32::new(0));
+        let (p2, t2, w2) = (park.clone(), tid.clone(), word.clone());
+        let th = std::thread::spawn(move || {
+            register_current(&*p2);
+            t2.store(gettid() as usize, SeqCst);
+            blocking(|| {
+                while w2.load(SeqCst) == 0 {
+                    futex(&w2, libc::FUTEX_WAIT, 0, std::ptr::null());
+                }
+            });
+            register_current(std::ptr::null());
+        });
+        while tid.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        assert!(stop(&park, tid.load(SeqCst) as u32));
+        assert!(t.elapsed() < FORCE_AFTER, "{:?}", t.elapsed());
+        word.store(1, SeqCst);
+        futex(&word, libc::FUTEX_WAKE, 1, std::ptr::null());
+        assert!(go(&park));
+        th.join().unwrap();
+    }
+
+    #[test]
+    fn an_unmarked_wait_is_stopped_after_a_delay() {
+        let park = Arc::new(Parked::new());
+        let tid = Arc::new(AtomicUsize::new(0));
+        let (p2, t2) = (park.clone(), tid.clone());
+        let th = std::thread::spawn(move || {
+            register_current(&*p2);
+            t2.store(gettid() as usize, SeqCst);
+            std::thread::sleep(Duration::from_millis(1500));
+            register_current(std::ptr::null());
+        });
+        while tid.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
         assert!(stop(&park, tid.load(SeqCst) as u32));
         assert!(go(&park));
         th.join().unwrap();
