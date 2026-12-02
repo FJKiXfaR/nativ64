@@ -961,6 +961,9 @@ Shortcuts and aids:
 
 - `--passes all|12,40`: the pass map of the replayed frame (`NATIV64_PASS_MAP=<out>/passes`,
   armed before the first execute): `all` keeps every row and writes the images of every pass.
+  On a world frame (18 executes, 444 draws) the map alone takes 190 s (585 000 lines) and `all`
+  did not finish in 500 s (2 500 PNGs): read `frame_N_passes.txt` from a run with one pass, then
+  name the passes wanted.
 - `--draws`: `NATIV64_DUMP_TARGETS=<out>/draws` and `NATIV64_DUMP_DRAWS=<frame>` for the replayed
   frame: one PNG per draw and dispatch (see the dump variables above).
 - `--repeat <k>`: the frame runs `k` times in the same process (granules and GPU-owned images
@@ -969,9 +972,14 @@ Shortcuts and aids:
 - Replay mode makes every texture that only a whole-heap shader could read in the first round
   instead of 32 MiB a frame, so the first replayed frame has them all; the live run may have
   had fewer (a difference in draws is then visible in the `drawn=` lines).
-- Not captured, so not restored: multisampled and block-compressed render images, memory the
+- Not captured, so not restored: multisampled render images, memory the
   backend never noted, anything the title changes between two reads in one execute.
 - Pipelines compile at their first use, so a first replay on a new cache takes the compile time.
+
+Measured on a world frame of the first title (frame 4400, NVIDIA): capture 20 s in the title
+(18 executes, 22 000 granules, 4.2 GiB noted, 250 MiB written, 907 GPU-owned images in 29 MiB,
+305 MiB on disk); replay 320 s on a cold pipeline cache, 28 s after; both replays gave the live
+hashes of both planes and the live `drawn=444 skips=pipe:46,mem:0,target:3,state:0`.
 
 ## Milestones and chunks
 
