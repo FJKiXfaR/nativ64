@@ -554,7 +554,15 @@ pub(super) fn translate_pair(
     host: Host,
     dual_source: bool,
 ) -> Result<(Translated, Translated), String> {
-    let key = pair_key(vs_blob, ps_blob, targets, vs_size, subgroup, host, dual_source);
+    let key = pair_key(
+        vs_blob,
+        ps_blob,
+        targets,
+        vs_size,
+        subgroup,
+        host,
+        dual_source,
+    );
     let fresh = || {
         io::translate_pair_sized_on(vs, ps, targets, vs_size, subgroup, host, dual_source)
             .map_err(|e| e.to_string())

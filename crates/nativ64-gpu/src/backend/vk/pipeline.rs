@@ -746,7 +746,7 @@ fn vertex_input(g: &GraphicsState, io: &StageIo) -> Result<Input, String> {
                 return Err(format!(
                     "slot {} mixes per-vertex and per-instance data",
                     e.slot
-                ))
+                ));
             }
             Some(_) => {}
             None => input.bindings.push(vk::VertexInputBindingDescription {
