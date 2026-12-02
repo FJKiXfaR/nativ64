@@ -10,14 +10,16 @@
 //! On a PC there is no Windows high contrast theme to read, so the mode is `Off`; closed
 //! captions start disabled and their properties are the console defaults (opaque black
 //! background, opaque white text, transparent window, default edge/style, scale 1.0) — the same
-//! values the GDK documents and XCL answers. Speech synthesis has no host service here, so those
-//! calls answer `E_NOTIMPL` once each (a title that depends on them degrades instead of hanging).
+//! values the GDK documents and XCL answers. There is no speech host either, so a synthesized
+//! stream is a valid WAVE file of no samples: the title plays silence and goes on, as in the
+//! reference (`refs/VIctory-NVIDIA-zxoxz`, `victory-hle/modules/speech.rs`).
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::com::{Guid, E_INVALIDARG};
-use crate::xgameruntime::{new_object, table, Table, E_NOTIMPL, S_OK};
+use crate::xasync::E_NOT_SUFFICIENT_BUFFER;
+use crate::xgameruntime::{new_object, slot_trap, table, Table, S_OK};
 
 /// The accessibility API and its interface.
 pub const PROVIDER: Guid = Guid::new(
@@ -143,24 +145,130 @@ pub const XHIGH_CONTRAST_MODE_OFF: u32 = 0;
 pub const XHIGH_CONTRAST_MODE_DARK: u32 = 1;
 pub const XHIGH_CONTRAST_MODE_LIGHT: u32 = 2;
 
-/// A speech service call the host cannot serve: logged once per slot, refused.
-extern "win64" fn speech_trap_body<const SLOT: usize>() -> i32 {
-    use std::sync::Mutex;
-    static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
-    let first = SEEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(std::collections::HashSet::new)
-        .insert(SLOT);
-    if first {
-        eprintln!("nativ64: unimplemented XAccessibility speech method, slot {SLOT}");
-    }
-    E_NOTIMPL
+/// A WAVE file of 16 kHz mono 16-bit PCM with no samples: RIFF size 36, a 16-byte format
+/// chunk (PCM, 1 channel, 16,000 Hz, 32,000 bytes/s, block 2, 16 bits), an empty data chunk.
+const SILENCE: [u8; 44] =
+    *b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0";
+
+/// Synthesizers and streams hold nothing, so their handles are fixed addresses and closing
+/// them is free.
+static SYNTHESIZER: u8 = 0;
+static STREAM: u8 = 0;
+
+/// `XSpeechSynthesizerEnumerateInstalledVoices(context, callback)`: no voice is installed, so
+/// the callback never runs.
+///
+/// # Safety
+/// Unused.
+unsafe extern "win64" fn enumerate_voices(
+    _: *mut c_void,
+    _context: *mut c_void,
+    _callback: *const c_void,
+) -> i32 {
+    S_OK
 }
 
-/// The slot's function pointer (a distinct address per slot, as `table!` wants).
-const fn trap<const SLOT: usize>() -> extern "win64" fn() -> i32 {
-    speech_trap_body::<SLOT>
+/// `XSpeechSynthesizerCreate(out)`.
+///
+/// # Safety
+/// `out` is NULL or valid for one handle.
+unsafe extern "win64" fn create(_: *mut c_void, out: *mut *const u8) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    out.write(&raw const SYNTHESIZER);
+    S_OK
+}
+
+/// `XSpeechSynthesizerClose(synthesizer)` and `XSpeechStreamClose(stream)`.
+///
+/// # Safety
+/// Unused.
+unsafe extern "win64" fn close(_: *mut c_void, _handle: *const u8) -> i32 {
+    S_OK
+}
+
+/// `XSpeechSynthesizerSetDefaultVoice(synthesizer)`.
+///
+/// # Safety
+/// Unused.
+unsafe extern "win64" fn set_default_voice(_: *mut c_void, _handle: *const u8) -> i32 {
+    S_OK
+}
+
+/// `XSpeechSynthesizerSetCustomVoice(synthesizer, voice)`.
+///
+/// # Safety
+/// `voice` is unused.
+unsafe extern "win64" fn set_custom_voice(
+    _: *mut c_void,
+    _handle: *const u8,
+    _voice: *const c_char,
+) -> i32 {
+    S_OK
+}
+
+/// `XSpeechSynthesizerCreateStreamFromText(synthesizer, text, out)`: the stream is silence.
+///
+/// # Safety
+/// `words` is NULL or NUL-terminated; `out` is NULL or valid for one handle.
+unsafe extern "win64" fn create_stream(
+    _: *mut c_void,
+    _handle: *const u8,
+    words: *const c_char,
+    out: *mut *const u8,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let text = if words.is_null() {
+        String::new()
+    } else {
+        std::ffi::CStr::from_ptr(words)
+            .to_string_lossy()
+            .into_owned()
+    };
+    eprintln!("nativ64: speech (silent): {text:?}");
+    out.write(&raw const STREAM);
+    S_OK
+}
+
+/// `XSpeechStreamGetWaveFormatSize(stream, out)`: bytes of the WAVE file.
+///
+/// # Safety
+/// `out` is NULL or valid for one usize.
+unsafe extern "win64" fn stream_size(_: *mut c_void, _handle: *const u8, out: *mut usize) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    out.write(SILENCE.len());
+    S_OK
+}
+
+/// `XSpeechStreamReadStream(stream, size, buffer, used)`: the silent WAVE file.
+///
+/// # Safety
+/// `buffer` is NULL or valid for `size` bytes; `used` is NULL or valid for one usize.
+unsafe extern "win64" fn stream_data(
+    _: *mut c_void,
+    _handle: *const u8,
+    size: usize,
+    buffer: *mut u8,
+    used: *mut usize,
+) -> i32 {
+    if buffer.is_null() || size < SILENCE.len() {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    buffer.copy_from_nonoverlapping(SILENCE.as_ptr(), SILENCE.len());
+    if !used.is_null() {
+        used.write(SILENCE.len());
+    }
+    S_OK
+}
+
+/// A speech service call the host cannot serve: logged once per slot, answered `E_NOTIMPL`.
+extern "win64" fn unknown<const SLOT: usize>() -> i32 {
+    slot_trap::<{ crate::xgameruntime::AREA_USER }, SLOT>()
 }
 
 /// Slots 0-2 are `IUnknown`, 3-5 the caption and high contrast calls, 6-21 the speech services.
@@ -169,22 +277,22 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
     get_properties,            // 3
     set_enabled,               // 4
     high_contrast,             // 5
-    trap::<6>(),        // speech-to-text position hint
-    trap::<7>(),        // speech-to-text send
-    trap::<8>(),        // installed voices
-    trap::<9>(),        // synthesizer create
-    trap::<10>(),       // synthesizer close
-    trap::<11>(),       // default voice
-    trap::<12>(),       // custom voice
-    trap::<13>(),       // stream from text
-    trap::<14>(),       // stream close
-    trap::<15>(),       // stream size
-    trap::<16>(),       // stream data
-    trap::<17>(),       // begin hypothesis
-    trap::<18>(),       // update hypothesis
-    trap::<19>(),       // finalize hypothesis
-    trap::<20>(),       // cancel hypothesis
-    trap::<21>(),       // stream from SSML
+    unknown::<6>,     // speech-to-text position hint
+    unknown::<7>,     // speech-to-text send
+    enumerate_voices,   // 8 installed voices
+    create,             // 9 synthesizer create
+    close,              // 10 synthesizer close
+    set_default_voice,  // 11 default voice
+    set_custom_voice,   // 12 custom voice
+    create_stream,      // 13 stream from text
+    close,              // 14 stream close
+    stream_size,        // 15 stream size
+    stream_data,        // 16 stream data
+    unknown::<17>,    // begin hypothesis
+    unknown::<18>,    // update hypothesis
+    unknown::<19>,    // finalize hypothesis
+    unknown::<20>,    // cancel hypothesis
+    create_stream,      // 21 stream from SSML
 );
 
 /// The accessibility object for `QueryApiImpl`.
@@ -261,7 +369,6 @@ mod tests {
                 method(obj, 3);
             let set: unsafe extern "win64" fn(*mut c_void, u8) -> i32 = method(obj, 4);
             let mode: unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32 = method(obj, 5);
-            let speech: unsafe extern "win64" fn() -> i32 = method(obj, 9);
 
             assert_eq!(set(obj, 0), S_OK);
             let mut props = MaybeUninit::<XClosedCaptionProperties>::zeroed();
@@ -284,8 +391,29 @@ mod tests {
             assert_eq!(m, XHIGH_CONTRAST_MODE_OFF);
             assert_eq!(get(obj, std::ptr::null_mut()), E_INVALIDARG);
             assert_eq!(mode(obj, std::ptr::null_mut()), E_INVALIDARG);
-            // a speech service has no host implementation
-            assert_eq!(speech(), E_NOTIMPL);
+            // there is no voice, so a stream is an empty WAVE file of silence
+            let mut synth: *const u8 = std::ptr::null();
+            assert_eq!(create(obj, &mut synth), S_OK);
+            assert!(!synth.is_null());
+            let mut stream: *const u8 = std::ptr::null();
+            assert_eq!(
+                create_stream(obj, synth, c"Hello".as_ptr(), &mut stream),
+                S_OK
+            );
+            assert!(!stream.is_null());
+            let mut size = 0usize;
+            assert_eq!(stream_size(obj, stream, &mut size), S_OK);
+            assert_eq!(size, super::SILENCE.len());
+            let mut wav = vec![0u8; size];
+            let mut used = 0usize;
+            assert_eq!(
+                stream_data(obj, stream, size, wav.as_mut_ptr(), &mut used),
+                S_OK
+            );
+            assert_eq!(used, 44);
+            assert_eq!(&wav[..4], b"RIFF");
+            assert_eq!(&wav[36..40], b"data");
+            assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
             assert_eq!(release::<Table<SLOTS>, ()>(obj.cast()), 0);
             assert_eq!(set(obj, 0), S_OK); // reset for other tests
         }

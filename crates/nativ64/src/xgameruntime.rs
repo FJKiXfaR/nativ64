@@ -52,18 +52,22 @@ macro_rules! table {
 pub(crate) use table;
 
 /// Names of the areas a [`slot_trap`] can belong to.
-pub const AREAS: [&str; 5] = [
+pub const AREAS: [&str; 7] = [
     "user",
     "task queue",
     "game save",
     "persistent storage",
     "game",
+    "system",
+    "game ui",
 ];
 pub const AREA_USER: usize = 0;
 pub const AREA_QUEUE: usize = 1;
 pub const AREA_SAVE: usize = 2;
 pub const AREA_PLS: usize = 3;
 pub const AREA_GAME: usize = 4;
+pub const AREA_SYSTEM: usize = 5;
+pub const AREA_UI: usize = 6;
 
 static TRAPPED: Mutex<Option<HashSet<(usize, usize)>>> = Mutex::new(None);
 
@@ -221,6 +225,21 @@ static SYSTEM_VTBL: SystemVtbl = SystemVtbl {
     slot12: trap::<12>,
 };
 static SYSTEM_IIDS: [Guid; 1] = [IID_SYSTEM];
+/// The interface id the shipped (2022-era) client asks the system api with; the same slots,
+/// with the device id slot the older table ended before.
+pub const IID_SYSTEM_2022: Guid = Guid::new(
+    0x6fd7_1f09,
+    0x7513,
+    0x49f0,
+    [0x89, 0xbc, 0xbf, 0xaf, 0x5d, 0xf6, 0xf8, 0x52],
+);
+static SYSTEM_IIDS_2022: [Guid; 1] = [IID_SYSTEM_2022];
+
+/// The system object for the older interface id: the same answers under the id that client
+/// asks with.
+pub(crate) fn system_object_2022() -> *mut c_void {
+    SystemObj::create(&SYSTEM_VTBL, &SYSTEM_IIDS_2022, ()) as *mut c_void
+}
 
 /// The feature probe's provider id, which is also its interface id.
 pub const API_FEATURE: Guid = Guid::new(
@@ -274,6 +293,9 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
             .or_else(|| crate::xstore::query(api, iid))
             .or_else(|| crate::xaccessibility::query(api, iid))
             .or_else(|| crate::xnetworking::query(api, iid))
+            .or_else(|| crate::xdisplay::query(api, iid))
+            .or_else(|| crate::xsystem::query(api, iid))
+            .or_else(|| crate::xgameui::query(api, iid))
     }
 }
 

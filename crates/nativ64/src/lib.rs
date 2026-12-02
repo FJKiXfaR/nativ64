@@ -93,13 +93,16 @@ pub mod xaccessibility;
 pub mod xapu;
 pub mod xasync;
 pub mod xaudio2_9;
+pub mod xdisplay;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xgameui;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xpls;
 pub mod xstore;
+pub mod xsystem;
 pub mod xuser;
 
 pub use api_ms_win_crt_runtime::{nativ64_set_command_line, set_command_line};
