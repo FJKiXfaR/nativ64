@@ -2684,6 +2684,11 @@ impl<'a> Tr<'a> {
             0 | 1 | 2 | 3 | 5 => m.dim,
             d => return refuse(&format!("image_get_resinfo on dimension {d}")),
         };
+        // a cube's third channel is, on the console, 6 x the number of cubes of a cube array;
+        // this translator has no cube arrays, so it cannot tell what the program expects there
+        if dim == 3 && m.dmask & 4 != 0 {
+            return refuse("image_get_resinfo on a cube reading its third channel (cube array)");
+        }
         let ns = c.srcs.len();
         if ns != 2 || c.srcs[0].len() != 1 || c.srcs[1].len() < 8 {
             return bad("an image size query whose operands do not match its form");
@@ -2807,6 +2812,7 @@ impl<'a> Tr<'a> {
             0 => [width, one, one],
             1 => [width, part(self, 1), one],
             2 | 5 => [width, part(self, 1), part(self, 2)],
+            // the cube's third channel is refused by the caller: only width and height are read
             _ => [width, part(self, 1), six],
         };
         let v4 = self.vec4(Class::Float);

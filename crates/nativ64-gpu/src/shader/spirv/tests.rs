@@ -5817,7 +5817,7 @@ pub(crate) mod stage {
                 3,
             ),
             (
-                "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_CUBE",
+                "image_get_resinfo v[4:6], v1, s[0:7] dmask:0xb dim:SQ_RSRC_IMG_CUBE",
                 2,
             ),
             (
@@ -5855,6 +5855,13 @@ pub(crate) mod stage {
                 "{line}: no SClamp"
             );
         }
+    }
+
+    #[test]
+    fn image_get_resinfo_refuses_a_cube_read_through_its_third_channel() {
+        let line = "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_CUBE";
+        let (_, op) = refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER[..2], &[line])));
+        assert!(op.contains("cube array"), "{op}");
     }
 
     #[test]
