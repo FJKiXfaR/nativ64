@@ -514,9 +514,12 @@ pub(super) fn narrows(m: &Masks, mut a: Val, b: Val) -> bool {
 /// The blocks whose phis may merge values the lanes of a lane-wise branch chose differently
 /// (`.0`: the region of the branch up to and including its join), and the blocks whose
 /// instructions may hold different values per lane when read after the region (`.1`: the
-/// region of a branch inside a loop, whose lanes leave at different iterations).
-fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>) {
-    let (mut phis, mut all) = (HashSet::default(), HashSet::default());
+/// region of a branch inside a loop, whose lanes leave at different iterations), and the
+/// blocks strictly inside a branch's region, without its join (`.2`).
+fn divergent_blocks(f: &Func, m: &Masks) -> Divergent {
+    let (mut phis, mut all, mut inside) =
+        (HashSet::default(), HashSet::default(), HashSet::default());
+    let mut loops = Vec::new();
     let pdom = post_idoms(f);
     for (d, blk) in f.blocks.iter().enumerate() {
         let Term::Branch { op, cond, .. } = &blk.term else {
@@ -543,15 +546,41 @@ fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>)
         }
         let cyclic = seen.contains(&d);
         phis.extend(seen.iter().copied());
+        inside.extend(seen.iter().copied());
         phis.extend(join);
         if cyclic {
-            all.extend(seen);
-            all.insert(d);
-            all.extend(join);
+            let mut region = seen.clone();
+            region.insert(d);
+            // the natural loop: the blocks of the region that reach the branch again. The
+            // rest (exit blocks, code up to the join, or everything reachable without a
+            // join) is after the loop.
+            let mut cycle = HashSet::default();
+            cycle.insert(d);
+            let mut stack = vec![d];
+            while let Some(b) = stack.pop() {
+                for (p, pb) in f.blocks.iter().enumerate() {
+                    if region.contains(&p) && !cycle.contains(&p) && pb.succs().contains(&b) {
+                        cycle.insert(p);
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut with_join = region;
+            with_join.extend(join);
+            all.extend(with_join.iter().copied());
+            loops.push((cycle, with_join));
         }
     }
-    (phis, all)
+    (phis, all, inside, loops)
 }
+
+/// What `divergent_blocks` finds: see its doc, and for each lane-wise branch inside a loop the
+/// blocks of the loop (`.0`) and those plus the join (`.1`).
+type Divergent = (HashSet<BlockId>, HashSet<BlockId>, HashSet<BlockId>, Loops);
+
+/// The blocks of a loop with a lane-wise branch, and those plus the join after it.
+type LoopBlocks = (HashSet<BlockId>, HashSet<BlockId>);
+type Loops = Vec<LoopBlocks>;
 
 fn is_store(inst: &Inst) -> bool {
     let n = inst.instr.name();
@@ -559,6 +588,117 @@ fn is_store(inst: &Inst) -> bool {
         inst.instr.enc,
         Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Ds
     ) && (n.contains("store") || n.contains("atomic") || n.starts_with("image_store"))
+}
+
+/// The workgroup-memory reads that no write of the program can reach, between the last
+/// `s_barrier` (or the entry) and the read, nor between the read and the next barrier, on any
+/// path: a console wave reads all its lanes in one instruction, so a read of one address gives
+/// every lane one value. On a host that splits the wave, the halves read separately; nothing
+/// may write the address in between, neither before the read (a half that ran earlier) nor
+/// after it in program order (a half that runs later reads what the first wrote). A program
+/// that is free of races between barriers has no such write unless one shares the barrier
+/// interval with the read, which the walks treat as dirtying it.
+pub(super) fn clean_lds_reads(f: &Func) -> HashSet<(BlockId, usize)> {
+    let is_read = |i: &Inst| i.instr.enc == Enc::Ds && i.instr.name().starts_with("ds_read");
+    // other DS instructions neither touch the memory (swizzles and permutes move registers)
+    let writes = |i: &Inst| {
+        let n = i.instr.name();
+        i.instr.enc == Enc::Ds
+            && !is_read(i)
+            && !n.starts_with("ds_swizzle")
+            && !n.starts_with("ds_permute")
+            && !n.starts_with("ds_bpermute")
+    };
+    let barrier = |i: &Inst| i.instr.name() == "s_barrier";
+    let n = f.blocks.len();
+    let mut dirty_out = vec![false; n];
+    loop {
+        let mut changed = false;
+        for (b, blk) in f.blocks.iter().enumerate() {
+            let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
+            for i in &blk.insts {
+                if barrier(i) {
+                    dirty = false;
+                } else if writes(i) {
+                    dirty = true;
+                }
+            }
+            if dirty && !dirty_out[b] {
+                dirty_out[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Backward: is an LDS write reachable from the start of block b before a barrier? A
+    // console wave reads then writes the address in program order, but a host half that runs
+    // later reads what the half before it wrote.
+    let mut write_in = vec![false; n];
+    loop {
+        let mut changed = false;
+        for (b, blk) in f.blocks.iter().enumerate().rev() {
+            let mut ahead = blk.succs().iter().any(|&s| write_in[s]);
+            for i in blk.insts.iter().rev() {
+                if barrier(i) {
+                    ahead = false;
+                } else if writes(i) {
+                    ahead = true;
+                }
+            }
+            if ahead && !write_in[b] {
+                write_in[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut clean = HashSet::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
+        let mut ahead = vec![false; blk.insts.len()];
+        let mut w = blk.succs().iter().any(|&s| write_in[s]);
+        for (k, i) in blk.insts.iter().enumerate().rev() {
+            ahead[k] = w;
+            if barrier(i) {
+                w = false;
+            } else if writes(i) {
+                w = true;
+            }
+        }
+        for (k, i) in blk.insts.iter().enumerate() {
+            if barrier(i) {
+                dirty = false;
+            } else if writes(i) {
+                dirty = true;
+            } else if is_read(i) && !dirty && !ahead[k] {
+                clean.insert((b, k));
+            }
+        }
+    }
+    clean
+}
+
+/// A derivative-free sample or gather of a sampled image: a sample is derivative-free with an
+/// explicit level (`_l`, `_lz`) or gradients (`_d`) and no implicit-derivative modifier (`_b`,
+/// `_cl`). A sampled image is read-only during a dispatch, unlike a storage image.
+pub(super) fn is_sampled_load(inst: &Inst) -> bool {
+    let n = inst.instr.name();
+    if inst.instr.enc != Enc::Mimg {
+        return false;
+    }
+    let Some(rest) = n
+        .strip_prefix("image_sample_")
+        .or_else(|| n.strip_prefix("image_gather4_"))
+    else {
+        return false;
+    };
+    let toks: Vec<&str> = rest.split('_').collect();
+    let explicit = toks.iter().any(|t| matches!(*t, "l" | "lz" | "d"));
+    explicit && !toks.iter().any(|t| matches!(*t, "b" | "cl" | "bias"))
 }
 
 /// A vector load whose result is the same for every lane that gives it the same address and
@@ -570,20 +710,7 @@ fn is_pure_load(inst: &Inst) -> bool {
         Enc::Mtbuf => n.starts_with("tbuffer_load"),
         Enc::Flat => n.starts_with("global_load"),
         Enc::Mimg => {
-            if n.starts_with("image_load") || n == "image_get_resinfo" {
-                return true;
-            }
-            // a sample is derivative-free with an explicit level (`_l`, `_lz`) or gradients
-            // (`_d`) and no implicit-derivative modifier (`_b`, `_cl`)
-            let Some(rest) = n
-                .strip_prefix("image_sample_")
-                .or_else(|| n.strip_prefix("image_gather4_"))
-            else {
-                return false;
-            };
-            let toks: Vec<&str> = rest.split('_').collect();
-            let explicit = toks.iter().any(|t| matches!(*t, "l" | "lz" | "d"));
-            explicit && !toks.iter().any(|t| matches!(*t, "b" | "cl" | "bias"))
+            n.starts_with("image_load") || n == "image_get_resinfo" || is_sampled_load(inst)
         }
         _ => false,
     }
@@ -658,7 +785,62 @@ pub(super) fn uniform_vals(
     m: &Masks,
     sections: &HashMap<usize, LaneUse>,
 ) -> Vec<Option<Dom>> {
-    let (div_phis, div_all) = divergent_blocks(f, m);
+    uniform_fixpoint(f, m, sections, false).0
+}
+
+/// Values that are the same in every lane of the loop that holds their definition, read inside
+/// it: a lane-wise branch in a loop lets lanes leave at different iterations, so a value
+/// defined there differs per lane for a reader after the loop (`uniform_vals` gives `None`),
+/// but the lanes still active inside it are on the same iteration and ran the definition
+/// together. A use is covered when it sits in every such loop its operands are defined in.
+pub(super) struct LoopUniform {
+    vals: Vec<Option<Dom>>,
+    loops: Loops,
+}
+
+impl LoopUniform {
+    pub(super) fn compute(f: &Func, m: &Masks, sections: &HashMap<usize, LaneUse>) -> Self {
+        let (vals, loops) = uniform_fixpoint(f, m, sections, true);
+        LoopUniform { vals, loops }
+    }
+
+    /// `v` read in block `at`, by an instruction running under `e`.
+    pub(super) fn holds(&self, f: &Func, m: &Masks, v: Val, at: BlockId, e: Option<Dom>) -> bool {
+        let Some(d) = self.vals[v.0 as usize] else {
+            return false;
+        };
+        let ok = match f.vals[v.0 as usize].def {
+            ValDef::Inst { block, .. } => def_visible(&self.loops, block, at),
+            _ => true,
+        };
+        ok && match e {
+            Some(e) => covers(m, d, e),
+            None => d == Dom::Full,
+        }
+    }
+}
+
+/// A value defined in `def` is the same for the active lanes of every loop of a lane-wise
+/// branch that holds `def`, read in `at`: `at` is in those loops too, and `def` is not in the
+/// join after one of them.
+fn def_visible(loops: &[(HashSet<BlockId>, HashSet<BlockId>)], def: BlockId, at: BlockId) -> bool {
+    loops.iter().all(|(cycle, with_join)| {
+        if !with_join.contains(&def) {
+            true
+        } else {
+            cycle.contains(&def) && cycle.contains(&at)
+        }
+    })
+}
+
+/// `loose`: see `LoopUniform`. The second result is the loops of lane-wise branches.
+fn uniform_fixpoint(
+    f: &Func,
+    m: &Masks,
+    sections: &HashMap<usize, LaneUse>,
+    loose: bool,
+) -> (Vec<Option<Dom>>, Loops) {
+    let (div_phis, div_all, _, loops) = divergent_blocks(f, m);
     let mut uni: Vec<Option<Dom>> = f
         .vals
         .iter()
@@ -678,6 +860,7 @@ pub(super) fn uniform_vals(
             stored |= is_store(inst);
         }
     }
+    let lds_clean = clean_lds_reads(f);
     loop {
         let mut changed = false;
         for (n, info) in f.vals.iter().enumerate() {
@@ -694,8 +877,14 @@ pub(super) fn uniform_vals(
                         let mut acc = Some(Dom::Full);
                         for (_, s) in &f.blocks[block].phis[index].args {
                             if let Src::Val(x) = s {
+                                let seen_here = match f.vals[x.0 as usize].def {
+                                    ValDef::Inst { block: bd, .. } if loose => {
+                                        def_visible(&loops, bd, block)
+                                    }
+                                    _ => true,
+                                };
                                 acc = match (acc, uni[x.0 as usize]) {
-                                    (Some(a), Some(d)) => meet(m, a, d),
+                                    (Some(a), Some(d)) if seen_here => meet(m, a, d),
                                     _ => None,
                                 };
                             }
@@ -713,13 +902,21 @@ pub(super) fn uniform_vals(
                     {
                         continue;
                     }
+                    // loose: a block of a loop is fine, the join after one is not
+                    let region_ok = if loose {
+                        def_visible(&loops, block, block)
+                    } else {
+                        !div_all.contains(&block)
+                    };
                     inst_uniform(
                         f,
                         m,
                         inst,
                         &uni,
-                        !div_all.contains(&block),
+                        region_ok,
                         store_before.contains(&(block, index)),
+                        lds_clean.contains(&(block, index)),
+                        loose.then_some((&loops[..], block)),
                     )
                 }
             };
@@ -730,11 +927,12 @@ pub(super) fn uniform_vals(
             }
         }
         if !changed {
-            return uni;
+            return (uni, loops);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inst_uniform(
     f: &Func,
     m: &Masks,
@@ -742,6 +940,9 @@ fn inst_uniform(
     uni: &[Option<Dom>],
     region_ok: bool,
     after_store: bool,
+    lds_clean: bool,
+    // loose: the loops of lane-wise branches and the block of the instruction
+    loose: Option<(&[LoopBlocks], BlockId)>,
 ) -> Option<Dom> {
     let i = &inst.instr;
     let n = i.name();
@@ -752,7 +953,7 @@ fn inst_uniform(
         i.enc,
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
     );
-    let load = is_pure_load(inst);
+    let load = is_pure_load(inst) || lds_clean;
     if (load && after_store)
         || !(alu || load)
         || n.starts_with("v_mbcnt")
@@ -775,6 +976,12 @@ fn inst_uniform(
                 }
             } else if !uni[x.0 as usize].is_some_and(|d| covers(m, d, e)) {
                 return None;
+            } else if let (Some((loops, at)), ValDef::Inst { block, .. }) =
+                (loose, f.vals[x.0 as usize].def)
+            {
+                if !def_visible(loops, block, at) {
+                    return None;
+                }
             }
         }
     }
@@ -937,6 +1144,70 @@ pub(super) fn slot_vgprs(
     (slots, masks)
 }
 
+/// An EXEC word that is the wave's entry EXEC (or all ones). Save/restore sections remain the
+/// responsibility of the reduction analysis.
+fn exec_word_whole(f: &Func, s: Src) -> bool {
+    match s {
+        Src::Const(c) => c == u32::MAX,
+        Src::Val(v) => matches!(f.vals[v.0 as usize].def, ValDef::Arg),
+        _ => false,
+    }
+}
+
+/// `v` is the entry value of an EXEC word, possibly saved to and restored from scalar registers
+/// by moves and `s_*_saveexec` (the shape of a reconverging lane-wise branch). Phis, loops and
+/// every other definition are not followed.
+fn restored_entry_exec(f: &Func, v: Val, want: Reg, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let info = f.vals[v.0 as usize];
+    match info.def {
+        // the entry value of the very half being restored, not of the other one
+        ValDef::Arg => info.reg == want,
+        ValDef::Inst { block, index } => {
+            let inst = &f.blocks[block].insts[index];
+            let n = inst.instr.name();
+            let Some(k) = inst.dsts.iter().position(|&(_, d)| d == v) else {
+                return false;
+            };
+            let is_exec = |r: Reg| matches!(r, Reg::ExecLo | Reg::ExecHi);
+            if matches!(n, "s_mov_b32" | "s_mov_b64") {
+                return match inst.srcs.first().and_then(|w| w.get(k)) {
+                    Some(Src::Val(u)) => restored_entry_exec(f, *u, want, depth - 1),
+                    _ => false,
+                };
+            }
+            // `s_*_saveexec` writes the EXEC it read to its scalar destination.
+            if n.contains("saveexec") && !is_exec(inst.dsts[k].0) {
+                let words: Vec<_> = inst.imps.iter().filter(|(r, _)| is_exec(*r)).collect();
+                return match words.get(k) {
+                    Some((_, Src::Val(u))) => restored_entry_exec(f, *u, want, depth - 1),
+                    _ => false,
+                };
+            }
+            false
+        }
+        ValDef::Phi { .. } => false,
+    }
+}
+
+/// `inst` runs with the entry EXEC, restored if need be: every lane of the wave is active and
+/// reaches it.
+fn exec_whole(f: &Func, inst: &Inst) -> bool {
+    let exec: Vec<_> = inst
+        .imps
+        .iter()
+        .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+        .collect();
+    exec.len() == if f.wave32 { 1 } else { 2 }
+        && exec.iter().all(|(r, s)| match *s {
+            Src::Const(c) => c == u32::MAX,
+            Src::Val(v) => restored_entry_exec(f, v, *r, 8),
+            _ => false,
+        })
+}
+
 /// The meaning of a cross-lane-by-nature instruction under items 1-4, when it has one.
 pub(super) fn lane_use(
     f: &Func,
@@ -957,12 +1228,6 @@ pub(super) fn lane_use(
         });
     }
     if let Some(d) = i.dpp {
-        let whole = |s: Src| match s {
-            Src::Const(c) => c == u32::MAX,
-            // Save/restore sections remain the responsibility of the reduction analysis.
-            Src::Val(v) => matches!(f.vals[v.0 as usize].def, ValDef::Arg),
-            _ => false,
-        };
         let exec: Vec<_> = inst
             .imps
             .iter()
@@ -975,7 +1240,7 @@ pub(super) fn lane_use(
             && d.bank_mask == 15
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
             && exec.len() == if f.wave32 { 1 } else { 2 }
-            && exec.iter().all(|(_, s)| whole(*s))
+            && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
         {
             return Some(LaneUse::RowShift {
                 amount: (d.ctrl & 15) as u8,
@@ -1249,9 +1514,22 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     }
     let mut out = HashMap::default();
     let mut regions = None;
+    let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
-            if let Some(u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+                // a read of a value the lanes of its loop agree on is a copy there
+                if matches!(u, LaneUse::FirstLane)
+                    && inst.instr.name().starts_with("v_readfirstlane")
+                {
+                    if let Some(Some(Src::Val(v))) = inst.srcs.first().map(|s| s.first().copied()) {
+                        let lu = loop_uniform
+                            .get_or_insert_with(|| LoopUniform::compute(f, m, &HashMap::default()));
+                        if lu.holds(f, m, v, b, exec_dom(f, inst)) {
+                            u = LaneUse::Copy;
+                        }
+                    }
+                }
                 // Keep quad-local operations supported under lane-wise flow. These
                 // region sets include the join to reject divergent phis; membership
                 // alone does not make a quad source unavailable.
@@ -1262,9 +1540,14 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                         | LaneUse::MaskWord { .. }
                         | LaneUse::Swizzle { .. }
                 ) {
-                    let (divergent, looping) =
+                    let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
-                    if divergent.contains(&b) || looping.contains(&b) {
+                    // A swizzle after the join of a lane-wise branch whose EXEC was restored
+                    // to the entry value runs on every lane, each with its own register.
+                    let rejoined = matches!(u, LaneUse::Swizzle { .. })
+                        && !inside.contains(&b)
+                        && exec_whole(f, inst);
+                    if (divergent.contains(&b) && !rejoined) || looping.contains(&b) {
                         continue;
                     }
                 }
@@ -1392,6 +1675,15 @@ pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
                         // `a & !b` narrows `a`; `!a & b` narrows `b` (EXEC, the last source)
                         super::Bit::Andn2 if srcs[0] == Some(Exact) => Exact,
                         super::Bit::Andn1 if srcs.last() == Some(&Some(Exact)) => Exact,
+                        // `a & !b` of two masks built under the same WQM state: the host
+                        // computed both on its own helpers, and the result is a subset of lanes
+                        // that all exist on both sides. An Exact `b` would not do: its helper
+                        // bits are unspecified on the host.
+                        super::Bit::Andn2 | super::Bit::Andn1
+                            if srcs.iter().all(|c| *c == Some(Wqm)) =>
+                        {
+                            Wqm
+                        }
                         _ => Unknown,
                     })
                 };

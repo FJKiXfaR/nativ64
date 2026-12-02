@@ -670,6 +670,24 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
   refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
 
+**As built (7f, readfirstlane under WQM)** (`structure/uniform.rs`): two sound rules take
+the pixel `v_readfirstlane` refusals ("unproved WQM state") away.
+- `a & !b` (`s_andn2` / `s_andn1`) of two masks that are both Wqm is Wqm: a narrowing of a
+  quad-complete mask by a compare made under the same state, the host's helper lanes being
+  the console's on both sides. An Exact `b` is not accepted (its helper bits are unspecified
+  on the host), nor is a mask of unknown source.
+- Loop-local uniformity (`LoopUniform`): a lane-wise branch inside a loop lets lanes leave at
+  different iterations, so a value defined there is not uniform for a reader after the loop.
+  Read inside the loop, the lanes still active are on the same iteration and ran the
+  definition together; a VALU result of scalar-only operands is therefore the same in every
+  active lane there. A read counts as inside when its block is in every loop that holds
+  the definition (and its operands' definitions), and no definition is in the join after
+  one; phis stay lane-wise. A `v_readfirstlane` of such a value is a `Copy`. The refusal
+  now names the offset (`at +0x...`).
+- **Corpus** (`--subgroup 32`): translated and validated 13041 -> 13346 (ps 4155 -> 4459,
+  cs 1343 -> 1344, mesh and vs unchanged), invalid 0; the 304 refusals of this class are gone
+  (274 by the Wqm narrowing, 30 by loop-local uniformity).
+
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
 PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
@@ -719,7 +737,7 @@ input without 0x10 is refused separately, since its upper half may be invalid
 input) nor in game runs since unpaired packed inputs transport both halves.
 The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
 checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
-f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
+f32 interpolation on an fp16 input, source/clamp/output modifiers
 and `mov p10/p20` also remain refused. Rectangle lists with half inputs are refused because
 their geometry-stage interface still assumes ordinary f32 outputs. Lockstep tests execute
 the emitted vertex and pixel SPIR-V on the CPU around reference flat/linear rasterization,
@@ -797,11 +815,39 @@ other console waves in the workgroup must also meet the same dynamic barrier ins
 
 The control-flow proof starts with constant-derived scalar ALU, including scalar loop
 counters initialized before the loop. It propagates varying inputs through values, branch
-regions and join phis to a fixpoint. Entry SGPRs/VGPRs, scalar loads, first-lane results and
-subgroup votes are not assumed workgroup-uniform. Unconditional blocks and reconverged joins
-remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
+regions and join phis to a fixpoint. Values proved the same in every invocation of the group:
+a compute program's user SGPRs and thread-group ids (`Structured::uniform_sgprs`, set by
+`prepare_stage_wave`; mesh sets none), scalar ALU and `s_load`/`s_buffer_load` of such values,
+vector ALU and compares of such values under an EXEC that is itself uniform (the old value of
+a destination is read only by lanes EXEC leaves out, so it is ignored under an all-lanes
+EXEC: the entry one, its copies, restores and phis; every EXEC dword the instruction reads,
+high half included, must be such a value), `v_readfirstlane` already proved a copy,
+derivative-free samples/gathers of such operands (a sampled image is read-only during a
+dispatch) and *barrier-ordered LDS reads* (below). Subgroup votes and other first-lane results
+are not assumed workgroup-uniform. A lane mask is a different matter: the 64-bit value of
+a uniform SGPR pair is the same everywhere but its bit n is the bit of lane n, so a mask
+built from one (`s_and_b64 vcc, exec, s[2:3]`, `s_bfm_b64 vcc, s2, 0`, the mask operand of a
+`v_cndmask`) is not uniform. A scalar operation that writes VCC/EXEC or combines masks, and
+the mask operand of a select or carry, accept only 0, -1, EXEC, lane masks proved uniform and
+bitwise combinations or phis of those (`lane_equal_values`). Unconditional blocks and
+reconverged joins remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
 with a backedge to the program entry has no induction preheader and stays refused. An
 unproved exchange names the operation, offset and missing workgroup-uniform control flow.
+
+**Barrier-ordered LDS reads** (`uniform::clean_lds_reads`). A `ds_read*` at an address every
+lane holds gives one value per instruction on the console. On subgroups of 32 the halves read
+separately, so the value is taken as uniform only when no LDS write or atomic can precede the
+read since the last `s_barrier` (or the entry) on any path **and none is reachable after it
+before the next barrier**: a console wave reads then writes in program order without a race,
+but the half that runs second reads what the first wrote. A write in the same barrier
+interval, before or after, keeps the read per-lane. A program free of races between barriers
+cannot change the address under the halves otherwise. This turns the `v_readfirstlane` of such a value into a
+copy, so it needs no exchange and may sit in divergent flow.
+
+**Barrier under a lane-wise branch.** `s_barrier` was refused under any `Lane` branch, even
+one whose test is the same for every lane. It is now emitted when the block is in proved
+workgroup-uniform flow (`structure::workgroup_flow`), so every invocation reaches it; a branch
+on a lane compare or other unproved value keeps the refusal.
 
 The exchange reuses one key and one value dword per console wave, `8 * ceil(group lanes / 64)`
 bytes of workgroup memory shared by all exchange sites, with no new CPU cache or buffers.
@@ -1022,9 +1068,80 @@ x/y/z/w; front face; ancillary; sample coverage; fixed pos) **[spec]**. Raising:
 that attribute's location: perspective center = default, centroid = `Centroid`, sample =
 `Sample`, linear = `NoPerspective`; `v_interp_mov p0` = `Flat` (D3D and Vulkan both take the
 first vertex as provoking); linked fp16 inputs are unpacked before interpolation and f16
-forms read and round the selected half (flat inputs retain their raw bits). Barycentric VGPRs used other than by
-`v_interp` = error (or `VK_KHR_fragment_shader_barycentric`, later). Position → `FragCoord`,
+forms read and round the selected half (flat inputs retain their raw bits). Computed i/j
+operands use the classification below. Barycentric VGPR reads outside an interpolation
+dependency remain refused. Position → `FragCoord`,
 front face → `FrontFacing`, ancillary → `SampleId`, coverage → `SampleMask`.
+
+**Computed pixel barycentrics** (`spirv/emit/stage/bary.rs`). Classification follows SSA
+definitions of both passes before entry VGPRs are emitted; a computed j must not be hidden
+by the ordinary `p2` passthrough. There are two representations:
+
+- A matched **f32** p1/p2 pair using linear **center** i/j plus the same derivative-scaled x/y
+  offsets becomes GLSL.std.450 `InterpolateAtOffset` on the linked `NoPerspective` input,
+  with `InterpolationFunction` capability. The recognized derivatives are full-mask DPP
+  quad broadcasts (1 minus 0 for x, 2 minus 0 for y), followed by multiply/add, FMA, or FMAC chains.
+  The offsets are recovered as the original literal bits, never by inverting a derivative
+  matrix. Both coordinates must agree. Only multiples of 1/16 in [-0.5, 0.4375] are used,
+  within Vulkan's guaranteed offset range and precision. This is limited to one block,
+  unchanged EXEC, no phi, matching attribute/channel, and a
+  closed coordinate graph whose partial sum has no other observer. Coordinate arithmetic
+  is then omitted; this path needs no barycentric device extension.
+- Otherwise the attribute uses `PerVertexKHR` `Input` arrays of three vec4s at the **same
+  linked locations**. Entry i/j come from components 1/2 of `BaryCoordKHR` or
+  `BaryCoordNoPerspKHR`; each used built-in has an input variable for its
+  center/centroid/sample mode, with `Centroid` or `Sample` decorations where required. Entry weights
+  reaching interpolation through mixed phis stay live on predecessors that skip
+  the coordinate write; an undefined incoming coordinate is refused. Ordinary supported ALU,
+  copies, selections, implicit accumulators and derivatives keep their original computation. p1 emits
+  `fma(i, P1-P0, P0)` and p2 emits `fma(j, P2-P0, partial)`, preserving the partial result
+  across instructions. Delta subtractions carry `NoContraction`. Thus different offsets
+  for i/j, dynamic or out-of-range offsets, and perspective-weight derivatives use the
+  explicit math; perspective weights plus screen-space derivatives do **not** generally
+  equal perspective interpolation at an offset.
+
+For linked fp16/pack2 inputs, the existing producer unpacking and low/high location mapping
+are reused. `p1ll_f16` produces an f32 partial; `p1lv_f16` instead takes P0 from the selected
+half of its explicit VGPR addend. `p2_f16` uses its explicit partial-sum source, applies the
+existing RTE conversion, and preserves the other destination half. Even a proven affine
+offset uses explicit vertex math for f16: the preserved half contains p1's partial bits,
+which cannot be replaced by a complete interpolated value. Flat/raw-half transport
+and all existing export-link checks remain in force. The previously documented uncertainty
+about hardware-rounded f16 parameter deltas still applies; neither path promises identical
+hardware interpolation rounding, denormal handling, or signed-zero behavior.
+
+`backend/vk/device.rs` queries **both** `VK_KHR_fragment_shader_barycentric` and its
+`fragmentShaderBarycentric` feature, enables them only together, and passes the enabled
+feature through `Caps` / `Host`. Explicit vertex math requires this feature, including
+when only j is computed, and otherwise returns a named `Unsupported`. Undefined coordinate
+SSA values, interpolation source/clamp/output modifiers, unsupported ALU, and the native
+three-dword pull-model entry group are refused with specific reasons; the latter's
+reciprocal-weight representation is not inferred from ordinary i/j. Computed reads of flat
+or raw-half attributes remain refused because their native parameter deltas are not proven.
+Sample-coordinate inputs additionally require the enabled `sampleRateShading` feature.
+Reusing an entry i/j VGPR after ordinary interpolation does not require barycentric
+inputs when the existing EXEC guard analysis proves the write active in the current
+invocation. This is the same proof used to omit the emitter's old-destination select;
+loop phis used only by that dead preservation operand do not keep entry weights live.
+Entry EXEC includes all translated invocations, including helpers. WQM and restored
+EXEC use the same lane-sensitive proof; uniformity over covered pixels alone is not
+enough. Partial EXEC, accumulator operands, and preserved destination bits still keep
+their old weights live when observed.
+Multiple evaluation modes of the same built-in are refused: Vulkan
+`VUID-StandaloneSpirv-OpEntryPoint-09658` forbids duplicate `BuiltIn` inputs even
+with different qualifiers. Different modes of the two distinct built-ins may coexist.
+No interpolation function is applied to a barycentric built-in.
+
+Sources: [KHR barycentric SPIR-V extension](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_fragment_shader_barycentric.html),
+[KHR barycentric interpolation qualifiers](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_fragment_shader_barycentric.html),
+[Vulkan built-in interface rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#VUID-StandaloneSpirv-OpEntryPoint-09658),
+[GLSL interpolation instructions](https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html),
+and the RDNA2 ISA listed above. Tests use synthetic LLVM `gfx1030` fixtures, translation plus
+`spirv-val`, and CPU execution of emitted SPIR-V for both passes, half packing, and
+both lane outcomes of conditional coordinate writes. The
+destination-half selector also reuses the existing gfx1013 fixture encoding. No private
+corpus remeasurement or GPU rendering validation was done for this change; the 163-refusal
+figure elsewhere is the earlier snapshot, not a count of shaders fixed here.
 
 **Outputs.** VS `exp pos0` → `Position` (D3D clip space; the backend sets a negative viewport
 height so y matches); `exp pos1..` with usage 7 → `ClipDistance`; `exp param n` → `Output` at
@@ -1623,7 +1740,7 @@ it says otherwise.
      address may not be mapped; **shortcut**: a slot the title writes there later reads as
      no view until the table is imported again. **Built** = anything else (words computed by the program from user data or
      constants, e.g. a root SRV address ORed into a V#): decoded at run time as an RDNA2 V#
-     (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29, num_records = w2). S# that
+     (base = w0 | (w1 & 0xffff) << 32, **sign-extended from bit 47** as the hardware does, stride = w1 bits 16-29, num_records = w2; RADV places device addresses from `0xffff_8000_0000_0000`, a root descriptor hands the title the 48-bit form `(address >> 32) & 0xffff` so ORing a stride into word 1 stays a valid V#). S# that
      fold to constants (static samplers written by the code: `s_movk_i32 s0, 0x400`...) are
      **Code**: decoded at translation into a sampler description. A T# that is not Loaded, or
      a non-constant non-loaded S#, is `Unsupported`. A raw `s_load*` whose base is a 64-bit
@@ -1659,13 +1776,16 @@ it says otherwise.
      "the words of a loaded descriptor used as numbers: ..." }`.
    * Buffers: a `Loaded` buffer is `view_table + index * 32` (kind must be 1, else empty;
      size 0xffffffff is unbounded; stride from the record); anything else is `Built`: the four
-     words read at run time as a V# (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29,
+     words read at run time as a V# (base = w0 | (w1 & 0xffff) << 32 sign-extended from bit 47, stride = w1 bits 16-29,
      size = `num_records` bytes, times the stride when it is not 0; -1 unbounded). Every dword
      read is `OpConvertUToPtr` + `Aligned 4` load under `if (offset + 4k + 4 <= size)`, else 0
      (a `Function` temporary holds the result); a store under the same condition (and the
      lane's EXEC bit) is skipped. Offset = `soffset + inst offset + voffset (offen) + index *
      stride (idxen)`; SMEM: immediate + optional SGPR. A raw `s_load*` (base not a table)
-     reads at `lo | hi << 32 + offset`, unbounded; so do root descriptors.
+     reads at `lo | hi << 32 + offset`, unbounded; so do root descriptors. The API gives a root
+     descriptor no size, so the backend imports `ROOT_DESCRIPTOR_SPAN` (1 MiB, cut at the end of the
+     committed run) from its address, written by the title or not (`GpuMemory::translate_span`): a
+     buffer only the GPU writes would otherwise be imported for one page and a fill past it fault.
    * Images: `image_sample`, `_l`, `_lz`, dmask any, dims 1D, 2D, 3D, cube, 2D array. The T#
      must be `Loaded`: `textures[index]` (`OpTypeImage` f32 per dimension, `UniformConstant`
      runtime array, set 0 binding 0, one variable per dimension aliasing the binding, `NonUniform`
@@ -1866,7 +1986,9 @@ it says otherwise.
      committed run, at most 128 MiB; ranges that only touch stay apart), so that two ranges
      across a window's end do not evict each other; the replaced imports live until the
      submission is done. A device address
-     must stay below 2^48 (a Built V# keeps 16 high bits): checked at import.
+     must fit 48 bits (a Built V# keeps 16 high bits): checked at import. The base is sign-extended
+     from bit 47 when a V# is built, as the hardware does: RADV places its addresses in the upper
+     half (`0xffff_8000_0000_0000` and up).
      Not covered: an address the program reads from memory (a pointer stored in a buffer),
      which reaches the GPU untranslated: `Translated` gains `memory_addresses: bool`, set when
      a raw SMEM load or a Built V# has a base that does not trace to user data; the backend
@@ -2392,7 +2514,7 @@ it says otherwise.
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
-   `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
+   `s_barrier` outside compute or under a per-lane `If` not proved workgroup-uniform (`workgroup_flow`), LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** outside the proven compute cases described
    below (the original compute emitter refused all such samples). Not wired: the console lane index (`LocalInvocationIndex % 64`)
    for `v_mbcnt` and the other wave ops stay refused as chunk 7. Tests: spirv-val'd synthetic
@@ -2541,7 +2663,7 @@ are outside this ranking.
 | Subgroup/wave incompatibility | 710 |
 | Implicit compute derivatives without proven complete quads | 589 |
 | Structuring | 544 |
-| Pixel readfirstlane with unproved WQM state | 304 |
+| Pixel readfirstlane with unproved WQM state (gone since 7f) | 304 |
 | PC-relative address outside a proven constant load | 256 |
 | SRV/UAV kind unproved | 181 |
 | Computed interpolation barycentrics | 163 |
@@ -2557,9 +2679,10 @@ linking is unchanged, and the separate LDS atomic series is not included.
 `buffer_store_format_xyzw`, formatted d16 loads and 64-bit unsigned image
 atomics were already implemented on this base. The next directly supported
 families selected here are biased samples, binary packed-half arithmetic and
-the four-component formatted d16 store. `image_sample_d_cl` remains refused:
+the four-component formatted d16 store. On that base, `image_sample_d_cl` remained refused:
 the ISA describes an upper LOD clamp, which does not justify replacing it with
-the SPIR-V MinLod operand. This series makes no such substitution.
+the SPIR-V MinLod operand. That series made no such substitution; see the
+explicit-gradient clamp support below for the compiler evidence used subsequently.
 
 **Full-corpus result (2026-12-01).** The same ordered 32 batches were run before
 and after the series, with every successful standalone and synthetic/real exporter
@@ -2612,6 +2735,49 @@ Peak child-process RSS during the after corpus run is 924,916 KiB
 (`getrusage(RUSAGE_CHILDREN)` after waiting for the sequential translator processes,
 including validator descendants). No before-RSS comparison or runtime GPU/driver
 memory measurement is claimed.
+
+## Explicit-gradient samples with an LOD clamp
+
+`image_sample_d_cl`, `image_sample_c_d_cl`, `image_sample_d_cl_o` and
+`image_sample_c_d_cl_o`, including their decoded `_g16` forms, now use
+`OpImageSampleExplicitLod` / `OpImageSampleDrefExplicitLod` with `Grad` and
+`MinLod`. The same path handles `_d`, `_c_d`, `_d_o` and `_c_d_o`, with or
+without `_g16`, without adding `MinLod` when no clamp is present.
+
+The RDNA2 ISA section 8.2.4 describes `_CL` as an upper clamp. This conflicts
+with AMD's compiler mapping: LLPC's
+[SPIR-V reader](https://github.com/GPUOpen-Drivers/llpc/blob/dev/llpc/translator/lib/SPIRV/SPIRVReader.cpp)
+places `ImageOperandsMinLodMask` in `ImageAddressIdxLodClamp`, and its
+[image builder](https://github.com/GPUOpen-Drivers/llpc/blob/dev/lgc/builder/ImageBuilder.cpp)
+selects `amdgcn_image_sample_d_cl_*` for coordinates, dx, dy and that clamp.
+The translator follows this compiler evidence, not the manual's clamp direction.
+No reference implementation was copied and no RDNA2 hardware measurement is claimed.
+
+The address order stays offset (if any), full f32 compare (if any), dx, dy,
+coordinates, clamp last. G16 packs each gradient separately into f16 pairs;
+A16 independently packs coordinates and the final clamp into f16 pairs.
+Odd gradient sizes keep dx's padding separate from dy. NSA addresses retain
+their encoded order. Array layers are coordinates, never gradient or offset
+components. D16 packs results as on the existing sample path. Comparison
+samples select the comparison sampler, including heap binding 4.
+
+The `MinLod` capability is declared once and only when a clamp is emitted.
+The runtime enables `shaderResourceMinLod` when available; hosts lacking it
+refuse only samples needing that capability. Constant signed six-bit offsets
+become `ConstOffset`, using the dimension's scalar/vector shape and the portable
+[-8, 7] range. Dynamic sample offsets remain refused: Vulkan 1.2 permits
+`Offset` only on gathers (see the
+[Vulkan SPIR-V rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html)).
+Cube gradients, 1D arrays, MSAA, 3D depth comparison, comparison masks other
+than 1, tfe/lwe/unorm and coarse-derivative `_cd` forms remain refused.
+
+Synthetic fixtures assembled with LLVM 23.1.5 for gfx1030 test all fine-gradient
+variants, 1D/2D/3D/2D-array shapes, A16/G16/D16, noncontiguous NSA operands,
+constant and heap samplers, capability selection and refusals. Tests trace each
+SPIR-V address component back to its VGPR and half, and validate every accepted
+module with `spirv-val --target-env vulkan1.2`. These checks establish translation
+and module validity; no GPU execution or corpus gain is claimed. The change
+adds no persistent cache or GPU allocation.
 
 ## Biased sampling and packed half arithmetic
 

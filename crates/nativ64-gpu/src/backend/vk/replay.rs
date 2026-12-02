@@ -239,6 +239,10 @@ pub struct ReplayStats {
     pub dispatches: u64,
     /// Compute dispatches recorded into Vulkan (the rest are in `dispatch_skips`, or mesh).
     pub dispatched: u64,
+    /// Candidate records passed through GPU sanitization; actual modifications stay on GPU.
+    pub indirect_sanitized: u64,
+    /// Peak scratch bytes allocated within a submission, without mapping or readback.
+    pub indirect_scratch_peak: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
     /// Mesh commands seen (also included in `dispatches`), replayed and skipped.
     pub mesh_dispatches: u64,
@@ -307,11 +311,11 @@ pub struct VkBackend<'g> {
     mem_report: Option<std::time::Instant>,
     /// Device bytes of the images alive (`images` and `placed`), kept up to date.
     pub(super) image_live: u64,
-    /// The most `image_live` may reach, read at the start of each execute
+    /// The most live image and indirect scratch bytes may reach, read at each execute
     /// (`Gpu::image_budget`).
     alloc_budget: u64,
-    /// The most `image_live` may reach for an image the GPU writes, when nothing is left to
-    /// evict under `alloc_budget` (`Gpu::device_budget`).
+    /// The most live image and scratch bytes may reach for an image the GPU writes, when
+    /// nothing is left to evict under `alloc_budget` (`Gpu::device_budget`).
     hard_budget: u64,
     /// While the textures only a whole-heap shader could read are made: they take the room
     /// under `extra_budget` and evict nothing.
@@ -319,6 +323,7 @@ pub struct VkBackend<'g> {
     /// The compositor of multi-plane presents: None before the first, Some(None) if it
     /// could not be made.
     pub(super) compositor: Option<Option<super::composite::Compositor>>,
+    pub(super) sanitizer: Option<std::result::Result<super::sanitize::Sanitizer<'g>, String>>,
     /// An image found no room in this round of extras.
     pub(super) extra_full: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
@@ -539,6 +544,7 @@ impl<'g> VkBackend<'g> {
             hard_budget: u64::MAX,
             extra: false,
             compositor: None,
+            sanitizer: None,
             extra_full: false,
             full_at: None,
             #[cfg(test)]
@@ -695,6 +701,9 @@ impl<'g> VkBackend<'g> {
         self.finish_draw_dump();
         self.pass_map_resolve();
         self.draw.end();
+        if let Some(Ok(s)) = self.sanitizer.as_mut().filter(|_| done) {
+            s.reset();
+        }
         free_staging(gpu, staging);
         self.tex.ring.end_submission(gpu);
         self.refresh_stats();
@@ -1002,8 +1011,19 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// Device-local memory for an image, None when the device has none or the images would
-    /// pass `budget` bytes.
+    pub(super) fn scratch_bytes(&self) -> u64 {
+        self.sanitizer
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .map_or(0, |s| s.bytes())
+    }
+
+    pub(super) fn scratch_budget(&self) -> u64 {
+        self.hard_budget.saturating_sub(self.image_live)
+    }
+
+    /// Device-local memory for an image, None when the device has none or images and scratch
+    /// would pass `budget` bytes.
     fn allocate_image_memory(
         &mut self,
         d: &Device,
@@ -1011,7 +1031,12 @@ impl<'g> VkBackend<'g> {
         budget: u64,
     ) -> Option<ImageMem> {
         let _t = super::profile::exec_timer(super::profile::Exec::AllocNs);
-        if self.image_live.saturating_add(req.size) > budget {
+        if self
+            .image_live
+            .saturating_add(self.scratch_bytes())
+            .saturating_add(req.size)
+            > budget
+        {
             return None;
         }
         let Some(ty) = self
@@ -1128,7 +1153,8 @@ impl<'g> VkBackend<'g> {
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
              released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
-             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); {ours}; {absent}; {host}",
+             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); \
+             indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -1147,6 +1173,8 @@ impl<'g> VkBackend<'g> {
             s.mesh_skips.memory,
             s.mesh_skips.target,
             s.mesh_skips.state,
+            s.indirect_sanitized,
+            s.indirect_scratch_peak >> 10,
         )
     }
 
@@ -1246,6 +1274,16 @@ impl<'g> VkBackend<'g> {
                     return self.skip(c, "the resource has no image");
                 };
                 self.own(v.resource);
+                // a 9e5 target keeps what its precision holds (alpha is not stored)
+                let color = &if self
+                    .image_desc(v.resource)
+                    .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags))
+                {
+                    let [r, g, b] = rgb9e5::quantize([color[0], color[1], color[2]]);
+                    [r, g, b, color[3]]
+                } else {
+                    *color
+                };
                 let desc = (v.described != 0).then_some(v.desc);
                 let (mip, layer, n) = view_range(img, desc, false);
                 if !covers(rects, mip_size(img.width, mip), mip_size(img.height, mip)) {
@@ -2101,6 +2139,7 @@ impl Drop for VkBackend<'_> {
             if let Some(Some(c)) = self.compositor.take() {
                 c.destroy(&self.gpu.device);
             }
+            self.sanitizer.take();
             for (_, t) in std::mem::take(&mut self.images) {
                 if let Some(t) = t {
                     self.destroy(t);
@@ -2662,6 +2701,18 @@ pub(super) mod tests {
         assert!(r.chunks(4).all(|p| p == cleared));
         let r = packed_of(b.read_back(uploaded).unwrap());
         assert_eq!(r, packed.to_le_bytes().repeat(32));
+
+        // a clear writes the value 9e5 precision holds, not the half float of the request
+        b.execute(&[vec![Command::ClearRenderTarget {
+            handle: rtv(target),
+            view: crate::d3d12::descriptor::render_target_view(rtv(target)),
+            color: [1.0, 0.1, 0.0, 1.0],
+            rects: vec![],
+        }]]);
+        let mut expected = vec![0u8; 8];
+        rgb9e5::expand(&rgb9e5::pack([1.0, 0.1, 0.0]).to_le_bytes(), &mut expected);
+        let r = b.read_back(target).unwrap();
+        assert!(r.bytes.chunks(8).all(|t| t[..6] == expected[..6]));
     }
 
     #[test]

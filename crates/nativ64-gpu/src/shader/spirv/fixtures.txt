@@ -585,6 +585,11 @@ ff038fbeac8f0301	s_mov_b32 s15, 0x1038fac
 280f88f001046000	image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
 000f88f002046000	image_sample_d v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
 8002007e	v_mov_b32 v0, 0
+f202007e	v_mov_b32 v0, 1.0
+0f0800f802000000	exp mrt0, v2, v0, v0, v0 done
+802482be	[w64] s_and_saveexec_b64 s[2:3], 0
+0215007e	v_cvt_f16_f32 v0, v2
+0f0800f806060606	exp mrt0, v6, v6, v6, v6 done
 08850a8f	s_lshl_b32 s10, s8, 5
 080a0280	s_add_u32 s2, s8, s10
 a80b8ebe	s_brev_b32 s14, 40
@@ -1309,3 +1314,304 @@ c102067e	v_mov_b32 v3, 0xffffffff
 8702067e	v_mov_b32 v3, 0x7
 0010c4e001020380	buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen
 0050c4e001020380	buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen glc
+ff00064a64000000	v_add_nc_u32 v3, 100, v0
+1f40d4d803000001	ds_swizzle_b32 v1, v3 offset:16415
+20c0d4d803000001	ds_swizzle_b32 v1, v3 offset:49184
+00e0d4d803000001	ds_swizzle_b32 v1, v3 offset:57344
+060088bf	s_cbranch_execz 6
+8500827d	v_cmp_lt_u32_e32 vcc_lo, 5, v0
+6a3c85be	s_and_saveexec_b32 s5, vcc_lo
+0503febe	s_mov_b32 exec_lo, s5
+6a2488be	[w64] s_and_saveexec_b64 s[8:9], vcc
+0804febe	[w64] s_mov_b64 exec, s[8:9]
+800488be	[w64] s_mov_b64 s[8:9], 0
+070088bf	s_cbranch_execz 7
+00020a7e	v_mov_b32 v4, s0
+
+01038abe	s_mov_b32 s10, s1
+02038abe	s_mov_b32 s10, s2
+040108f4100000fa	s_load_dwordx4 s[4:7], s[8:9], 0x10
+0a020a7e	v_mov_b32 v5, s10
+cf0800f804050405	exp pos0, v4, v5, v4, v5 done
+040084bf	s_cbranch_scc0 4
+040380be	s_mov_b32 s0, s4
+050381be	s_mov_b32 s1, s5
+060382be	s_mov_b32 s2, s6
+070383be	s_mov_b32 s3, s7
+000320f4100000fa	s_buffer_load_dword s12, s[0:3], 0x10
+0c02087e	v_mov_b32 v4, s12
+08840080	s_add_u32 s0, s8, 4
+08840480	s_add_u32 s4, s8, 4
+04ff0a8700e0ffff	s_and_b32 s10, s4, 0xffffe000
+008007bf	s_cmp_lg_u32 s0, 0
+81800a85	s_cselect_b32 s10, 1, 0
+00ff0a87ff1f0000	s_and_b32 s10, s0, 0x1fff
+01ff0a87000000c0	s_and_b32 s10, s1, 0xc0000000
+02ff0a87ffffff3f	s_and_b32 s10, s2, 0x3fffffff
+03ff0a8700f00ff0	s_and_b32 s10, s3, 0xf00ff000
+04ff0a87ff1fffff	s_and_b32 s10, s4, 0xffff1fff
+000234d801020000	ds_write_b32 v1, v2 offset:512
+8100044a	v_add_nc_u32 v2, 1, v0
+9102087e	v_mov_b32 v4, 0x11
+001070e001030380	buffer_store_dword v3, v1, s[12:15], 0 offen
+03050a7e	[w64] v_readfirstlane_b32 s5, v3
+7e808885	[w64] s_cselect_b64 s[8:9], exec, 0
+0000d8d802000003	ds_read_b32 v3, v2
+8500827d	[w64] v_cmp_lt_u32 vcc, 5, v0
+ff0404367f000000	v_and_b32 v2, 127, v2
+028006bf	s_cmp_eq_u32 s2, 0
+82040434	v_lshlrev_b32 v2, 2, v2
+0000d8d806000003	ds_read_b32 v3, v6
+000034d801000000	ds_write_b32 v1, v0
+7e08ea87	[w64] s_and_b64 vcc, exec, s[8:9]
+6a248abe	[w64] s_and_saveexec_b64 s[10:11], vcc
+060088bf	s_cbranch_execz 6
+05050a7e	[w64] v_readfirstlane_b32 s5, v5
+0000d8d806000005	ds_read_b32 v5, v6
+000034d806040000	ds_write_b32 v6, v4
+000134d806070000	ds_write_b32 v6, v7 offset:256
+058006bf	s_cmp_eq_u32 s5, 0
+8106084a	v_add_nc_u32 v4, 1, v3
+810a0e4a	v_add_nc_u32 v7, 1, v5
+ff02027e0000803e	v_mov_b32 v1, 0x3e800000
+ff02047e0000803e	v_mov_b32 v2, 0x3e800000
+ff02027e0000203f	v_mov_b32 v1, 0x3f200000
+ff02047e0000203f	v_mov_b32 v2, 0x3f200000
+ff02027e0000603f	v_mov_b32 v1, 0x3f600000
+ff02047e0000603f	v_mov_b32 v2, 0x3f600000
+ff02027e0000c03e	v_mov_b32 v1, 0x3ec00000
+ff02047e0000c03e	v_mov_b32 v2, 0x3ec00000
+920420b0	s_movk_i32 s32, 0x492
+ff03a1be0000c000	s_mov_b32 s33, 0xc00000
+ff03a2be0000f018	s_mov_b32 s34, 0x18f00000
+8003a3be	s_mov_b32 s35, 0
+080110f101040601	image_gather4_l v[4:7], v[1:3], s[24:31], s[32:35] dmask:0x1 dim:SQ_RSRC_IMG_2D
+080210f101040601	image_gather4_l v[4:7], v[1:3], s[24:31], s[32:35] dmask:0x2 dim:SQ_RSRC_IMG_2D
+7e0480be	[w64] s_mov_b64 s[0:1], exec
+0012fe87	[w64] s_and_b64 exec, s[0:1], s[18:19]
+0402127e	v_mov_b32 v9, s4
+6a00c1d400090002	[w64] v_cmp_lt_u32 vcc, v0, s4
+126a928a	[w64] s_andn2_b64 s[18:19], s[18:19], vcc
+0004febe	[w64] s_mov_b64 exec, s[0:1]
+8112144a	v_add_nc_u32 v10, 1, v9
+027efe8a	[w64] s_andn2_b64 exec, s[2:3], exec
+030084bf	s_cbranch_scc0 3
+060084bf	s_cbranch_scc0 6
+f6ff85bf	s_cbranch_scc1 -10
+f1ff85bf	s_cbranch_scc1 -15
+000081bf	s_endpgm
+f7ff85bf	s_cbranch_scc1 -9
+050084bf	s_cbranch_scc0 5
+080084bf	s_cbranch_scc0 8
+070084bf	s_cbranch_scc0 7
+
+ff0382be00100000	s_mov_b32 s2, 0x1000
+080383be	s_mov_b32 s3, s8
+010100f4000000fa	s_load_dword s4, s[2:3], 0x0
+0402087e	v_mov_b32 v4, s4
+
+# Fine-gradient / LOD-clamp fixtures: LLVM 23.1.5, gfx1030, wavefrontsize64.
+080f88f001046000	image_sample_d v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080f88f0010460c0	image_sample_d v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+000f8cf001046000	image_sample_d_cl v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+000f8cf0010460c0	image_sample_d_cl v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+080f8cf001046000	image_sample_d_cl v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0c0f8cf009046000020b040801070000	image_sample_d_cl v[4:7], [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080f8cf0010460c0	image_sample_d_cl v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0c0f8cf0090460c0020b040801000000	image_sample_d_cl v[4:5], [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+100f8cf001046000	image_sample_d_cl v[4:7], v[1:10], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+100f8cf0010460c0	image_sample_d_cl v[4:5], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+280f8cf001046000	image_sample_d_cl v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+280f8cf0010460c0	image_sample_d_cl v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+180f8cf001046000	image_sample_d_cl v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+080f8df001046000	image_sample_d_cl v[4:8], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+080f8ef001046000	image_sample_d_cl v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+081f8cf001046000	image_sample_d_cl v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+080fc8f001046000	image_sample_d_o v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080fc8f0010460c0	image_sample_d_o v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+000fccf001046000	image_sample_d_cl_o v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+000fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+080fccf001046000	image_sample_d_cl_o v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0c0fccf009046000020b040801070300	image_sample_d_cl_o v[4:7], [v9, v2, v11, v4, v8, v1, v7, v3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0c0fccf0090460c0020b040801070000	image_sample_d_cl_o v[4:5], [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+100fccf001046000	image_sample_d_cl_o v[4:7], v[1:11], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+100fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+280fccf001046000	image_sample_d_cl_o v[4:7], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+280fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+180fccf001046000	image_sample_d_cl_o v[4:7], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+080fcdf001046000	image_sample_d_cl_o v[4:8], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+080fcef001046000	image_sample_d_cl_o v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+081fccf001046000	image_sample_d_cl_o v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+0801a8f001046000	image_sample_c_d v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801a8f0010460c0	image_sample_c_d v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0001acf001046000	image_sample_c_d_cl v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0001acf0010460c0	image_sample_c_d_cl v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0801acf001046000	image_sample_c_d_cl v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0c01acf009046000020b040801070300	image_sample_c_d_cl v4, [v9, v2, v11, v4, v8, v1, v7, v3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801acf0010460c0	image_sample_c_d_cl v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0c01acf0090460c0020b040801070000	image_sample_c_d_cl v4, [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2801acf001046000	image_sample_c_d_cl v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2801acf0010460c0	image_sample_c_d_cl v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1801acf001046000	image_sample_c_d_cl v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1001acf001046000	image_sample_c_d_cl v4, v[1:11], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0803acf001046000	image_sample_c_d_cl v[4:5], v[1:8], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0801adf001046000	image_sample_c_d_cl v[4:5], v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0801aef001046000	image_sample_c_d_cl v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0811acf001046000	image_sample_c_d_cl v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+0801e8f001046000	image_sample_c_d_o v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801e8f0010460c0	image_sample_c_d_o v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0001ecf001046000	image_sample_c_d_cl_o v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0001ecf0010460c0	image_sample_c_d_cl_o v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0801ecf001046000	image_sample_c_d_cl_o v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0c01ecf009046000020b040801070306	image_sample_c_d_cl_o v4, [v9, v2, v11, v4, v8, v1, v7, v3, v6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801ecf0010460c0	image_sample_c_d_cl_o v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0c01ecf0090460c0020b040801070300	image_sample_c_d_cl_o v4, [v9, v2, v11, v4, v8, v1, v7, v3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2801ecf001046000	image_sample_c_d_cl_o v4, v[1:10], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2801ecf0010460c0	image_sample_c_d_cl_o v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1801ecf001046000	image_sample_c_d_cl_o v4, v[1:10], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1001ecf001046000	image_sample_c_d_cl_o v4, v[1:12], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0803ecf001046000	image_sample_c_d_cl_o v[4:5], v[1:9], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0801edf001046000	image_sample_c_d_cl_o v[4:5], v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0801eef001046000	image_sample_c_d_cl_o v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0811ecf001046000	image_sample_c_d_cl_o v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+090f88f001046000	image_sample_d_g16 v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090f88f0010460c0	image_sample_d_g16 v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+010f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+010f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+090f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0b0f8cf009046000020b0408	image_sample_d_cl_g16 v[4:7], [v9, v2, v11, v4, v8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0b0f8cf0090460c0020b0400	image_sample_d_cl_g16 v[4:5], [v9, v2, v11, v4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+110f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+110f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+290f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+290f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+190f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+090f8df001046000	image_sample_d_cl_g16 v[4:8], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+090f8ef001046000	image_sample_d_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+091f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+090fc8f001046000	image_sample_d_o_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090fc8f0010460c0	image_sample_d_o_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+010fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+010fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+090fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0d0fccf009046000020b040801000000	image_sample_d_cl_o_g16 v[4:7], [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0b0fccf0090460c0020b0408	image_sample_d_cl_o_g16 v[4:5], [v9, v2, v11, v4, v8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+110fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+110fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+290fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+290fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+190fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+090fcdf001046000	image_sample_d_cl_o_g16 v[4:8], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+090fcef001046000	image_sample_d_cl_o_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+091fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+0901a8f001046000	image_sample_c_d_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901a8f0010460c0	image_sample_c_d_g16 v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0101acf001046000	image_sample_c_d_cl_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0101acf0010460c0	image_sample_c_d_cl_g16 v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0901acf001046000	image_sample_c_d_cl_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0d01acf009046000020b040801000000	image_sample_c_d_cl_g16 v4, [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901acf0010460c0	image_sample_c_d_cl_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0b01acf0090460c0020b0408	image_sample_c_d_cl_g16 v4, [v9, v2, v11, v4, v8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2901acf001046000	image_sample_c_d_cl_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2901acf0010460c0	image_sample_c_d_cl_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1901acf001046000	image_sample_c_d_cl_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1101acf001046000	image_sample_c_d_cl_g16 v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0903acf001046000	image_sample_c_d_cl_g16 v[4:5], v[1:6], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0901adf001046000	image_sample_c_d_cl_g16 v[4:5], v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0901aef001046000	image_sample_c_d_cl_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0911acf001046000	image_sample_c_d_cl_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+0901e8f001046000	image_sample_c_d_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901e8f0010460c0	image_sample_c_d_o_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0101ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0101ecf0010460c0	image_sample_c_d_cl_o_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0901ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0d01ecf009046000020b040801070000	image_sample_c_d_cl_o_g16 v4, [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901ecf0010460c0	image_sample_c_d_cl_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0d01ecf0090460c0020b040801000000	image_sample_c_d_cl_o_g16 v4, [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2901ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2901ecf0010460c0	image_sample_c_d_cl_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1901ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1101ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:10], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0903ecf001046000	image_sample_c_d_cl_o_g16 v[4:5], v[1:7], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0901edf001046000	image_sample_c_d_cl_o_g16 v[4:5], v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0901eef001046000	image_sample_c_d_cl_o_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0911ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+080f84f001046000	image_sample_cl v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090fa4f101046000	image_sample_cd_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+200f8cf001046000	image_sample_d_cl v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY
+ff02027e013e0700	v_mov_b32 v1, 0x73e01
+ff02127e013e0700	v_mov_b32 v9, 0x73e01
+f202187e	v_mov_b32 v12, 1.0
+fa02087e000000ff	v_mov_b32_dpp v4, v0 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+fa020c7e005500ff	v_mov_b32_dpp v6, v0 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf
+06090c08	v_sub_f32 v6, v6, v4
+fa020e7e00aa00ff	v_mov_b32_dpp v7, v0 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf
+07090e08	v_sub_f32 v7, v7, v4
+06004bd506ff01040000803e	v_fma_f32 v6, v6, 0.25, v0
+04004bd507e31904	v_fma_f32 v4, v7, -0.5, v6
+fa020a7e010000ff	v_mov_b32_dpp v5, v1 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+fa020c7e015500ff	v_mov_b32_dpp v6, v1 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf
+060b0c08	v_sub_f32 v6, v6, v5
+fa020e7e01aa00ff	v_mov_b32_dpp v7, v1 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf
+070b0e08	v_sub_f32 v7, v7, v5
+06004bd506ff05040000803e	v_fma_f32 v6, v6, 0.25, v1
+05004bd507e31904	v_fma_f32 v5, v7, -0.5, v6
+040008c8	v_interp_p1_f32 v2, v4, attr0.x
+050009c8	v_interp_p2_f32 v2, v5, attr0.x
+ff0008060000803e	v_add_f32 v4, 0.25, v0
+f0020a10	v_mul_f32 v5, 0.5, v1
+01030a7e	v_mov_b32 v5, v1
+030042d700080202	v_interp_p1ll_f16 v3, v4, attr0.x
+03005ad7000a0e04	v_interp_p2_f16 v3, v5, attr0.x, v3
+030043d700080a04	v_interp_p1lv_f16 v3, v4, attr0.x, v2
+020000d600080242	v_interp_p1_f32_e64 v2, -v4, attr0.x
+040001d500052200	v_cndmask_b32_e64 v4, v0, v2, s8
+050001d501072200	v_cndmask_b32_e64 v5, v1, v3, s8
+000018c8	v_interp_p1_f32 v6, v0, attr0.x
+010019c8	v_interp_p2_f32 v6, v1, attr0.x
+0f0800f802020202	exp mrt0, v2, v2, v2, v2 done
+0f0800f802060206	exp mrt0, v2, v6, v2, v6 done
+ff0c0c100000803e	v_mul_f32 v6, 0.25, v6
+06010c06	v_add_f32 v6, v6, v0
+f10e0e10	v_mul_f32 v7, -0.5, v7
+070d0806	v_add_f32 v4, v7, v6
+06030c06	v_add_f32 v6, v6, v1
+070d0a06	v_add_f32 v5, v7, v6
+05004bd507ff19040000803e	v_fma_f32 v5, v7, 0.25, v6
+05004bd507e51904	v_fma_f32 v5, v7, 1.0, v6
+f002047e	v_mov_b32 v2, 0.5
+f0020056	v_fmac_f32 v0, 0.5, v1
+f0020856	v_fmac_f32 v4, 0.5, v1
+ff0c08560000803e	v_fmac_f32 v4, 0.25, v6
+f10e0856	v_fmac_f32 v4, -0.5, v7
+ff0c0a560000803e	v_fmac_f32 v5, 0.25, v6
+f10e0a56	v_fmac_f32 v5, -0.5, v7
+0015087e	v_cvt_f16_f32 v4, v0
+80088a7d	v_cmp_ne_u32 vcc_lo, 0, v4
+6a3c80be	s_and_saveexec_b32 s0, vcc_lo
+7e007e88	s_or_b32 exec_lo, exec_lo, s0
+f0020a7e	v_mov_b32 v5, 0.5
+020010c8	v_interp_p1_f32 v4, v2, attr0.x
+050010c8	v_interp_p1_f32 v4, v5, attr0.x
+030011c8	v_interp_p2_f32 v4, v3, attr0.x
+0f0800f804040404	exp mrt0, v4, v4, v4, v4 done
+04010806	v_add_f32 v4, v4, v0
+05030a06	v_add_f32 v5, v5, v1
+04050806	v_add_f32 v4, v4, v2
+05070a06	v_add_f32 v5, v5, v3
+02810280	s_add_u32 s2, s2, 1
+02820abf	s_cmp_lt_u32 s2, 2
+f2080406	v_add_f32 v2, 1.0, v4
+040020c8	v_interp_p1_f32 v8, v4, attr0.x
+050021c8	v_interp_p2_f32 v8, v5, attr0.x
+040124c8	v_interp_p1_f32 v9, v4, attr0.y
+050125c8	v_interp_p2_f32 v9, v5, attr0.y
+0f0800f808090a0a	exp mrt0, v8, v9, v10, v10 done
+0803fcbe	s_mov_b32 m0, s8
+000000e200000380	buffer_load_format_d16_x v0, off, s[12:15], 0
+000008e200000380	buffer_load_format_d16_xyz v[0:1], off, s[12:15], 0
+0000e0e900002380	tbuffer_load_format_d16_x v0, off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT]
+f902007e03140600	v_mov_b32_sdwa v0, v3 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD

@@ -28,10 +28,28 @@
 use super::{log_once, profile, Gpu, HostBuffer};
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Device addresses must stay below this (a built V# keeps 48 bits of base).
-const ADDRESS_LIMIT: u64 = 1 << 48;
+/// Device addresses must fit a 48-bit base (a built V# keeps 48 bits), which the shader
+/// sign-extends from bit 47 as the hardware does: below `2^47`, or in the upper canonical half
+/// (RADV places its addresses from `0xffff_8000_0000_0000`).
+const ADDRESS_LOWER: u64 = 1 << 47;
+const ADDRESS_UPPER: u64 = 0xffff_8000_0000_0000;
+
+/// Whether the device range `address..address + len` is expressible in a 48-bit base.
+fn address_fits(address: u64, len: u64) -> bool {
+    if address < ADDRESS_LOWER {
+        address
+            .checked_add(len)
+            .is_some_and(|end| end <= ADDRESS_LOWER)
+    } else {
+        // a range may end exactly at the top (wrapping to 0), never past it
+        address >= ADDRESS_UPPER
+            && address
+                .checked_add(len)
+                .map_or(address.wrapping_add(len) == 0, |_| true)
+    }
+}
 
 /// The most a miss imports around the address (more when the access itself is longer): the
 /// driver pins the host pages of an import, and a title can commit a multi-gigabyte run (2.2 GB
@@ -199,6 +217,9 @@ fn import_cap() -> usize {
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
+    /// The `(start, end)` ranges the driver refused to import: not asked again (a frame would
+    /// repeat the failing `vkAllocateMemory` for every draw) until memory there changes.
+    refused: BTreeSet<(usize, usize)>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
     /// Submissions that synced.
@@ -221,6 +242,7 @@ impl<'g> GpuMemory<'g> {
         GpuMemory {
             gpu,
             imports: BTreeMap::new(),
+            refused: BTreeSet::new(),
             retired: Vec::new(),
             epoch: 0,
             changed: Vec::new(),
@@ -350,6 +372,8 @@ impl<'g> GpuMemory<'g> {
         if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
+            self.refused
+                .retain(|&(s, e)| !changes.iter().any(|&(a, b)| a < e && s < b));
             self.changed = changes;
         }
         self.keep_held(IDLE_SUBMISSIONS, held);
@@ -408,6 +432,31 @@ impl<'g> GpuMemory<'g> {
         let need = self.plan(at, end)?;
         self.import(need.start, need.end)?;
         self.hit(at, end)
+    }
+
+    /// The device side of the `span` bytes from title address `va`, for an address whose extent
+    /// the caller does not know (a root descriptor): as much of the span as the committed run
+    /// holds, at least the byte `va` itself.
+    pub fn translate_span(&mut self, va: u64, span: u64) -> Option<Mapped> {
+        let (at, end) = bounds(va, span)?;
+        if span <= 1 {
+            return self.translate(va, 1);
+        }
+        // the common case: an import already holds the span
+        if let Some(m) = self.hit(at, end) {
+            return Some(m);
+        }
+        let align = self.gpu.import_alignment().max(1);
+        let room = self.run_around(at).map_or(1, |(_, run_end)| {
+            (run_end / align * align).saturating_sub(at)
+        });
+        let len = span.min(room as u64).max(1);
+        if len > 1 {
+            if let Some(m) = self.translate(va, len) {
+                return Some(m);
+            }
+        }
+        self.translate(va, 1)
     }
 
     /// The bytes imported from title address `va` on, in the import holding it (0 if none):
@@ -529,6 +578,9 @@ impl<'g> GpuMemory<'g> {
         // a scene's imports add up to a host stall (`nativ64::stall`)
         let _busy = nativ64::stall::busy();
         let (start, end) = self.widen(start, end);
+        if self.refused.contains(&(start, end)) {
+            return None;
+        }
         let old: Vec<usize> = self
             .overlapping(start, end)
             .into_iter()
@@ -556,15 +608,27 @@ impl<'g> GpuMemory<'g> {
         let buffer = match imported {
             Ok(b) => b,
             Err(e) => {
-                log_once(format!(
-                    "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
-                ));
+                if crate::xmem::is_pool_backed(start) {
+                    log_once(
+                        "GPU memory: RADV refuses host-pointer import of shared memfd memory \
+                         (driver limit): draws reading pool memory are skipped"
+                            .to_string(),
+                    );
+                } else {
+                    log_once(format!(
+                        "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
+                    ));
+                }
+                if self.refused.len() >= 4096 {
+                    self.refused.clear();
+                }
+                self.refused.insert((start, end));
                 return None;
             }
         };
-        if (buffer.address + buffer.len as u64) >= ADDRESS_LIMIT {
+        if !address_fits(buffer.address, buffer.len as u64) {
             log_once(format!(
-                "GPU memory: the device address {:#x} of {start:#x}.. is above 2^48",
+                "GPU memory: the device address {:#x} of {start:#x}.. does not fit 48 bits",
                 buffer.address
             ));
             return None;
@@ -680,6 +744,32 @@ mod tests {
             "{:x?}",
             m.dropped()
         );
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_span_is_imported_even_where_the_title_never_wrote() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let size = 0x40000;
+        let a = table::alloc(0, size, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x1000);
+        // one byte: the written page only
+        m.translate(a as u64 + 0x100, 1).unwrap();
+        assert!(m.reach(a as u64 + 0x100) < 0x10000);
+        // a span of a buffer only the GPU writes: the pages after the address come in
+        let span = m.translate_span(a as u64 + 0x100, 0x20000).unwrap();
+        assert!(m.reach(a as u64 + 0x100) >= 0x20000);
+        assert_eq!(
+            span.address,
+            m.translate(a as u64 + 0x100, 1).unwrap().address
+        );
+        // a span running past the committed run is cut at its end
+        let near = (a + size - 0x2000) as u64;
+        m.translate_span(near, 1 << 20).unwrap();
+        assert_eq!(m.reach(near), 0x2000);
         table::release(a).unwrap();
         m.sync();
     }
@@ -1075,6 +1165,20 @@ mod tests {
     }
 
     #[test]
+    fn device_addresses_fit_a_48_bit_base_in_either_half() {
+        assert!(address_fits(0x1000, 0x1000));
+        assert!(address_fits((1 << 47) - 0x1000, 0x1000));
+        assert!(!address_fits((1 << 47) - 0x10, 0x20));
+        assert!(!address_fits(1 << 47, 0x10));
+        assert!(!address_fits(1 << 48, 0x10));
+        assert!(address_fits(0xffff_8001_0080_0000, 0x1000));
+        assert!(address_fits(0xffff_ffff_ffff_f000, 0x1000));
+        assert!(!address_fits(0xffff_7fff_ffff_f000, 0x10));
+        assert!(!address_fits(0xffff_ffff_ffff_f000, 0x2000));
+        assert!(address_fits(0xffff_ffff_ffff_f000, 0));
+    }
+
+    #[test]
     fn prepared_pool_windows_are_one_import() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         use crate::xmem::*;
@@ -1093,6 +1197,9 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(base, n, pages.as_ptr()), base);
             base as usize
         } as u64;
+        if !pool_import_works(&g, base as usize) {
+            return;
+        }
         let w = POOL_WINDOW as u64;
         // windows 0, 1, 2 (touching), then 5: two imports
         let accesses = [
@@ -1147,6 +1254,28 @@ mod tests {
         assert!(m.translate((a + n) as u64, 4).is_none());
     }
 
+    /// Whether the driver imports pool memory (a shared mapping of a memfd). RADV does not: the
+    /// kernel's userptr import is anonymous memory only, so `vkAllocateMemory` fails and a draw
+    /// that reads pool memory is skipped (a real limitation, see `docs/gpu.md`); a test that
+    /// needs such an import skips there instead of failing on the driver.
+    /// A skip line the test harness does not capture (a green skipped test must be seen).
+    fn skip_visible(why: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED (not tested here): {why}");
+    }
+
+    fn pool_import_works(g: &Gpu, base: usize) -> bool {
+        match g.import_host(base as *mut u8, 0x10000) {
+            Ok(_) => true,
+            Err(e) => {
+                skip_visible(&format!(
+                    "the driver cannot import pool (shared) memory ({e}); see docs/gpu.md"
+                ));
+                false
+            }
+        }
+    }
+
     fn rss_shmem_kb() -> u64 {
         std::fs::read_to_string("/proc/self/status")
             .unwrap()
@@ -1175,6 +1304,9 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(base, n, pages.as_ptr()), base);
             base as usize
         };
+        if !pool_import_works(&g, base) {
+            return;
+        }
         assert!(is_pool_backed(base + 0x1000));
         assert!(!is_pool_backed(base + (n << 16)));
         let before = rss_shmem_kb();

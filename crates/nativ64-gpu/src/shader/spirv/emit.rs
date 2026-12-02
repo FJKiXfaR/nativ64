@@ -657,6 +657,9 @@ struct Tr<'a> {
     /// The `If` arms being emitted whose branch is a per-lane test (a barrier must not be in
     /// one).
     lane_ifs: u32,
+    /// The block being emitted, and `structure::workgroup_flow` once a barrier needs it.
+    cur_block: usize,
+    barrier_flow: Option<Vec<bool>>,
     /// The scalar variable of each spill slot `(vgpr, lane)` (`LaneUse::Slot*`).
     slots: HashMap<(u16, u8), u32>,
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
@@ -704,10 +707,16 @@ impl ComputeDerivatives {
 /// host with everything, for the tools that only translate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Host {
+    /// Enabled `VK_KHR_fragment_shader_barycentric::fragmentShaderBarycentric`.
+    pub fragment_barycentric: bool,
+    /// `sampleRateShading`: sample i/j reads use the invocation's SampleId.
+    pub sample_rate_shading: bool,
     /// `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`): 64-bit image atomics.
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics`: native 64-bit LDS atomics.
     pub shared_int64: bool,
+    /// `shaderResourceMinLod`: image samples with a per-instruction minimum LOD.
+    pub resource_min_lod: bool,
     /// KHR/NV `computeDerivativeGroupLinear`, enabled on the logical device.
     pub compute_derivatives: Option<ComputeDerivatives>,
 }
@@ -715,8 +724,11 @@ pub struct Host {
 impl Default for Host {
     fn default() -> Self {
         Self {
+            fragment_barycentric: true,
+            sample_rate_shading: true,
             image_int64: true,
             shared_int64: true,
+            resource_min_lod: true,
             compute_derivatives: Some(ComputeDerivatives::Khr),
         }
     }
@@ -880,6 +892,8 @@ fn build<'a>(
         host,
         stage,
         lane_ifs: 0,
+        cur_block: 0,
+        barrier_flow: None,
         slots,
         leaves,
         exchange_vars: None,
@@ -1108,9 +1122,13 @@ impl Tr<'_> {
     }
 
     fn code(&mut self, b: usize) -> R<()> {
+        self.cur_block = b;
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
+            if self.stage.as_ref().is_some_and(|s| s.skip_interpolation(i)) {
+                continue;
+            }
             // Multi-wave cooperation excludes all LDS and device-memory writes. These
             // rendezvous carry no observable communication; outputs rendezvous in the
             // mesh wrapper after every console wave has completed.
@@ -1251,8 +1269,11 @@ impl Tr<'_> {
                         if class == ExecClass::Unknown && self.s.masks.has_wqm {
                             return Err(SpirvError::Unsupported(Unsupported {
                                 chunk: 7,
-                                op: "readfirstlane in a pixel program with unproved WQM state"
-                                    .into(),
+                                op: format!(
+                                    "readfirstlane in a pixel program with unproved WQM state \
+                                     (at +{:#x})",
+                                    i.instr.at
+                                ),
                             }));
                         }
                         class != ExecClass::Wqm

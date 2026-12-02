@@ -43,6 +43,24 @@ fn pipeline_robustness(
     pr.pipeline_robustness != 0 && r2.robust_buffer_access2 != 0 && r2.robust_image_access2 != 0
 }
 
+fn fragment_barycentric(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    if !have
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(khr::fragment_shader_barycentric::NAME))
+    {
+        return false;
+    }
+    let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bary);
+    // SAFETY: the physical device belongs to this instance and offers the extension.
+    unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+    bary.fragment_shader_barycentric != 0
+}
+
 /// Whether `VK_EXT_shader_image_atomic_int64` is offered with `shaderImageInt64Atomics` and
 /// `R64_UINT` takes storage and atomics (the 64-bit image atomics of D3D12 run on
 /// `R32G32_UINT` resources, seen through `R64_UINT` views).
@@ -146,6 +164,8 @@ struct SubmitState {
 /// Optional features the images and samplers of the replay use when they are there.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Caps {
+    pub fragment_barycentric: bool,
+    pub sample_rate_shading: bool,
     /// `samplerAnisotropy`: the largest ratio the device filters with (None: off).
     pub max_anisotropy: Option<f32>,
     /// `samplerMirrorClampToEdge` (core 1.2).
@@ -171,8 +191,12 @@ pub(super) struct Caps {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
+    pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
     pub multi_draw_indirect: bool,
+    /// Maximum records in one Vulkan indirect draw call.
+    pub max_draw_indirect_count: u32,
     /// `drawIndirectCount` (core 1.2): indirect draws whose count a buffer holds.
     pub draw_indirect_count: bool,
     /// `shaderOutputLayer` and `shaderOutputViewportIndex` (core 1.2): a vertex or domain
@@ -306,8 +330,11 @@ impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
+            fragment_barycentric: self.caps.fragment_barycentric,
+            sample_rate_shading: self.caps.sample_rate_shading,
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
+            resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
         }
     }
@@ -394,6 +421,8 @@ impl Gpu {
                     )
                 };
                 let mut caps = Caps {
+                    fragment_barycentric: false,
+                    sample_rate_shading: have.core.sample_rate_shading != 0,
                     max_anisotropy: (have.core.sampler_anisotropy != 0)
                         .then_some(limits.max_sampler_anisotropy),
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
@@ -407,7 +436,9 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
+                    max_draw_indirect_count: limits.max_draw_indirect_count,
                     draw_indirect_count: have.f12.draw_indirect_count != 0,
                     layer_from_vertex: have.f12.shader_output_layer != 0
                         && have.f12.shader_output_viewport_index != 0,
@@ -424,6 +455,7 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
+                caps.fragment_barycentric = fragment_barycentric(&instance, phys, &have_exts);
                 caps.compute_derivatives = compute_derivatives(&instance, phys, &have_exts);
                 caps.robust_pipelines = pipeline_robustness(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
@@ -527,6 +559,7 @@ impl Gpu {
         let have_f = Features::query(instance, phys);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(true)
+            .shader_resource_min_lod(have_f.core.shader_resource_min_lod != 0)
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)
             .depth_clamp(true)
@@ -616,6 +649,12 @@ impl Gpu {
         }
         let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
             .shader_image_int64_atomics(true);
+        let barycentric = fragment_barycentric(instance, phys, &have);
+        let mut bary_features = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
+        if barycentric {
+            exts.push(khr::fragment_shader_barycentric::NAME.as_ptr());
+        }
         let derivatives = compute_derivatives(instance, phys, &have);
         if let Some(kind) = derivatives {
             exts.push(derivative_extension(kind).as_ptr());
@@ -649,6 +688,9 @@ impl Gpu {
         }
         if int64 {
             info = info.push_next(&mut ia64);
+        }
+        if barycentric {
+            info = info.push_next(&mut bary_features);
         }
         if derivatives.is_some() {
             info = info.push_next(&mut derivative_features);
@@ -812,7 +854,7 @@ impl Gpu {
         s.as_ref().map(|s| (s.pool, s.cb, s.fence))
     }
 
-    /// How many bytes of images the textures may fill: `IMAGE_BUDGET`, or what
+    /// How many bytes images and indirect scratch may fill: `IMAGE_BUDGET`, or what
     /// `NATIV64_VRAM_BUDGET=<MiB>` says, never more than `device_budget`.
     pub(super) fn image_budget(&self) -> u64 {
         static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -821,7 +863,7 @@ impl Gpu {
         asked.unwrap_or(IMAGE_BUDGET).min(self.device_budget())
     }
 
-    /// How many bytes of images the device can hold: 80% of the device-local heap budget
+    /// How many bytes images and indirect scratch may hold: 80% of the device-local heap budget
     /// `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
     /// device-local heap.
     pub(super) fn device_budget(&self) -> u64 {

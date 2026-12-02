@@ -4,6 +4,8 @@
 //! The loader (`libvulkan.so.1`) is opened at run time; a machine without it gets
 //! `VkError::Load`, never a link error. Driver failures are `VkError`s, not panics.
 
+#[cfg(test)]
+mod bary_tests;
 mod bindless;
 mod composite;
 mod compute;
@@ -40,6 +42,7 @@ mod residency;
 mod rgb9e5;
 mod rootblock;
 mod sampler;
+mod sanitize;
 pub(crate) mod skiptally;
 mod staging;
 pub(crate) mod subgroup;
