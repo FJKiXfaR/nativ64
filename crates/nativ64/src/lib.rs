@@ -50,6 +50,8 @@ pub mod ext_ms_win_rtcore_ntuser_message;
 pub mod ext_ms_win_rtcore_ntuser_message_ansi;
 pub mod ext_ms_win_rtcore_ntuser_window;
 pub mod ext_ms_win_rtcore_ntuser_window_ansi;
+pub mod oleaut32;
+pub mod winmm;
 
 pub mod bcrypt;
 pub mod chad;
@@ -122,6 +124,8 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_psm_appnotify::EXPORTS,
     api_ms_win_core_synch::EXPORTS,
     api_ms_win_core_sysinfo::EXPORTS,
+    oleaut32::EXPORTS,
+    winmm::EXPORTS,
     api_ms_win_core_timezone::EXPORTS,
     api_ms_win_core_util::EXPORTS,
     api_ms_win_crt_convert::EXPORTS,
