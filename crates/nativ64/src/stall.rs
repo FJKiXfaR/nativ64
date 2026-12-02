@@ -212,6 +212,45 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Host work of unknown length that counts as a stall only once it has run `after`: a recording
+/// that takes milliseconds, as most do, is what a title bound by it does all the time and stays
+/// unmarked, while one that goes on for seconds (a scene's worth of indirect draws) holds the
+/// title up like a compile does. [`Overrun::check`] is called as the work goes on; the mark
+/// starts at the call that finds `after` passed and ends when the value drops.
+pub struct Overrun<'a> {
+    stalls: &'a Stalls,
+    deferred: bool,
+    start: Instant,
+    after: Duration,
+    busy: Option<Busy<'a>>,
+}
+
+impl<'a> Overrun<'a> {
+    fn new(stalls: &'a Stalls, deferred: bool, after: Duration) -> Self {
+        Overrun {
+            stalls,
+            deferred,
+            start: Instant::now(),
+            after,
+            busy: None,
+        }
+    }
+
+    /// Marks the work as busy if it has run for `after` by now.
+    pub fn check(&mut self) {
+        if self.busy.is_none() && self.start.elapsed() >= self.after {
+            self.busy = Some(self.stalls.busy(self.deferred));
+        }
+    }
+}
+
+/// Starts timing host work that is marked [`busy`] only once it has run for `after` (see
+/// [`Overrun`]). Like `busy`, a stall for title threads only while one waits for the GPU
+/// thread, when called on it.
+pub fn busy_after(after: Duration) -> Overrun<'static> {
+    Overrun::new(&STALLS, GPU_THREAD.with(std::cell::Cell::get), after)
+}
+
 /// A title thread blocked on the GPU thread, until it drops.
 pub struct Waiting<'a> {
     stalls: &'a Stalls,
@@ -265,6 +304,23 @@ mod tests {
         let t = Instant::now();
         stalls.sleep(NAP);
         t.elapsed()
+    }
+
+    #[test]
+    fn work_is_marked_only_after_it_overran() {
+        let stalls = Stalls::new();
+        let mut o = Overrun::new(&stalls, false, NAP);
+        o.check();
+        assert_eq!(stalls.state().calls, 0, "too early to be a stall");
+        thread::sleep(NAP);
+        o.check();
+        o.check();
+        assert_eq!(stalls.state().calls, 1, "marked once");
+        drop(o);
+        assert_eq!(stalls.state().calls, 0);
+        // never checked past `after`: nothing was marked, nothing to undo
+        drop(Overrun::new(&stalls, true, Duration::from_secs(3600)));
+        assert_eq!(stalls.state().deferred, 0);
     }
 
     #[test]

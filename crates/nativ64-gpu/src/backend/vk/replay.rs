@@ -43,6 +43,8 @@ const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
 /// The most evicted addresses `VkBackend::evicted_at` remembers.
 const EVICTED_CAP: usize = 1 << 16;
+/// How long a submission's recording runs before it counts as holding the title up.
+const LONG_RECORD: std::time::Duration = std::time::Duration::from_millis(500);
 /// `TitleImage::frame` of an image no draw used.
 pub(super) const NEVER: u64 = u64::MAX;
 /// The resource flags of what the GPU writes: render target, depth stencil, unordered access.
@@ -644,6 +646,9 @@ impl<'g> VkBackend<'g> {
         let tr = super::profile::start();
         self.draw.prefetch_pipelines(lists);
         let r = gpu.submit_once(|d, cb| {
+            // Recording that goes on for seconds is host work the title waits for, as a compile
+            // is (`nativ64::stall`); the wait for the GPU after it is not marked.
+            let mut long = nativ64::stall::busy_after(LONG_RECORD);
             if let Some(t) = self.times.as_mut() {
                 t.begin(d, cb);
             }
@@ -651,6 +656,7 @@ impl<'g> VkBackend<'g> {
                 self.stats.lists += 1;
                 self.draw.reset_list();
                 for c in list {
+                    long.check();
                     self.stats.commands += 1;
                     if self.inspecting() {
                         self.inspect_command(c);
