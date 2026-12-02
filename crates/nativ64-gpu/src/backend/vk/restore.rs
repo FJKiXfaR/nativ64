@@ -2,7 +2,7 @@
 //! every frame and makes the whole-heap textures at once, the GPU-owned images put back, and
 //! the hashes of the presented planes.
 
-use super::capture::depth_bytes;
+use super::capture::{depth_bytes, sub_len};
 use super::log_once;
 use super::replay::{global_barrier, mip_size, VkBackend};
 use crate::capture::file::ImageCapture;
@@ -179,7 +179,7 @@ impl VkBackend<'_> {
                     vk::ImageAspectFlags::STENCIL => 1,
                     _ => img.info.bytes,
                 };
-                let want = u64::from(w) * u64::from(hh) * u64::from(dd) * u64::from(bytes);
+                let want = sub_len(img.info.compressed, w, hh, dd, bytes);
                 if want != s.data.len() as u64 {
                     failure = Some(format!(
                         "image {res:#x}: a subresource has {} bytes, the image wants {want}",

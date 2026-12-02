@@ -333,6 +333,17 @@ impl Live {
     }
 }
 
+/// Bytes of a `w` x `h` x `d` subresource as `vkCmdCopyImageToBuffer` packs it: `bytes` per
+/// texel, or per 4 x 4 block (partial blocks at the edge count whole) when `compressed`.
+pub(super) fn sub_len(compressed: bool, w: u32, h: u32, d: u32, bytes: u32) -> u64 {
+    let (w, h) = if compressed {
+        (w.div_ceil(4), h.div_ceil(4))
+    } else {
+        (w, h)
+    };
+    u64::from(w) * u64::from(h) * u64::from(d) * u64::from(bytes)
+}
+
 /// Bytes of one texel of the depth aspect of a depth format.
 pub(super) fn depth_bytes(f: vk::Format) -> u32 {
     match f {
@@ -453,12 +464,6 @@ impl VkBackend<'_> {
                 ));
                 continue;
             }
-            if t.info.compressed {
-                log_once(format!(
-                    "capture: a block-compressed render image ({res:#x}) is not captured"
-                ));
-                continue;
-            }
             let Some((regions, bytes)) = self.read_image(t) else {
                 log_once(format!("capture: image {res:#x} could not be read back"));
                 continue;
@@ -508,7 +513,7 @@ impl VkBackend<'_> {
                         super::replay::mip_size(img.height, mip),
                         super::replay::mip_size(img.depth, mip),
                     );
-                    let len = u64::from(w) * u64::from(h) * u64::from(d) * u64::from(bytes);
+                    let len = sub_len(t.info.compressed, w, h, d, bytes);
                     copies.push(vk::BufferImageCopy {
                         buffer_offset: total,
                         image_subresource: vk::ImageSubresourceLayers {
@@ -807,6 +812,15 @@ mod tests {
         unsafe { crate::d3d12::resource::info_of(res as *mut _) }
             .expect("a resource")
             .0
+    }
+
+    #[test]
+    fn block_compressed_subresources_are_counted_in_blocks() {
+        assert_eq!(sub_len(false, 6, 5, 1, 4), 120);
+        assert_eq!(sub_len(true, 16, 8, 1, 16), 4 * 2 * 16);
+        // a mip smaller than a block, and a partial block at the edge
+        assert_eq!(sub_len(true, 2, 1, 1, 8), 8);
+        assert_eq!(sub_len(true, 6, 5, 1, 8), 2 * 2 * 8);
     }
 
     #[test]
