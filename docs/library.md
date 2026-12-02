@@ -125,6 +125,15 @@ connected; device callbacks enumerate it, readings answer `GetGamepadState`). Bu
 first reading query, default hold 0.3 s: `4@25,4@35` presses A twice) and from
 `gameinput::set_keyboard_buttons`, which the Wayland window backend calls from its keyboard
 events (OR-ed with the script and physical gamepad).
+Keyboard and mouse (`src/keyboard.rs`): the Wayland backend turns `wl_keyboard` and `wl_pointer` events into
+`WM_KEYDOWN`/`WM_KEYUP` (repeats included), `WM_MOUSEMOVE`, the button and wheel messages, with the key table
+behind `GetKeyState`/`GetAsyncKeyState`, `GetCursorPos`, `MapVirtualKey*` and `ToUnicode` (US layout, evdev codes;
+the window sits at the screen origin). `TranslateMessage` posts `WM_CHAR`. A raw input registration
+(`RegisterRawInputDevices`, mouse and keyboard classes) also gets `WM_INPUT`, answered by `GetRawInputData`
+(`RIDEV_NOLEGACY` drops the legacy message); `GetRawInputDeviceList` reports one mouse and one keyboard.
+`NATIV64_KEY_SCRIPT` drives the same path unattended: comma-separated `<vk hex>@<seconds>[+<duration>]`,
+`click:<x>:<y>@<seconds>` and `move:<x>:<y>@<seconds>` entries, seconds from the first poll after the window
+exists (`0d@40`: Enter at 40 s).
 `NATIV64_INPUT_FIFO=<path>` injects presses live for unattended runs: the named pipe is created at
 startup if missing and read by a background thread. Each line is `<mask hex>[+<seconds>]` (the
 script syntax without `@time`, default hold 0.3 s); several events per line, space or comma

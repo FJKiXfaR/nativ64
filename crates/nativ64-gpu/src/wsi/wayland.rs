@@ -29,9 +29,12 @@
 //! gamepad bits (Enter / Space = A; Escape / Backspace = B; X; Y; arrows = dpad; Tab = View;
 //! M = Menu; Q / E = shoulders; positions of a QWERTY layout). The pressed set is folded to a
 //! mask and handed to `gameinput::set_keyboard_buttons` on each change; key repeat does not
-//! change the set, and `leave` releases everything. No `WM_KEY*` messages are generated.
+//! change the set, and `leave` releases everything. The same events also become `WM_KEYDOWN` /
+//! `WM_KEYUP` (repeats too) and, from `wl_pointer`, `WM_MOUSEMOVE`, the button and wheel
+//! messages, through `nativ64::keyboard` (US layout, evdev codes, window at the screen origin).
 
 use nativ64::gameinput;
+use nativ64::keyboard;
 use nativ64::windowing::{
     Msg, RawSurface, WindowBackend, SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE, WM_ACTIVATE,
     WM_CLOSE, WM_SIZE,
@@ -42,7 +45,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_surface};
+use wayland_client::protocol::{
+    wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+};
 use wayland_client::WEnum;
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::xdg::decoration::zv1::client::{
@@ -277,6 +282,10 @@ struct State {
     compositor: Option<wl_compositor::WlCompositor>,
     deco_mgr: Option<ZxdgDecorationManagerV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// The windows holding the keyboard and the pointer (0: none).
+    key_focus: usize,
+    pointer_focus: usize,
     pressed: Vec<u32>,
     wins: HashMap<usize, Win>,
     out: Vec<Msg>,
@@ -341,6 +350,9 @@ impl WaylandBackend {
             compositor: globals.bind(&qh, 1..=6, ()).ok(),
             deco_mgr: globals.bind(&qh, 1..=1, ()).ok(),
             keyboard: None,
+            pointer: None,
+            key_focus: 0,
+            pointer_focus: 0,
             pressed: Vec::new(),
             wins: HashMap::new(),
             out: Vec::new(),
@@ -542,6 +554,21 @@ impl State {
     fn publish_keys(&self) {
         gameinput::set_keyboard_buttons(keys_mask(&self.pressed));
     }
+
+    /// The window of a surface (0 when none of ours).
+    fn hwnd_of(&self, surface: &wl_surface::WlSurface) -> usize {
+        self.wins
+            .iter()
+            .find(|(_, w)| w.surface == *surface)
+            .map_or(0, |(&h, _)| h)
+    }
+
+    /// The keys still down go up for the window that had the keyboard.
+    fn release_keys(&mut self) {
+        if self.key_focus != 0 {
+            self.out.extend(keyboard::release_all(self.key_focus));
+        }
+    }
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
@@ -568,6 +595,20 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 }
                 st.pressed.clear();
                 st.publish_keys();
+                st.release_keys();
+            }
+            _ => {}
+        }
+        let has =
+            matches!(capabilities, WEnum::Value(c) if c.contains(wl_seat::Capability::Pointer));
+        match (has, st.pointer.is_some()) {
+            (true, false) => st.pointer = Some(seat.get_pointer(qh, ())),
+            (false, true) => {
+                if let Some(p) = st.pointer.take() {
+                    if p.version() >= 3 {
+                        p.release();
+                    }
+                }
             }
             _ => {}
         }
@@ -586,21 +627,91 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         match event {
             // The keymap fd is dropped (closed) with the event: raw evdev codes are used.
             wl_keyboard::Event::Keymap { .. } => {}
-            wl_keyboard::Event::Enter { keys, .. } => {
+            wl_keyboard::Event::Enter { keys, surface, .. } => {
+                st.key_focus = st.hwnd_of(&surface);
                 st.pressed.clear();
                 for c in keys.as_chunks::<4>().0 {
-                    apply_key(&mut st.pressed, u32::from_ne_bytes(*c), true);
+                    let code = u32::from_ne_bytes(*c);
+                    apply_key(&mut st.pressed, code, true);
+                    if st.key_focus != 0 {
+                        let m = keyboard::key_event(st.key_focus, code, true);
+                        st.out.extend(m);
+                    }
                 }
                 st.publish_keys();
             }
             wl_keyboard::Event::Leave { .. } => {
                 st.pressed.clear();
                 st.publish_keys();
+                st.release_keys();
+                st.key_focus = 0;
             }
             wl_keyboard::Event::Key { key, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
                 if apply_key(&mut st.pressed, key, down) {
                     st.publish_keys();
+                }
+                // Repeats arrive as further presses, as Windows reports them.
+                if st.key_focus != 0 {
+                    let m = keyboard::key_event(st.key_focus, key, down);
+                    st.out.extend(m);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                st.pointer_focus = st.hwnd_of(&surface);
+                if st.pointer_focus != 0 {
+                    let m = keyboard::pointer_move(
+                        st.pointer_focus,
+                        surface_x as i32,
+                        surface_y as i32,
+                    );
+                    st.out.push(m);
+                }
+            }
+            wl_pointer::Event::Leave { .. } => st.pointer_focus = 0,
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } if st.pointer_focus != 0 => {
+                let m =
+                    keyboard::pointer_move(st.pointer_focus, surface_x as i32, surface_y as i32);
+                st.out.push(m);
+            }
+            wl_pointer::Event::Button { button, state, .. } if st.pointer_focus != 0 => {
+                let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                st.out
+                    .extend(keyboard::pointer_button(st.pointer_focus, button, down));
+            }
+            wl_pointer::Event::Axis { axis, value, .. }
+                if st.pointer_focus != 0
+                    && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll)) =>
+            {
+                // 10 surface units per notch; down is positive on Wayland, negative on Windows.
+                let notches = (-value / 10.0).round() as i32;
+                if notches != 0 {
+                    st.out
+                        .push(keyboard::pointer_wheel(st.pointer_focus, notches));
                 }
             }
             _ => {}

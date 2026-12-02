@@ -39,13 +39,25 @@ a raw/structured buffer in a graphics stage are skipped (logged once). `GetData`
 (event TRUE, timestamp in ns, disjoint at 1 GHz). `CheckFormatSupport` and `FORMAT_SUPPORT2` claim typed UAV
 load/store for every format (engines refuse random-write targets otherwise).
 
-Stand-in: the title draws into its own screen target and binds the swap chain buffer without any draw or
-copy into it that the front end sees. When nothing wrote to the back buffer, the present shows the most recent
-target of the same size and an 8-bit format (`render::stand_in_frame`). Remove it once the missing blit is found.
+Back buffer: the title's last pass draws into the swap chain buffer through an sRGB view, so the present shows
+what the GPU drew (the host copy is brought up to date by `render::sync_texture`). A8 views sample as
+(0, 0, 0, a) through a component swizzle on an R8 image: SDF font atlases depend on it.
+
+Pixel-stage binding offsets (the shared graphics sets, for the DXBC owner): `PS_CBUFFER_BASE` 14 (set 0),
+`PS_TEXTURE_BASE` 128 (set 1) and `PS_SAMPLER_BASE` 16 (set 2) are added to the `b#`, `t#` and `s#` registers of
+a pixel shader; vertex shaders use the registers as they are. `render.rs` splits a Vulkan binding back into a
+stage and slot with the same constants.
+
+Known gap: a draw whose shaders read a raw or structured buffer in a graphics stage (the set 1 bindings the
+translator marks as storage buffers, UAV writes included) is dropped. The second title's main menu 3D scene
+(batched instance data) is the first case: it renders black behind the menu. The graphics path uses fixed
+descriptor set layouts with sampled images only; binding buffers needs per-shader layouts like `dispatch`.
 
 Debugging: `NATIV64_D3D11_LOG=1` logs each distinct draw (shaders, target, bindings), dropped draws and the
 first calls of the frame loop; `=all` logs every draw and render-target change; `=probe` reads targets back
-after each batch. `NATIV64_D3D11_TRACE=1` makes the dropped calls log once as unimplemented.
+after each batch; `=names` logs the debug names the title gives its objects. `NATIV64_D3D11_TRACE=1` makes the
+dropped calls log once as unimplemented. `NATIV64_D3D11_CALLS=1` logs every implemented context and swap chain
+method call (very large).
 
 ## Shaders (DXBC SM4/SM5)
 

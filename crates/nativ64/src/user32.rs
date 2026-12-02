@@ -41,6 +41,14 @@ const MODES: [(u32, u32, u32); 4] = [
 ];
 
 static CURSOR: Mutex<(i32, i32)> = Mutex::new((960, 540));
+/// The pointer position (screen coordinates) the window backend last reported.
+pub fn set_cursor_position(x: i32, y: i32) {
+    *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) =
+        (x.clamp(0, SCREEN.0 - 1), y.clamp(0, SCREEN.1 - 1));
+}
+pub fn cursor_position() -> (i32, i32) {
+    *CURSOR.lock().unwrap_or_else(|e| e.into_inner())
+}
 static CURSOR_COUNT: AtomicI32 = AtomicI32::new(0);
 static NEXT_MESSAGE: AtomicU32 = AtomicU32::new(0xC100);
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0x0002_0000);
@@ -707,8 +715,8 @@ win32! {
         set_last_error(ERROR_ACCESS_DENIED);
         0
     }
-    Native fn GetKeyState(_vk: i32) -> i16 { 0 }
-    Native fn GetAsyncKeyState(_vk: i32) -> i16 { 0 }
+    Native fn GetKeyState(vk: i32) -> i16 { crate::keyboard::key_state(vk) }
+    Native fn GetAsyncKeyState(vk: i32) -> i16 { crate::keyboard::async_key_state(vk) }
     Native fn GetKeyboardLayout(_tid: u32) -> usize { 0x0409_0409 }
     Native fn GetKeyboardLayoutNameW(out: *mut u16) -> i32 {
         if out.is_null() { return 0; }
@@ -717,11 +725,20 @@ win32! {
         }
         1
     }
-    // The virtual-key to scan-code tables are not modelled: every mapping is 0 (no mapping).
-    Native fn MapVirtualKeyA(_code: u32, _kind: u32) -> u32 { 0 }
-    Native fn MapVirtualKeyW(_code: u32, _kind: u32) -> u32 { 0 }
-    Native fn MapVirtualKeyExA(_code: u32, _kind: u32, _layout: usize) -> u32 { 0 }
-    Native fn ToUnicode(_vk: u32, _scan: u32, _state: *const u8, _buf: *mut u16, _len: i32, _flags: u32) -> i32 { 0 }
+    Native fn MapVirtualKeyA(code: u32, kind: u32) -> u32 { crate::keyboard::map_virtual_key(code, kind) }
+    Native fn MapVirtualKeyW(code: u32, kind: u32) -> u32 { crate::keyboard::map_virtual_key(code, kind) }
+    Native fn MapVirtualKeyExA(code: u32, kind: u32, _layout: usize) -> u32 { crate::keyboard::map_virtual_key(code, kind) }
+    // The characters of a US layout; dead keys and compositions do not exist.
+    Native fn ToUnicode(vk: u32, _scan: u32, state: *const u8, buf: *mut u16, len: i32, _flags: u32) -> i32 {
+        let st = if state.is_null() { None } else { Some(std::slice::from_raw_parts(state, 256)) };
+        match crate::keyboard::to_unicode(vk, st) {
+            Some(c) if !buf.is_null() && len >= 1 => {
+                buf.write_unaligned(c);
+                1
+            }
+            _ => 0,
+        }
+    }
     Native fn GetKeyNameTextW(_lparam: i32, _buf: *mut u16, _size: i32) -> i32 { 0 }
     Native fn GetDoubleClickTime() -> u32 { 500 }
     Native fn GetCaretBlinkTime() -> u32 { 530 }
@@ -737,16 +754,61 @@ win32! {
     Native fn TrackMouseEvent(_track: *mut u8) -> i32 { 1 }
     Native fn RegisterHotKey(_hwnd: usize, _id: i32, _mods: u32, _vk: u32) -> i32 { 1 }
     Native fn UnregisterHotKey(_hwnd: usize, _id: i32) -> i32 { 1 }
-    Native fn RegisterRawInputDevices(_devices: *const u8, _count: u32, _size: u32) -> i32 { 1 }
-    // No raw input devices: a size query reports zero devices.
-    Native fn GetRawInputDeviceList(_list: *mut u8, count: *mut u32, _size: u32) -> u32 {
-        if !count.is_null() {
-            count.write_unaligned(0);
+    Native fn RegisterRawInputDevices(devices: *const u8, count: u32, size: u32) -> i32 {
+        if devices.is_null() || size != 16 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
         }
-        0
+        crate::keyboard::register_raw(devices, count);
+        1
     }
-    Native fn GetRawInputDeviceInfoW(_dev: usize, _cmd: u32, _data: *mut u8, _size: *mut u32) -> u32 { u32::MAX }
-    Native fn GetRawInputData(_h: usize, _cmd: u32, _data: *mut u8, _size: *mut u32, _hdr: u32) -> u32 { u32::MAX }
+    // The mouse and the keyboard (RAWINPUTDEVICELIST: handle, type).
+    Native fn GetRawInputDeviceList(list: *mut u8, count: *mut u32, _size: u32) -> u32 {
+        let devs = crate::keyboard::raw_devices();
+        if count.is_null() {
+            return u32::MAX;
+        }
+        if list.is_null() || count.read_unaligned() < devs.len() as u32 {
+            count.write_unaligned(devs.len() as u32);
+            return if list.is_null() { 0 } else { u32::MAX };
+        }
+        for (i, (h, t)) in devs.iter().enumerate() {
+            (list.add(i * 16) as *mut usize).write_unaligned(*h);
+            (list.add(i * 16 + 8) as *mut u32).write_unaligned(*t);
+        }
+        count.write_unaligned(devs.len() as u32);
+        devs.len() as u32
+    }
+    // RIDI_DEVICEINFO (0x2000000b) only: no device name path exists.
+    Native fn GetRawInputDeviceInfoW(dev: usize, cmd: u32, data: *mut u8, size: *mut u32) -> u32 {
+        if cmd != 0x2000_000b || size.is_null() {
+            return u32::MAX;
+        }
+        let Some(info) = crate::keyboard::raw_device_info(dev) else { return u32::MAX; };
+        if data.is_null() || size.read_unaligned() < 32 {
+            size.write_unaligned(32);
+            return if data.is_null() { 0 } else { u32::MAX };
+        }
+        std::ptr::copy_nonoverlapping(info.as_ptr(), data, 32);
+        32
+    }
+    // RID_INPUT (0x10000003) and RID_HEADER (0x10000005) of a WM_INPUT handle.
+    Native fn GetRawInputData(h: usize, cmd: u32, data: *mut u8, size: *mut u32, _hdr: u32) -> u32 {
+        if size.is_null() || (cmd != 0x1000_0003 && cmd != 0x1000_0005) {
+            return u32::MAX;
+        }
+        let Some(b) = crate::keyboard::raw_data(h, cmd == 0x1000_0005) else { return u32::MAX; };
+        if data.is_null() {
+            size.write_unaligned(b.len() as u32);
+            return 0;
+        }
+        if size.read_unaligned() < b.len() as u32 {
+            size.write_unaligned(b.len() as u32);
+            return u32::MAX;
+        }
+        std::ptr::copy_nonoverlapping(b.as_ptr(), data, b.len());
+        b.len() as u32
+    }
     Native fn GetRawInputBuffer(_data: *mut u8, _size: *mut u32, _hdr: u32) -> u32 { 0 }
     Native fn EnableMouseInPointer(_enable: i32) -> i32 { 1 }
     Native fn IsMouseInPointerEnabled() -> i32 { 0 }

@@ -634,9 +634,24 @@ pub unsafe fn peek_message(out: *mut Msg, hwnd: usize, min: u32, max: u32, flags
         set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    for m in with_backend(|b| b.poll_events()) {
+    let mut events = with_backend(|b| b.poll_events());
+    if let Some(main) = main_window() {
+        events.extend(crate::keyboard::poll_script(main));
+    }
+    for m in events {
         // Events for unknown windows are dropped (the window is gone).
-        if m.hwnd == 0 || windows(|t| t.contains_key(&m.hwnd)) {
+        if m.hwnd != 0 && !windows(|t| t.contains_key(&m.hwnd)) {
+            continue;
+        }
+        // A raw input device registered for this kind of event also gets `WM_INPUT`.
+        let mut legacy = true;
+        if let Some((raw, no_legacy)) = crate::keyboard::raw_input_for(&m) {
+            legacy = !no_legacy;
+            if raw.hwnd == 0 || windows(|t| t.contains_key(&raw.hwnd)) {
+                post_message(raw.hwnd, raw.message, raw.wparam, raw.lparam);
+            }
+        }
+        if legacy {
             post_message(m.hwnd, m.message, m.wparam, m.lparam);
         }
     }
@@ -689,16 +704,23 @@ pub unsafe fn dispatch_message(msg: *const Msg) -> isize {
     }
 }
 
-/// `TranslateMessage`: no `WM_CHAR` generation yet (TODO with the input backend), so it
-/// reports FALSE for every message, as Windows does for non-key messages.
+/// `TranslateMessage`: a key-down message posts its `WM_CHAR` (US layout) and reports TRUE; any
+/// other message reports FALSE.
 ///
 /// # Safety
 /// `msg` must be NULL or point to a readable `MSG`.
 pub unsafe fn translate_message(msg: *const Msg) -> bool {
     if msg.is_null() {
         set_last_error(ERROR_NOACCESS);
+        return false;
     }
-    false
+    match crate::keyboard::translate(&*msg) {
+        Some(c) => {
+            post_message(c.hwnd, c.message, c.wparam, c.lparam);
+            true
+        }
+        None => false,
+    }
 }
 
 /// `DefWindowProcA`: `WM_NCCREATE` -> TRUE, `WM_CLOSE` -> `DestroyWindow`, anything else 0.
@@ -951,7 +973,7 @@ pub(crate) mod tests {
             assert!(!peek_message(std::ptr::null_mut(), 0, 0, 0, PM_REMOVE));
             assert_eq!(dispatch_message(&Msg::new(0, WM_USER, 0, 0)), 0);
             assert_eq!(dispatch_message(&Msg::new(0x7777, WM_USER, 0, 0)), 0);
-            assert!(!translate_message(&Msg::new(a, WM_KEYDOWN, 65, 0)));
+            assert!(!translate_message(&Msg::new(a, WM_USER, 65, 0)));
         }
         assert!(!post_message(0x7777, WM_USER, 0, 0));
     }

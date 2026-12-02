@@ -65,6 +65,7 @@ pub mod gdi32;
 pub mod handles;
 pub mod hid;
 pub mod imm32;
+pub mod keyboard;
 mod log;
 pub mod mmdevapi;
 pub mod msvcp140;
