@@ -1676,3 +1676,6 @@ fcff85bf	[w64] s_cbranch_scc1 -4
 080b38f001040000	image_get_resinfo v[4:6], v1, s[0:7] dmask:0xb dim:SQ_RSRC_IMG_2D
 080838f001040000	image_get_resinfo v4, v1, s[0:7] dmask:0x8 dim:SQ_RSRC_IMG_2D
 080338f001040000	image_get_resinfo v[4:5], v1, s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D
+b6010cb0	s_movk_i32 s12, 0x1b6
+ff038fbe00000080	s_mov_b32 s15, 0x80000000
+ff038fbe000000c0	s_mov_b32 s15, 0xc0000000
