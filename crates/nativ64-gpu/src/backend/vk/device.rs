@@ -148,6 +148,9 @@ pub(super) struct Caps {
     pub multi_draw_indirect: bool,
     /// `drawIndirectCount` (core 1.2): indirect draws whose count a buffer holds.
     pub draw_indirect_count: bool,
+    /// `shaderOutputLayer` and `shaderOutputViewportIndex` (core 1.2): a vertex or domain
+    /// shader picks the target layer and viewport (D3D11 `VPAndRTArrayIndexFromAnyShader...`).
+    pub layer_from_vertex: bool,
     pub compute_derivatives: Option<crate::shader::spirv::ComputeDerivatives>,
 }
 
@@ -379,6 +382,8 @@ impl Gpu {
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
                     draw_indirect_count: have.f12.draw_indirect_count != 0,
+                    layer_from_vertex: have.f12.shader_output_layer != 0
+                        && have.f12.shader_output_viewport_index != 0,
                     compute_derivatives: None,
                 };
                 // SAFETY: a valid device of this instance.
@@ -525,7 +530,9 @@ impl Gpu {
             .shader_sampled_image_array_non_uniform_indexing(true)
             .shader_storage_image_array_non_uniform_indexing(true)
             .sampler_mirror_clamp_to_edge(have_f.f12.sampler_mirror_clamp_to_edge != 0)
-            .draw_indirect_count(have_f.f12.draw_indirect_count != 0);
+            .draw_indirect_count(have_f.f12.draw_indirect_count != 0)
+            .shader_output_layer(have_f.f12.shader_output_layer != 0)
+            .shader_output_viewport_index(have_f.f12.shader_output_viewport_index != 0);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
@@ -654,6 +661,11 @@ impl Gpu {
             }
         }
         stages
+    }
+
+    /// Whether a vertex or domain shader may choose the render target layer and viewport.
+    pub fn layer_from_vertex(&self) -> bool {
+        self.caps.layer_from_vertex
     }
 
     /// `minImportedHostPointerAlignment`: required alignment of imported pointers and lengths.

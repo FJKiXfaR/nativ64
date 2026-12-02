@@ -718,6 +718,26 @@ struct RKey {
     colors: Vec<vk::ImageView>,
     depth: vk::ImageView,
     extent: (u32, u32),
+    layers: u32,
+}
+
+/// The layers an attachment view covers (as `DxRender::view` makes it): its array slices, or
+/// the depth slices of a 3D texture's mip.
+fn attachment_layers(v: &View) -> u32 {
+    if v.dim == 5 {
+        return 1;
+    }
+    let all = if v.tex.dim == 3 && matches!(v.dim, 1 | 2) {
+        v.tex.depth_of(v.mip)
+    } else {
+        v.tex.image_layers()
+    }
+    .max(1);
+    if v.layers == 0 || v.layers == u32::MAX {
+        all - v.layer.min(all - 1)
+    } else {
+        v.layers.max(1)
+    }
 }
 
 /// What one batch records into and keeps alive until the GPU finished it: two of them
@@ -2756,12 +2776,15 @@ impl DxRender {
         // Attachments.
         let mut cviews = Vec::new();
         let mut extent = (u32::MAX, u32::MAX);
+        // Layers every attachment has (a shader's SV_RenderTargetArrayIndex picks one).
+        let mut layers = u32::MAX;
         let mut touched: Vec<usize> = Vec::new();
         for rt in &d.rtvs {
             match rt {
                 Some(v) => {
                     let (iv, _, w, h) = self.view(v, true)?;
                     extent = (extent.0.min(w), extent.1.min(h));
+                    layers = layers.min(attachment_layers(v));
                     touched.push(v.tex.id);
                     cviews.push(iv);
                 }
@@ -2772,8 +2795,12 @@ impl DxRender {
         if let Some(v) = &d.dsv {
             let (iv, _, w, h) = self.view(v, true)?;
             extent = (extent.0.min(w), extent.1.min(h));
+            layers = layers.min(attachment_layers(v));
             touched.push(v.tex.id);
             dview = iv;
+        }
+        if layers == u32::MAX {
+            layers = 1;
         }
         if extent.0 == u32::MAX {
             // Only storage images: the viewport is the area.
@@ -2852,6 +2879,7 @@ impl DxRender {
                 colors: cviews.clone(),
                 depth: dview,
                 extent,
+                layers,
             };
             if self.rendering.as_ref() != Some(&rk) {
                 self.end_render();
@@ -2878,7 +2906,7 @@ impl DxRender {
                             height: extent.1,
                         },
                     })
-                    .layer_count(1)
+                    .layer_count(layers)
                     .color_attachments(&color);
                 if dview != vk::ImageView::null() {
                     info = info.depth_attachment(&da);
@@ -3595,6 +3623,30 @@ mod tests {
             len: 0,
             subs: vec![(0, w * 4, h)],
         }
+    }
+
+    #[test]
+    fn attachment_layers_cover_arrays_and_volume_slices() {
+        let view = |tex: TexSrc, dim, mip, layer, layers| View {
+            tex,
+            fmt: 28,
+            dim,
+            mip,
+            mips: 1,
+            layer,
+            layers,
+        };
+        let mut arr = rt(1, 8, 8, 1);
+        arr.layers = 6;
+        assert_eq!(attachment_layers(&view(arr.clone(), 2, 0, 0, u32::MAX)), 6);
+        assert_eq!(attachment_layers(&view(arr.clone(), 2, 0, 4, u32::MAX)), 2);
+        assert_eq!(attachment_layers(&view(arr, 2, 0, 1, 3)), 3);
+        let mut vol = rt(2, 8, 8, 1);
+        (vol.dim, vol.depth, vol.mips) = (3, 16, 2);
+        assert_eq!(attachment_layers(&view(vol.clone(), 2, 0, 0, u32::MAX)), 16);
+        assert_eq!(attachment_layers(&view(vol.clone(), 2, 1, 0, u32::MAX)), 8);
+        assert_eq!(attachment_layers(&view(vol, 1, 0, 5, 1)), 1);
+        assert_eq!(attachment_layers(&view(rt(3, 4, 4, 1), 1, 0, 0, 1)), 1);
     }
 
     #[test]

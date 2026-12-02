@@ -627,6 +627,21 @@ impl Tx<'_> {
                     .decorate(var, Decoration::BuiltIn, &[BuiltIn::FrontFacing as u32]);
                 (var, InKind::Front)
             }
+            // SV_RenderTargetArrayIndex, SV_ViewportArrayIndex: what the vertex side wrote.
+            4 | 5 if self.pixel => {
+                let (b, cap) = if sv == 4 {
+                    (BuiltIn::Layer, Capability::Geometry)
+                } else {
+                    (BuiltIn::ViewportIndex, Capability::MultiViewport)
+                };
+                self.m.capability(cap);
+                let t = self.scalar(K::I);
+                let pt = self.ptr(StorageClass::Input, t);
+                let var = self.m.global_var(pt, StorageClass::Input, None);
+                self.m.decorate(var, Decoration::BuiltIn, &[b as u32]);
+                self.m.decorate(var, Decoration::Flat, &[]);
+                (var, InKind::Scalar(K::I))
+            }
             6 | 8 if !self.pixel => {
                 let t = self.scalar(K::I);
                 let pt = self.ptr(StorageClass::Input, t);

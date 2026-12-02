@@ -1773,6 +1773,37 @@ fn ps_run(name: &str, body: Vec<Vec<u32>>, size: [u32; 2], res: &[Res]) -> Optio
     Some(color)
 }
 
+/// A vertex shader that picks the target layer (SV_RenderTargetArrayIndex in o1.x) and a
+/// pixel shader that reads it back both translate.
+#[test]
+fn render_target_array_index_in_and_out() {
+    let vs = vec![
+        dcl("dcl_input_sgv", 0, &[mask(ty::INPUT, X, &[0])], &[8]),
+        dcl("dcl_output_siv", 0, &[mask(ty::OUTPUT, XYZW, &[0])], &[1]),
+        dcl("dcl_output_siv", 0, &[mask(ty::OUTPUT, X, &[1])], &[4]),
+        i(
+            "mov",
+            &[mask(ty::OUTPUT, XYZW, &[0]), l4([0, 0, 0, f(1.0)])],
+        ),
+        i(
+            "mov",
+            &[mask(ty::OUTPUT, X, &[1]), swz(ty::INPUT, [0; 4], &[0])],
+        ),
+        i("ret", &[]),
+    ];
+    spirv_of(&container::build(&[(b"SHEX", shex(1, 5, &vs))]));
+    let ps = vec![
+        dcl("dcl_input_ps_siv", 1, &[mask(ty::INPUT, X, &[1])], &[4]),
+        dcl("dcl_output", 0, &[mask(ty::OUTPUT, XYZW, &[0])], &[]),
+        i(
+            "utof",
+            &[mask(ty::OUTPUT, XYZW, &[0]), swz(ty::INPUT, [0; 4], &[1])],
+        ),
+        i("ret", &[]),
+    ];
+    spirv_of(&container::build(&[(b"SHEX", shex(0, 5, &ps))]));
+}
+
 fn pos(c: u32) -> Vec<u32> {
     sc(ty::INPUT, c, &[0])
 }

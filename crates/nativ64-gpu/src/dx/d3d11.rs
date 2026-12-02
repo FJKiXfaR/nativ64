@@ -1319,7 +1319,13 @@ unsafe extern "win64" fn d_create_rtv(t: Pv, res: Pv, desc: *const u8, out: *mut
     } else {
         (desc as *const u32).read_unaligned()
     };
-    let (mut mip, mut layer, mut layers) = (0, 0, 1);
+    // No description: every slice of an array or a 3D texture (`u32::MAX`, as `-1` in a
+    // description).
+    let whole = data_of::<Tex>(res, D3D11_TEXTURE2D).is_some_and(|t| {
+        let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+        d.array > 1 || d.dim == 3 && d.depth > 1
+    });
+    let (mut mip, mut layer, mut layers) = (0, 0, if whole { u32::MAX } else { 1 });
     if !desc.is_null() {
         let r = |o: usize| (desc.add(o) as *const u32).read_unaligned();
         match r(4) {
@@ -1434,6 +1440,11 @@ unsafe extern "win64" fn d_check_feature(
         // FORMAT_SUPPORT2: atomics and typed UAV load/store (an engine refuses random-write targets
         // without the store bit).
         3 => put(4, 0xFF),
+        // D3D11_OPTIONS3: VPAndRTArrayIndexFromAnyShaderFeedingRasterizer, as the device can.
+        15 => put(
+            0,
+            super::show::gpu().is_some_and(|g| g.layer_from_vertex()) as u32,
+        ),
         _ => {}
     }
     S_OK
