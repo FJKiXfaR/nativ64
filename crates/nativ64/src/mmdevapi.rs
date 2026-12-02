@@ -46,6 +46,24 @@ const IID_IMMDEVICE: Guid = Guid::new(
     0x4E43,
     [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F],
 );
+const IID_IMMENDPOINT: Guid = Guid::new(
+    0x1BE09788,
+    0x6894,
+    0x4089,
+    [0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5],
+);
+const IID_IAUDIO_RENDER_CLIENT: Guid = Guid::new(
+    0xF294ACFC,
+    0x3146,
+    0x4483,
+    [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
+);
+const IID_IAUDIO_CLOCK: Guid = Guid::new(
+    0xCD63314F,
+    0x3FBA,
+    0x4A1B,
+    [0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7],
+);
 const IID_IPROPERTY_STORE: Guid = Guid::new(
     0x886D8EEB,
     0x8CF2,
@@ -143,9 +161,12 @@ enum Kind {
     FormatEnumerator,
     Stream,
     SpatialObject,
+    Endpoint,
+    RenderClient,
+    AudioClock,
 }
 
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 12] = [
     "IMMDeviceEnumerator",
     "IMMDeviceCollection",
     "IMMDevice",
@@ -155,6 +176,9 @@ const NAMES: [&str; 9] = [
     "IAudioFormatEnumerator",
     "ISpatialAudioObjectRenderStream",
     "ISpatialAudioObject",
+    "IMMEndpoint",
+    "IAudioRenderClient",
+    "IAudioClock",
 ];
 
 impl Kind {
@@ -172,6 +196,9 @@ impl Kind {
             Kind::FormatEnumerator => IID_IAUDIO_FORMAT_ENUMERATOR,
             Kind::Stream => IID_ISPATIAL_RENDER_STREAM,
             Kind::SpatialObject => IID_ISPATIAL_AUDIO_OBJECT,
+            Kind::Endpoint => IID_IMMENDPOINT,
+            Kind::RenderClient => IID_IAUDIO_RENDER_CLIENT,
+            Kind::AudioClock => IID_IAUDIO_CLOCK,
         }
     }
 }
@@ -264,12 +291,17 @@ enum Extra {
     },
     /// An audio object's buffer (mono float32, one stream period); its bytes are never read.
     Buffer(Box<[f32]>),
+    /// A shared-mode client (and the render client and clock it hands out): a silent sink.
+    Client(Arc<ClientShared>),
 }
 
 impl Drop for Obj {
     fn drop(&mut self) {
         if let Extra::Stream { shared, .. } = &self.extra {
             shared.stop.store(true, Ordering::Release);
+        }
+        if let (Extra::Client(c), Kind::AudioClient) = (&self.extra, self.kind) {
+            c.stop.store(true, Ordering::Release);
         }
     }
 }
@@ -292,6 +324,9 @@ unsafe fn new_obj_with(kind: Kind, extra: Extra) -> *mut c_void {
         Kind::FormatEnumerator => &FORMAT_ENUMERATOR,
         Kind::Stream => &STREAM,
         Kind::SpatialObject => &SPATIAL_OBJECT,
+        Kind::Endpoint => &ENDPOINT,
+        Kind::RenderClient => &RENDER_CLIENT,
+        Kind::AudioClock => &AUDIO_CLOCK,
     };
     Box::into_raw(Box::new(Obj {
         vtbl,
@@ -321,6 +356,11 @@ unsafe extern "win64" fn query_interface(this: *mut Obj, iid: *const Guid, out: 
         add_ref(this);
         *out = this.cast();
         S_OK
+    } else if (*this).kind == Kind::Device && iid == IID_IMMENDPOINT {
+        // a device is also an endpoint
+        give(out, Kind::Endpoint)
+    } else if (*this).kind == Kind::Endpoint && iid == IID_IMMDEVICE {
+        give(out, Kind::Device)
     } else {
         E_NOINTERFACE
     }
@@ -384,6 +424,22 @@ unsafe extern "win64" fn default_endpoint(
     give(out, Kind::Device)
 }
 
+/// `GetDevice(id, &device)`: the one device has an id that starts with `{` (see `device_get_id`).
+unsafe extern "win64" fn get_device_by_id(
+    _this: *mut Obj,
+    id: *const u16,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() || id.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    if *id != b'{' as u16 {
+        return 0x8007_0490_u32 as i32; // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+    }
+    give(out, Kind::Device)
+}
+
 unsafe extern "win64" fn register_notification(_this: *mut Obj, client: *mut c_void) -> HRESULT {
     // Shortcut: the callback is never stored, no endpoint ever changes.
     if client.is_null() {
@@ -433,7 +489,11 @@ unsafe extern "win64" fn device_activate(
     }
     let iid = *iid;
     if iid == IID_IAUDIO_CLIENT {
-        give(out, Kind::AudioClient)
+        *out = new_obj_with(
+            Kind::AudioClient,
+            Extra::Client(Arc::new(ClientShared::new())),
+        );
+        S_OK
     } else if iid == IID_ISPATIAL_AUDIO_CLIENT {
         give(out, Kind::SpatialClient)
     } else {
@@ -479,6 +539,15 @@ unsafe extern "win64" fn device_get_state(_this: *mut Obj, out: *mut u32) -> HRE
     S_OK
 }
 
+/// `IMMEndpoint::GetDataFlow(EDataFlow *)`: the device renders (eRender, 0).
+unsafe extern "win64" fn endpoint_get_data_flow(_this: *mut Obj, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 0;
+    S_OK
+}
+
 // ---- IPropertyStore ----
 
 /// `GetValue(&PROPERTYKEY, &PROPVARIANT)`: only the form factor has a value.
@@ -521,6 +590,256 @@ unsafe extern "win64" fn client_get_mix_format(_this: *mut Obj, out: *mut *mut u
     } else {
         S_OK
     }
+}
+
+// ---- IAudioClient (shared mode, no device: a clock thread paces the title) ----
+
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::Mutex;
+
+/// The state of a shared-mode client: what `Initialize` was told, the event to signal each
+/// period while started, and the stream clock. Nothing is played; written audio is dropped.
+struct ClientShared {
+    started: AtomicBool,
+    stop: AtomicBool,
+    thread: AtomicBool,
+    event: AtomicUsize,
+    frames: AtomicU32,
+    block: AtomicU32,
+    rate: AtomicU32,
+    /// Monotonic ns of the last `Start`, and the ns played before it.
+    since: AtomicU64,
+    played: AtomicU64,
+    buffer: Mutex<Vec<u8>>,
+}
+
+impl ClientShared {
+    fn new() -> ClientShared {
+        ClientShared {
+            started: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            thread: AtomicBool::new(false),
+            event: AtomicUsize::new(0),
+            frames: AtomicU32::new(SAMPLE_RATE / 10),
+            block: AtomicU32::new(8),
+            rate: AtomicU32::new(SAMPLE_RATE),
+            since: AtomicU64::new(0),
+            played: AtomicU64::new(0),
+            buffer: Mutex::new(Vec::new()),
+        }
+    }
+    fn elapsed_ns(&self) -> u64 {
+        let live = if self.started.load(Ordering::Acquire) {
+            crate::api_ms_win_core_profile::monotonic_ns()
+                .saturating_sub(self.since.load(Ordering::Acquire))
+        } else {
+            0
+        };
+        self.played.load(Ordering::Acquire) + live
+    }
+}
+
+unsafe fn client<'a>(this: *mut Obj) -> &'a Arc<ClientShared> {
+    match &(*this).extra {
+        Extra::Client(c) => c,
+        _ => unreachable!("not a client"),
+    }
+}
+
+/// `Initialize(mode, flags, bufferDuration, period, format, session)`.
+unsafe extern "win64" fn client_initialize(
+    this: *mut Obj,
+    _mode: u32,
+    _flags: u32,
+    duration: i64,
+    _period: i64,
+    fmt: *const u8,
+    _session: *const Guid,
+) -> HRESULT {
+    if fmt.is_null() {
+        return E_POINTER;
+    }
+    let c = client(this);
+    let rate = fmt.add(4).cast::<u32>().read_unaligned().max(8000);
+    let block = fmt.add(12).cast::<u16>().read_unaligned().max(1) as u32;
+    c.rate.store(rate, Ordering::Release);
+    c.block.store(block, Ordering::Release);
+    let frames = (duration.max(0) as u64 * rate as u64 / 10_000_000) as u32;
+    c.frames.store(frames.max(rate / 100), Ordering::Release);
+    S_OK
+}
+
+unsafe extern "win64" fn client_buffer_size(this: *mut Obj, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = client(this).frames.load(Ordering::Acquire);
+    S_OK
+}
+
+unsafe extern "win64" fn client_latency(_this: *mut Obj, out: *mut i64) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 100_000; // 10 ms
+    S_OK
+}
+
+/// Everything written is consumed at once.
+unsafe extern "win64" fn client_padding(_this: *mut Obj, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 0;
+    S_OK
+}
+
+/// `IsFormatSupported(mode, format, &closest)`: every format is taken as is.
+unsafe extern "win64" fn client_is_format_supported(
+    _this: *mut Obj,
+    _mode: u32,
+    fmt: *const u8,
+    closest: *mut *mut u8,
+) -> HRESULT {
+    if fmt.is_null() {
+        return E_POINTER;
+    }
+    if !closest.is_null() {
+        *closest = std::ptr::null_mut();
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn client_device_period(
+    _this: *mut Obj,
+    default: *mut i64,
+    minimum: *mut i64,
+) -> HRESULT {
+    if !default.is_null() {
+        *default = 100_000;
+    }
+    if !minimum.is_null() {
+        *minimum = 30_000;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn client_start(this: *mut Obj) -> HRESULT {
+    let c = client(this).clone();
+    if c.started.swap(true, Ordering::AcqRel) {
+        return 0x8889_0005_u32 as i32; // AUDCLNT_E_NOT_STOPPED
+    }
+    c.since.store(
+        crate::api_ms_win_core_profile::monotonic_ns(),
+        Ordering::Release,
+    );
+    if !c.thread.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            while !c.stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+                let ev = c.event.load(Ordering::Acquire);
+                if c.started.load(Ordering::Acquire) && ev != 0 {
+                    crate::handles::set_event(ev);
+                }
+            }
+        });
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn client_stop(this: *mut Obj) -> HRESULT {
+    let c = client(this);
+    if c.started.swap(false, Ordering::AcqRel) {
+        let live = crate::api_ms_win_core_profile::monotonic_ns()
+            .saturating_sub(c.since.load(Ordering::Acquire));
+        c.played.fetch_add(live, Ordering::AcqRel);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn client_reset(this: *mut Obj) -> HRESULT {
+    let c = client(this);
+    if !c.started.load(Ordering::Acquire) {
+        c.played.store(0, Ordering::Release);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn client_set_event(this: *mut Obj, event: usize) -> HRESULT {
+    client(this).event.store(event, Ordering::Release);
+    S_OK
+}
+
+/// `GetService(iid, &service)`: the render client and the stream clock.
+unsafe extern "win64" fn client_get_service(this: *mut Obj, iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    let kind = if *iid == IID_IAUDIO_RENDER_CLIENT {
+        Kind::RenderClient
+    } else if *iid == IID_IAUDIO_CLOCK {
+        Kind::AudioClock
+    } else {
+        return E_NOINTERFACE;
+    };
+    *out = new_obj_with(kind, Extra::Client(client(this).clone()));
+    S_OK
+}
+
+/// `IAudioRenderClient::GetBuffer(frames, &data)`: a zeroed buffer, taken back at `ReleaseBuffer`.
+unsafe extern "win64" fn render_get_buffer(
+    this: *mut Obj,
+    frames: u32,
+    out: *mut *mut u8,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let c = client(this);
+    let mut b = c.buffer.lock().unwrap_or_else(|e| e.into_inner());
+    let n = frames as usize * c.block.load(Ordering::Acquire) as usize;
+    b.clear();
+    b.resize(n.max(1), 0);
+    *out = b.as_mut_ptr();
+    S_OK
+}
+
+unsafe extern "win64" fn render_release_buffer(
+    _this: *mut Obj,
+    _frames: u32,
+    _flags: u32,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn clock_frequency(this: *mut Obj, out: *mut u64) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = client(this).rate.load(Ordering::Acquire) as u64;
+    S_OK
+}
+
+/// `GetPosition(&position, &qpc)`: frames played since `Start` (the clock is in frames).
+unsafe extern "win64" fn clock_position(this: *mut Obj, pos: *mut u64, qpc: *mut u64) -> HRESULT {
+    let c = client(this);
+    if pos.is_null() {
+        return E_POINTER;
+    }
+    *pos = c.elapsed_ns() * c.rate.load(Ordering::Acquire) as u64 / 1_000_000_000;
+    if !qpc.is_null() {
+        *qpc = crate::api_ms_win_core_profile::monotonic_ns() / 100;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn clock_characteristics(_this: *mut Obj, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 1; // AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ
+    S_OK
 }
 
 // ---- ISpatialAudioClient ----
@@ -836,14 +1155,22 @@ unsafe extern "win64" fn formats_get(_this: *mut Obj, index: u32, out: *mut *con
 }
 
 static ENUMERATOR: Table = vtable!(0;
-    3 => enum_endpoints, 4 => default_endpoint,
+    3 => enum_endpoints, 4 => default_endpoint, 5 => get_device_by_id,
     6 => register_notification, 7 => register_notification);
 static COLLECTION: Table = vtable!(1; 3 => collection_count, 4 => collection_item);
 static DEVICE: Table = vtable!(2;
     3 => device_activate, 4 => device_open_property_store,
     5 => device_get_id, 6 => device_get_state);
+static ENDPOINT: Table = vtable!(9; 3 => endpoint_get_data_flow);
 static PROPERTY_STORE: Table = vtable!(3; 5 => store_get_value);
-static AUDIO_CLIENT: Table = vtable!(4; 8 => client_get_mix_format);
+static AUDIO_CLIENT: Table = vtable!(4;
+    3 => client_initialize, 4 => client_buffer_size, 5 => client_latency,
+    6 => client_padding, 7 => client_is_format_supported, 8 => client_get_mix_format,
+    9 => client_device_period, 10 => client_start, 11 => client_stop, 12 => client_reset,
+    13 => client_set_event, 14 => client_get_service);
+static RENDER_CLIENT: Table = vtable!(10; 3 => render_get_buffer, 4 => render_release_buffer);
+static AUDIO_CLOCK: Table = vtable!(11;
+    3 => clock_frequency, 4 => clock_position, 5 => clock_characteristics);
 static SPATIAL_CLIENT: Table = vtable!(5;
     3 => spatial_static_position, 4 => spatial_static_mask, 5 => spatial_max_dynamic,
     6 => spatial_get_format_enumerator, 7 => spatial_max_frames,
@@ -958,6 +1285,110 @@ mod tests {
             assert_eq!(s, DEVICE_STATE_ACTIVE);
             rel(d);
             rel(coll);
+            rel(e);
+        }
+    }
+
+    #[test]
+    fn shared_client_is_a_silent_paced_sink() {
+        unsafe {
+            let e = enumerator();
+            let d = default_device(e);
+            let mut c = null_mut();
+            assert_eq!(activate(d, &IID_IAUDIO_CLIENT, &mut c), S_OK);
+            let fmt = mix_format_bytes();
+            let init: unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                u32,
+                i64,
+                i64,
+                *const u8,
+                *const Guid,
+            ) -> HRESULT = slot(c, 3);
+            assert_eq!(init(c, 0, 0x4_0000, 200_000, 0, fmt.as_ptr(), null()), S_OK);
+            let size: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = slot(c, 4);
+            let mut n = 0;
+            assert_eq!(size(c, &mut n), S_OK);
+            assert_eq!(n, 960); // 20 ms at 48 kHz
+            let ev = crate::handles::create_event(None, false, false);
+            let set_event: unsafe extern "win64" fn(*mut c_void, usize) -> HRESULT = slot(c, 13);
+            assert_eq!(set_event(c, ev as usize), S_OK);
+            let service: unsafe extern "win64" fn(*mut c_void, *const Guid, Out) -> HRESULT =
+                slot(c, 14);
+            let (mut rc, mut clock) = (null_mut(), null_mut());
+            assert_eq!(service(c, &IID_IAUDIO_RENDER_CLIENT, &mut rc), S_OK);
+            assert_eq!(service(c, &IID_IAUDIO_CLOCK, &mut clock), S_OK);
+            let start: unsafe extern "win64" fn(*mut c_void) -> HRESULT = slot(c, 10);
+            assert_eq!(start(c), S_OK);
+            assert_eq!(crate::handles::wait(&[ev], false, 500), 0);
+            let getb: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut u8) -> HRESULT =
+                slot(rc, 3);
+            let mut p = null_mut();
+            assert_eq!(getb(rc, 480, &mut p), S_OK);
+            assert!(!p.is_null());
+            *p.add(480 * 8 - 1) = 1; // the whole buffer is writable
+            let pos: unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT =
+                slot(clock, 4);
+            let (mut a, mut q) = (0u64, 0u64);
+            assert_eq!(pos(clock, &mut a, &mut q), S_OK);
+            assert!(a > 0 && q > 0);
+            let stop: unsafe extern "win64" fn(*mut c_void) -> HRESULT = slot(c, 11);
+            assert_eq!(stop(c), S_OK);
+            let frozen = {
+                assert_eq!(pos(clock, &mut a, &mut q), S_OK);
+                a
+            };
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(pos(clock, &mut a, &mut q), S_OK);
+            assert_eq!(a, frozen);
+            rel(clock);
+            rel(rc);
+            rel(c);
+            rel(d);
+            rel(e);
+        }
+    }
+
+    #[test]
+    fn enumerator_finds_the_device_by_id() {
+        unsafe {
+            let e = enumerator();
+            let d = default_device(e);
+            let mut id = null_mut::<u16>();
+            let get_id: unsafe extern "win64" fn(*mut c_void, *mut *mut u16) -> HRESULT =
+                slot(d, 5);
+            assert_eq!(get_id(d, &mut id), S_OK);
+            let by_id: unsafe extern "win64" fn(*mut c_void, *const u16, Out) -> HRESULT =
+                slot(e, 5);
+            let mut found = null_mut();
+            assert_eq!(by_id(e, id, &mut found), S_OK);
+            assert!(!found.is_null());
+            rel(found);
+            let other = [b'x' as u16, 0];
+            assert_eq!(by_id(e, other.as_ptr(), &mut found), 0x8007_0490_u32 as i32);
+            assert_eq!(by_id(e, null(), &mut found), E_POINTER);
+            libc::free(id.cast());
+            rel(d);
+            rel(e);
+        }
+    }
+
+    #[test]
+    fn device_is_a_render_endpoint() {
+        unsafe {
+            let e = enumerator();
+            let d = default_device(e);
+            let qi: unsafe extern "win64" fn(*mut c_void, *const Guid, Out) -> HRESULT = slot(d, 0);
+            let mut ep = null_mut();
+            assert_eq!(qi(d, &IID_IMMENDPOINT, &mut ep), S_OK);
+            let flow: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = slot(ep, 3);
+            let mut f = 9u32;
+            assert_eq!(flow(ep, &mut f), S_OK);
+            assert_eq!(f, 0);
+            assert_eq!(flow(ep, null_mut()), E_POINTER);
+            rel(ep);
+            rel(d);
             rel(e);
         }
     }
