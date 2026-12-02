@@ -815,7 +815,9 @@ in the title run (pool peak, frame time).
   tests (clear + readback, host-pointer import, present to a headless surface) on lavapipe.
 - `NATIV64_DUMP_FRAMES=<dir>` writes each presented image as a PNG: the real check of each
   milestone is the title's own frames, compared with what the title shows on a console
-  (captures from the user or public footage of the same screen).
+  (captures from the user or public footage of the same screen). With several planes each one
+  is also written alone as `frame_N_pK.png` (plane 0 is the 3D scene, plane 1 the UI), at 1080p
+  at most, and the log prints each dump's format, size and a hash of its raw bytes.
 - `NATIV64_DUMP_TARGETS=<dir>` (with `NATIV64_DUMP_FRAMES`, same frames: 1, 2, 4, 8, ... and every
   60th) describes what the replay did in those frames: one `inspect: cmd` line per command, one
   `inspect: frame N draw` line per replayed draw (pipeline, targets, viewport, scissor, cull,
