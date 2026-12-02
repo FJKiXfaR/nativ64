@@ -46,6 +46,7 @@ pub mod api_ms_win_crt_string;
 pub mod api_ms_win_crt_time;
 pub mod api_ms_win_crt_utility;
 pub mod api_ms_win_eventing_provider;
+pub mod audio_sink;
 pub mod ext_ms_win_rtcore_ntuser_message;
 pub mod ext_ms_win_rtcore_ntuser_message_ansi;
 pub mod ext_ms_win_rtcore_ntuser_window;
