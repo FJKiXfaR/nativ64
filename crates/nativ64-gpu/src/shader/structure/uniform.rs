@@ -147,7 +147,23 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
             Reg::ExecHi => Some(1),
             _ => None,
         },
-        ValDef::Phi { .. } => None,
+        ValDef::Phi { block, index } => {
+            // A mask merged from the same console half on every predecessor is that half;
+            // a zero or all-ones constant input names no half and does not pin one.
+            let mut half = None;
+            for (_, src) in &f.blocks[block].phis[index].args {
+                let h = match src {
+                    Src::Const(c) if *c == 0 || *c == u32::MAX => continue,
+                    Src::Val(x) if m.masks.contains(x) => mask_half(f, m, *x, seen)?,
+                    _ => return None,
+                };
+                match half {
+                    Some(old) if old != h => return None,
+                    _ => half = Some(h),
+                }
+            }
+            half
+        }
         ValDef::Inst { block, index } => {
             let i = &f.blocks[block].insts[index];
             let k = i.dsts.iter().position(|&(_, x)| x == v)?;
