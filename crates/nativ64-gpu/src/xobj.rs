@@ -229,7 +229,7 @@ struct Block<T> {
 }
 
 /// Offset from the allocation start to the pointer the title holds.
-const PREFIX_SIZE: usize = size_of::<Prefix>();
+pub const PREFIX_SIZE: usize = size_of::<Prefix>();
 
 /// Namespace for the object functions; `T` is the console-layout part at `+8`.
 pub struct XObject<T>(PhantomData<T>);
@@ -261,6 +261,57 @@ impl<T> XObject<T> {
         }));
         // SAFETY: `block` is a live allocation; the field address stays inside it.
         unsafe { std::ptr::addr_of_mut!((*block).vtbl) as *mut c_void }
+    }
+
+    /// Whether [`XObject::create_at`] can build an object at `obj_addr`: the block would start
+    /// aligned. Callers whose data has a destructor check this before making the data.
+    pub fn placeable(obj_addr: usize) -> bool {
+        obj_addr
+            .checked_sub(PREFIX_SIZE)
+            .is_some_and(|start| start != 0 && start.is_multiple_of(align_of::<Block<T>>()))
+    }
+
+    /// As [`XObject::create`], but in place: the object the title would hold is exactly
+    /// `obj_addr`, so a captured pointer keeps its value. The block starts `PREFIX_SIZE` bytes
+    /// before `obj_addr`. Returns NULL (nothing written) when that start is not aligned for the
+    /// block or `obj_addr` is too low to hold the prefix.
+    ///
+    /// The memory is not ours: such an object is never released. Its count starts so high
+    /// that no number of `Release` calls reaches zero, so nothing frees it.
+    ///
+    /// # Safety
+    /// `obj_addr - PREFIX_SIZE .. obj_addr + 8 + size_of::<T>()` is writable memory that nothing
+    /// else uses.
+    pub unsafe fn create_at<const N: usize>(
+        obj_addr: usize,
+        table: &'static SlotTable<N>,
+        iface: Iface,
+        iids: &'static [Guid],
+        data: T,
+    ) -> *mut c_void {
+        const {
+            assert!(
+                align_of::<T>() <= 8,
+                "console fields must not need more than 8-byte alignment"
+            )
+        };
+        if !Self::placeable(obj_addr) {
+            // `data` is not an object yet: dropping it would run destructors that expect one
+            std::mem::forget(data);
+            return std::ptr::null_mut();
+        }
+        let block = (obj_addr - PREFIX_SIZE) as *mut Block<T>;
+        block.write(Block {
+            prefix: Prefix {
+                refs: AtomicU32::new(1 << 30),
+                has_private_data: AtomicBool::new(false),
+                iface,
+                iids,
+            },
+            vtbl: table as *const SlotTable<N> as *const (),
+            data,
+        });
+        std::ptr::addr_of_mut!((*block).vtbl) as *mut c_void
     }
 
     /// The bookkeeping of the object the title points at.
@@ -386,6 +437,42 @@ mod tests {
                 b: 0x5678,
             },
         )
+    }
+
+    #[test]
+    fn create_at_places_the_pointer_exactly() {
+        let mut region = vec![0u64; 16];
+        let at = region.as_mut_ptr() as usize + PREFIX_SIZE;
+        unsafe {
+            let obj = XObject::<Fields>::create_at(
+                at,
+                &TABLE,
+                Iface::Fence,
+                &IIDS,
+                Fields { a: 7, b: 9 },
+            );
+            assert_eq!(obj as usize, at);
+            assert_eq!(XObject::<Fields>::data(obj).b, 9);
+            assert_eq!(XObject::<Fields>::prefix(obj).iface(), Iface::Fence);
+            assert!(XObject::<Fields>::release(obj) > 0);
+            // misaligned and too low: refused, nothing written
+            assert!(XObject::<Fields>::create_at(
+                at + 1,
+                &TABLE,
+                Iface::Fence,
+                &IIDS,
+                Fields { a: 0, b: 0 }
+            )
+            .is_null());
+            assert!(XObject::<Fields>::create_at(
+                4,
+                &TABLE,
+                Iface::Fence,
+                &IIDS,
+                Fields { a: 0, b: 0 }
+            )
+            .is_null());
+        }
     }
 
     #[test]
