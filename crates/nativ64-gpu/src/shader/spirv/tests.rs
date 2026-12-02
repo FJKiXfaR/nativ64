@@ -3172,8 +3172,29 @@ fn the_console_lane_index_is_not_the_hosts() {
     assert_eq!(v[31], 31);
     assert_eq!(v[32], 32);
     assert_eq!(v[63], 32);
-    // `mbcnt` of a real mask is a ballot and is refused until chunk 7c: it is not the lane
-    // index, and counting a mask per lane needs a reduction the ALU table does not emit yet.
+    // A real mask is counted below the lane of each word, plus the carry-in (no ballot is
+    // needed: the mask is wave-wide and the lane index is local).
+    let mask = 0b101u32;
+    let (fun, s) = wave_ok(&[
+        "[w64] v_mbcnt_lo_u32_b32 v9, s0, s1",
+        "[w64] v_mbcnt_hi_u32_b32 v10, s0, s1",
+    ]);
+    let counts = wave(&fun, &s, 64, |_| vec![(S0, mask), (S1, 7)]);
+    for (l, o) in counts.iter().enumerate() {
+        let prefix = |bits: u32| bits.count_ones();
+        let lo = if l < 32 {
+            prefix(mask & ((1u32 << l) - 1))
+        } else {
+            prefix(mask)
+        };
+        let hi = if l < 32 {
+            0
+        } else {
+            prefix(mask & ((1u32 << (l - 32)) - 1))
+        };
+        assert_eq!(get(o, Reg::V(9)), lo + 7, "low count at lane {l}");
+        assert_eq!(get(o, Reg::V(10)), hi + 7, "high count at lane {l}");
+    }
 }
 
 #[test]

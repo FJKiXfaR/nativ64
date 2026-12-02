@@ -8,7 +8,7 @@
 //! values, to ask whether an opcode is supported.
 
 use crate::shader::gfx10::{Enc, Instr, Mods, Operand, Sdwa, Slot};
-use crate::shader::ir::{Inst, Reg, Src};
+use crate::shader::ir::{Inst, Reg};
 use crate::shader::native::MODE_FP16_OVFL;
 
 /// An instruction the translator does not emit yet: `chunk` is the plan chunk that adds it
@@ -2936,32 +2936,38 @@ impl<K: Backend> X<'_, K> {
                 data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],
                 scc: None,
             }),
-            // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
+            // the console lane index: `mbcnt(mask, x)` counts the bits of `mask` below this
+            // lane and adds the carry-in `x`. `mbcnt(-1, x)` is the lane index itself (the
+            // mask is all ones); a real mask is a ballot-free prefix count, so no reduction is
+            // needed.
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
-                if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {
-                    // the count of a real mask: a ballot (chunk 7c)
-                    return Err(Unsupported {
-                        chunk: 7,
-                        op: format!("{name} of a mask"),
-                    });
-                }
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {
                         chunk: 7,
                         op: format!("{name} (the lane index of a vertex or pixel program)"),
                     });
                 };
-                let x = self.v(1)?;
+                let carry = self.v(1)?;
+                let mask = self.v(0)?;
                 let c32 = self.k(32);
-                let r = if name == "v_mbcnt_lo_u32_b32" {
-                    let l = self.b.ibin(IBin::UMin, lane, c32);
-                    self.b.ibin(IBin::Add, l, x)
+                let one = self.k(1);
+                let low = name == "v_mbcnt_lo_u32_b32";
+                // the width of the prefix counted in this word: `min(lane, 32)` for the low
+                // word, `max(lane, 32) - 32` for the high one.
+                let width = if low {
+                    self.b.ibin(IBin::UMin, lane, c32)
                 } else {
                     let l = self.b.ibin(IBin::UMax, lane, c32);
-                    let l = self.b.ibin(IBin::Sub, l, c32);
-                    self.b.ibin(IBin::Add, l, x)
+                    self.b.ibin(IBin::Sub, l, c32)
                 };
-                Ok(Res::v(r))
+                let wide = self.b.icmp(ICmp::UGe, width, c32);
+                let shifted = self.shift(IBin::Shl, one, width);
+                let short = self.ib(IBin::Sub, shifted, one);
+                let all = self.k(u32::MAX);
+                let below = self.b.select(wide, all, short);
+                let bits = self.ib(IBin::And, mask, below);
+                let count = self.b.iun(IUn::BitCount, bits);
+                Ok(Res::v(self.ib(IBin::Add, count, carry)))
             }
             "v_not_b32" => {
                 let a = self.v(0)?;
