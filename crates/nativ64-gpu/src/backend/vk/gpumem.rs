@@ -705,14 +705,17 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// The host range around `at` an import may cover: the committed run of the memory table,
-    /// else the memory of a descriptor heap.
+    /// else the memory of a descriptor heap, else the physical-page pool's viewed pages (its
+    /// pages are `mmap`ed over a *reserved* range, which is not a committed run).
     fn run_around(&self, at: usize) -> Option<(usize, usize)> {
-        table::committed_run(at).or_else(|| {
-            crate::d3d12::descriptor::heap_ranges()
-                .into_iter()
-                .find(|&(a, n)| a <= at && at < a + n)
-                .map(|(a, n)| (a, a + n))
-        })
+        table::committed_run(at)
+            .or_else(|| {
+                crate::d3d12::descriptor::heap_ranges()
+                    .into_iter()
+                    .find(|&(a, n)| a <= at && at < a + n)
+                    .map(|(a, n)| (a, a + n))
+            })
+            .or_else(|| crate::xmem::pool_run(at))
     }
 
     fn mapped(start: usize, i: &Import<'_>, at: usize) -> Mapped {

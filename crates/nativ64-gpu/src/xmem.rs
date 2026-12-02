@@ -586,6 +586,27 @@ pub fn is_pool_backed(address: usize) -> bool {
     p.views.contains_key(&(address & !(PHYSICAL_PAGE - 1)))
 }
 
+/// The run of viewed 64 KiB pages around `address` (page aligned, `start..end`), or None when
+/// the address is not one: the pool's pages are mapped over a *reserved* range, so the title's
+/// memory table does not report them as a committed run, and the GPU backend imports them
+/// through this run instead.
+pub fn pool_run(address: usize) -> Option<(usize, usize)> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let page = address & !(PHYSICAL_PAGE - 1);
+    if !p.views.contains_key(&page) {
+        return None;
+    }
+    let mut start = page;
+    while start > 0 && p.views.contains_key(&(start - PHYSICAL_PAGE)) {
+        start -= PHYSICAL_PAGE;
+    }
+    let mut end = page + PHYSICAL_PAGE;
+    while p.views.contains_key(&end) {
+        end += PHYSICAL_PAGE;
+    }
+    Some((start, end))
+}
+
 /// For each 64 KiB page of `at..end`: whether it views a pool slot with no data (`SEEK_DATA`).
 /// Pages that view consecutive slots take one `lseek` for the run. None without a pool.
 fn hole_pages(at: usize, end: usize) -> Option<Vec<bool>> {
