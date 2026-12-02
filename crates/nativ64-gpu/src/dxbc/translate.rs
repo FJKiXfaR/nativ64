@@ -211,13 +211,14 @@ const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_RSQRT: u32 = 32;
-const GLSL_FMIN: u32 = 37;
 const GLSL_UMIN: u32 = 38;
 const GLSL_SMIN: u32 = 39;
-const GLSL_FMAX: u32 = 40;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FCLAMP: u32 = 43;
+const GLSL_NMIN: u32 = 79;
+const GLSL_NMAX: u32 = 80;
+const GLSL_NCLAMP: u32 = 81;
 const GLSL_SABS: u32 = 5;
 const GLSL_UNPACK_HALF: u32 = 62;
 const GLSL_FIND_ILSB: u32 = 73;
@@ -1359,8 +1360,9 @@ impl Tx<'_> {
                     "add" => self.def(Op::FAdd, tf, &[a, b]),
                     "mul" => self.def(Op::FMul, tf, &[a, b]),
                     "div" => self.def(Op::FDiv, tf, &[a, b]),
-                    "min" => self.ext(tf, GLSL_FMIN, &[a, b]),
-                    _ => self.ext(tf, GLSL_FMAX, &[a, b]),
+                    // Direct3D returns the other operand when one is NaN.
+                    "min" => self.ext(tf, GLSL_NMIN, &[a, b]),
+                    _ => self.ext(tf, GLSL_NMAX, &[a, b]),
                 };
                 self.write(&o[0], r, sat)
             }
@@ -1577,12 +1579,44 @@ impl Tx<'_> {
             "ftoi" | "ftou" => {
                 Self::ops(i, 2)?;
                 let a = self.src(&o[1], K::F)?;
-                let (op, k, t) = if name == "ftoi" {
-                    (Op::ConvertFToS, K::I, ti)
+                // Direct3D saturates to the integer range and turns NaN into 0 (Vulkan leaves
+                // both undefined): clamp to the largest floats that convert exactly, then
+                // pick the top value for inputs at or past 2^31 (2^32), and 0 for NaN.
+                let (op, k, t, lo, hi, top, max) = if name == "ftoi" {
+                    let lo = -2_147_483_648.0f32;
+                    (
+                        Op::ConvertFToS,
+                        K::I,
+                        ti,
+                        lo,
+                        2_147_483_520.0f32,
+                        -lo,
+                        i32::MAX as u32,
+                    )
                 } else {
-                    (Op::ConvertFToU, K::U, tu)
+                    (
+                        Op::ConvertFToU,
+                        K::U,
+                        tu,
+                        0.0,
+                        4_294_967_040.0,
+                        4_294_967_296.0,
+                        u32::MAX,
+                    )
                 };
-                let r = self.def(op, t, &[a]);
+                let (lo, hi) = (
+                    self.splat_const(K::F, lo.to_bits()),
+                    self.splat_const(K::F, hi.to_bits()),
+                );
+                let c = self.ext(tf, GLSL_NCLAMP, &[a, lo, hi]);
+                let r = self.def(op, t, &[c]);
+                let top = self.splat_const(K::F, top.to_bits());
+                let big = self.def(Op::FOrdGreaterThanEqual, tb, &[a, top]);
+                let max = self.splat_const(k, max);
+                let r = self.def(Op::Select, t, &[big, max, r]);
+                let nan = self.def(Op::IsNan, tb, &[a]);
+                let z = self.splat_const(k, 0);
+                let r = self.def(Op::Select, t, &[nan, z, r]);
                 self.write_k(&o[0], r, k, false)
             }
             n => self.bitops(i, n),
@@ -3722,6 +3756,44 @@ mod tests {
             op(101, 0, &[&mask(2, 0xf, &[1])], &[]),
             op(104, 0, &[], &[2]),
         ]
+    }
+
+    #[test]
+    fn min_max_ignore_nan_and_float_to_int_saturates() {
+        let mut p = vs_head();
+        let srcs = || [swz(1, [0, 1, 2, 3], &[0]), swz(8, [0, 1, 2, 3], &[0, 0])];
+        let [a, b] = srcs();
+        // min, max r0, v0, cb0[0]; ftoi, ftou r0, v0
+        p.push(op(51, 0, &[&mask(0, 0xf, &[0]), &a, &b], &[]));
+        p.push(op(52, 0, &[&mask(0, 0xf, &[0]), &a, &b], &[]));
+        p.push(op(27, 0, &[&mask(0, 0xf, &[0]), &a], &[]));
+        p.push(op(28, 0, &[&mask(0, 0xf, &[0]), &a], &[]));
+        p.push(op(
+            54,
+            0,
+            &[&mask(2, 0xf, &[0]), &swz(0, [0, 1, 2, 3], &[0])],
+            &[],
+        ));
+        p.push(op(62, 0, &[], &[]));
+        let w = run(1, 5, &p).unwrap();
+        let mut ext = Vec::new();
+        let mut is_nan = 0;
+        let mut k = 5;
+        while k < w.len() {
+            let (n, opc) = ((w[k] >> 16) as usize, w[k] & 0xffff);
+            if opc == Op::ExtInst as u32 {
+                ext.push(w[k + 4]);
+            }
+            is_nan += (opc == Op::IsNan as u32) as u32;
+            k += n.max(1);
+        }
+        for e in [GLSL_NMIN, GLSL_NMAX, GLSL_NCLAMP] {
+            assert!(ext.contains(&e), "GLSL.std.450 {e} missing from {ext:?}");
+        }
+        // Not FMin (37) or FMax (40), whose NaN result is undefined.
+        assert!(!ext.contains(&37) && !ext.contains(&40));
+        // ftoi and ftou each turn NaN into 0.
+        assert_eq!(is_nan, 2);
     }
 
     #[test]
