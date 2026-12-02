@@ -617,12 +617,6 @@ dummies! {
     CreateUnorderedAccessView(r, d) => D3D11_UNORDEREDACCESSVIEW;
     CreateDepthStencilView(r, d) => D3D11_DEPTHSTENCILVIEW;
     CreateInputLayout(d, n, b, l) => D3D11_INPUTLAYOUT;
-    CreateVertexShader(b, l, c) => D3D11_VERTEXSHADER;
-    CreateGeometryShader(b, l, c) => D3D11_GEOMETRYSHADER;
-    CreatePixelShader(b, l, c) => D3D11_PIXELSHADER;
-    CreateHullShader(b, l, c) => D3D11_HULLSHADER;
-    CreateDomainShader(b, l, c) => D3D11_DOMAINSHADER;
-    CreateComputeShader(b, l, c) => D3D11_COMPUTESHADER;
     CreateClassLinkage() => D3D11_CLASSLINKAGE;
     CreateBlendState(d) => D3D11_BLENDSTATE;
     CreateDepthStencilState(d) => D3D11_DEPTHSTENCILSTATE;
@@ -631,6 +625,29 @@ dummies! {
     CreateQuery(d) => D3D11_QUERY;
     CreatePredicate(d) => D3D11_PREDICATE;
     CreateCounter(d) => D3D11_COUNTER;
+}
+
+/// `Create*Shader(bytecode, length, class linkage, out)`: like the other placeholders, but the
+/// bytecode goes to `NATIV64_DXBC_DUMP` first (docs/dxgi-d3d11.md).
+macro_rules! shader_creators {
+    ( $( $name:ident => $kind:ident ; )* ) => { $(
+        #[allow(non_snake_case)]
+        unsafe extern "win64" fn $name(t: Pv, b: *const u8, l: usize, _c: usize, out: *mut Pv) -> HRESULT {
+            if !b.is_null() && l != 0 {
+                crate::dxbc::dump::dump(std::slice::from_raw_parts(b, l));
+            }
+            dummy(t, $kind, stringify!($name), out)
+        }
+    )* };
+}
+
+shader_creators! {
+    CreateVertexShader => D3D11_VERTEXSHADER;
+    CreateGeometryShader => D3D11_GEOMETRYSHADER;
+    CreatePixelShader => D3D11_PIXELSHADER;
+    CreateHullShader => D3D11_HULLSHADER;
+    CreateDomainShader => D3D11_DOMAINSHADER;
+    CreateComputeShader => D3D11_COMPUTESHADER;
 }
 
 // ----------------------------------------------------------------------------- device

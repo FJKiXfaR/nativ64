@@ -8,6 +8,7 @@ pub mod backend;
 pub mod d3d12;
 pub mod d3d12_xs;
 pub mod dx;
+pub mod dxbc;
 pub mod fx;
 pub mod shader;
 pub mod texture;
