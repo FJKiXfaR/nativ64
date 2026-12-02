@@ -10,7 +10,7 @@
 
 use crate::stubs::errno;
 use crate::LoadError;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const TEB_SIZE: usize = 0x2000;
 const PEB_SIZE: usize = 0x1000;
@@ -33,6 +33,11 @@ pub const PEB_PROCESS_PARAMETERS: usize = 0x20;
 pub const PEB_PROCESS_HEAP: usize = 0x30;
 
 static PEB: OnceLock<usize> = OnceLock::new();
+
+/// Serializes rewrites of `PEB.ProcessParameters` (Wine's PEB lock role): two threads setting
+/// the environment or the current directory at once would both read the old environment block
+/// and both free it.
+static PARAMS_LOCK: Mutex<()> = Mutex::new(());
 
 fn alloc_zeroed_pages(len: usize, what: &'static str) -> Result<*mut u8, LoadError> {
     let p = unsafe {
@@ -176,6 +181,8 @@ unsafe fn fill_process_parameters(p: *mut u8) {
             p.add(PP_CURRENT_DIR_HANDLE).cast::<usize>().write(0);
         }
     }
+    // Like Wine's RtlSetEnvironmentVariable, the old block is freed once the new one is
+    // published, under the lock; a guest reading it without the PEB lock races as on Windows.
     let old = p.add(PP_ENVIRONMENT).cast::<usize>().read();
     let env = call_ptr("GetEnvironmentStringsW");
     p.add(PP_ENVIRONMENT).cast::<usize>().write(env);
@@ -200,6 +207,7 @@ pub fn refresh_process_parameters() {
             .cast::<*mut u8>()
             .read();
         if !pp.is_null() {
+            let _guard = PARAMS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             fill_process_parameters(pp);
         }
     }
