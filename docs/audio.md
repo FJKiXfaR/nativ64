@@ -112,7 +112,26 @@ implemented is a named trap (`unimplemented IAudioClient slot N (+0xOFF)`, then 
   E0C0FFEE7F0E}` pid 0 = `PKEY_AudioEndpoint_FormFactor` (read from its key table). It compares the
   value with 3 (Headphones) and 5 (Headset) to choose a downmix; we answer VT_UI4 1 (Speakers).
   Other keys: VT_EMPTY, S_OK.
-- `IAudioClient`: only `GetMixFormat` (float32, 48 kHz, stereo, mask 3, as WAVEFORMATEXTENSIBLE).
+- `IAudioClient` (shared mode, real output): `Initialize` takes PCM 16/24/32 or float32, 1 to 8
+  channels, 8 to 192 kHz (the host server converts); exclusive mode answers
+  `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`; a second call `ALREADY_INITIALIZED`; calls before it
+  `NOT_INITIALIZED`. Buffer = the requested duration, at least two 10 ms periods. `GetMixFormat` is
+  float32 48 kHz stereo (mask 3); `NATIV64_AUDIO_CHANNELS=6|8` makes it 5.1 / 7.1. `IsFormatSupported`:
+  `S_OK`, or `S_FALSE` with the mix format as closest. `GetCurrentPadding` = frames written and not
+  yet played; `GetBuffer` fails `BUFFER_TOO_LARGE` above the free space and `OUT_OF_ORDER` with a
+  buffer already out; `ReleaseBuffer` queues the frames (or silence with the SILENT flag).
+  `Start` needs the event in event-driven mode (`EVENTHANDLE_NOT_SET`), `Reset` only when stopped.
+  `GetService`: `IAudioRenderClient`, `IAudioClock` (position = frames played minus what the host
+  still holds, never backwards), `ISimpleAudioVolume`, `IAudioStreamVolume`, `IAudioSessionControl`
+  (state, empty names, notifications accepted and dropped).
+- Output (`audio_sink.rs`): a thread `n64-audio` takes 10 ms from the ring each period (silence on
+  underrun, counted), applies master / mute / per-channel volume (float32 and PCM16), writes it to
+  PulseAudio through `libpulse-simple.so.0` loaded at run time (PulseAudio or `pipewire-pulse`; ~40 ms
+  server buffer; the blocking write paces the thread) and signals the event. No library or no server:
+  the thread follows a deadline and the title runs silent. `NATIV64_AUDIO=null` forces that;
+  `NATIV64_AUDIO_LOG=1` prints rate, channels, frames played, underruns, padding and peak every 5 s.
+- Device: friendly name (`PKEY_Device_FriendlyName`, `DeviceDesc`, `DeviceInterface_FriendlyName`) =
+  "Speakers (nativ64)", `PKEY_AudioEngine_DeviceFormat` / `OEMFormat` = the mix format.
 - `ISpatialAudioClient`: static position (guessed unit vectors per speaker bit), static mask 3,
   16 dynamic objects, format enumerator (one format, the mix format), `GetMaxFrameCount` 480,
   `IsAudioObjectFormatSupported` (float32 48 kHz only, else `AUDCLNT_E_UNSUPPORTED_FORMAT`),
@@ -123,5 +142,5 @@ implemented is a named trap (`unimplemented IAudioClient slot N (+0xOFF)`, then 
   `ActivateSpatialAudioObject` returns an object whose `GetBuffer` is a 480-frame scratch buffer
   that is never read. Slot orders are from the public headers as remembered; unverified against
   a real device.
-- Shortcuts: no real clock accuracy (a plain sleep), no object count limit, no call-order errors
-  (Begin without End, buffer after End), `IAudioClient` beyond `GetMixFormat` untested.
+- Shortcuts: the spatial stream is still silent (a plain sleep), no object count limit, no call-order errors
+  (Begin without End, buffer after End), `IAudioClient2/3` and exclusive mode are not offered.
