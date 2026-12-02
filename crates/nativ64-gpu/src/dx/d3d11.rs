@@ -501,6 +501,25 @@ pub(super) fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
     out
 }
 
+/// The bytes `d` takes, or `None` when its mip count exceeds the full chain or a row pitch or
+/// the total overflows (a description Windows refuses, which would wrap `sub_layouts`).
+fn checked_size(d: &TexDesc) -> Option<usize> {
+    let full = 32 - d.width.max(d.height).max(d.depth).max(1).leading_zeros();
+    if mip_count(d) > full {
+        return None;
+    }
+    let (bw, bytes) = block_info(d.format);
+    let layers = if d.dim == 3 { 1 } else { d.array.max(1) };
+    let mut size = 0usize;
+    for m in 0..mip_count(d) {
+        let w = (d.width >> m).max(1).div_ceil(bw);
+        let h = (d.height >> m).max(1).div_ceil(bw) as usize * slices(d, m) as usize;
+        let pitch = u32::try_from(w as u64 * bytes as u64).ok()?;
+        size = size.checked_add((pitch as usize).checked_mul(h)?)?;
+    }
+    size.checked_mul(layers as usize)
+}
+
 fn total_size(d: &TexDesc) -> usize {
     sub_layouts(d)
         .last()
@@ -1382,7 +1401,7 @@ unsafe extern "win64" fn d_create_texture3d(
 }
 
 unsafe fn create_texture(t: Pv, d: TexDesc, init: *const u8, out: *mut Pv) -> HRESULT {
-    if d.width == 0 || d.height == 0 || d.format == 0 {
+    if d.width == 0 || d.height == 0 || d.format == 0 || checked_size(&d).is_none() {
         return E_INVALIDARG;
     }
     if out.is_null() {
@@ -2435,6 +2454,29 @@ mod tests {
 
     unsafe fn slot(obj: Pv, i: usize) -> usize {
         *(*(obj as *const *const usize)).add(i)
+    }
+
+    #[test]
+    fn an_overflowing_texture_size_is_refused() {
+        let d = |width, mips, format| TexDesc {
+            width,
+            height: 2,
+            depth: 1,
+            dim: 2,
+            mips,
+            array: 1,
+            format,
+            samples: 1,
+            usage: 0,
+            bind: 0,
+            cpu: 0,
+            misc: 0,
+        };
+        assert_eq!(checked_size(&d(4, 1, 28)), Some(32));
+        // RGBA32F: the row pitch wraps a u32.
+        assert_eq!(checked_size(&d(0x1000_0000, 1, 2)), None);
+        // More mips than the chain has.
+        assert_eq!(checked_size(&d(4, 40, 28)), None);
     }
 
     #[test]
