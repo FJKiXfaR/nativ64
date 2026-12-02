@@ -919,16 +919,10 @@ pub fn prepare_stage_wave(
             && matches!(st.masks.lanes.get(&i.instr.at), Some(structure::LaneUse::Copy))
             && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
     });
-    let rank = st
-        .masks
-        .lanes
-        .values()
-        .any(|u| matches!(u, structure::LaneUse::Rank { .. }));
     if unsafe_schedule
         || float_reduce
         || absent_lane
         || absent_copy
-        || rank
         || !structure::cooperative_masks_proved(func, st)
     {
         return Err(original);

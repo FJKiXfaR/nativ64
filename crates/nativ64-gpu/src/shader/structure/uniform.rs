@@ -35,7 +35,9 @@ pub enum LaneUse {
     SlotWrite { vgpr: u16, lane: u8 },
     /// `v_readlane s, v, lane` on a spill slot.
     SlotRead { vgpr: u16, lane: u8 },
-    /// `v_mbcnt_lo(-1, x)` (`hi: false`) / `v_mbcnt_hi(-1, x)`: the console lane index.
+    /// `v_mbcnt` of a numeric word (or a proved all-zero/all-one abstract mask).
+    /// Lane-local arithmetic using the console lane index; -1 is the usual
+    /// two-instruction lane-index idiom.
     LaneIndex { hi: bool },
     /// `ds_swizzle_b32` in quad mode, or a DPP `quad_perm` / `dpp8` that stays in the quad of
     /// 4 lanes: lane `k` of each quad reads the source of lane `sel[k]`.
@@ -56,10 +58,10 @@ pub enum LaneUse {
     /// invocation's value, in every one. The console reads the lane whatever EXEC holds; the
     /// host reads it among the invocations that run the instruction (0 when it is not one).
     ReadLane { lane: u8 },
-    /// `v_mbcnt_lo(mask, x)` is `x` plus the number of invocations before this one whose bit
-    /// is set; `v_mbcnt_hi(mask, x)` right after it adds nothing (the count already covers the
-    /// whole wave).
-    Rank { hi: bool },
+    /// Reconstruct abstract mask operands, then run `v_mbcnt` locally. Each half
+    /// describes its operand's provenance, independently of the opcode's lo/hi;
+    /// `None` is a numeric word or a proved all-zero/all-one mask.
+    MbcntMask { halves: [Option<u8>; 2] },
     /// `s_cmp_eq/lg` of a lane mask with zero: SCC is "no invocation has its bit set"
     /// (`eq`) or "some invocation does".
     MaskZero { eq: bool },
@@ -418,6 +420,24 @@ pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.
 pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> {
     let name = i.instr.name();
+    if name.starts_with("v_mbcnt") && i.instr.dpp.is_none() {
+        let reason = if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
+            "modifiers are not supported"
+        } else if i.srcs.iter().flatten().any(|s| m.is_mask_src(s)) {
+            if i.srcs.iter().flatten().any(|s| {
+                matches!(s, Src::Val(v)
+                if m.is_mask(*v) && m.uniform.get(v) != Some(&None)
+                    && mask_half(f, m, *v, &mut HashSet::default()).is_none())
+            }) {
+                "mask dword provenance is not proved"
+            } else {
+                "mask reconstruction under per-lane control flow is not proved"
+            }
+        } else {
+            "mask word or accumulator is not a proved numeric dword"
+        };
+        return Some(format!("{name} ({reason})"));
+    }
     if name == "ds_swizzle_b32" {
         let reason = if i.instr.mem.gds {
             "GDS mode is not supported"
@@ -1340,20 +1360,30 @@ pub(super) fn lane_use(
         }
         return canonical_mask(f, m, inst).then_some(LaneUse::MaskFirst);
     }
-    if (n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32") && mask_operand(m, inst, 0) {
-        let hi = n == "v_mbcnt_hi_u32_b32";
-        // the high half only follows the low one of the same count
-        let after_lo = match src(1) {
-            Some(Src::Val(x)) => match f.vals[x.0 as usize].def {
-                ValDef::Inst { block, index } => {
-                    let d = &f.blocks[block].insts[index];
-                    d.instr.name() == "v_mbcnt_lo_u32_b32" && mask_operand(m, d, 0)
+    if n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32" {
+        if i.sdwa.is_some() || i.mods != Default::default() {
+            return None;
+        }
+        let mut halves = [None; 2];
+        for (k, half) in halves.iter_mut().enumerate() {
+            match src(k)? {
+                Src::Val(v) if m.is_mask(v) && m.uniform.get(&v) != Some(&None) => {
+                    *half = Some(mask_half(f, m, v, &mut HashSet::default())?);
                 }
-                _ => false,
-            },
-            _ => false,
-        };
-        return (!hi || after_lo).then_some(LaneUse::Rank { hi });
+                Src::Const(_) | Src::Val(_) => {}
+                _ => return None,
+            }
+        }
+        if halves.iter().any(Option::is_some) {
+            return Some(LaneUse::MbcntMask { halves });
+        }
+        // MBCNT reads this invocation's word and accumulator, not another lane's
+        // registers. A numeric source (including a load or a varying VGPR) thus
+        // needs no convergence proof. Only the boolean mask representation above
+        // requires a collective to recover the word before this local operation.
+        return Some(LaneUse::LaneIndex {
+            hi: n == "v_mbcnt_hi_u32_b32",
+        });
     }
     if n.starts_with("v_readfirstlane") {
         if uniform(src(0)) {
@@ -1369,11 +1399,6 @@ pub(super) fn lane_use(
             LaneUse::Waterfall
         } else {
             LaneUse::FirstLane
-        });
-    }
-    if n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32" {
-        return (src(0) == Some(Src::Const(u32::MAX))).then_some(LaneUse::LaneIndex {
-            hi: n == "v_mbcnt_hi_u32_b32",
         });
     }
     None
@@ -1564,6 +1589,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                     LaneUse::RowShift { .. }
                         | LaneUse::MaskFirst
                         | LaneUse::MaskWord { .. }
+                        | LaneUse::MbcntMask { .. }
                         | LaneUse::Swizzle { .. }
                 ) {
                     let (divergent, looping, inside, _) =
@@ -1586,12 +1612,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     out.extend(unused.into_iter().map(|at| (at, LaneUse::Unused)));
     // a ballot numbers the host's lanes: those numbers never meet a console lane index
     if out.values().any(|u| matches!(u, LaneUse::LaneIndex { .. })) {
-        out.retain(|_, u| {
-            !matches!(
-                u,
-                LaneUse::FirstSet | LaneUse::ReadHostLane | LaneUse::Rank { .. }
-            )
-        });
+        out.retain(|_, u| !matches!(u, LaneUse::FirstSet | LaneUse::ReadHostLane));
     }
     out
 }

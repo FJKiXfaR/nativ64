@@ -432,7 +432,8 @@ that almost every use has a size-independent reading:
 7. **Masks as data**: the ballot of the lane's bits over the host's active invocations
    (`OpGroupNonUniformBallot`). Allowed where the meaning is size-agnostic: `s_bcnt1` (count),
    `s_ff1` (first active lane, then only fed to `v_readlane`, which becomes `BroadcastFirst`),
-   `mbcnt` of a mask (`BallotExclusiveBitCount`), comparing a mask with 0 or with EXEC. Lane
+   comparing a mask with 0 or with EXEC. `mbcnt` now reconstructs console mask words before
+   counting bits (see **Exact MBCNT words and masks** below). Lane
    numbers from a ballot are host lanes: they must never meet a console lane index (item 4)
    in the same program; refused by name if they do. HLSL `WaveIsFirstLane` (`s_ff1(exec)` ==
    console lane index) is recognised in wave32 and wave64 and is exchanged through workgroup
@@ -536,7 +537,8 @@ facts in `Masks`, the table and emitter in `spirv/`):
   the lane: the probe 0, compute `LocalInvocationIndex & 63` (`& 31` in wave32), a vertex or
   pixel program `None`, which is `Unsupported { chunk: 7 }` naming "the lane index of a vertex or
   pixel program". `mbcnt_lo = min(lane, 32) + x`, `mbcnt_hi = max(lane, 32) - 32 + x`. `mbcnt`
-  of a real mask stays cross-lane (ballot, 7c). Not done: `scalar bits as lane masks` still read
+  of a real mask originally stayed cross-lane (ballot, 7c); the exact MBCNT section below
+  supersedes that restriction. Not done: `scalar bits as lane masks` still read
   bit 0 of the scalar (7a) instead of bit `lane`.
 - **Wave evaluator** (tests, `spirv/tests.rs`): `wave(f, s, lanes, inputs)` runs the CPU
   evaluator once per console lane with its lane index; lanes meet nowhere because no subgroup
@@ -593,7 +595,8 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   divisible by 16 and host subgroups of at least 16 lanes are accepted; partial EXEC,
   partial row/bank masks, modifiers and graphics-stage row shifts stay refused.
 - **Masks as data** (item 7). `s_bcnt1` = ballot bit count; `s_ff1` read only by `v_readlane` =
-  `BallotFindLSB` then `Shuffle`; `v_mbcnt` of a mask = exclusive ballot count; `s_cmp_eq/lg`
+  `BallotFindLSB` then `Shuffle`; `v_mbcnt` reconstructs each console mask word and counts
+  its bits locally (see **Exact MBCNT words and masks**); `s_cmp_eq/lg`
   of a mask with zero or with a mask = `Any` / `All`. In a program that reads the console lane
   index, the three that number host lanes stay refused. A spill slot may hold a lane mask (the
   lane's bit); each `v_readlane` takes the kind of the writes it can see, so a compiler may
@@ -794,7 +797,8 @@ outside the exceptions below, has:
 
 | Depends on the wave: refused | Accepted on any size |
 |---|---|
-| lane count, first lane, rank of a mask (`s_bcnt1`, `s_ff1`, `mbcnt`) | quad operations (4 lanes of one subgroup everywhere) |
+| lane count, first lane of a mask (`s_bcnt1`, `s_ff1`) | quad operations (4 lanes of one subgroup everywhere) |
+| `mbcnt` of an abstract mask needs console word reconstruction in converged workgroup flow | `mbcnt` of a numeric word, including a loaded value |
 | `v_readlane` of the lane a `s_ff1` found | `v_readlane` / `v_readfirstlane` of a value proved uniform (a copy), waterfall |
 | a mask compared with zero or a mask, unless both are wave-uniform | spill slots, the console lane index of compute |
 | reductions and scans | a min / max / and / or reduction or inclusive scan of a wave-uniform value |
@@ -2985,6 +2989,69 @@ programs with IR, 18523 structured, 13006 translated and validated by
 `spirv-val` (CS 1316, mesh 6412, PS 4155, VS 1123), the same counts before and
 after the FP16_OVFL, initial f32 MODE and half OMOD refusals: no corpus program
 loses its translation to them.
+
+## Exact MBCNT words and masks
+
+`v_mbcnt_lo_u32_b32(mask, acc)` counts the source word's bits `b` for which
+`b < lane`; `v_mbcnt_hi_u32_b32(mask, acc)` counts those for which `32 + b < lane`.
+Each adds its own count to `acc`, wrapping at 32 bits. Neither opcode changes the
+other half's count: `hi` works alone, after a different mask, or with any numeric
+accumulator. In compute and mesh, `lane` is `LocalInvocationIndex % 64` (`% 32`
+for wave32). It is independent of host subgroup width and subgroup lane order.
+
+The operand representations determine the lowering:
+
+| Operand shape | Previous behavior | Current behavior on host subgroups of 32 and 64 |
+|---|---|---|
+| Constant `-1` | Console lane-index arithmetic | Same fast path; other numeric constants use masked popcount |
+| Numeric SGPR, VGPR or loaded dword | Cross-lane structuring refusal; the ALU table also refused non-`-1` masks | Lane-local integer arithmetic, even under divergent flow |
+| EXEC, VCC/compare mask, bitwise mask or copied mask dword with proved half provenance | Host ballot rank for `lo`, then ignored a following `hi`; mixing with a console lane index was refused | Reconstruct the operand's original console word, then count the opcode's own prefix |
+| Abstract mask proved identical in all 32 bit positions | Restricted by the general mask-count path | Expand the boolean to `0` or `0xffffffff` locally, preserving bits of unlaunched lanes |
+| Abstract mask with unproved half provenance or reconstruction flow | Refused | Refused with a provenance or convergence diagnostic |
+
+Both source and accumulator may need reconstruction, independently; a high mask
+word can legally feed `lo`, and a low mask word can feed `hi`. Mask words are
+collected through the existing bounded workgroup array, inserting each bit at
+its console index with `AtomicOr`. This also applies when subgroup and wave
+widths match: Vulkan does not promise that console indices equal subgroup lane
+indices. The array uses eight bytes per console wave (eight bytes total in
+cooperative mode) and is reused after its readers retire. A program that only
+uses MBCNT now needs this array for abstract operands; all reconstructed operands
+and mask consumers share it. Unlaunched
+bits remain zero, except for explicit uniform all-zero/all-one words.
+
+MBCNT itself reads only this invocation's word, accumulator and console index;
+it never reads another invocation's registers. `LaneUse::LaneIndex` therefore
+accepts numeric words without a cross-lane or convergence restriction.
+`LaneUse::MbcntMask` records the half provenance of each abstract operand and
+retains the workgroup-convergence requirement for reconstruction. The obsolete
+host-rank shortcut is removed. An abstract mask phi or spill whose half cannot
+be proved stays refused; modifiers and missing console lane indices also stay
+refused. Vertex/pixel entry points still have no proved console lane index;
+the host-composed partial-wave policy does not supply that proof.
+
+The ALU table uses `BitCount(mask & prefix) + acc`. It masks every shift amount
+below 32, including expressions whose result a later `Select` discards. Prefixes
+of length 0 and 32 are exact. EXEC-disabled destinations retain their old value.
+
+Synthetic LLVM gfx1013 fixtures and unit tests cover zero/full/sparse words,
+varying VGPRs, a loaded scalar word, EXEC and compare masks, copied and swapped
+halves, mask accumulators, standalone `hi`, changed masks between `lo` and `hi`,
+wrapping accumulators, partial waves, inactive destinations and divergent numeric
+uses. A separate bit-position oracle checks every lane with simulated host widths
+32 and 64; permuted invocations interleave two console waves. Compute entry
+points and probe modules are validated with `spirv-val --target-env vulkan1.2`.
+An opt-in Vulkan test checks emitted words and masks against the same independent
+oracle (`NATIV64_SPIRV_RUN=1`, test filter `mbcnt_emitted`).
+The focused local run passed all 17 MBCNT tests, including emitted SPIR-V
+execution on llvmpipe. That device run uses its default subgroup width; the
+32/64 coverage above is translation, validation and CPU simulation.
+
+The checked-in fixtures are synthetic, not a census of real shader operands.
+They contain `-1`, an SGPR, VCC, EXEC and VGPR forms; they do not establish which
+of the reported 23 unsupported and 17 structuring refusals use each shape.
+No private corpus was available in this local checkout, so no corpus reduction
+or hardware subgroup-32/64 execution result is claimed here.
 
 ## Open questions
 
