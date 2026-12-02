@@ -3283,6 +3283,35 @@ fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
 }
 
 #[test]
+fn a_sixty_four_bit_multiply_add_carries_into_the_mask() {
+    let lines = ["[w64] v_mad_u64_u32 v[10:11], s[6:7], v2, v3, v[4:5]"];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    let v10 = Reg::V(10);
+    let v11 = Reg::V(11);
+    // 3 * 5 + 7 = 22, no carry out
+    for out in lock(&fun, &st, 64, 64, |_| {
+        vec![(V2, 3), (V3, 5), (V4, 7), (Reg::V(5), 0)]
+    }) {
+        assert_eq!((get(&out, v10), get(&out, v11)), (22, 0));
+        assert_eq!(get(&out, S6), 0);
+    }
+    // 0x10000 * 0x10000 = 1 << 32: the product's high dword
+    for out in lock(&fun, &st, 64, 64, |_| {
+        vec![(V2, 0x1_0000), (V3, 0x1_0000), (V4, 0), (Reg::V(5), 0)]
+    }) {
+        assert_eq!((get(&out, v10), get(&out, v11)), (0, 1));
+    }
+    // 15 + (2^64 - 1) wraps to 14 and the carry out is set in the mask
+    for out in lock(&fun, &st, 64, 64, |_| {
+        vec![(V2, 3), (V3, 5), (V4, u32::MAX), (Reg::V(5), u32::MAX)]
+    }) {
+        assert_eq!((get(&out, v10), get(&out, v11)), (14, 0));
+        assert_eq!(get(&out, S6), 1);
+    }
+}
+
+#[test]
 fn a_dpp_row_shift_of_a_non_move_source_is_accepted() {
     // A DPP16 row shift of source 0 on an ALU instruction (not only `v_mov_b32`): every lane
     // of the wave is active, so the emitter shifts source 0 within each row of 16 and the

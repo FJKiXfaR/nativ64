@@ -2892,32 +2892,60 @@ impl<'a> Tr<'a> {
         Ok(out)
     }
 
+    /// The explicit gradients `dx` then `dy` of a sampling instruction: `ngrad` components
+    /// each, starting at address dword `at` (f32 dwords; the `_g16` forms are not decoded).
+    fn sample_gradients(&mut self, addr: &[Opd<Gen>], at: usize, ngrad: usize) -> [u32; 2] {
+        let tf = self.g.t_f32();
+        let mut d = [0; 2];
+        for (j, v) in d.iter_mut().enumerate() {
+            let mut comps = Vec::new();
+            for k in 0..ngrad {
+                comps.push(self.address_f32(addr, false, at + j * ngrad, k));
+            }
+            *v = if ngrad == 1 {
+                comps[0]
+            } else {
+                let tv = self.g.m.global(Op::TypeVector, None, &[tf, ngrad as u32]);
+                self.g.op(Op::CompositeConstruct, tv, &comps)
+            };
+        }
+        d
+    }
+
     fn image_sample(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
-        let (explicit, zero_lod) = match name {
-            "image_sample" | "image_sample_b" => (false, false),
-            "image_sample_l" => (true, false),
-            "image_sample_lz" => (true, true),
-            // depth compare at level 0
-            "image_sample_c_lz" => (true, true),
+        // The `_cl` opcodes are their base form with the sampler's LOD clamps only, which
+        // Vulkan applies to every sample; `_g16` (16-bit gradients) is not decoded.
+        let base = name.strip_suffix("_cl").unwrap_or(name);
+        let (explicit, zero_lod) = match base {
+            "image_sample" | "image_sample_b" | "image_sample_c" | "image_sample_c_b" => {
+                (false, false)
+            }
+            "image_sample_l" | "image_sample_c_l" => (true, false),
+            "image_sample_lz" | "image_sample_c_lz" => (true, true),
             // base level, whatever the stage: nothing to derive
             "image_gather4_lz" | "image_gather4_lz_o" => (true, true),
             // an explicit level, which a Vulkan gather does not take: four texel fetches
             "image_gather4_l" | "image_gather4_l_o" => (true, false),
             // explicit gradients, no level
-            "image_sample_d" => (true, false),
+            "image_sample_d" | "image_sample_c_d" => (true, false),
             // the level an implicit sample would take
             "image_get_lod" => (false, false),
             _ => return Ok(None),
         };
-        let grad = name == "image_sample_d";
-        let bias = name == "image_sample_b";
-        let fetch4 = matches!(name, "image_gather4_l" | "image_gather4_l_o");
-        let gather = fetch4 || matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
-        let offset = matches!(name, "image_gather4_lz_o" | "image_gather4_l_o");
-        let cmp = name == "image_sample_c_lz";
-        let query = name == "image_get_lod";
+        let grad = matches!(base, "image_sample_d" | "image_sample_c_d");
+        let bias = base.ends_with("_b");
+        let fetch4 = matches!(base, "image_gather4_l" | "image_gather4_l_o");
+        let gather = fetch4 || matches!(base, "image_gather4_lz" | "image_gather4_lz_o");
+        let offset = base.ends_with("_o");
+        let cmp = base.starts_with("image_sample_c");
+        let query = base == "image_get_lod";
+        // The `_cl` forms carry a float in the address: a minimum LOD the sample is clamped
+        // to (the console's `max(computed lod, clamp)`, as another loader states it). Vulkan
+        // has that as the sample's MinLod image operand. `OpImageGather` and the texel
+        // fetches of a gather have no such operand.
+        let clamped = name.len() != base.len();
         let m = i.img;
         if m.tfe || m.lwe || m.unorm {
             return refuse(&format!("{name} with tfe, lwe or unorm"));
@@ -2938,7 +2966,7 @@ impl<'a> Tr<'a> {
         if ns < 3 || c.srcs[ns - 2].len() < 8 || c.srcs[ns - 1].len() < 4 {
             return bad("an image sample whose operands do not match its form");
         }
-        let nlod = usize::from(name == "image_sample_l" || fetch4);
+        let nlod = usize::from(matches!(base, "image_sample_l" | "image_sample_c_l") || fetch4);
         // the gradients: dx then dy, one component per dimension of the footprint
         let ngrad = match (grad, m.dim) {
             (false, _) => 0,
@@ -2956,7 +2984,7 @@ impl<'a> Tr<'a> {
         // RDNA2 8.2.5: offset, bias, comparison, gradients, then the coordinate body.
         // Bias remains a full f32 dword even when a16 packs the coordinates.
         let at_coord = usize::from(offset) + usize::from(bias) + extra + 2 * ngrad;
-        let ncl = ncoord + nlod;
+        let ncl = ncoord + nlod + usize::from(clamped);
         let addr = &c.srcs[ns - 3];
         if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
@@ -3066,6 +3094,13 @@ impl<'a> Tr<'a> {
         } else {
             return refuse("a sampler that is neither constant nor loaded from a table");
         };
+        if clamped {
+            if fetch4 || gather {
+                return refuse(&format!("{name} with a LOD clamp has no fetch form"));
+            }
+            self.g.m.capability(Capability::MinLod);
+        }
+        let clamp_lod = clamped.then(|| self.address_f32(addr, m.a16, at_coord, ncoord + nlod));
         let tsi = self.g.m.global(Op::TypeSampledImage, None, &[img]);
         let si = self.g.op(Op::SampledImage, tsi, &[image, sampler]);
         self.non_uniform(si);
@@ -3114,49 +3149,116 @@ impl<'a> Tr<'a> {
         } else if cmp {
             let bits = self.bits_of(addr[0]);
             let dref = self.g.as_f32(bits);
-            let lod = self.g.fconst(0.0);
-            // ImageOperands Lod; the result is the comparison's, one value
-            self.g.op(
-                Op::ImageSampleDrefExplicitLod,
-                tf,
-                &[si, coord, dref, 2, lod],
-            )
+            // ImageOperands: Bias (0x1), Lod (0x2), Grad (0x4), then MinLod (0x80).
+            let min = if clamped { 0x80 } else { 0 };
+            if grad {
+                let d = self.sample_gradients(addr, extra, ngrad);
+                let mut ops = vec![d[0], d[1]];
+                ops.extend(clamp_lod);
+                self.g.op(
+                    Op::ImageSampleDrefExplicitLod,
+                    tf,
+                    &[si, coord, dref, 4 | min]
+                        .into_iter()
+                        .chain(ops)
+                        .collect::<Vec<_>>(),
+                )
+            } else if explicit {
+                let lod = if zero_lod {
+                    self.g.fconst(0.0)
+                } else {
+                    self.address_f32(addr, m.a16, at_coord, ncoord)
+                };
+                let mut ops = vec![lod];
+                ops.extend(clamp_lod);
+                // ImageOperands Lod; the result is the comparison's, one value
+                self.g.op(
+                    Op::ImageSampleDrefExplicitLod,
+                    tf,
+                    &[si, coord, dref, 2 | min]
+                        .into_iter()
+                        .chain(ops)
+                        .collect::<Vec<_>>(),
+                )
+            } else if bias {
+                let bits = self.bits_of(addr[usize::from(offset)]);
+                let bias = self.g.as_f32(bits);
+                let mut ops = vec![bias];
+                ops.extend(clamp_lod);
+                // ImageOperands Bias: implicit derivatives with the sampler's clamps
+                self.g.op(
+                    Op::ImageSampleDrefImplicitLod,
+                    tf,
+                    &[si, coord, dref, 1 | min]
+                        .into_iter()
+                        .chain(ops)
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                let ops: Vec<u32> = clamp_lod.into_iter().collect();
+                self.g.op(
+                    Op::ImageSampleDrefImplicitLod,
+                    tf,
+                    &[si, coord, dref, min]
+                        .into_iter()
+                        .chain(ops)
+                        .collect::<Vec<_>>(),
+                )
+            }
         } else if !explicit {
+            let min = if clamped { 0x80 } else { 0 };
             if bias {
                 let bits = self.bits_of(addr[usize::from(offset)]);
                 let bias = self.g.as_f32(bits);
+                let mut ops = vec![bias];
+                ops.extend(clamp_lod);
                 // ImageOperands Bias: preserve implicit derivatives and sampler clamps.
+                self.g.op(
+                    Op::ImageSampleImplicitLod,
+                    v4,
+                    &[si, coord, 1 | min]
+                        .into_iter()
+                        .chain(ops)
+                        .collect::<Vec<_>>(),
+                )
+            } else if let Some(cl) = clamp_lod {
                 self.g
-                    .op(Op::ImageSampleImplicitLod, v4, &[si, coord, 1, bias])
+                    .op(Op::ImageSampleImplicitLod, v4, &[si, coord, min, cl])
             } else {
                 self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
             }
         } else if grad {
-            let mut d = [0; 2];
-            for (j, v) in d.iter_mut().enumerate() {
-                let mut comps = Vec::new();
-                for k in 0..ngrad {
-                    comps.push(self.address_f32(addr, false, extra + j * ngrad, k));
-                }
-                *v = if ngrad == 1 {
-                    comps[0]
-                } else {
-                    let tv = self.g.m.global(Op::TypeVector, None, &[tf, ngrad as u32]);
-                    self.g.op(Op::CompositeConstruct, tv, &comps)
-                };
-            }
-            // ImageOperands Grad
-            self.g
-                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 4, d[0], d[1]])
+            let d = self.sample_gradients(addr, extra, ngrad);
+            let min = if clamped { 0x80 } else { 0 };
+            // ImageOperands Grad, then MinLod
+            let mut ops = vec![d[0], d[1]];
+            ops.extend(clamp_lod);
+            self.g.op(
+                Op::ImageSampleExplicitLod,
+                v4,
+                &[si, coord, 4 | min]
+                    .into_iter()
+                    .chain(ops)
+                    .collect::<Vec<_>>(),
+            )
         } else {
             let lod = if zero_lod {
                 self.g.fconst(0.0)
             } else {
                 self.address_f32(addr, m.a16, at_coord, ncoord)
             };
-            // ImageOperands Lod
-            self.g
-                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
+            let min = if clamped { 0x80 } else { 0 };
+            // ImageOperands Lod, then MinLod
+            let mut ops = vec![lod];
+            ops.extend(clamp_lod);
+            self.g.op(
+                Op::ImageSampleExplicitLod,
+                v4,
+                &[si, coord, 2 | min]
+                    .into_iter()
+                    .chain(ops)
+                    .collect::<Vec<_>>(),
+            )
         };
         // a gather returns all four texels, the sample the channels of dmask
         let vals: Vec<u32> = if cmp {

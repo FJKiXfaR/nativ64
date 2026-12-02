@@ -3128,6 +3128,34 @@ impl<K: Backend> X<'_, K> {
                     self.ib(mx, lo, m)
                 })
             }
+            // dst[2] = src0 * src1 + src2, all 64 bits; the mask destination takes the carry
+            // out of the sum, one bit per lane (the ISA's "carry" output is a lane mask, not a
+            // scalar flag: `v_mad_u64_u32 v[0:1], s[6:7], v2, v3, v[4:5]`).
+            "v_mad_u64_u32" | "v_mad_i64_i32" => {
+                let (a, b) = (self.v(0)?, self.v(1)?);
+                let (c_lo, c_hi) = (self.vk(2, 0)?, self.vk(2, 1)?);
+                let (p_lo, p_hi) = if name == "v_mad_i64_i32" {
+                    (self.ib(IBin::Mul, a, b), self.ib(IBin::SMulHi, a, b))
+                } else {
+                    (self.ib(IBin::Mul, a, b), self.ib(IBin::UMulHi, a, b))
+                };
+                let lo = self.ib(IBin::Add, p_lo, c_lo);
+                let (one, zero) = (self.k(1), self.k(0));
+                let carry_in = self.ic(ICmp::ULt, lo, c_lo);
+                let carry_in = self.sel(carry_in, one, zero);
+                let hi = self.ib(IBin::Add, p_hi, c_hi);
+                let hi = self.ib(IBin::Add, hi, carry_in);
+                // carry out: the sum is below the addend as a 64-bit unsigned number
+                let lt_hi = self.ic(ICmp::ULt, hi, c_hi);
+                let eq_hi = self.ic(ICmp::Eq, hi, c_hi);
+                let lt_lo = self.ic(ICmp::ULt, lo, c_lo);
+                let both = self.b.band(eq_hi, lt_lo);
+                let carry = self.b.bor(lt_hi, both);
+                Ok(Res {
+                    data: vec![Opd::V(lo), Opd::V(hi), Opd::B(carry)],
+                    scc: None,
+                })
+            }
             "v_mul_lo_u32" => i2!(self, |a, b| self.ib(IBin::Mul, a, b)),
             "v_mul_hi_u32" => i2!(self, |a, b| self.ib(IBin::UMulHi, a, b)),
             "v_mul_hi_i32" => i2!(self, |a, b| self.ib(IBin::SMulHi, a, b)),
