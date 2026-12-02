@@ -380,6 +380,18 @@ pub struct Draw<'a> {
     pub call: Call,
 }
 
+/// What a D3D11 pipeline asks of out-of-range accesses when the device lets it choose
+/// (`Caps::robust_pipelines`): buffer reads past a view, typed loads, image loads and stores
+/// out of range and dynamically indexed constants read 0 and drop writes, as in Direct3D 11.
+fn robustness() -> vk::PipelineRobustnessCreateInfoEXT<'static> {
+    let buf = vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2;
+    vk::PipelineRobustnessCreateInfoEXT::default()
+        .storage_buffers(buf)
+        .uniform_buffers(buf)
+        .vertex_inputs(buf)
+        .images(vk::PipelineRobustnessImageBehaviorEXT::ROBUST_IMAGE_ACCESS_2)
+}
+
 /// The resource a binding names (a buffer or texture id).
 fn bind_id(b: &Bind) -> Option<usize> {
     match b {
@@ -2809,6 +2821,7 @@ impl DxRender {
         }
         let ts = vk::PipelineTessellationStateCreateInfo::default()
             .patch_control_points(k.topo.saturating_sub(32).max(1));
+        let mut robust = robustness();
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vi)
@@ -2823,6 +2836,9 @@ impl DxRender {
             .push_next(&mut ri);
         if tess {
             info = info.tessellation_state(&ts);
+        }
+        if self.gpu.caps.robust_pipelines {
+            info = info.push_next(&mut robust);
         }
         // SAFETY: every borrowed array outlives the call.
         unsafe {
@@ -3673,9 +3689,10 @@ impl DxRender {
         let built = (|| -> std::result::Result<_, String> {
             let module = self.module(cs).map_err(|e| e.to_string())?;
             let (layouts, layout) = self.layouts_for(&sig, vk::ShaderStageFlags::COMPUTE)?;
+            let mut robust = robustness();
             // SAFETY: as above.
             unsafe {
-                let info = vk::ComputePipelineCreateInfo::default()
+                let mut info = vk::ComputePipelineCreateInfo::default()
                     .stage(
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::COMPUTE)
@@ -3683,6 +3700,9 @@ impl DxRender {
                             .name(c"main"),
                     )
                     .layout(layout);
+                if self.gpu.caps.robust_pipelines {
+                    info = info.push_next(&mut robust);
+                }
                 let p = self
                     .gpu
                     .device
@@ -4152,6 +4172,23 @@ mod tests {
         // Shorter than any element: the view's length reads as 0.
         assert_eq!((read.range, write.range), (1, 1));
         assert_eq!(r.dummy_buffer(false).ok().unwrap().0, read.buffer);
+    }
+
+    #[test]
+    fn d3d11_pipelines_ask_for_robust_access() {
+        let r = robustness();
+        let buf = vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2;
+        assert_eq!(
+            (r.storage_buffers, r.uniform_buffers, r.vertex_inputs),
+            (buf, buf, buf)
+        );
+        assert_eq!(
+            r.images,
+            vk::PipelineRobustnessImageBehaviorEXT::ROBUST_IMAGE_ACCESS_2
+        );
+        // The test boxes offer it (NVIDIA 620, RADV): the GPU tests' pipelines are built with it.
+        let Some(gpu) = gpu_or_skip() else { return };
+        eprintln!("robust D3D11 pipelines: {}", gpu.caps.robust_pipelines);
     }
 
     #[test]

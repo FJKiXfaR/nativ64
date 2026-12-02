@@ -19,6 +19,30 @@ use ash::{
 };
 use std::sync::Mutex;
 
+/// Whether pipelines can ask for robust buffer and image access on their own
+/// (`VK_EXT_pipeline_robustness`, with `robustBufferAccess2` and `robustImageAccess2` of
+/// `VK_EXT_robustness2`). The D3D11 renderer does, so out-of-range accesses read 0 and drop
+/// writes as Direct3D 11 defines them; every other pipeline keeps the device default (the
+/// robustness2 features themselves stay off).
+fn pipeline_robustness(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    let has = |n: &std::ffi::CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+    if !has(vk::EXT_PIPELINE_ROBUSTNESS_NAME) || !has(vk::EXT_ROBUSTNESS2_NAME) {
+        return false;
+    }
+    let mut pr = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
+    let mut r2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut pr)
+        .push_next(&mut r2);
+    // SAFETY: a query on a physical device of this instance.
+    unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+    pr.pipeline_robustness != 0 && r2.robust_buffer_access2 != 0 && r2.robust_image_access2 != 0
+}
+
 /// Whether `VK_EXT_shader_image_atomic_int64` is offered with `shaderImageInt64Atomics` and
 /// `R64_UINT` takes storage and atomics (the 64-bit image atomics of D3D12 run on
 /// `R32G32_UINT` resources, seen through `R64_UINT` views).
@@ -139,6 +163,9 @@ pub(super) struct Caps {
     /// `VK_EXT_conservative_rasterization` is enabled: D3D12's conservative rasterization
     /// becomes overestimation.
     pub conservative: bool,
+    /// `VK_EXT_pipeline_robustness` with robust buffer and image access 2 is enabled: a
+    /// pipeline may ask for them (`pipeline_robustness`).
+    pub robust_pipelines: bool,
     /// `VK_EXT_shader_image_atomic_int64` is enabled and `R64_UINT` is an atomic storage
     /// image: 64-bit image atomics go through binding 3 of the bindless set.
     pub image_int64: bool,
@@ -385,6 +412,7 @@ impl Gpu {
                     layer_from_vertex: have.f12.shader_output_layer != 0
                         && have.f12.shader_output_viewport_index != 0,
                     compute_derivatives: None,
+                    robust_pipelines: false,
                 };
                 // SAFETY: a valid device of this instance.
                 let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -397,6 +425,7 @@ impl Gpu {
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
                 caps.compute_derivatives = compute_derivatives(&instance, phys, &have_exts);
+                caps.robust_pipelines = pipeline_robustness(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
                 let mesh = super::mesh::Support::query(&instance, phys)
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
@@ -595,6 +624,13 @@ impl Gpu {
             vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default()
                 .compute_derivative_group_linear(true);
         let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        let robust = pipeline_robustness(instance, phys, &have);
+        if robust {
+            exts.push(vk::EXT_PIPELINE_ROBUSTNESS_NAME.as_ptr());
+            exts.push(vk::EXT_ROBUSTNESS2_NAME.as_ptr());
+        }
+        let mut prf =
+            vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default().pipeline_robustness(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
             .enabled_extension_names(&exts)
@@ -616,6 +652,9 @@ impl Gpu {
         }
         if derivatives.is_some() {
             info = info.push_next(&mut derivative_features);
+        }
+        if robust {
+            info = info.push_next(&mut prf);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {
