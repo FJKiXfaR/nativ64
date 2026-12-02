@@ -228,7 +228,7 @@ unsafe fn release_nonnull(p: usize) {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct TexDesc {
     pub width: u32,
     pub height: u32,
@@ -254,6 +254,25 @@ pub struct Tex {
     pub(super) pixels: Mutex<Vec<u8>>,
     /// Bumped whenever the host bytes change (the GPU copy is stale when it lags).
     pub(super) ver: AtomicU64,
+    /// `sub_layouts` of the description it was computed for (every draw asks for it).
+    layouts: Mutex<Option<(TexDesc, Layouts)>>,
+}
+
+/// Offset, row pitch and row count of each subresource (`sub_layouts`).
+pub(super) type Layouts = std::sync::Arc<[(usize, u32, u32)]>;
+impl Tex {
+    /// The subresource layouts of `d` (this texture's description), computed once.
+    pub(super) fn layouts(&self, d: &TexDesc) -> Layouts {
+        let mut c = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        match &*c {
+            Some((k, l)) if k == d => l.clone(),
+            _ => {
+                let l: Layouts = sub_layouts(d).into();
+                *c = Some((*d, l.clone()));
+                l
+            }
+        }
+    }
 }
 impl Drop for Tex {
     fn drop(&mut self) {
@@ -516,6 +535,7 @@ unsafe fn make_texture(dev: Pv, d: TexDesc, render: bool) -> *mut Obj<Tex> {
             pixels: Mutex::new(new_pixels(&d, render)),
             desc: Mutex::new(d),
             ver: AtomicU64::new(1),
+            layouts: Mutex::new(None),
         },
     )
 }
@@ -543,7 +563,7 @@ pub unsafe fn new_backbuffer(
         misc: 0,
     };
     let tex = make_texture(dev, d, true);
-    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    if super::render::d3d11_log() {
         eprintln!(
             "nativ64-gpu: D3D11 back buffer texture {:#x} {width}x{height} fmt {format}",
             tex as usize
@@ -1259,7 +1279,7 @@ unsafe fn create_texture(t: Pv, d: TexDesc, init: *const u8, out: *mut Pv) -> HR
         note_once("CreateTexture (no pixels kept until written)");
     }
     let tex = make_texture(t, d, keep);
-    if (d.width >= 1280 || d.dim != 2) && std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    if (d.width >= 1280 || d.dim != 2) && super::render::d3d11_log() {
         eprintln!(
             "nativ64-gpu: D3D11 CreateTexture{}D {:#x} {}x{}x{} fmt {} usage {} bind {:#x} misc {:#x} samples {}",
             d.dim, tex as usize, d.width, d.height, d.depth, d.format, d.usage, d.bind, d.misc, d.samples
@@ -1482,7 +1502,7 @@ unsafe extern "win64" fn c_set_rtvs(t: Pv, n: u32, views: *const Pv, dsv: Pv) {
         return;
     };
     super::render::set_dsv(t, dsv);
-    if std::env::var_os("NATIV64_D3D11_LOG").is_some() && n > 0 && !views.is_null() {
+    if super::render::d3d11_log() && n > 0 && !views.is_null() {
         if let Some(v) = data_of::<Rtv>(*views, D3D11_RTV) {
             if let Some(tx) = data_of::<Tex>(v.tex as Pv, D3D11_TEXTURE2D) {
                 let d = *tx.desc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1543,7 +1563,7 @@ unsafe extern "win64" fn c_clear_rtv(_t: Pv, view: Pv, color: *const f32) {
     if color.is_null() {
         return;
     }
-    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    if super::render::d3d11_log() {
         if let Some(v) = data_of::<Rtv>(view, D3D11_RTV) {
             if let Some(tx) = data_of::<Tex>(v.tex as Pv, D3D11_TEXTURE2D) {
                 let d = *tx.desc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1761,7 +1781,7 @@ unsafe extern "win64" fn c_map(
             }
         }
     }
-    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    if super::render::d3d11_log() {
         if let Res::Tex(t) = &r {
             let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
             if d.width > 512 {

@@ -1169,7 +1169,7 @@ pub fn tex_src(t: &Tex, px: &[u8]) -> TexSrc {
         misc: d.misc,
         data: px.as_ptr(),
         len: px.len(),
-        subs: sub_layouts(&d),
+        subs: t.layouts(&d),
     }
 }
 
@@ -1416,8 +1416,14 @@ pub unsafe extern "win64" fn c_generate_mips(_t: Pv, view: Pv) {
 
 // ----------------------------------------------------------------------------- draws
 
+/// Whether `NATIV64_D3D11_LOG` is set (read once: draws ask for every call).
+pub(super) fn d3d11_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_D3D11_LOG").is_some())
+}
+
 fn log_draw(what: &str) {
-    if std::env::var_os("NATIV64_D3D11_LOG").is_none() {
+    if !d3d11_log() {
         return;
     }
     // One line per distinct (shaders, target) pair, then only the first of each.
@@ -1470,27 +1476,31 @@ unsafe fn issue(t: Pv, call: Call) {
     let Some(gpu) = show::gpu() else { return };
     let s = ctx.st.lock().unwrap_or_else(|e| e.into_inner());
     let rtvs = *ctx.rtvs.lock().unwrap_or_else(|e| e.into_inner());
-    let target = data_of::<Rtv>(rtvs[0] as Pv, D3D11_RTV)
-        .and_then(|v| view_of(v.tex, 0, 1, 0, 1, 0, 1))
-        .map_or(String::from("none"), |v| {
-            format!(
-                "{}x{} fmt {} bind {:#x}",
-                v.tex.w, v.tex.h, v.tex.format, v.tex.bind
-            )
-        });
-    let target = format!(
-        "{target} rtvs {:?}",
-        rtvs.iter()
-            .map(|&r| data_of::<Rtv>(r as Pv, D3D11_RTV).map_or(0, |v| v.tex))
-            .collect::<Vec<_>>()
-    );
+    // For messages only: built when one is printed.
+    let target = || {
+        let t = data_of::<Rtv>(rtvs[0] as Pv, D3D11_RTV)
+            .and_then(|v| view_of(v.tex, 0, 1, 0, 1, 0, 1))
+            .map_or(String::from("none"), |v| {
+                format!(
+                    "{}x{} fmt {} bind {:#x}",
+                    v.tex.w, v.tex.h, v.tex.format, v.tex.bind
+                )
+            });
+        format!(
+            "{t} rtvs {:?}",
+            rtvs.iter()
+                .map(|&r| data_of::<Rtv>(r as Pv, D3D11_RTV).map_or(0, |v| v.tex))
+                .collect::<Vec<_>>()
+        )
+    };
     let Some(vs) = data_of::<Shader>(s.vs as Pv, D3D11_VERTEXSHADER) else {
         return warn_once("no vertex shader".into());
     };
     let Some(vspv) = vs.spv.as_deref() else {
         return warn_once(format!(
-            "vertex shader {:016x} not translated (target {target})",
-            vs.hash
+            "vertex shader {:016x} not translated (target {})",
+            vs.hash,
+            target()
         ));
     };
     let ps = data_of::<Shader>(s.ps as Pv, D3D11_PIXELSHADER);
@@ -1499,8 +1509,9 @@ unsafe fn issue(t: Pv, call: Call) {
             Some(x) => Some(x),
             None => {
                 return warn_once(format!(
-                    "pixel shader {:016x} not translated (target {target})",
-                    p.hash
+                    "pixel shader {:016x} not translated (target {})",
+                    p.hash,
+                    target()
                 ))
             }
         },
@@ -1518,8 +1529,9 @@ unsafe fn issue(t: Pv, call: Call) {
     };
     if patch && (hs.is_none() || ds_sh.is_none()) {
         return warn_once(format!(
-            "patch list topology {} without a hull and a domain shader (target {target})",
-            s.topo
+            "patch list topology {} without a hull and a domain shader (target {})",
+            s.topo,
+            target()
         ));
     }
     let (hspv, dspv) = match (hs, ds_sh) {
@@ -1527,8 +1539,10 @@ unsafe fn issue(t: Pv, call: Call) {
             (Some(a), Some(b)) => (Some(a), Some(b)),
             _ => {
                 return warn_once(format!(
-                    "hull {:016x} or domain shader {:016x} not translated (target {target})",
-                    h.hash, d.hash
+                    "hull {:016x} or domain shader {:016x} not translated (target {})",
+                    h.hash,
+                    d.hash,
+                    target()
                 ))
             }
         },
@@ -1765,11 +1779,13 @@ unsafe fn issue(t: Pv, call: Call) {
     let vp = s
         .viewport
         .unwrap_or([0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0]);
-    log_draw(&format!(
-        "vs {:016x} ps {:016x} topo {} target {target} (view {rw}x{rh}) fmt {:?} depth {} call {} vp {:?} sc {:?} vbs {:?} cbs {:?} srvs {:?} blend0 {:?} ds {:?} raster {:?} uavs {:?}",
+    if d3d11_log() {
+        log_draw(&format!(
+        "vs {:016x} ps {:016x} topo {} target {} (view {rw}x{rh}) fmt {:?} depth {} call {} vp {:?} sc {:?} vbs {:?} cbs {:?} srvs {:?} blend0 {:?} ds {:?} raster {:?} uavs {:?}",
         key.vs,
         key.ps,
         key.topo,
+        target(),
         key.colors,
         key.depth_fmt,
         match &call {
@@ -1788,7 +1804,8 @@ unsafe fn issue(t: Pv, call: Call) {
         key.raster,
         uavs.iter().map(|u| (u.0, match &u.1 { Bind::Tex(v) => Some((v.tex.id, v.tex.w, v.tex.h, v.tex.format)), _ => None })).collect::<Vec<_>>()
     ));
-    if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
+    }
+    if d3d11_log() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 6 {
             let hex = |p: *const u8, n: usize| -> String {

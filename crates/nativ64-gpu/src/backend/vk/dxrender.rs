@@ -9,8 +9,8 @@
 //! transitions. A batch ends at `flush` (present, read-back, arena or descriptor pool full).
 
 use super::{vk_try, Gpu, Result, VkError};
+use crate::fx::HashMap;
 use ash::vk;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 const ARENA: u64 = 128 << 20;
@@ -93,7 +93,7 @@ pub struct TexSrc {
     /// count of each subresource (array slice major, mip minor).
     pub data: *const u8,
     pub len: usize,
-    pub subs: Vec<(usize, u32, u32)>,
+    pub subs: std::sync::Arc<[(usize, u32, u32)]>,
 }
 
 impl TexSrc {
@@ -614,10 +614,10 @@ pub fn texel_bytes(f: u32) -> u64 {
 
 /// (set, binding, Dim, arrayed) of the resources a module declares.
 pub fn scan_bindings(words: &[u32]) -> Vec<(u32, u32, u32, bool)> {
-    let mut set = HashMap::new();
-    let mut bind = HashMap::new();
-    let mut images: HashMap<u32, (u32, bool)> = HashMap::new();
-    let mut ptrs: HashMap<u32, u32> = HashMap::new();
+    let mut set = HashMap::default();
+    let mut bind = HashMap::default();
+    let mut images: HashMap<u32, (u32, bool)> = HashMap::default();
+    let mut ptrs: HashMap<u32, u32> = HashMap::default();
     let mut vars = Vec::new();
     let mut i = 5;
     while i < words.len() {
@@ -947,18 +947,18 @@ impl DxRender {
                 recording: false,
                 rendering: None,
                 arena_used: 0,
-                placed: HashMap::new(),
-                glayouts: HashMap::new(),
+                placed: HashMap::default(),
+                glayouts: HashMap::default(),
                 sets_used: 0,
                 draws: 0,
-                images: HashMap::new(),
-                gbufs: HashMap::new(),
+                images: HashMap::default(),
+                gbufs: HashMap::default(),
                 texels: Vec::new(),
-                modules: HashMap::new(),
-                pipes: HashMap::new(),
-                samplers: HashMap::new(),
-                compute: HashMap::new(),
-                dummies: HashMap::new(),
+                modules: HashMap::default(),
+                pipes: HashMap::default(),
+                samplers: HashMap::default(),
+                compute: HashMap::default(),
+                dummies: HashMap::default(),
                 dummy_buf: None,
                 dummy_sampler,
                 logged: Default::default(),
@@ -1659,7 +1659,7 @@ impl DxRender {
                 aspect,
                 uploaded: u64::MAX,
                 dirty: false,
-                views: HashMap::new(),
+                views: HashMap::default(),
             },
         );
         Ok(())
@@ -2630,7 +2630,7 @@ impl DxRender {
                 )?;
                 vk_try("vkBindImageMemory", d.bind_image_memory(image, mem, 0))?;
                 self.dummies
-                    .insert((class, storage), (image, mem, HashMap::new()));
+                    .insert((class, storage), (image, mem, HashMap::default()));
                 // Zero it and move it to GENERAL once.
                 self.begin()?;
                 self.end_render();
@@ -2744,9 +2744,9 @@ impl DxRender {
     /// reports how many bytes are not zero.
     fn debug_probe(&mut self, d: &Draw) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if std::env::var("NATIV64_D3D11_LOG").as_deref() != Ok("probe")
-            || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 60
-        {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("NATIV64_D3D11_LOG").as_deref() == Ok("probe"));
+        if !on || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 60 {
             return;
         }
         let Some(Some(v)) = d.rtvs.first() else {
@@ -3621,7 +3621,7 @@ mod tests {
             misc: 0,
             data: std::ptr::null(),
             len: 0,
-            subs: vec![(0, w * 4, h)],
+            subs: vec![(0, w * 4, h)].into(),
         }
     }
 
@@ -3696,7 +3696,7 @@ mod tests {
             misc: 0,
             data: px.as_ptr(),
             len: px.len(),
-            subs: vec![(0, 8, 6)],
+            subs: vec![(0, 8, 6)].into(),
         };
         let v = View {
             tex: t.clone(),
@@ -3762,7 +3762,7 @@ mod tests {
             misc: 0,
             data: data.as_ptr(),
             len: data.len(),
-            subs: vec![(0, 16, 4)],
+            subs: vec![(0, 16, 4)].into(),
         };
         let src = tex(21, &px);
         let zero = vec![0u8; 64];
@@ -3820,7 +3820,7 @@ mod tests {
             misc: 1,
             data: px.as_ptr(),
             len: px.len(),
-            subs: vec![(0, 16, 4), (64, 8, 2), (80, 4, 1)],
+            subs: vec![(0, 16, 4), (64, 8, 2), (80, 4, 1)].into(),
         };
         let v = View {
             tex: t.clone(),

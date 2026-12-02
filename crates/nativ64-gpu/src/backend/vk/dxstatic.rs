@@ -9,8 +9,8 @@
 //! freed ranges with the batch slot and returns them when the slot is recycled).
 
 use super::{vk_try, Gpu, Result, VkError};
+use crate::fx::HashMap;
 use ash::vk;
-use std::collections::HashMap;
 
 /// Size of a block of device memory.
 pub const BLOCK: u64 = 64 << 20;
@@ -78,7 +78,7 @@ impl Statics {
     pub fn new() -> Statics {
         Statics {
             blocks: Vec::new(),
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             used: 0,
         }
     }
