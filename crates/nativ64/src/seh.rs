@@ -991,6 +991,125 @@ fn log_exception(rec: *const ExceptionRecord, ctx: *const u8) {
         r.info[0],
         r.info[1]
     );
+    if r.code == 0xe06d_7363 {
+        if let Some(text) = managed_exception_text(r.info[1]) {
+            eprintln!("nativ64:   managed exception {text}");
+            // SAFETY: only reached when `managed_exception_text` read the pointer.
+            let ex = unsafe { (r.info[1] as *const usize).read_unaligned() };
+            for line in managed_exception_report(ex) {
+                eprintln!("nativ64:     at {line}");
+            }
+        }
+    }
+}
+
+thread_local! {
+    static IN_MANAGED_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The managed frames recorded in a managed exception's `trace_ips` (an array of `MethodInfo*`
+/// as the IL2CPP runtime fills it when it raises), as `Class.Method`, through the runtime's C
+/// API exported by `gameassembly.dll`. Empty when the module or an export is missing, the array
+/// holds nothing that reads as a method, or when called again from inside itself.
+fn managed_exception_report(ex: usize) -> Vec<String> {
+    use crate::process::{registered_module, ExportRef};
+    use std::ffi::{c_char, CStr};
+    type ToPtr = unsafe extern "win64" fn(usize) -> *const c_char;
+    type ToClass = unsafe extern "win64" fn(usize) -> usize;
+    if IN_MANAGED_STACK.with(|f| f.replace(true)) {
+        return Vec::new();
+    }
+    let out = (|| {
+        let m = registered_module("gameassembly.dll")?;
+        let method_name = m.export(ExportRef::Name("il2cpp_method_get_name"))?;
+        let method_class = m.export(ExportRef::Name("il2cpp_method_get_class"))?;
+        let class_name = m.export(ExportRef::Name("il2cpp_class_get_name"))?;
+        let word = |a: usize| -> Option<usize> {
+            (a != 0 && mapped(a, 8)).then(|| unsafe { (a as *const usize).read_unaligned() })
+        };
+        // Il2CppException: header (16), trace_ips at 0x10. Il2CppArray: header (16), bounds,
+        // max_length at 0x18, elements at 0x20.
+        let arr = word(ex + 0x10)?;
+        let len = word(arr + 0x18)?.min(32);
+        // SAFETY: the runtime's own C API on a guest thread; each pointer is checked first.
+        unsafe {
+            let method_name: ToPtr = std::mem::transmute(method_name);
+            let method_class: ToClass = std::mem::transmute(method_class);
+            let class_name: ToPtr = std::mem::transmute(class_name);
+            let text = |p: *const c_char| {
+                if !p.is_null() && mapped(p as usize, 1) {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                }
+            };
+            let mut lines = Vec::new();
+            for i in 0..len {
+                let Some(mi) = word(arr + 0x20 + 8 * i) else {
+                    continue;
+                };
+                if !mapped(mi, 0x20) {
+                    continue;
+                }
+                let n = text(method_name(mi));
+                if n.is_empty() || !n.chars().all(|c| c.is_ascii_graphic()) {
+                    lines.push(format!("frame {i}: {mi:#x}"));
+                    continue;
+                }
+                let c = method_class(mi);
+                lines.push(format!("{}.{n}", text(class_name(c))));
+            }
+            Some(lines)
+        }
+    })();
+    IN_MANAGED_STACK.with(|f| f.set(false));
+    out.unwrap_or_default()
+}
+
+/// A Unity IL2CPP runtime throws `Il2CppExceptionWrapper { Il2CppException* ex }` as a C++
+/// exception. Reads the class name and message of `ex` when every pointer on the way is mapped
+/// (a different C++ object, or an exception of another runtime, answers `None` or garbage-free
+/// text: only printable ASCII is kept).
+fn managed_exception_text(thrown: usize) -> Option<String> {
+    let word = |a: usize| -> Option<usize> {
+        (a != 0 && mapped(a, 8)).then(|| unsafe { (a as *const usize).read_unaligned() })
+    };
+    let string = |p: usize| -> Option<String> {
+        if p == 0 || !mapped(p, 0x14) {
+            return None;
+        }
+        // SAFETY: mapped above; Il2CppString: object header (16), i32 length, UTF-16 chars.
+        let len = unsafe { ((p + 0x10) as *const i32).read_unaligned() };
+        if !(0..=512).contains(&len) || !mapped(p + 0x14, len as usize * 2) {
+            return None;
+        }
+        let units: Vec<u16> = (0..len as usize)
+            .map(|i| unsafe { ((p + 0x14 + 2 * i) as *const u16).read_unaligned() })
+            .collect();
+        Some(
+            String::from_utf16_lossy(&units)
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_graphic() || c == ' ' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect(),
+        )
+    };
+    let ex = word(thrown)?;
+    let klass = word(ex)?;
+    // Il2CppClass: image (0), gc_desc (8), name (0x10), namespace (0x18).
+    let cname = word(klass + 0x10).filter(|&n| mapped(n, 64)).map(|n| {
+        let b = unsafe { std::slice::from_raw_parts(n as *const u8, 64) };
+        let end = b.iter().position(|&c| c == 0).unwrap_or(64);
+        String::from_utf8_lossy(&b[..end]).into_owned()
+    })?;
+    // Il2CppException: header (16), trace_ips, inner_ex, message at 0x20.
+    let msg = word(ex + 0x20).and_then(string).unwrap_or_default();
+    Some(format!("{cname}: {msg}"))
 }
 
 unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {

@@ -711,6 +711,9 @@ fn poll_script_at(hwnd: usize, now: Instant, env: Option<String>) -> Vec<Msg> {
     while s.next < s.steps.len() && Duration::from_secs_f64(s.steps[s.next].0) <= t {
         let step = s.steps[s.next].1;
         s.next += 1;
+        if std::env::var_os("NATIV64_KEY_SCRIPT_LOG").is_some() {
+            eprintln!("nativ64: key script {:.2}s: {step:?}", t.as_secs_f64());
+        }
         match step {
             Step::Key(vk, down) => out.extend(vk_event(hwnd, vk, down)),
             Step::Move(x, y) => out.push(pointer_move(hwnd, x, y)),

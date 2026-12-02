@@ -23,6 +23,10 @@ pub struct LoadOptions {
     pub search_dirs: Vec<PathBuf>,
     /// Modules nativ64 provides even when the package ships a file of that name.
     pub native_modules: Vec<String>,
+    /// Package DLLs to map at start although nothing imports or names them, so that a later
+    /// `LoadLibrary` finds them (a managed runtime resolving its native plug-ins by name). One
+    /// that is not in the search directories is skipped; one that fails to map is reported.
+    pub preload: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +70,11 @@ impl Image {
         nativ64::xgameruntime::set_trace_enabled(opts.trace_imports);
         let mut ctx = Ctx::new(opts);
         let mut img = Image::load_one(data, &mut ctx, opts.base_hint, None)?;
+        for name in &opts.preload {
+            if let Err(e) = ctx.ensure(name) {
+                eprintln!("nativ64: {name}, preloaded, is not loaded: {e}");
+            }
+        }
         img.dlls = std::mem::take(&mut ctx.dlls);
         Ok(img)
     }

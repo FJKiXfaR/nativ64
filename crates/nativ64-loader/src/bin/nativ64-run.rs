@@ -75,12 +75,21 @@ fn main() -> ExitCode {
                 .collect()
         })
         .unwrap_or_default();
+    let preload = std::env::var("NATIV64_PRELOAD_DLLS")
+        .map(|v| {
+            v.split(',')
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let img = match Image::load(
         &data,
         &LoadOptions {
             trace_imports,
             search_dirs,
             native_modules,
+            preload,
             ..LoadOptions::default()
         },
     ) {

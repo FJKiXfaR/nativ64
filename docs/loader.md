@@ -41,7 +41,7 @@ executable without any compatibility layer, and runs its entry point.
    with every array bounds-checked (`LoadError::BadExports`; a failing DLL is `LoadError::Dll`).
    An import binds to the shipped DLL's export first, then `nativ64::lookup` /
    `nativ64_gpu::lookup`, then a trap stub. `LoadOptions::native_modules` (env
-   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. A
+   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules; `LoadOptions::preload` (env `NATIV64_PRELOAD_DLLS`) maps the listed package DLLs at start even if nothing names them. A
    package DLL also brings in every package DLL whose file name it contains (ASCII or UTF-16),
    since it may `LoadLibrary` it (a middleware loader picking its provider); one that fails to
    map is reported and left out. Each
