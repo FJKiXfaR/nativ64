@@ -470,6 +470,7 @@ impl Image {
             .name("nativ64-main".into())
             .stack_size(64 << 20)
             .spawn(move || -> Result<u32, LoadError> {
+                nativ64::handles::mark_main_thread();
                 crate::fault::setup_thread();
                 let (lo, hi) = current_stack()?;
                 crate::teb::set_image_base(base)?;

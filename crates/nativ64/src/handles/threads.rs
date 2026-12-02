@@ -174,10 +174,70 @@ pub fn end_current_thread(code: u32) -> ! {
     let o = current_thread();
     finish(&o, code);
     drop(o);
-    if tid() == std::process::id() {
-        unsafe { libc::exit(code as i32) }
+    if tid() == std::process::id() || IS_MAIN.with(|c| c.get()) {
+        leave_main_thread(code);
     }
     unsafe { libc::pthread_exit(std::ptr::null_mut()) }
+}
+
+/// Which threads are left, for "the last thread to leave ends the process".
+struct Departures {
+    /// Threads made by `CreateThread` that have not ended.
+    live: std::sync::atomic::AtomicUsize,
+    /// The main thread called `ExitThread`.
+    main_left: std::sync::atomic::AtomicBool,
+}
+
+impl Departures {
+    const fn new() -> Departures {
+        Departures {
+            live: std::sync::atomic::AtomicUsize::new(0),
+            main_left: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn thread_created(&self) {
+        self.live.fetch_add(1, SeqCst);
+    }
+
+    /// A created thread ended; true when it was the last one and the main thread had left.
+    fn thread_ended(&self) -> bool {
+        self.live.fetch_sub(1, SeqCst) == 1 && self.main_left.load(SeqCst)
+    }
+
+    /// The main thread ended; true when no other thread is left (it ends the process).
+    fn main_ended(&self) -> bool {
+        self.main_left.store(true, SeqCst);
+        self.live.load(SeqCst) == 0
+    }
+}
+
+static DEPARTURES: Departures = Departures::new();
+
+thread_local! {
+    static IS_MAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread as the one that runs the title's entry point (the process's main
+/// thread, or a thread the base made for it): `ExitThread` there leaves the process alive until
+/// the last other thread ends.
+pub fn mark_main_thread() {
+    IS_MAIN.with(|c| c.set(true));
+}
+
+/// Ends the guest main thread without unwinding its frames: the process goes on while other
+/// threads run, and ends with the code of the last thread to leave.
+fn leave_main_thread(code: u32) -> ! {
+    if DEPARTURES.main_ended() {
+        unsafe { libc::exit(code as i32) }
+    }
+    let never = AtomicU32::new(0);
+    loop {
+        // Parked for good, but a collector may still stop it (it holds nothing).
+        suspend::blocking(|| {
+            let _ = crate::api_ms_win_core_synch::futex_wait(&never, 0, None);
+        });
+    }
 }
 
 /// Signals a thread that was not made by `CreateThread` when it ends.
@@ -274,6 +334,10 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
     abandon_owned();
     suspend::register_current(std::ptr::null());
     finish(&obj, code);
+    if DEPARTURES.thread_ended() {
+        // The main thread left earlier: this was the last thread.
+        unsafe { libc::exit(code as i32) }
+    }
     std::ptr::null_mut()
 }
 
@@ -320,6 +384,7 @@ pub fn create_thread(
         obj: obj.clone(),
         tx,
     }));
+    DEPARTURES.thread_created();
     // A raw detached pthread (not `std::thread`), whose trampoline `end_current_thread` jumps back to.
     let spawned = unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
@@ -332,6 +397,7 @@ pub fn create_thread(
         r == 0
     };
     if !spawned {
+        DEPARTURES.thread_ended();
         drop(unsafe { Box::from_raw(boot) });
         set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         return None;
@@ -1240,5 +1306,30 @@ mod tests {
                 assert!(crate::registry::lookup(m, f).is_some(), "{m}!{f}");
             }
         }
+    }
+
+    #[test]
+    fn the_last_thread_to_leave_ends_the_process() {
+        // The main thread leaves first: the process lives on until the other thread ends.
+        let d = Departures::new();
+        d.thread_created();
+        assert!(!d.main_ended());
+        assert!(d.thread_ended());
+        // The other thread leaves first: the main thread's exit ends the process.
+        let d = Departures::new();
+        d.thread_created();
+        assert!(!d.thread_ended());
+        assert!(d.main_ended());
+        // Two threads: only the last one counts.
+        let d = Departures::new();
+        d.thread_created();
+        d.thread_created();
+        assert!(!d.main_ended());
+        assert!(!d.thread_ended());
+        assert!(d.thread_ended());
+        // Without the main thread gone, the last thread ending ends nothing.
+        let d = Departures::new();
+        d.thread_created();
+        assert!(!d.thread_ended());
     }
 }
