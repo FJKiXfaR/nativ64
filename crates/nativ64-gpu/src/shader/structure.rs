@@ -856,6 +856,33 @@ fn region_blocks(f: &Func, d: BlockId, j: Option<BlockId>) -> Vec<BlockId> {
     out
 }
 
+/// The first `s_wqm` of `f` whose source is not the entry EXEC, as `name at +offset`.
+///
+/// The emitter treats `s_wqm` as a lane-wise copy (`spirv::alu`), which is exact only when its
+/// source already covers whole quads: a compute entry EXEC does (the group is a multiple of
+/// four lanes). After an exact section it would leave out the quad members the console
+/// re-enables, whose coordinates an implicit-derivative sample then reads stale.
+pub fn wqm_off_entry(f: &Func) -> Option<String> {
+    let entry: HashSet<Val> = f
+        .args
+        .iter()
+        .filter(|(r, _)| is_exec(*r))
+        .map(|&(_, v)| v)
+        .collect();
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.instr.name().starts_with("s_wqm_"))
+        .find(|i| {
+            !i.srcs.iter().flatten().all(|s| match s {
+                Src::Val(v) => entry.contains(v),
+                Src::Const(c) => *c == 0 || *c == u32::MAX,
+                _ => false,
+            })
+        })
+        .map(|i| format!("{} at +{:#x}", i.instr.name(), i.instr.at))
+}
+
 /// What `subgroup_branches` needs to know about the launch.
 #[derive(Clone, Copy, Debug)]
 pub struct WideLaunch {
@@ -982,6 +1009,50 @@ fn enter_blocker(f: &Func, d: BlockId, j: Option<BlockId>) -> Option<String> {
     None
 }
 
+/// The first scalar memory read of `region` whose address depends on a cross-lane read
+/// (`v_readfirstlane`, a waterfall, a first set bit), as `name at +offset`.
+///
+/// A `BranchKind::Enter` region also runs in the console waves that skipped it, whose EXEC is
+/// empty: such a read then takes a stale register, and the scalar load, which runs in every
+/// invocation, would read an arbitrary address.
+fn cross_lane_address(f: &Func, s: &Structured, region: &[BlockId]) -> Option<String> {
+    let mut tainted: HashSet<Val> = HashSet::default();
+    fn hit<'a>(mut srcs: impl Iterator<Item = &'a Src>, t: &HashSet<Val>) -> bool {
+        srcs.any(|s| matches!(*s, Src::Val(v) if t.contains(&v)))
+    }
+    loop {
+        let before = tainted.len();
+        for &b in region {
+            let blk = &f.blocks[b];
+            for p in &blk.phis {
+                if hit(p.args.iter().map(|(_, s)| s), &tainted) {
+                    tainted.insert(p.dst);
+                }
+            }
+            for i in &blk.insts {
+                let seed = matches!(
+                    s.masks.lanes.get(&i.instr.at),
+                    Some(
+                        LaneUse::FirstLane
+                            | LaneUse::Waterfall
+                            | LaneUse::FirstSet
+                            | LaneUse::ReadHostLane
+                    )
+                );
+                if i.instr.enc == Enc::Smem && hit(i.srcs.iter().flatten(), &tainted) {
+                    return Some(format!("{} at +{:#x}", i.instr.name(), i.instr.at));
+                }
+                if seed || (!is_vector(&i.instr) && hit(i.srcs.iter().flatten(), &tainted)) {
+                    tainted.extend(i.dsts.iter().map(|&(_, v)| v));
+                }
+            }
+        }
+        if tainted.len() == before {
+            return None;
+        }
+    }
+}
+
 /// Makes lane branches subgroup-wide where the program needs every invocation of a host
 /// subgroup (or of the group) to reach their region:
 ///
@@ -1029,10 +1100,34 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
         if !l.derivatives && !barrier {
             continue;
         }
-        let mut why = wide_blocker(f, s, &region, single, exact, barrier);
+        // Only a test of EXEC itself leaves out of the region invocations the console's EXEC
+        // leaves out too (they run nothing there). A VCC or SCC test reads `any(bit)` of the
+        // console wave: a host subgroup smaller than the wave would decide on part of it.
+        let op = match &f.blocks[d].term {
+            Term::Branch { op, .. } => *op,
+            _ => "",
+        };
+        let exec_test = matches!(op, "s_cbranch_execz" | "s_cbranch_execnz");
+        let mut why = if exec_test || exact {
+            wide_blocker(f, s, &region, single, exact, barrier)
+        } else {
+            Some(format!(
+                "{op} on a host subgroup that is not the console wave"
+            ))
+        };
         let mut kind = why.is_none().then(|| BranchKind::Quad(t.clone()));
-        if kind.is_none() && barrier && l.compute && exact {
-            why = wide_blocker(f, s, &region, true, true, true).or_else(|| enter_blocker(f, d, j));
+        // every invocation enters: only those the console's EXEC leaves out may run a region
+        // the console wave skipped, which an EXEC test alone guarantees
+        if kind.is_none() && barrier && l.compute && exact && !exec_test {
+            why = why.map(|w| format!("{w}; cannot enter everywhere: the test is not of EXEC"));
+        } else if kind.is_none() && barrier && l.compute && exact {
+            why = wide_blocker(f, s, &region, true, true, true)
+                .or_else(|| enter_blocker(f, d, j))
+                .or_else(|| {
+                    cross_lane_address(f, s, &region).map(|w| {
+                        format!("{w} reads an address from a cross-lane read a skipped wave would leave stale")
+                    })
+                });
             if why.is_none() {
                 kind = Some(BranchKind::Enter(t));
             }

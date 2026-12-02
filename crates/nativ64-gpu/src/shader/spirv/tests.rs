@@ -7488,6 +7488,51 @@ pub(crate) mod stage {
             .all(|b| !matches!(b, BranchKind::Quad(_))));
     }
 
+    #[test]
+    fn a_vcc_test_becomes_subgroup_wide_only_when_the_subgroup_is_the_wave() {
+        use crate::shader::spirv::Host;
+        let p = cs_implicit_sample(
+            [8, 8, 1],
+            &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
+        );
+        // any(vcc) over half of a wave64 is not the console wave's decision
+        match io::translate_stage_on(&p, &[], None, 32, Host::default()) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
+                u.op.contains("s_cbranch_vccz on a host subgroup that is not the console wave"),
+                "{}",
+                u.op
+            ),
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    #[test]
+    fn compute_samples_refuse_an_s_wqm_of_a_mask_that_is_not_the_entry_exec() {
+        use crate::shader::spirv::Host;
+        let p = cs_implicit_sample([8, 8, 1], &["[w64] s_wqm_b64 exec, exec", SAMPLE_2D]);
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        let p = cs_implicit_sample(
+            [8, 8, 1],
+            &[
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_and_saveexec_b64 s[10:11], vcc",
+                "[w64] s_wqm_b64 exec, vcc",
+                SAMPLE_2D,
+            ],
+        );
+        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("s_wqm_b64 at +"), "{}", u.op);
+                assert!(u.op.contains("not the entry EXEC"), "{}", u.op);
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+    }
+
     const OP_IMAGE_FETCH: u32 = 95;
     const OP_IMAGE_READ: u32 = 98;
     const OP_IMAGE_WRITE: u32 = 99;
@@ -8778,7 +8823,8 @@ pub(crate) mod stage {
         let mut lines = CS_BUFFER.to_vec();
         lines.extend([
             "v_cmp_eq_u32 vcc, 0, v0",
-            "s_cbranch_vccz 1",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 1",
             "s_barrier",
             "buffer_store_dword v0, v0, s[12:15], 0 offen",
         ]);
@@ -8822,7 +8868,7 @@ pub(crate) mod stage {
     /// The size in dwords of one instruction of these programs.
     fn dwords_of(line: &str) -> u32 {
         let line = line.trim_start_matches("[w64] ");
-        if ["buffer_", "image_", "v_readlane"]
+        if ["buffer_", "image_", "v_readlane", "s_load"]
             .iter()
             .any(|p| line.starts_with(p))
         {
@@ -8883,6 +8929,47 @@ pub(crate) mod stage {
             e.contains("per-lane branch") && e.contains("writes after the join"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_barrier_under_a_vcc_test_never_enters_everywhere() {
+        // A wave whose VCC is empty skips with its EXEC set: entering would run its store.
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v1, 1",
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_cbranch_vccz 3",
+            "s_barrier",
+            STORE_V1,
+        ]);
+        let mut c = CsSpec::new(4 << 1, [256, 1, 1]);
+        c.flags |= 0x20;
+        let e = translate_on(&cs_blob(&lines, &c), 32).unwrap_err();
+        assert!(
+            e.contains("per-lane branch") && e.contains("the test is not of EXEC"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_entered_region_refuses_a_scalar_load_at_a_first_lane_address() {
+        let body = [
+            "v_readfirstlane_b32 s5, v1",
+            "s_add_u32 s2, s2, s5",
+            "s_addc_u32 s3, s3, 0",
+            "s_load_dword s6, s[2:3], 0x0",
+            "v_mov_b32 v1, s6",
+        ];
+        // a skipped wave's first lane is stale there: the load would read anywhere
+        let p = cs_checked_barrier(true, 256, &body, &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(
+            e.contains("s_load_dword at +") && e.contains("cross-lane read"),
+            "{e}"
+        );
+        // without the load the region is entered everywhere
+        let p = cs_checked_barrier(true, 256, &body[..1], &[STORE_V1]);
+        translate_on(&p, 32).unwrap();
     }
 
     #[test]

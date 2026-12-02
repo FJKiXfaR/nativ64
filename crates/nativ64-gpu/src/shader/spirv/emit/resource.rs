@@ -2963,6 +2963,10 @@ impl<'a> Tr<'a> {
                     if self.s.branches.iter().flatten().any(|b| matches!(b, BranchKind::Lane(_))) {
                         return refuse(&format!("{name} with implicit compute derivatives: a lane branch could not be made subgroup-wide (scalar side effect, barrier or cross-lane operation in its region: {})", self.s.quad_blocker.as_deref().unwrap_or("none recorded")));
                     }
+                    // `s_wqm` is a lane-wise copy here: exact only on whole quads already
+                    if let Some(w) = crate::shader::structure::wqm_off_entry(self.f) {
+                        return refuse(&format!("{name} with implicit compute derivatives: {w} re-enables quad members from a mask that is not the entry EXEC (complete lane quads are not proven)"));
+                    }
                     self.g.m.extension(extension.spirv_extension());
                     self.g.m.capability(Capability::ComputeDerivativeGroupLinearKHR);
                     self.res().compute_derivatives = true;

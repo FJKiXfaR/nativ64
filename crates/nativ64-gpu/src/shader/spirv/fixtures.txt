@@ -1772,3 +1772,9 @@ fbff86bf	s_cbranch_vccz -5
 000084f400000000	s_dcache_wb
 0a03febe	s_mov_b32 exec_lo, s10
 070060d7000d0002	v_readlane_b32 s7, v0, s6
+030086bf	s_cbranch_vccz 3
+02050280	s_add_u32 s2, s2, s5
+03800382	s_addc_u32 s3, s3, 0
+810100f4000000fa	s_load_dword s6, s[2:3], 0x0
+0602027e	v_mov_b32 v1, s6
+6a0afebe	[w64] s_wqm_b64 exec, vcc

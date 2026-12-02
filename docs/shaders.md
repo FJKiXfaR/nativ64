@@ -2693,11 +2693,21 @@ invocation of the host subgroup takes it on `any(bit)`, which is exactly the
 console's EXEC branch semantics, so every member of a quad reaches the sample
 while the result write stays under `active`. Each host subgroup decides alone, so
 no exchange between the halves of a wave64 is needed. When a region has such an
-instruction, the branch stays a lane branch and the sample is refused. Bounded
-inexactness: quads that straddle an EXEC boundary (typically the edge of a bounds
-test) take the inactive members' current register values, as the hardware's quad
-does, while complete quads are exact; there is no LOD substitution and there are
-no helper lanes. Measured on base 98e2a94: the corpus had 19 compute programs
+instruction, the branch stays a lane branch and the sample is refused. Only an
+EXEC test (`s_cbranch_execz/execnz`) is promoted on any host subgroup: the
+invocations it leaves out have no console EXEC bit and run nothing in the region.
+A VCC or SCC test reads `any(bit)` of the whole console wave, so it is promoted
+only when the host subgroup is the console wave (`s_cbranch_vccz on a host
+subgroup that is not the console wave` otherwise). Bounded inexactness: quads
+that straddle an EXEC boundary (typically the edge of a bounds test) take the
+inactive members' current register values, as the hardware's quad does, while
+complete quads are exact; there is no LOD substitution and there are no helper
+lanes. `s_wqm` is translated as a lane-wise copy, which is exact only on a mask
+that already covers whole quads: the sample is refused when a program's `s_wqm`
+reads anything but the entry EXEC (`structure::wqm_off_entry`; a compute entry
+EXEC covers whole quads since the group is a multiple of four), because after an
+exact section the console re-enables quad members whose coordinates the host
+would leave stale. Measured on base 98e2a94: the corpus had 19 compute programs
 with this first refusal (18 wave64, all starting with `s_wqm_b64 exec, exec`;
 8x8x1 groups map lane `x+8y`, so a console quad is 4 consecutive x of one row,
 which the linear group reproduces). Unsupported devices and partial quads have
@@ -2718,7 +2728,9 @@ no longer holds the barrier back. `subgroup_branches` takes, in order:
   whole group's decision, so the barrier is in uniform flow (`workgroup_flow`
   counts such a branch as uniform).
 - `BranchKind::Enter` for a compute program in a group of several subgroups,
-  host subgroup = console wave, when the branch is a forward skip to its join
+  host subgroup = console wave, when the branch tests EXEC (a wave that skips a
+  VCC or SCC test may have EXEC lanes, which would run the region's stores) and
+  is a forward skip to its join
   and nothing from the join to the end writes memory, exports or meets a
   barrier: every invocation enters (the branch is never taken), vector work
   stays under `active`, and an invocation whose whole console wave skipped only
@@ -2739,7 +2751,11 @@ the branch and its blocker: `s_barrier under a per-lane branch (at +0x..) that
 could not be made group-wide: <instruction> at +0x.. (<why>)`. Bounded
 inexactness: in an invocation of a skipped console wave, a first-lane read with
 no EXEC bit set returns the first host invocation's register (its result is
-never visible).
+never visible). Since scalar instructions run in every invocation, an `Enter`
+region is refused when a scalar memory read takes its address from such a
+cross-lane read (first lane, waterfall, first set bit, read lane), directly or
+through scalar arithmetic or phis (`structure::cross_lane_address`): the stale
+address could read anywhere and lose the device.
 
 Sources: [SPV_KHR_compute_shader_derivatives](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_compute_shader_derivatives.html),
 [Vulkan derivative feature aliases](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.html)
