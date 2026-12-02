@@ -731,6 +731,16 @@ pub fn committed_run(addr: usize) -> Option<(usize, usize)> {
     Some((b + first * PAGE, b + last * PAGE))
 }
 
+/// The readable host mapping (`/proc/self/maps`) around `addr`: what the GPU backend imports for
+/// a GPU address that is host memory but not an allocation of the title's memory table — memory
+/// from the title's own allocator (`malloc`, reachable through its `__XMemAllocationHooks__`),
+/// a physical-page pool mapping, a shared or file mapping. None when `addr` is not mapped
+/// readable (so a garbage GPU address still fails instead of importing anything).
+pub fn host_run(addr: usize) -> Option<(usize, usize)> {
+    let (start, end, readable, _, _) = host_mapping(addr)?;
+    readable.then_some((start, end))
+}
+
 /// Whether every page of `addr..addr + size` is committed and accessible, in one allocation of
 /// the table.
 pub fn is_committed(addr: usize, size: usize) -> bool {

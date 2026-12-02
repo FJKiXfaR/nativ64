@@ -23,7 +23,7 @@ use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, ICmp, Unsupported};
 use crate::shader::spirv::builder::inst;
-use crate::shader::structure::{BranchKind, Guard, LaneUse};
+use crate::shader::structure::{Guard, LaneUse};
 
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
@@ -2990,9 +2990,14 @@ impl<'a> Tr<'a> {
                     let Some(extension) = self.host.compute_derivatives else {
                         return refuse(&format!("{name} with implicit compute derivatives requires KHR/NV computeDerivativeGroupLinear"));
                     };
-                    // A surviving lane branch may have returned or bypassed the definitions
-                    // used by another member of this quad. Do not invent helper invocations.
-                    if c.active.is_some() || self.s.branches.iter().flatten().any(|b| !matches!(b, BranchKind::Uniform)) {
+                    // The sample must run with EXEC proved all ones: then no invocation has
+                    // left (a lane that returned can never rejoin), every lane of each console
+                    // quad is at this instruction, and the derivative group is complete. A
+                    // divergent branch earlier in the program is fine once its join restores
+                    // EXEC: each lane's operands are the values it computed on its own path,
+                    // which is exactly what the console's masked writes leave in its registers.
+                    // Under a lane guard (or a divergent region) the quad may be incomplete.
+                    if c.active.is_some() {
                         return refuse(&format!("{name} with implicit compute derivatives: complete lane quads are not proven under EXEC or lane branches"));
                     }
                     self.g.m.extension(extension.spirv_extension());

@@ -6858,11 +6858,14 @@ pub(crate) mod stage {
             ],
         );
         assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
+        // A wave-uniform branch over the sample leaves EXEC alone: every lane still runs the
+        // sample, so its console quad is complete and the implicit sample translates.
         let p = cs_implicit_sample(
             [4, 4, 1],
             &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
         );
-        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
         // Explicit samples need neither the derivative feature nor complete quads.
         let p = cs_implicit_sample(
             [3, 1, 1],

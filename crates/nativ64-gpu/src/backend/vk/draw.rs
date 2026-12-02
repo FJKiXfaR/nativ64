@@ -1684,7 +1684,7 @@ pub(super) mod tests {
             view: RootView::Srv,
             address,
         };
-        let not_memory = vec![0u8; 64];
+        let not_memory = crate::backend::vk::tests::unmapped_page();
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
         // no pipeline at all (a state skip)
         list.push(draw(3));
@@ -1693,7 +1693,7 @@ pub(super) mod tests {
         list.extend([root(verts), draw(3)]);
         // a root descriptor that is not GPU memory
         list.extend(state(good, handle));
-        list.extend([root(not_memory.as_ptr() as u64), draw(3)]);
+        list.extend([root(not_memory as u64), draw(3)]);
         // no render target bound
         list.extend([
             crate::d3d12::list_state::render_targets_command(0, vec![], false, None),
@@ -1717,7 +1717,6 @@ pub(super) mod tests {
         );
         let r = b.read_back(target).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == BLUE), "nothing was drawn");
-        drop(not_memory);
     }
 
     #[test]

@@ -1180,7 +1180,7 @@ mod tests {
             Box::leak(Box::new([0u8; 64])),
             Box::leak(Box::new([0u8; 64])),
         );
-        let outside = [0u8; 64];
+        let outside = crate::backend::vk::tests::unmapped_page();
         // SAFETY: valid descriptions and 64-byte slots.
         unsafe {
             // structured: first element 2, 8 elements of 16 bytes
@@ -1199,7 +1199,7 @@ mod tests {
             );
             create_constant_buffer_view(
                 std::ptr::null_mut(),
-                words(outside.as_ptr() as u64, 64).as_ptr().cast(),
+                words(outside as u64, 64).as_ptr().cast(),
                 lost.as_mut_ptr() as u64,
             );
             let t = texture(4, 4, 28, 0);

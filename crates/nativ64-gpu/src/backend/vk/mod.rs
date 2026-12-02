@@ -196,6 +196,25 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A page mapped `PROT_NONE`: readable by nothing, so the GPU memory model must refuse it.
+    /// A plain `Vec` or `Box` is inside a readable `malloc` mapping, which the model imports
+    /// like any other host memory the title's allocator hands out.
+    pub fn unmapped_page() -> usize {
+        // SAFETY: an anonymous no-access mapping, leaked for the test process's lifetime.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p as isize, -1);
+        p as usize
+    }
+
     /// A `Gpu`, or None after printing the skip line (no loader or no suitable device).
     pub fn gpu_or_skip() -> Option<Gpu> {
         match Gpu::open() {

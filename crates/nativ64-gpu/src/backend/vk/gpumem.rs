@@ -705,8 +705,10 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// The host range around `at` an import may cover: the committed run of the memory table,
-    /// else the memory of a descriptor heap, else the physical-page pool's viewed pages (its
-    /// pages are `mmap`ed over a *reserved* range, which is not a committed run).
+    /// else the memory of a descriptor heap, else the readable host mapping holding the address
+    /// (a GPU address is a host address here: the title's own allocator, reached through its
+    /// `__XMemAllocationHooks__`, hands out `malloc` memory and pool pages mapped over reserved
+    /// ranges, neither of which is a committed run of the title's memory table).
     fn run_around(&self, at: usize) -> Option<(usize, usize)> {
         table::committed_run(at)
             .or_else(|| {
@@ -715,7 +717,7 @@ impl<'g> GpuMemory<'g> {
                     .find(|&(a, n)| a <= at && at < a + n)
                     .map(|(a, n)| (a, a + n))
             })
-            .or_else(|| crate::xmem::pool_run(at))
+            .or_else(|| table::host_run(at))
     }
 
     fn mapped(start: usize, i: &Import<'_>, at: usize) -> Mapped {
@@ -1236,12 +1238,30 @@ mod tests {
         assert_eq!(m.retired(), 0);
     }
 
+    /// A page the process has mapped `PROT_NONE`: not readable, so the GPU memory model must
+    /// refuse it (a plain `Vec` would be inside a readable `malloc` mapping, which the model
+    /// imports like any other host memory the title's allocator hands out).
+    fn unmapped_page() -> usize {
+        // SAFETY: an anonymous no-access mapping, leaked for the test process's lifetime.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p as isize, -1);
+        p as usize
+    }
+
     #[test]
     fn memory_outside_the_table_does_not_translate() {
         let Some(g) = gpu_or_skip() else { return };
         let mut m = GpuMemory::new(&g);
-        let v = vec![0u8; 8192];
-        assert!(m.translate(v.as_ptr() as u64, 4).is_none());
+        assert!(m.translate(unmapped_page() as u64, 4).is_none());
         assert!(m.translate(0, 4).is_none());
         assert_eq!(m.imports(), 0);
     }
@@ -1264,9 +1284,11 @@ mod tests {
             )
         };
         assert_eq!(hr, 0);
-        let (a, n) = *heap_ranges().last().unwrap();
+        let (a, _n) = *heap_ranges().last().unwrap();
         assert!(m.translate(a as u64 + 8, 8).is_some());
-        assert!(m.translate((a + n) as u64, 4).is_none());
+        // past the heap is ordinary host memory (readable), which the model imports; a
+        // no-access page is what must not translate.
+        assert!(m.translate(unmapped_page() as u64, 4).is_none());
     }
 
     fn rss_shmem_kb() -> u64 {
