@@ -38,6 +38,7 @@ pub const D3D11_COUNTER: usize = 29;
 pub const D3D11_FENCE: usize = 30;
 pub const D3D11_COMMANDLIST: usize = 31;
 pub const D3D11_DEVICECONTEXTSTATE: usize = 32;
+pub const D3D11_MULTITHREAD: usize = 33;
 
 pub static IFACES: &[Iface] = &[
     Iface {
@@ -78,7 +79,7 @@ pub static IFACES: &[Iface] = &[
     },
     Iface {
         name: "ID3D11Buffer",
-        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface GetType SetEvictionPriority GetEvictionPriority GetDesc",
     },
     Iface {
         name: "ID3D11Texture1D",
@@ -162,7 +163,7 @@ pub static IFACES: &[Iface] = &[
     },
     Iface {
         name: "ID3D11Fence",
-        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+        slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface CreateSharedHandle GetCompletedValue SetEventOnCompletion",
     },
     Iface {
         name: "ID3D11CommandList",
@@ -171,6 +172,10 @@ pub static IFACES: &[Iface] = &[
     Iface {
         name: "ID3D11DeviceContextState",
         slots: "QueryInterface AddRef Release GetDevice GetPrivateData SetPrivateData SetPrivateDataInterface",
+    },
+    Iface {
+        name: "ID3D11Multithread",
+        slots: "QueryInterface AddRef Release Enter Leave SetMultithreadProtected GetMultithreadProtected",
     },
 ];
 

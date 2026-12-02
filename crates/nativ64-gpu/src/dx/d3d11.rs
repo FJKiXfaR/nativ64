@@ -12,7 +12,7 @@ use super::com::*;
 use super::names::*;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 type Pv = *mut c_void;
@@ -68,8 +68,8 @@ const IID_CHILD: Guid = g(
     0x489b,
     [0xbc, 0xc8, 0x44, 0xcf, 0xb0, 0xd5, 0xde, 0xae],
 );
-/// `ID3D11DeviceChild`, then `ID3D11DeviceContext` .. `ID3D11DeviceContext3`.
-static CONTEXT_IIDS: [Guid; 4] = [
+/// `ID3D11DeviceChild`, then `ID3D11DeviceContext` .. `ID3D11DeviceContext4`.
+static CONTEXT_IIDS: [Guid; 6] = [
     IID_CHILD,
     g(
         0xc0bfa96c,
@@ -88,6 +88,18 @@ static CONTEXT_IIDS: [Guid; 4] = [
         0xb90c,
         0x4da4,
         [0xbe, 0xf0, 0x35, 0x9f, 0x6a, 0x24, 0xa8, 0x3a],
+    ),
+    g(
+        0xb4e3c01d,
+        0xe79e,
+        0x4637,
+        [0x91, 0xb2, 0x51, 0x0e, 0x9f, 0x4c, 0x9b, 0x8f],
+    ),
+    g(
+        0x917600da,
+        0xf58c,
+        0x4c33,
+        [0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24],
     ),
 ];
 /// `ID3D11DeviceChild`, `ID3D11Resource`, `ID3D11Texture2D`, `ID3D11Texture2D1`.
@@ -207,6 +219,14 @@ pub struct Tex {
     desc: Mutex<TexDesc>,
     /// Pixels of mip 0, array slice 0 (only render targets and back buffers have any).
     pixels: Mutex<Vec<u8>>,
+}
+
+#[repr(C)]
+pub struct Buf {
+    child: Child,
+    /// ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride.
+    desc: [u32; 6],
+    data: Mutex<Vec<u8>>,
 }
 
 #[repr(C)]
@@ -352,9 +372,46 @@ fn to_rgba8(format: u32, src: &[u8]) -> Vec<u8> {
 
 const MAX_PIXELS: usize = 256 << 20;
 
-fn new_pixels(d: &TexDesc, render: bool) -> Vec<u8> {
-    let len = d.width as usize * d.height as usize * bytes_per_pixel(d.format);
-    if render && len <= MAX_PIXELS {
+/// Texels per block edge and bytes per block (or per texel for an uncompressed format).
+fn block_info(format: u32) -> (u32, usize) {
+    match format {
+        70..=72 | 79..=81 => (4, 8),
+        73..=78 | 82..=84 | 94..=99 => (4, 16),
+        f => (1, bytes_per_pixel(f)),
+    }
+}
+
+/// Offset, row pitch and row count of each subresource (mip within array slice), in memory order.
+fn sub_layouts(d: &TexDesc) -> Vec<(usize, u32, u32)> {
+    let mips = if d.mips == 0 {
+        32 - d.width.max(d.height).max(1).leading_zeros()
+    } else {
+        d.mips
+    };
+    let (bw, bytes) = block_info(d.format);
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    for _ in 0..d.array.max(1) {
+        for m in 0..mips {
+            let w = (d.width >> m).max(1).div_ceil(bw);
+            let h = (d.height >> m).max(1).div_ceil(bw);
+            let pitch = w * bytes as u32;
+            out.push((off, pitch, h));
+            off += pitch as usize * h as usize;
+        }
+    }
+    out
+}
+
+fn total_size(d: &TexDesc) -> usize {
+    sub_layouts(d)
+        .last()
+        .map_or(0, |&(o, p, r)| o + p as usize * r as usize)
+}
+
+fn new_pixels(d: &TexDesc, keep: bool) -> Vec<u8> {
+    let len = total_size(d);
+    if keep && len <= MAX_PIXELS {
         vec![0u8; len]
     } else {
         Vec::new()
@@ -554,7 +611,6 @@ macro_rules! dummies {
 }
 
 dummies! {
-    CreateBuffer(d, i) => D3D11_BUFFER;
     CreateTexture1D(d, i) => D3D11_TEXTURE1D;
     CreateTexture3D(d, i) => D3D11_TEXTURE3D;
     CreateShaderResourceView(r, d) => D3D11_SHADERRESOURCEVIEW;
@@ -584,7 +640,7 @@ static DEVICE_VT: Table = Table::new();
 fn device_vt() -> &'static [usize] {
     DEVICE_VT.get(|| {
         let o = [
-            ("CreateBuffer", CreateBuffer as *const () as usize),
+            ("CreateBuffer", d_create_buffer as *const () as usize),
             ("CreateTexture1D", CreateTexture1D as *const () as usize),
             ("CreateTexture2D", d_create_texture2d as *const () as usize),
             ("CreateTexture3D", CreateTexture3D as *const () as usize),
@@ -684,6 +740,7 @@ fn device_vt() -> &'static [usize] {
             ),
             ("CreateQuery1", CreateQuery as *const () as usize),
             ("GetImmediateContext3", d_immediate as *const () as usize),
+            ("CreateFence", d_create_fence as *const () as usize),
         ];
         vtable(D3D11_DEVICE, &o)
     })
@@ -704,6 +761,13 @@ fn context_vt() -> &'static [usize] {
             ("OMSetRenderTargets", c_set_rtvs as *const () as usize),
             ("OMGetRenderTargets", c_get_rtvs as *const () as usize),
             ("ClearRenderTargetView", c_clear_rtv as *const () as usize),
+            ("Map", c_map as *const () as usize),
+            ("Unmap", c_unmap as *const () as usize),
+            ("UpdateSubresource", c_update as *const () as usize),
+            ("CopyResource", c_copy_resource as *const () as usize),
+            ("CopySubresourceRegion", c_copy_region as *const () as usize),
+            ("Signal", c_signal as *const () as usize),
+            ("Wait", c_wait as *const () as usize),
             ("ClearState", c_clear_state as *const () as usize),
             ("Flush", c_flush as *const () as usize),
             ("GetType", c_get_type as *const () as usize),
@@ -718,7 +782,11 @@ unsafe fn device_hook(h: *mut Hdr, iid: &Guid) -> Option<*mut Hdr> {
     if super::dxgi::DEVICE_IIDS.contains(iid) {
         return Some(super::dxgi::new_device(h as Pv));
     }
-    None
+    multithread_hook(h, iid)
+}
+
+unsafe fn multithread_hook(_h: *mut Hdr, iid: &Guid) -> Option<*mut Hdr> {
+    (*iid == IID_MULTITHREAD).then(|| multithread() as *mut Hdr)
 }
 
 /// A device of feature level `level` and its immediate context (the device is returned with
@@ -744,6 +812,7 @@ unsafe fn make_device(level: u32, flags: u32) -> Pv {
             rtvs: Mutex::new([0; 8]),
         },
     );
+    (*ctx).hdr.set_hook(multithread_hook);
     (*dev).data.ctx.store(ctx as usize, Ordering::Release);
     dev as Pv
 }
@@ -756,7 +825,7 @@ unsafe fn dev<'a>(t: Pv) -> Option<&'a Dev> {
 unsafe extern "win64" fn d_create_texture2d(
     t: Pv,
     desc: *const u8,
-    _init: Pv,
+    init: *const u8,
     out: *mut Pv,
 ) -> HRESULT {
     if desc.is_null() {
@@ -781,12 +850,31 @@ unsafe extern "win64" fn d_create_texture2d(
     if out.is_null() {
         return S_FALSE;
     }
-    // Only render targets are drawn into (and shown); the rest keep no pixels yet.
-    let render = d.bind & 0x20 != 0;
-    if !render {
-        note_once("CreateTexture2D (no pixels kept)");
+    // Pixels are kept for what is drawn into, read back, or given data.
+    let keep = d.bind & 0x20 != 0 || d.cpu != 0 || !init.is_null();
+    if !keep {
+        note_once("CreateTexture2D (no pixels kept until written)");
     }
-    *out = make_texture(t, d, render) as Pv;
+    let tex = make_texture(t, d, keep);
+    if !init.is_null() {
+        let lay = sub_layouts(&d);
+        let mut px = (*tex).data.pixels.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, &(off, pitch, rows)) in lay.iter().enumerate() {
+            // D3D11_SUBRESOURCE_DATA: pSysMem, SysMemPitch, SysMemSlicePitch (16 bytes)
+            let sd = init.add(i * 16);
+            let src = (sd as *const usize).read_unaligned() as *const u8;
+            let sp = (sd.add(8) as *const u32).read_unaligned();
+            if src.is_null() || off + pitch as usize * rows as usize > px.len() {
+                continue;
+            }
+            let sp = if sp == 0 { pitch } else { sp } as usize;
+            for r in 0..rows as usize {
+                let row = std::slice::from_raw_parts(src.add(r * sp), pitch as usize);
+                px[off + r * pitch as usize..][..pitch as usize].copy_from_slice(row);
+            }
+        }
+    }
+    *out = tex as Pv;
     S_OK
 }
 
@@ -1009,6 +1097,456 @@ unsafe extern "win64" fn c_flags(_t: Pv) -> u32 {
     0
 }
 
+// ----------------------------------------------------------------------------- buffers
+
+static BUFFER_VT: Table = Table::new();
+const IID_BUFFER: Guid = g(
+    0x48570b85,
+    0xd1ee,
+    0x4fcd,
+    [0xa2, 0x50, 0xeb, 0x35, 0x07, 0x22, 0xb0, 0x37],
+);
+static BUFFER_IIDS: [Guid; 3] = [IID_CHILD, TEXTURE_IIDS[1], IID_BUFFER];
+
+fn buffer_vt() -> &'static [usize] {
+    BUFFER_VT.get(|| {
+        let mut o = child_methods();
+        o.extend_from_slice(&[
+            ("GetType", b_get_type as *const () as usize),
+            ("SetEvictionPriority", t_set_prio as *const () as usize),
+            ("GetEvictionPriority", t_get_prio as *const () as usize),
+            ("GetDesc", b_get_desc as *const () as usize),
+        ]);
+        vtable_n(D3D11_BUFFER, 12, &o)
+    })
+}
+
+unsafe extern "win64" fn b_get_type(_t: Pv, out: *mut u32) {
+    if !out.is_null() {
+        *out = 1; // D3D11_RESOURCE_DIMENSION_BUFFER
+    }
+}
+unsafe extern "win64" fn b_get_desc(t: Pv, out: *mut u32) {
+    if let Some(b) = data_of::<Buf>(t, D3D11_BUFFER) {
+        if !out.is_null() {
+            std::ptr::copy_nonoverlapping(b.desc.as_ptr(), out, 6);
+        }
+    }
+}
+
+/// `CreateBuffer(const D3D11_BUFFER_DESC *, const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **)`
+unsafe extern "win64" fn d_create_buffer(
+    t: Pv,
+    desc: *const u32,
+    init: *const usize,
+    out: *mut Pv,
+) -> HRESULT {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut d = [0u32; 6];
+    std::ptr::copy_nonoverlapping(desc, d.as_mut_ptr(), 6);
+    if d[0] == 0 {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let mut data = if d[0] as usize <= MAX_PIXELS {
+        vec![0u8; d[0] as usize]
+    } else {
+        note_once("CreateBuffer (too large to keep)");
+        Vec::new()
+    };
+    if !init.is_null() && !data.is_empty() {
+        let src = *init as *const u8;
+        if !src.is_null() {
+            let n = data.len();
+            data.copy_from_slice(std::slice::from_raw_parts(src, n));
+        }
+    }
+    *out = Obj::new(
+        D3D11_BUFFER,
+        buffer_vt(),
+        &BUFFER_IIDS,
+        Buf {
+            child: Child::new(t),
+            desc: d,
+            data: Mutex::new(data),
+        },
+    ) as Pv;
+    S_OK
+}
+
+// ----------------------------------------------------------------------------- map and copy
+
+enum Res<'a> {
+    Tex(&'a Tex),
+    Buf(&'a Buf),
+}
+
+unsafe fn res<'a>(p: Pv) -> Option<Res<'a>> {
+    data_of::<Tex>(p, D3D11_TEXTURE2D)
+        .map(Res::Tex)
+        .or_else(|| data_of::<Buf>(p, D3D11_BUFFER).map(Res::Buf))
+}
+
+/// The storage of subresource `sub`: guard on the bytes, offset, row pitch, rows.
+fn locate<'a>(
+    r: &'a Res,
+    sub: u32,
+) -> Option<(std::sync::MutexGuard<'a, Vec<u8>>, usize, u32, u32)> {
+    match r {
+        Res::Tex(t) => {
+            let d = *t.desc.lock().unwrap_or_else(|e| e.into_inner());
+            let &(off, pitch, rows) = sub_layouts(&d).get(sub as usize)?;
+            let mut px = t.pixels.lock().unwrap_or_else(|e| e.into_inner());
+            if px.is_empty() {
+                let len = total_size(&d);
+                if len > MAX_PIXELS {
+                    return None;
+                }
+                px.resize(len, 0);
+            }
+            Some((px, off, pitch, rows))
+        }
+        Res::Buf(b) if sub == 0 => {
+            let px = b.data.lock().unwrap_or_else(|e| e.into_inner());
+            let n = px.len() as u32;
+            Some((px, 0, n, 1))
+        }
+        Res::Buf(_) => None,
+    }
+}
+
+fn format_of(r: &Res) -> u32 {
+    match r {
+        Res::Tex(t) => t.desc.lock().unwrap_or_else(|e| e.into_inner()).format,
+        Res::Buf(_) => 0,
+    }
+}
+
+/// `Map(ID3D11Resource *, UINT subresource, D3D11_MAP, UINT flags, D3D11_MAPPED_SUBRESOURCE *)`
+unsafe extern "win64" fn c_map(
+    _t: Pv,
+    resource: Pv,
+    sub: u32,
+    _kind: u32,
+    _flags: u32,
+    out: *mut u8,
+) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(r) = res(resource) else {
+        note_once("Map (resource kind not stored)");
+        return E_FAIL;
+    };
+    let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
+        return E_FAIL;
+    };
+    if off > px.len() {
+        return E_FAIL;
+    }
+    // The storage never moves while the resource lives and is not resized.
+    (out as *mut usize).write_unaligned(px.as_mut_ptr().add(off) as usize);
+    (out.add(8) as *mut u32).write_unaligned(pitch);
+    (out.add(12) as *mut u32).write_unaligned(pitch.saturating_mul(rows));
+    S_OK
+}
+unsafe extern "win64" fn c_unmap(_t: Pv, _resource: Pv, _sub: u32) {}
+
+/// Copies `rows` rows of `bytes` bytes between two strided memories.
+unsafe fn copy_rows(
+    dst: *mut u8,
+    dst_pitch: usize,
+    src: *const u8,
+    src_pitch: usize,
+    bytes: usize,
+    rows: usize,
+) {
+    for r in 0..rows {
+        std::ptr::copy(src.add(r * src_pitch), dst.add(r * dst_pitch), bytes);
+    }
+}
+
+/// `UpdateSubresource(ID3D11Resource *, UINT sub, const D3D11_BOX *, const void *, UINT, UINT)`
+unsafe extern "win64" fn c_update(
+    _t: Pv,
+    resource: Pv,
+    sub: u32,
+    bx: *const u32,
+    src: *const u8,
+    row_pitch: u32,
+    _depth_pitch: u32,
+) {
+    let Some(r) = res(resource) else { return };
+    if src.is_null() {
+        return;
+    }
+    let fmt = format_of(&r);
+    let Some((mut px, off, pitch, rows)) = locate(&r, sub) else {
+        return;
+    };
+    let (bw, bytes) = block_info(fmt);
+    let is_buf = matches!(r, Res::Buf(_));
+    // box: left, top, front, right, bottom, back (texels, or bytes for a buffer)
+    let (l, t, rgt, bot) = if bx.is_null() {
+        (0, 0, u32::MAX, u32::MAX)
+    } else {
+        (*bx, *bx.add(1), *bx.add(3), *bx.add(4))
+    };
+    if is_buf {
+        let end = (rgt as usize).min(px.len());
+        let start = (l as usize).min(end);
+        std::ptr::copy_nonoverlapping(src, px.as_mut_ptr().add(start), end - start);
+        return;
+    }
+    let (x0, y0) = (l / bw, t / bw);
+    let x1 = rgt.div_ceil(bw).min(pitch / bytes as u32);
+    let y1 = bot.div_ceil(bw).min(rows);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let n = ((x1 - x0) as usize) * bytes;
+    let sp = if row_pitch == 0 {
+        n
+    } else {
+        row_pitch as usize
+    };
+    let dst = off + y0 as usize * pitch as usize + x0 as usize * bytes;
+    if dst + (y1 - y0 - 1) as usize * pitch as usize + n <= px.len() {
+        copy_rows(
+            px.as_mut_ptr().add(dst),
+            pitch as usize,
+            src,
+            sp,
+            n,
+            (y1 - y0) as usize,
+        );
+    }
+}
+
+unsafe extern "win64" fn c_copy_resource(_t: Pv, dst: Pv, src: Pv) {
+    let (Some(d), Some(s)) = (res(dst), res(src)) else {
+        return;
+    };
+    if std::ptr::eq(dst, src) {
+        return;
+    }
+    let bytes: Vec<u8> = match &s {
+        Res::Tex(t) => t.pixels.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        Res::Buf(b) => b.data.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let mut px = match &d {
+        Res::Tex(t) => t.pixels.lock().unwrap_or_else(|e| e.into_inner()),
+        Res::Buf(b) => b.data.lock().unwrap_or_else(|e| e.into_inner()),
+    };
+    if px.len() != bytes.len() && matches!(d, Res::Tex(_)) {
+        px.resize(bytes.len(), 0);
+    }
+    let n = px.len().min(bytes.len());
+    px[..n].copy_from_slice(&bytes[..n]);
+}
+
+/// `CopySubresourceRegion(dst, dstSub, x, y, z, src, srcSub, const D3D11_BOX *)`
+unsafe extern "win64" fn c_copy_region(
+    _t: Pv,
+    dst: Pv,
+    dst_sub: u32,
+    x: u32,
+    y: u32,
+    _z: u32,
+    src: Pv,
+    src_sub: u32,
+    bx: *const u32,
+) {
+    let (Some(d), Some(s)) = (res(dst), res(src)) else {
+        return;
+    };
+    if std::ptr::eq(dst, src) {
+        return;
+    }
+    let fmt = format_of(&s);
+    let (bw, bytes) = block_info(fmt);
+    let Some((spx, soff, spitch, srows)) = locate(&s, src_sub) else {
+        return;
+    };
+    let (l, t, rgt, bot) = if bx.is_null() {
+        (0, 0, u32::MAX, u32::MAX)
+    } else {
+        (*bx, *bx.add(1), *bx.add(3), *bx.add(4))
+    };
+    let Some((mut dpx, doff, dpitch, drows)) = locate(&d, dst_sub) else {
+        return;
+    };
+    if matches!(s, Res::Buf(_)) {
+        let end = (rgt as usize).min(spx.len());
+        let start = (l as usize).min(end);
+        let at = (x as usize).min(dpx.len());
+        let n = (end - start).min(dpx.len() - at);
+        dpx[at..at + n].copy_from_slice(&spx[start..start + n]);
+        return;
+    }
+    let (x0, y0) = (l / bw, t / bw);
+    let x1 = rgt.div_ceil(bw).min(spitch / bytes as u32);
+    let y1 = bot.div_ceil(bw).min(srows);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (dx, dy) = (x / bw, y / bw);
+    let n =
+        (((x1 - x0) as usize) * bytes).min((dpitch as usize).saturating_sub(dx as usize * bytes));
+    let rows = ((y1 - y0) as usize).min(drows.saturating_sub(dy) as usize);
+    for r in 0..rows {
+        let so = soff + (y0 as usize + r) * spitch as usize + x0 as usize * bytes;
+        let dof = doff + (dy as usize + r) * dpitch as usize + dx as usize * bytes;
+        if so + n <= spx.len() && dof + n <= dpx.len() {
+            dpx[dof..dof + n].copy_from_slice(&spx[so..so + n]);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------- multithread, fences
+
+const IID_MULTITHREAD: Guid = g(
+    0x9b7e4e00,
+    0x342c,
+    0x4106,
+    [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0],
+);
+static MULTITHREAD_IIDS: [Guid; 1] = [IID_MULTITHREAD];
+
+/// `ID3D11Multithread`: calls are serialized by the title's own locking; Enter and Leave do
+/// nothing and the protection flag only reads back.
+unsafe fn multithread() -> Pv {
+    static T: Table = Table::new();
+    let vt = T.get(|| {
+        vtable(
+            D3D11_MULTITHREAD,
+            &[
+                ("Enter", mt_nop as *const () as usize),
+                ("Leave", mt_nop as *const () as usize),
+                ("SetMultithreadProtected", mt_set as *const () as usize),
+                ("GetMultithreadProtected", mt_get as *const () as usize),
+            ],
+        )
+    });
+    Obj::new(
+        D3D11_MULTITHREAD,
+        vt,
+        &MULTITHREAD_IIDS,
+        AtomicUsize::new(0),
+    ) as Pv
+}
+unsafe extern "win64" fn mt_nop(_t: Pv) {}
+/// Returns the previous setting.
+unsafe extern "win64" fn mt_set(t: Pv, on: u32) -> u32 {
+    data_of::<AtomicUsize>(t, D3D11_MULTITHREAD)
+        .map_or(0, |a| a.swap(on as usize, Ordering::AcqRel) as u32)
+}
+unsafe extern "win64" fn mt_get(t: Pv) -> u32 {
+    data_of::<AtomicUsize>(t, D3D11_MULTITHREAD).map_or(0, |a| a.load(Ordering::Acquire) as u32)
+}
+
+const IID_FENCE: Guid = g(
+    0xaffde9d1,
+    0x1df7,
+    0x4bb7,
+    [0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80],
+);
+static FENCE_IIDS: [Guid; 2] = [IID_CHILD, IID_FENCE];
+
+/// `ID3D11Fence`: work completes as it is submitted, so a fence is signalled the moment the
+/// context's `Signal` runs.
+#[repr(C)]
+pub struct Fence {
+    child: Child,
+    value: AtomicU64,
+    /// (value, event) pairs `SetEventOnCompletion` is waiting on.
+    waiters: Mutex<Vec<(u64, usize)>>,
+}
+
+unsafe extern "win64" fn d_create_fence(
+    t: Pv,
+    initial: u64,
+    _flags: u32,
+    iid: *const Guid,
+    out: *mut Pv,
+) -> HRESULT {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    static T: Table = Table::new();
+    let vt = T.get(|| {
+        let mut o = child_methods();
+        o.extend_from_slice(&[
+            ("GetCompletedValue", f_completed as *const () as usize),
+            ("SetEventOnCompletion", f_set_event as *const () as usize),
+        ]);
+        vtable(D3D11_FENCE, &o)
+    });
+    let f = Obj::new(
+        D3D11_FENCE,
+        vt,
+        &FENCE_IIDS,
+        Fence {
+            child: Child::new(t),
+            value: AtomicU64::new(initial),
+            waiters: Mutex::new(Vec::new()),
+        },
+    ) as Pv;
+    let hr = query_into(f, iid, out);
+    release(f);
+    hr
+}
+
+unsafe extern "win64" fn f_completed(t: Pv) -> u64 {
+    data_of::<Fence>(t, D3D11_FENCE).map_or(0, |f| f.value.load(Ordering::Acquire))
+}
+
+unsafe extern "win64" fn f_set_event(t: Pv, value: u64, event: usize) -> HRESULT {
+    let Some(f) = data_of::<Fence>(t, D3D11_FENCE) else {
+        return E_INVALIDARG;
+    };
+    if event == 0 {
+        return S_OK;
+    }
+    let mut w = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    if f.value.load(Ordering::Acquire) >= value {
+        nativ64::handles::set_event(event);
+    } else {
+        w.push((value, event));
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn c_signal(_t: Pv, fence: Pv, value: u64) -> HRESULT {
+    let Some(f) = data_of::<Fence>(fence, D3D11_FENCE) else {
+        return E_INVALIDARG;
+    };
+    let mut w = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    f.value.fetch_max(value, Ordering::AcqRel);
+    let now = f.value.load(Ordering::Acquire);
+    w.retain(|&(v, ev)| {
+        if v <= now {
+            nativ64::handles::set_event(ev);
+            false
+        } else {
+            true
+        }
+    });
+    S_OK
+}
+
+/// Nothing is ever pending, so waiting on a fence returns at once.
+unsafe extern "win64" fn c_wait(_t: Pv, _fence: Pv, _value: u64) -> HRESULT {
+    S_OK
+}
+
 // ----------------------------------------------------------------------------- exports
 
 /// The feature level to create: the first of `levels` that is 11_1 or lower and at least 10_0
@@ -1167,6 +1705,130 @@ mod tests {
             assert_eq!(release(dxgi), 0);
             release(rtv);
             release(tex);
+            release(ctx);
+        }
+    }
+
+    #[test]
+    fn buffers_textures_map_update_and_copy() {
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    7,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx
+                ),
+                S_OK
+            );
+            // buffer of 8 bytes with initial data
+            let init = [1u8, 2, 3, 4, 5, 6, 7, 8];
+            let sd = [init.as_ptr() as usize, 0, 0];
+            let bdesc = [8u32, 0, 1, 0, 0, 0];
+            let cb: unsafe extern "win64" fn(Pv, *const u32, *const usize, *mut Pv) -> HRESULT =
+                std::mem::transmute(slot(dev, 3));
+            let mut buf = std::ptr::null_mut();
+            assert_eq!(cb(dev, bdesc.as_ptr(), sd.as_ptr(), &mut buf), S_OK);
+            let map: unsafe extern "win64" fn(Pv, Pv, u32, u32, u32, *mut u8) -> HRESULT =
+                std::mem::transmute(slot(ctx, 14));
+            let mut m = [0u8; 16];
+            assert_eq!(map(ctx, buf, 0, 2, 0, m.as_mut_ptr()), S_OK);
+            let p = (m.as_ptr() as *const usize).read_unaligned() as *const u8;
+            assert_eq!(std::slice::from_raw_parts(p, 8), &init);
+            // UpdateSubresource of bytes 2..4
+            let upd: unsafe extern "win64" fn(Pv, Pv, u32, *const u32, *const u8, u32, u32) =
+                std::mem::transmute(slot(ctx, 48));
+            let bx = [2u32, 0, 0, 4, 1, 1];
+            upd(ctx, buf, 0, bx.as_ptr(), [9u8, 9].as_ptr(), 0, 0);
+            assert_eq!(std::slice::from_raw_parts(p, 8), &[1, 2, 9, 9, 5, 6, 7, 8]);
+            // 2x2 RGBA8 staging texture: update, copy to another, map the copy
+            let mut desc = [0u32; 11];
+            desc[..6].copy_from_slice(&[2, 2, 1, 1, 28, 1]);
+            desc[7] = 3; // staging
+            desc[9] = 0x30000;
+            let ct2: unsafe extern "win64" fn(Pv, *const u32, *const u8, *mut Pv) -> HRESULT =
+                std::mem::transmute(slot(dev, 5));
+            let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(ct2(dev, desc.as_ptr(), std::ptr::null(), &mut a), S_OK);
+            assert_eq!(ct2(dev, desc.as_ptr(), std::ptr::null(), &mut b), S_OK);
+            let px: Vec<u8> = (1..=16).collect();
+            upd(ctx, a, 0, std::ptr::null(), px.as_ptr(), 8, 0);
+            let copy: unsafe extern "win64" fn(Pv, Pv, Pv) = std::mem::transmute(slot(ctx, 47));
+            copy(ctx, b, a);
+            assert_eq!(map(ctx, b, 0, 1, 0, m.as_mut_ptr()), S_OK);
+            assert_eq!((m.as_ptr().add(8) as *const u32).read_unaligned(), 8);
+            let p = (m.as_ptr() as *const usize).read_unaligned() as *const u8;
+            assert_eq!(std::slice::from_raw_parts(p, 16), &px[..]);
+            // a sub-rectangle copy: texel (1,1) of a into texel (0,0) of b
+            let region: unsafe extern "win64" fn(Pv, Pv, u32, u32, u32, u32, Pv, u32, *const u32) =
+                std::mem::transmute(slot(ctx, 46));
+            region(ctx, b, 0, 0, 0, 0, a, 0, [1u32, 1, 0, 2, 2, 1].as_ptr());
+            assert_eq!(std::slice::from_raw_parts(p, 4), &px[12..16]);
+            release(buf);
+            release(a);
+            release(b);
+        }
+    }
+
+    #[test]
+    fn multithread_and_fences() {
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    7,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx
+                ),
+                S_OK
+            );
+            // ID3D11DeviceContext4 and ID3D11Multithread answer on both objects
+            for o in [dev, ctx] {
+                let mut mt = std::ptr::null_mut();
+                assert_eq!(query_interface(o, &IID_MULTITHREAD, &mut mt), S_OK);
+                let set: unsafe extern "win64" fn(Pv, u32) -> u32 =
+                    std::mem::transmute(slot(mt, 5));
+                let get: unsafe extern "win64" fn(Pv) -> u32 = std::mem::transmute(slot(mt, 6));
+                assert_eq!(set(mt, 1), 0);
+                assert_eq!(get(mt), 1);
+                release(mt);
+            }
+            let mut c4 = std::ptr::null_mut();
+            assert_eq!(query_interface(ctx, &CONTEXT_IIDS[5], &mut c4), S_OK);
+            release(c4);
+            // a fence signalled by the context wakes a waiting event
+            let create: unsafe extern "win64" fn(Pv, u64, u32, *const Guid, *mut Pv) -> HRESULT =
+                std::mem::transmute(slot(dev, 68));
+            let mut fence = std::ptr::null_mut();
+            assert_eq!(create(dev, 5, 0, &IID_FENCE, &mut fence), S_OK);
+            let completed: unsafe extern "win64" fn(Pv) -> u64 =
+                std::mem::transmute(slot(fence, 8));
+            assert_eq!(completed(fence), 5);
+            let ev = nativ64::handles::create_event(None, false, false);
+            let on: unsafe extern "win64" fn(Pv, u64, usize) -> HRESULT =
+                std::mem::transmute(slot(fence, 9));
+            assert_eq!(on(fence, 7, ev as usize), S_OK);
+            assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0x102);
+            let signal: unsafe extern "win64" fn(Pv, Pv, u64) -> HRESULT =
+                std::mem::transmute(slot(ctx, 147));
+            assert_eq!(signal(ctx, fence, 7), S_OK);
+            assert_eq!(completed(fence), 7);
+            assert_eq!(nativ64::handles::wait(&[ev], false, 100), 0);
+            release(fence);
             release(ctx);
         }
     }
