@@ -175,11 +175,11 @@ pub struct Draw<'a> {
     pub ib: Option<(BufSrc, u32, bool)>,
     /// By Vulkan binding.
     pub cbs: Vec<(u32, Option<BufSrc>)>,
-    pub srvs: Vec<(u32, Option<View>)>,
+    pub srvs: Vec<(u32, Bind)>,
     /// Sampler descriptions (D3D11_SAMPLER_DESC words).
     pub smps: Vec<(u32, Option<[u32; 13]>)>,
-    /// Storage images of the pixel stage (`u#`), by binding.
-    pub uavs: Vec<(u32, Option<View>)>,
+    /// Storage images and buffers of the pixel stage (`u#`), by binding.
+    pub uavs: Vec<(u32, Bind)>,
     pub rtvs: Vec<Option<View>>,
     pub dsv: Option<View>,
     /// x, y, w, h, min depth, max depth.
@@ -188,6 +188,22 @@ pub struct Draw<'a> {
     pub blend_factor: [f32; 4],
     pub stencil_ref: u32,
     pub call: Call,
+}
+
+fn general(image_view: vk::ImageView) -> vk::DescriptorImageInfo {
+    vk::DescriptorImageInfo {
+        sampler: vk::Sampler::null(),
+        image_view,
+        image_layout: vk::ImageLayout::GENERAL,
+    }
+}
+
+fn sampler_info_of(sampler: vk::Sampler) -> vk::DescriptorImageInfo {
+    vk::DescriptorImageInfo {
+        sampler,
+        image_view: vk::ImageView::null(),
+        image_layout: vk::ImageLayout::UNDEFINED,
+    }
 }
 
 // ------------------------------------------------------------------------------ formats
@@ -483,6 +499,8 @@ type ComputePipe = (
     [vk::DescriptorSetLayout; 4],
     vk::PipelineLayout,
 );
+type GraphicsPipe = ComputePipe;
+type LayoutKey = (u32, Vec<(u32, u32, u8)>);
 type DummyImage = (
     vk::Image,
     vk::DeviceMemory,
@@ -514,14 +532,13 @@ pub struct DxRender {
     placed: HashMap<(usize, u64), (vk::Buffer, u64)>,
     temps: Vec<(vk::Buffer, vk::DeviceMemory)>,
     dpool: vk::DescriptorPool,
-    set_layouts: [vk::DescriptorSetLayout; 4],
-    layout: vk::PipelineLayout,
+    glayouts: HashMap<LayoutKey, ([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
     sets_used: u32,
     draws: u32,
     images: HashMap<usize, GImg>,
     retired: Retired,
     modules: HashMap<u64, vk::ShaderModule>,
-    pipes: HashMap<PipeKey, Option<vk::Pipeline>>,
+    pipes: HashMap<PipeKey, Option<GraphicsPipe>>,
     samplers: HashMap<[u32; 13], vk::Sampler>,
     compute: HashMap<ComputeKey, Option<ComputePipe>>,
     dummy_storage: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
@@ -608,58 +625,6 @@ impl DxRender {
                     | vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC,
             )?;
-            let mk = |n: u32, ty: vk::DescriptorType, stage_split: u32| {
-                let b: Vec<_> = (0..n)
-                    .map(|i| {
-                        vk::DescriptorSetLayoutBinding::default()
-                            .binding(i)
-                            .descriptor_type(ty)
-                            .descriptor_count(1)
-                            .stage_flags(if i < stage_split {
-                                vk::ShaderStageFlags::VERTEX
-                            } else {
-                                vk::ShaderStageFlags::FRAGMENT
-                            })
-                    })
-                    .collect();
-                vk_try(
-                    "vkCreateDescriptorSetLayout",
-                    d.create_descriptor_set_layout(
-                        &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),
-                        None,
-                    ),
-                )
-            };
-            let set_layouts = [
-                mk(N_CB, vk::DescriptorType::UNIFORM_BUFFER, 14)?,
-                mk(N_TEX, vk::DescriptorType::SAMPLED_IMAGE, 128)?,
-                mk(N_SMP, vk::DescriptorType::SAMPLER, 16)?,
-                {
-                    let b: Vec<_> = (0..8)
-                        .map(|i| {
-                            vk::DescriptorSetLayoutBinding::default()
-                                .binding(i)
-                                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                                .descriptor_count(1)
-                                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                        })
-                        .collect();
-                    vk_try(
-                        "vkCreateDescriptorSetLayout",
-                        d.create_descriptor_set_layout(
-                            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),
-                            None,
-                        ),
-                    )?
-                },
-            ];
-            let layout = vk_try(
-                "vkCreatePipelineLayout",
-                d.create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
-                    None,
-                ),
-            )?;
             let dpool = Self::make_dpool(gpu)?;
             let dummy_sampler = vk_try(
                 "vkCreateSampler",
@@ -686,8 +651,7 @@ impl DxRender {
                 placed: HashMap::new(),
                 temps: Vec::new(),
                 dpool,
-                set_layouts,
-                layout,
+                glayouts: HashMap::new(),
                 sets_used: 0,
                 draws: 0,
                 images: HashMap::new(),
@@ -1491,7 +1455,7 @@ impl DxRender {
         Ok(m)
     }
 
-    fn pipeline(&mut self, d: &Draw) -> Option<vk::Pipeline> {
+    fn pipeline(&mut self, d: &Draw) -> Option<GraphicsPipe> {
         if let Some(p) = self.pipes.get(&d.key) {
             return *p;
         }
@@ -1510,8 +1474,65 @@ impl DxRender {
         p
     }
 
-    fn build_pipeline(&mut self, d: &Draw) -> std::result::Result<vk::Pipeline, String> {
+    /// Descriptor set layouts and pipeline layout for the resources of `sig` (set, binding, kind),
+    /// cached by signature.
+    fn layouts_for(
+        &mut self,
+        sig: &[(u32, u32, u8)],
+        stages: vk::ShaderStageFlags,
+    ) -> std::result::Result<([vk::DescriptorSetLayout; 4], vk::PipelineLayout), String> {
+        let key = (stages.as_raw(), sig.to_vec());
+        if let Some(l) = self.glayouts.get(&key) {
+            return Ok(*l);
+        }
+        let d = &self.gpu.device;
+        let mut layouts = [vk::DescriptorSetLayout::null(); 4];
+        for (set, l) in layouts.iter_mut().enumerate() {
+            let b: Vec<_> = sig
+                .iter()
+                .filter(|s| s.0 == set as u32)
+                .map(|s| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(s.1)
+                        .descriptor_type(match s.2 {
+                            0 => vk::DescriptorType::UNIFORM_BUFFER,
+                            1 => vk::DescriptorType::SAMPLED_IMAGE,
+                            2 => vk::DescriptorType::STORAGE_IMAGE,
+                            3 => vk::DescriptorType::STORAGE_BUFFER,
+                            _ => vk::DescriptorType::SAMPLER,
+                        })
+                        .descriptor_count(1)
+                        .stage_flags(stages)
+                })
+                .collect();
+            // SAFETY: plain layouts; kept for the process.
+            *l = unsafe {
+                d.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),
+                    None,
+                )
+            }
+            .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
+        }
+        // SAFETY: as above.
+        let layout = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                None,
+            )
+        }
+        .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
+        self.glayouts.insert(key, (layouts, layout));
+        Ok((layouts, layout))
+    }
+
+    fn build_pipeline(&mut self, d: &Draw) -> std::result::Result<GraphicsPipe, String> {
         let k = &d.key;
+        let sig = Self::graphics_sig(d);
+        let (layouts, playout) = self.layouts_for(
+            &sig,
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+        )?;
         let topo = topology(k.topo).ok_or("topology")?;
         let vs = self.module(d.vs).map_err(|e| e.to_string())?;
         let ps = match d.ps {
@@ -1650,16 +1671,32 @@ impl DxRender {
             .depth_stencil_state(&ds)
             .color_blend_state(&cb)
             .dynamic_state(&dy)
-            .layout(self.layout)
+            .layout(playout)
             .push_next(&mut ri);
         // SAFETY: every borrowed array outlives the call.
         unsafe {
             self.gpu
                 .device
                 .create_graphics_pipelines(self.gpu.pipeline_cache(), &[info], None)
-                .map(|v| v[0])
+                .map(|v| (v[0], layouts, playout))
                 .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))
         }
+    }
+
+    /// The (set, binding, kind) signature of the resources both stages of a draw declare.
+    fn graphics_sig(d: &Draw) -> Vec<(u32, u32, u8)> {
+        Self::sig_of(&d.vs.uses, d.ps.map_or(&[][..], |p| &p.uses[..]))
+    }
+
+    fn sig_of(vs: &[(u32, u32, u32, bool)], ps: &[(u32, u32, u32, bool)]) -> Vec<(u32, u32, u8)> {
+        let mut sig: Vec<(u32, u32, u8)> = vs
+            .iter()
+            .chain(ps.iter())
+            .map(|u| (u.0, u.1, Self::kind_of(u)))
+            .collect();
+        sig.sort_unstable();
+        sig.dedup_by_key(|u| (u.0, u.1));
+        sig
     }
 
     // -------------------------------------------------------------------------- dummies, samplers
@@ -1869,103 +1906,18 @@ impl DxRender {
             // Only storage images: the viewport is the area.
             extent = (d.viewport[2].max(1.0) as u32, d.viewport[3].max(1.0) as u32);
         }
-        let pipe = self
+        let (pipe, set_layouts, playout) = self
             .pipeline(d)
             .ok_or_else(|| Fail::Skip("pipeline".into()))?;
+        let uses: Vec<(u32, u32, u32, bool)> =
+            d.vs.uses
+                .iter()
+                .chain(d.ps.iter().flat_map(|p| p.uses.iter()))
+                .copied()
+                .collect();
         // Resources.
-        let mut cb_info = Vec::new();
-        for (b, buf) in &d.cbs {
-            let (buffer, off, range) = match buf {
-                Some(s) if s.len > 0 => {
-                    let (bh, off) = self.place(s, 256)?;
-                    (bh, off, (s.len as u64).min(65536).next_multiple_of(16))
-                }
-                _ => {
-                    let (bh, off) = self.dummy_buffer()?;
-                    (bh, off, 65536)
-                }
-            };
-            cb_info.push((
-                *b,
-                vk::DescriptorBufferInfo {
-                    buffer,
-                    offset: off,
-                    range,
-                },
-            ));
-        }
-        let mut img_info = Vec::new();
-        for (b, v) in &d.srvs {
-            let iv = match v {
-                Some(v) => self.view(v, false)?.0,
-                None => {
-                    let (dim, arr) =
-                        d.vs.uses
-                            .iter()
-                            .chain(d.ps.iter().flat_map(|p| p.uses.iter()))
-                            .find(|u| u.0 == 1 && u.1 == *b)
-                            .map(|u| (u.2, u.3))
-                            .unwrap_or((1, false));
-                    self.dummy_view(if dim == 3 { 3 } else { 1 }, arr)?
-                }
-            };
-            img_info.push((
-                *b,
-                vk::DescriptorImageInfo {
-                    sampler: vk::Sampler::null(),
-                    image_view: iv,
-                    image_layout: vk::ImageLayout::GENERAL,
-                },
-            ));
-        }
-        let mut smp_info = Vec::new();
-        for (b, s) in &d.smps {
-            let sm = match s {
-                Some(w) => self.sampler(w)?,
-                None => self.dummy_sampler,
-            };
-            smp_info.push((
-                *b,
-                vk::DescriptorImageInfo {
-                    sampler: sm,
-                    image_view: vk::ImageView::null(),
-                    image_layout: vk::ImageLayout::UNDEFINED,
-                },
-            ));
-        }
-        let mut vbufs = Vec::new();
-        for (slot, b, off) in &d.vbs {
-            let (bh, o) = self.place(b, 16)?;
-            vbufs.push((*slot, bh, o + *off as u64));
-        }
-        let ibuf = match &d.ib {
-            Some((b, off, wide)) => {
-                let (bh, o) = self.place(b, 4)?;
-                Some((bh, o + *off as u64, *wide))
-            }
-            None => None,
-        };
-        if matches!(d.call, Call::Indexed { .. }) && ibuf.is_none() {
-            return Err(Fail::Skip("indexed draw without an index buffer".into()));
-        }
-        let mut uav_info = Vec::new();
-        for (b, v) in &d.uavs {
-            let iv = match v {
-                Some(v) => {
-                    touched.push(v.tex.id);
-                    self.view(v, true)?.0
-                }
-                None => self.dummy_storage_view()?,
-            };
-            uav_info.push((
-                *b,
-                vk::DescriptorImageInfo {
-                    sampler: vk::Sampler::null(),
-                    image_view: iv,
-                    image_layout: vk::ImageLayout::GENERAL,
-                },
-            ));
-        }
+        let (bufs, imgs, vbufs, ibuf, touched_uav) = self.draw_resources(d, &uses)?;
+        touched.extend(touched_uav);
         // Descriptor sets.
         let sets = unsafe {
             vk_try(
@@ -1973,50 +1925,34 @@ impl DxRender {
                 dev.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(self.dpool)
-                        .set_layouts(&self.set_layouts),
+                        .set_layouts(&set_layouts),
                 ),
             )?
         };
         self.sets_used += 4;
-        let cbi: Vec<[vk::DescriptorBufferInfo; 1]> = cb_info.iter().map(|c| [c.1]).collect();
-        let imi: Vec<[vk::DescriptorImageInfo; 1]> = img_info.iter().map(|c| [c.1]).collect();
-        let smi: Vec<[vk::DescriptorImageInfo; 1]> = smp_info.iter().map(|c| [c.1]).collect();
+        let bi: Vec<[vk::DescriptorBufferInfo; 1]> = bufs.iter().map(|b| [b.2]).collect();
+        let ii: Vec<[vk::DescriptorImageInfo; 1]> = imgs.iter().map(|b| [b.3]).collect();
         let mut writes = Vec::new();
-        for (i, c) in cb_info.iter().enumerate() {
+        for (i, b) in bufs.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(sets[0])
-                    .dst_binding(c.0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&cbi[i]),
+                    .dst_set(sets[b.0 as usize])
+                    .dst_binding(b.1)
+                    .descriptor_type(if b.0 == 0 {
+                        vk::DescriptorType::UNIFORM_BUFFER
+                    } else {
+                        vk::DescriptorType::STORAGE_BUFFER
+                    })
+                    .buffer_info(&bi[i]),
             );
         }
-        for (i, c) in img_info.iter().enumerate() {
+        for (i, b) in imgs.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(sets[1])
-                    .dst_binding(c.0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&imi[i]),
-            );
-        }
-        for (i, c) in smp_info.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(sets[2])
-                    .dst_binding(c.0)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&smi[i]),
-            );
-        }
-        let umi: Vec<[vk::DescriptorImageInfo; 1]> = uav_info.iter().map(|c| [c.1]).collect();
-        for (i, c) in uav_info.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(sets[3])
-                    .dst_binding(c.0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&umi[i]),
+                    .dst_set(sets[b.0 as usize])
+                    .dst_binding(b.1)
+                    .descriptor_type(b.2)
+                    .image_info(&ii[i]),
             );
         }
         self.begin()?;
@@ -2079,7 +2015,7 @@ impl DxRender {
             dev.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.layout,
+                playout,
                 0,
                 &sets,
                 &[],
@@ -2158,6 +2094,162 @@ impl DxRender {
         }
         self.draws += 1;
         Ok(())
+    }
+
+    /// Descriptors of a draw by (set, binding): buffers, images and samplers, then the vertex and
+    /// index buffers and the render targets the unordered views write.
+    #[allow(clippy::type_complexity)]
+    fn draw_resources(
+        &mut self,
+        d: &Draw,
+        uses: &[(u32, u32, u32, bool)],
+    ) -> FR<(
+        Vec<(u32, u32, vk::DescriptorBufferInfo)>,
+        Vec<(u32, u32, vk::DescriptorType, vk::DescriptorImageInfo)>,
+        Vec<(u32, vk::Buffer, u64)>,
+        Option<(vk::Buffer, u64, bool)>,
+        Vec<usize>,
+    )> {
+        let mut bufs: Vec<(u32, u32, vk::DescriptorBufferInfo)> = Vec::new();
+        let mut imgs: Vec<(u32, u32, vk::DescriptorType, vk::DescriptorImageInfo)> = Vec::new();
+        let mut touched = Vec::new();
+        for (b, buf) in &d.cbs {
+            let info = match buf {
+                Some(s) if s.len > 0 => {
+                    let (bh, off) = self.place(s, 256)?;
+                    vk::DescriptorBufferInfo {
+                        buffer: bh,
+                        offset: off,
+                        range: (s.len as u64).min(65536).next_multiple_of(16),
+                    }
+                }
+                _ => {
+                    let (bh, off) = self.dummy_buffer()?;
+                    vk::DescriptorBufferInfo {
+                        buffer: bh,
+                        offset: off,
+                        range: 65536,
+                    }
+                }
+            };
+            bufs.push((0, *b, info));
+        }
+        for (set, list) in [(1u32, &d.srvs), (3u32, &d.uavs)] {
+            for (b, r) in list.iter() {
+                let Some(u) = uses.iter().find(|u| u.0 == set && u.1 == *b) else {
+                    continue;
+                };
+                match Self::kind_of(u) {
+                    3 => {
+                        let info = self.storage_buffer_info(r)?;
+                        bufs.push((set, *b, info));
+                    }
+                    2 => {
+                        let view = match r {
+                            Bind::Tex(v) => {
+                                let iv = self.view(v, true)?.0;
+                                touched.push(v.tex.id);
+                                iv
+                            }
+                            _ => self.dummy_storage_view()?,
+                        };
+                        imgs.push((set, *b, vk::DescriptorType::STORAGE_IMAGE, general(view)));
+                    }
+                    _ => {
+                        let iv = match r {
+                            Bind::Tex(v) => self.view(v, false)?.0,
+                            _ => self.dummy_view(if u.2 == 3 { 3 } else { 1 }, u.3)?,
+                        };
+                        imgs.push((set, *b, vk::DescriptorType::SAMPLED_IMAGE, general(iv)));
+                    }
+                }
+            }
+        }
+        for (b, s) in &d.smps {
+            let sm = match s {
+                Some(w) => self.sampler(w)?,
+                None => self.dummy_sampler,
+            };
+            imgs.push((2, *b, vk::DescriptorType::SAMPLER, sampler_info_of(sm)));
+        }
+        // Resources the shaders declare but the title did not bind (hidden counters, unset slots).
+        for u in uses {
+            let kind = Self::kind_of(u);
+            let (set, b) = (u.0, u.1);
+            match kind {
+                3 if !bufs.iter().any(|x| x.0 == set && x.1 == b) => {
+                    let info = self.storage_buffer_info(&Bind::None)?;
+                    bufs.push((set, b, info));
+                }
+                1 | 2 | 4 if !imgs.iter().any(|x| x.0 == set && x.1 == b) => {
+                    let (ty, info) = match kind {
+                        2 => (
+                            vk::DescriptorType::STORAGE_IMAGE,
+                            general(self.dummy_storage_view()?),
+                        ),
+                        1 => (
+                            vk::DescriptorType::SAMPLED_IMAGE,
+                            general(self.dummy_view(if u.2 == 3 { 3 } else { 1 }, u.3)?),
+                        ),
+                        _ => (
+                            vk::DescriptorType::SAMPLER,
+                            sampler_info_of(self.dummy_sampler),
+                        ),
+                    };
+                    imgs.push((set, b, ty, info));
+                }
+                0 if !bufs.iter().any(|x| x.0 == 0 && x.1 == b) => {
+                    let (bh, off) = self.dummy_buffer()?;
+                    bufs.push((
+                        0,
+                        b,
+                        vk::DescriptorBufferInfo {
+                            buffer: bh,
+                            offset: off,
+                            range: 65536,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut vbufs = Vec::new();
+        for (slot, b, off) in &d.vbs {
+            let (bh, o) = self.place(b, 16)?;
+            vbufs.push((*slot, bh, o + *off as u64));
+        }
+        let ibuf = match &d.ib {
+            Some((b, off, wide)) => {
+                let (bh, o) = self.place(b, 4)?;
+                Some((bh, o + *off as u64, *wide))
+            }
+            None => None,
+        };
+        if matches!(d.call, Call::Indexed { .. }) && ibuf.is_none() {
+            return Err(Fail::Skip("indexed draw without an index buffer".into()));
+        }
+        Ok((bufs, imgs, vbufs, ibuf, touched))
+    }
+
+    fn storage_buffer_info(&mut self, r: &Bind) -> FR<vk::DescriptorBufferInfo> {
+        match r {
+            Bind::Buf(s) if s.len > 0 => {
+                let (bh, off) = self.place(s, 256)?;
+                Ok(vk::DescriptorBufferInfo {
+                    buffer: bh,
+                    offset: off,
+                    range: (s.len as u64).next_multiple_of(4),
+                })
+            }
+            _ => {
+                let (bh, off) = self.dummy_buffer()?;
+                Ok(vk::DescriptorBufferInfo {
+                    buffer: bh,
+                    offset: off,
+                    range: 65536,
+                })
+            }
+        }
     }
 
     // -------------------------------------------------------------------------- compute
@@ -2276,44 +2368,10 @@ impl DxRender {
             return *p;
         }
         let built = (|| -> std::result::Result<_, String> {
-            let d = &self.gpu.device;
             let module = self.module(cs).map_err(|e| e.to_string())?;
-            let mut layouts = [vk::DescriptorSetLayout::null(); 4];
-            for (set, l) in layouts.iter_mut().enumerate() {
-                let b: Vec<_> = sig
-                    .iter()
-                    .filter(|s| s.0 == set as u32)
-                    .map(|s| {
-                        vk::DescriptorSetLayoutBinding::default()
-                            .binding(s.1)
-                            .descriptor_type(match s.2 {
-                                0 => vk::DescriptorType::UNIFORM_BUFFER,
-                                1 => vk::DescriptorType::SAMPLED_IMAGE,
-                                2 => vk::DescriptorType::STORAGE_IMAGE,
-                                3 => vk::DescriptorType::STORAGE_BUFFER,
-                                _ => vk::DescriptorType::SAMPLER,
-                            })
-                            .descriptor_count(1)
-                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                    })
-                    .collect();
-                // SAFETY: plain layouts; kept for the process.
-                *l = unsafe {
-                    d.create_descriptor_set_layout(
-                        &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b),
-                        None,
-                    )
-                }
-                .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
-            }
+            let (layouts, layout) = self.layouts_for(&sig, vk::ShaderStageFlags::COMPUTE)?;
             // SAFETY: as above.
             unsafe {
-                let layout = d
-                    .create_pipeline_layout(
-                        &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
-                        None,
-                    )
-                    .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
                 let info = vk::ComputePipelineCreateInfo::default()
                     .stage(
                         vk::PipelineShaderStageCreateInfo::default()
@@ -2322,7 +2380,9 @@ impl DxRender {
                             .name(c"main"),
                     )
                     .layout(layout);
-                let p = d
+                let p = self
+                    .gpu
+                    .device
                     .create_compute_pipelines(self.gpu.pipeline_cache(), &[info], None)
                     .map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))?[0];
                 Ok((p, layouts, layout))
@@ -2781,6 +2841,30 @@ mod tests {
             &px[(4 * 8 + 4) * 4..][..4],
             &[255, 0, 0, 255],
             "pixel at the centre"
+        );
+    }
+
+    #[test]
+    fn graphics_signature_merges_stages_and_kinds() {
+        // set 1: pixel structured buffer (255), vertex texture; set 3: storage image.
+        let vs = [(0, 0, 1, false), (1, 3, 1, false), (1, 3, 1, false)];
+        let ps = [
+            (0, 14, 1, false),
+            (1, 134, 255, false),
+            (2, 16, 1, false),
+            (3, 0, 102, false),
+        ];
+        let sig = DxRender::sig_of(&vs, &ps);
+        assert_eq!(
+            sig,
+            [
+                (0, 0, 0),
+                (0, 14, 0),
+                (1, 3, 1),
+                (1, 134, 3),
+                (2, 16, 4),
+                (3, 0, 2)
+            ]
         );
     }
 

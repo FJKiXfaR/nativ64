@@ -1297,12 +1297,9 @@ unsafe fn issue(t: Pv, call: Call) {
     if let Some(p) = pspv {
         uses.extend(p.uses.iter().copied());
     }
-    if let Some(u) = uses
-        .iter()
-        .find(|u| u.0 > 3 || u.2 == 255 || (u.0 < 3 && u.2 >= 100))
-    {
+    if let Some(u) = uses.iter().find(|u| u.0 > 3) {
         return warn_once(format!(
-            "shaders {:016x}/{:016x} use set {} binding {} (storage buffers and UAVs are not bound yet)",
+            "shaders {:016x}/{:016x} use set {} binding {} (not a D3D11 resource set)",
             vs.hash,
             ps.map_or(0, |p| p.hash),
             u.0,
@@ -1320,18 +1317,30 @@ unsafe fn issue(t: Pv, call: Call) {
             }
             1 => {
                 let (stage, slot) = if b < 128 { (0, b) } else { (1, b - 128) };
-                let v = data_of::<Srv>(s.srv[stage][slot as usize] as Pv, D3D11_SHADERRESOURCEVIEW)
-                    .and_then(|v| view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers));
-                srvs.push((b, v));
+                let bind = match data_of::<Srv>(
+                    s.srv[stage][slot as usize] as Pv,
+                    D3D11_SHADERRESOURCEVIEW,
+                ) {
+                    Some(v) if v.tex != 0 => {
+                        view_of(v.tex, v.fmt, v.dim, v.mip, v.mips, v.layer, v.layers)
+                            .map_or(Bind::None, Bind::Tex)
+                    }
+                    Some(v) if v.buf != 0 => buf_src(v.buf).map_or(Bind::None, Bind::Buf),
+                    _ => Bind::None,
+                };
+                srvs.push((b, bind));
             }
             3 => {
-                let v = data_of::<Uav>(
-                    s.om_uav[(b as usize).min(7)] as Pv,
-                    D3D11_UNORDEREDACCESSVIEW,
-                )
-                .filter(|u| u.tex != 0)
-                .and_then(|u| view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers));
-                uavs.push((b, v));
+                let slot = (if b >= 64 { b - 64 } else { b } as usize).min(7);
+                let bind = match data_of::<Uav>(s.om_uav[slot] as Pv, D3D11_UNORDEREDACCESSVIEW) {
+                    Some(u) if u.tex != 0 && b < 64 => {
+                        view_of(u.tex, u.fmt, u.dim, u.mip, 1, u.layer, u.layers)
+                            .map_or(Bind::None, Bind::Tex)
+                    }
+                    Some(u) if u.buf != 0 && b < 64 => buf_src(u.buf).map_or(Bind::None, Bind::Buf),
+                    _ => Bind::None,
+                };
+                uavs.push((b, bind));
             }
             2 => {
                 let (stage, slot) = if b < 16 { (0, b) } else { (1, b - 16) };
@@ -1413,11 +1422,11 @@ unsafe fn issue(t: Pv, call: Call) {
         scissor,
         vbs.iter().map(|v| (v.0, v.1.len)).collect::<Vec<_>>(),
         cbs.iter().map(|c| (c.0, c.1.map(|x| x.len))).collect::<Vec<_>>(),
-        srvs.iter().map(|c| (c.0, c.1.as_ref().map(|v| (v.tex.w, v.tex.h, v.tex.format)))).collect::<Vec<_>>(),
+        srvs.iter().map(|c| (c.0, match &c.1 { Bind::Tex(v) => Some((v.tex.w, v.tex.h, v.tex.format)), _ => None })).collect::<Vec<_>>(),
         key.blend.rts[0],
         key.depth,
         key.raster,
-        uavs.iter().map(|u| (u.0, u.1.as_ref().map(|v| (v.tex.id, v.tex.w, v.tex.h, v.tex.format)))).collect::<Vec<_>>()
+        uavs.iter().map(|u| (u.0, match &u.1 { Bind::Tex(v) => Some((v.tex.id, v.tex.w, v.tex.h, v.tex.format)), _ => None })).collect::<Vec<_>>()
     ));
     if std::env::var_os("NATIV64_D3D11_LOG").is_some() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1448,7 +1457,7 @@ unsafe fn issue(t: Pv, call: Call) {
                 );
             }
             for (b, v) in &srvs {
-                if let Some(v) = v {
+                if let Bind::Tex(v) = v {
                     let n = v.tex.len;
                     let mid = if n > 64 { n / 2 } else { 0 };
                     eprintln!(
