@@ -249,6 +249,7 @@ pub fn build_all(
     gpu: &Gpu,
     draw: &mut super::draw::DrawState<'_>,
     dir: &Path,
+    on: super::ProgressFn,
 ) -> Result<usize, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut files: Vec<std::path::PathBuf> = entries
@@ -259,9 +260,22 @@ pub fn build_all(
     if draw.bindless().is_none() {
         return Err("no bindless descriptor set".into());
     }
+    let began = std::time::Instant::now();
+    let total = files.len() as u64;
     let mut built = 0usize;
     let mut failed = 0usize;
-    for file in files {
+    for (index, file) in files.into_iter().enumerate() {
+        on(&super::Progress {
+            phase: "pipelines",
+            done: index as u64 + 1,
+            total: Some(total),
+            items: total,
+            translated: built as u64,
+            cached: 0,
+            failed: failed as u64,
+            current: file.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            elapsed: began.elapsed(),
+        });
         let Ok(bytes) = std::fs::read(&file) else {
             continue;
         };

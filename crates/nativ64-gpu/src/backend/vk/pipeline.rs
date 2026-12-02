@@ -238,11 +238,21 @@ impl<'g> Pipelines<'g> {
                 injected: injected(pd.serial),
             };
             let built = compile(gpu, &layouts_of(&shared), &job, formats);
-            if t0.elapsed().as_secs() >= 5 {
+            let built_in = t0.elapsed();
+            super::status::event(
+                "pipeline",
+                &format!(
+                    "{} built in {} ms{}",
+                    pd.serial,
+                    built_in.as_millis(),
+                    if built.is_err() { " (failed)" } else { "" }
+                ),
+            );
+            if built_in.as_secs() >= 5 {
                 eprintln!(
                     "nativ64-gpu: pipeline {} built in {} s (the title waits)",
                     pd.serial,
-                    t0.elapsed().as_secs()
+                    built_in.as_secs()
                 );
             }
             profile::exec_add(profile::Exec::Pipelines, 1);
@@ -263,7 +273,11 @@ impl<'g> Pipelines<'g> {
             if let Some(dir) = Self::pipeline_library() {
                 super::pdump::dump(&dir, pd, rect, formats);
             }
-            self.map.insert(key.clone(), outcome(pd, rect, built));
+            let outcome = outcome(pd, rect, built);
+            if let Outcome::Failed(why) = &outcome {
+                super::status::event("skipped", &format!("{}: {why}", pd.serial));
+            }
+            self.map.insert(key.clone(), outcome);
         }
         self.map.get(&key).expect("just inserted")
     }

@@ -41,6 +41,7 @@ mod rootblock;
 mod sampler;
 pub(crate) mod skiptally;
 mod staging;
+mod status;
 pub(crate) mod subgroup;
 mod swapchain;
 mod textures;
@@ -241,12 +242,13 @@ mod tests {
 /// `NATIV64_DUMP_PIPELINES=<dir>`). Prints the build statistics, including how many of the built
 /// pipelines read their own code (`s_getpc`: the FSPX upscaler/frame-generation programs), and
 /// saves the cache the game then starts warm from.
-pub fn precompile(dir: &std::path::Path) -> std::result::Result<usize, String> {
+pub fn precompile(dir: &std::path::Path, on: ProgressFn) -> std::result::Result<usize, String> {
     let mut gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
-    // Load the cache the title's runs use, so the pipelines built here join it.
+    // Load the cache the title's runs use, so the pipelines built here join it (a rebuild
+    // resumes: the ones already in it are hits).
     gpu.persist_pipelines();
     let mut draw = draw::DrawState::new(&gpu);
-    let built = pdump::build_all(&gpu, &mut draw, dir)?;
+    let built = pdump::build_all(&gpu, &mut draw, dir, on)?;
     pipeline::report_stats();
     gpu.save_pipeline_cache();
     Ok(built)
@@ -274,6 +276,29 @@ pub struct ShaderWarm {
     /// The first failures, as `(what, error)`.
     pub errors: Vec<(String, String)>,
 }
+
+/// What a precompile has done so far, handed to the caller so it can render a progress display
+/// (a fixed panel on a terminal) instead of the periodic log lines.
+pub struct Progress<'a> {
+    /// The phase: `"shaders"` (scanning and translating) or `"pipelines"` (building).
+    pub phase: &'a str,
+    /// Items done and the total when it is known up front (the shader scan counts its files
+    /// first; the pipeline build counts its descriptions).
+    pub done: u64,
+    pub total: Option<u64>,
+    /// Files scanned (shaders) or descriptions seen (pipelines).
+    pub items: u64,
+    pub translated: u64,
+    /// Already in the cache: a resumed item, not new work.
+    pub cached: u64,
+    pub failed: u64,
+    /// What is being worked on now (a file or a pipeline serial), empty when nothing.
+    pub current: &'a str,
+    pub elapsed: std::time::Duration,
+}
+
+/// The progress callback the precompile entry points call.
+pub type ProgressFn<'a> = &'a mut dyn FnMut(&Progress);
 
 /// A translation error with the offsets a corpus-wide tally should not split on: the failing
 /// instruction's `+0x...`, the pipeline's ` at ...` and the chunk number are kept out of the key.
@@ -309,6 +334,7 @@ pub fn precompile_shaders(
     root: &std::path::Path,
     max_file: u64,
     limit: Option<std::time::Duration>,
+    on: ProgressFn,
 ) -> std::result::Result<ShaderWarm, String> {
     use std::io::{Read, Seek, SeekFrom};
     let gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
@@ -318,7 +344,25 @@ pub fn precompile_shaders(
         std::env::set_var("NATIV64_SHADER_CACHE", "1");
     }
     let began = std::time::Instant::now();
-    let mut next_report = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // The scan's progress needs a total: count the files first (a metadata walk, no reads).
+    let mut total = 0u64;
+    {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                } else if meta.is_file() && meta.len() <= max_file {
+                    total += 1;
+                }
+            }
+        }
+    }
+    let mut next_report = std::time::Instant::now();
     let mut w = ShaderWarm::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -330,11 +374,18 @@ pub fn precompile_shaders(
                 return Ok(w);
             }
             if std::time::Instant::now() >= next_report {
-                next_report = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                eprintln!(
-                    "nativ64-precompile: {} file(s), {} container(s) ({} FSPX), {} translated, {} cached, {} failed after {:.0} s",
-                    w.files, w.containers, w.fspx, w.translated, w.cached, w.failed, began.elapsed().as_secs_f32()
-                );
+                next_report = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                on(&Progress {
+                    phase: "shaders",
+                    done: w.files,
+                    total: Some(total),
+                    items: w.containers,
+                    translated: w.translated,
+                    cached: w.cached,
+                    failed: w.failed,
+                    current: "",
+                    elapsed: began.elapsed(),
+                });
             }
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };

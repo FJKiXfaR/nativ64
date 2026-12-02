@@ -395,6 +395,7 @@ pub(super) fn present_timer(frame: u64) -> PresentTimer {
     let last = *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, present_ns)) = last {
         let gap = now.duration_since(at).as_nanos() as u64;
+        super::status::event("frame", &format!("{frame} {:.1} ms", gap as f64 / 1e6));
         if gap >= SLOW_GAP_NS {
             let ms = |ns: u64| ns as f64 / 1e6;
             eprintln!(
