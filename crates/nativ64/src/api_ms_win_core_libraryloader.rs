@@ -349,6 +349,11 @@ win32! {
         }
         known as i32
     }
+    // `FreeLibrary` then `ExitThread`: the caller's code may be in the module, so it never returns.
+    Native fn FreeLibraryAndExitThread(h: usize, code: u32) -> ! {
+        FreeLibrary(h);
+        crate::handles::end_current_thread(code)
+    }
     // Records that the module wants no DLL_THREAD_ATTACH/DETACH call (the base reads it);
     // ERROR_INVALID_HANDLE for an unknown module.
     Native fn DisableThreadLibraryCalls(h: usize) -> i32 {
@@ -397,6 +402,7 @@ mod tests {
             "LoadLibraryW",
             "LoadLibraryA",
             "FreeLibrary",
+            "FreeLibraryAndExitThread",
         ] {
             assert!(crate::lookup("api-ms-win-core-libraryloader-l1-2-0.dll", n).is_some());
             assert!(crate::lookup("kernel32", n).is_some());
