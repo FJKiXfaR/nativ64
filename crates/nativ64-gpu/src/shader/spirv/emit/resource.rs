@@ -3036,6 +3036,11 @@ impl<'a> Tr<'a> {
         // depth compare)
         let samp = &c.inst.srcs[ns - 1];
         let ts = self.t_sampler();
+        // a gather at a level fetches texels itself: the clamp/clamp sampler is what those
+        // fetches reproduce, and an unnormalized address is a texel position, not a fraction
+        // what a gather's texel fetches reproduce of its sampler: the U/V address modes and
+        // whether the coordinates are texel positions
+        let mut fetch = (false, [2u8, 2]);
         let sampler = if loaded(self, samp.first()) {
             let arr = self.sampler_array(cmp);
             let si = self.bits_of(c.srcs[ns - 1][0]);
@@ -3043,13 +3048,17 @@ impl<'a> Tr<'a> {
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {
             let mut desc = SamplerDesc::from_words([*a, *b, *c2, *d]);
-            // the texel fetches of a gather with a level clamp to the edge and scale
-            // normalized coordinates; a table S# is not known here and stays accepted
-            if fetch4 && (desc.address[..2] != [2, 2] || a >> 15 & 1 != 0) {
+            // the texel fetches of a gather with a level clamp to the edge; a table S# is not
+            // known here and stays accepted
+            // the fetches reproduce clamp, wrap and mirror; the mirror-once and border
+            // modes would need the border colour and are refused
+            if fetch4 && (desc.address[0] > 2 || desc.address[1] > 2) {
                 return refuse(&format!(
-                    "{name} with a constant sampler that does not clamp to the edge or reads \
-                     unnormalized coordinates"
+                    "{name} with a constant sampler that does not clamp to the edge"
                 ));
+            }
+            if fetch4 {
+                fetch = (a >> 15 & 1 != 0, [desc.address[0], desc.address[1]]);
             }
             desc.depth = cmp;
             let var = self.static_sampler(desc);
@@ -3095,7 +3104,7 @@ impl<'a> Tr<'a> {
         } else if fetch4 {
             let lod = self.address_f32(addr, m.a16, at_coord, ncoord);
             let word = offset.then(|| self.bits_of(addr[0]));
-            self.gather_at_level(image, &cs, lod, word, chans[0])
+            self.gather_at_level(image, &cs, lod, word, chans[0], fetch)
         } else if gather {
             let comp = self.g.k(chans[0]);
             match texel_offset {
@@ -3182,6 +3191,7 @@ impl<'a> Tr<'a> {
         lod: u32,
         offset: Option<u32>,
         chan: u32,
+        (unnormalized, address): (bool, [u8; 2]),
     ) -> u32 {
         self.g.m.capability(Capability::ImageQuery);
         let tf = self.g.t_f32();
@@ -3217,8 +3227,14 @@ impl<'a> Tr<'a> {
         let base: Vec<u32> = (0..coords.len())
             .map(|k| {
                 let p = if k < 2 {
-                    let s = self.g.op(Op::ConvertSToF, tf, &[size[k]]);
-                    let p = self.g.op(Op::FMul, tf, &[coords[k], s]);
+                    // a normalized coordinate scales by the size; an unnormalized one is
+                    // already a texel position
+                    let p = if unnormalized {
+                        coords[k]
+                    } else {
+                        let s = self.g.op(Op::ConvertSToF, tf, &[size[k]]);
+                        self.g.op(Op::FMul, tf, &[coords[k], s])
+                    };
                     self.g.op(Op::FSub, tf, &[p, half])
                 } else {
                     self.g.op(Op::FAdd, tf, &[coords[k], half])
@@ -3242,7 +3258,39 @@ impl<'a> Tr<'a> {
                             base[k]
                         };
                         let max = self.g.op(Op::ISub, ti, &[size[k], one]);
-                        self.g.ext(ti, GL::SClamp, &[x, zero, max])
+                        if k < 2 {
+                            let size_k = size[k];
+                            let size_k = self.g.op(Op::Bitcast, ti, &[size_k]);
+                            match address[k] {
+                                // wrap: the texel index modulo the size, kept non-negative
+                                0 => {
+                                    let r = self.g.op(Op::SMod, ti, &[x, size_k]);
+                                    let tb = self.g.t_bool();
+                                    let lt = self.g.op(Op::SLessThan, tb, &[r, zero]);
+                                    let fix = self.g.op(Op::IAdd, ti, &[r, size_k]);
+                                    self.g.op(Op::Select, ti, &[lt, fix, r])
+                                }
+                                // mirror: repeat with period 2 * size and fold the upper half
+                                1 => {
+                                    let two = self.g.k(2);
+                                    let twice = self.g.op(Op::IMul, ti, &[size_k, two]);
+                                    let r = self.g.op(Op::SMod, ti, &[x, twice]);
+                                    let tb = self.g.t_bool();
+                                    let lt = self.g.op(Op::SLessThan, tb, &[r, zero]);
+                                    let fix = self.g.op(Op::IAdd, ti, &[r, twice]);
+                                    let r = self.g.op(Op::Select, ti, &[lt, fix, r]);
+                                    let lower = self.g.op(Op::SLessThan, tb, &[r, size_k]);
+                                    let one_k = self.g.k(1);
+                                    let upper = self.g.op(Op::ISub, ti, &[twice, r]);
+                                    let upper = self.g.op(Op::ISub, ti, &[upper, one_k]);
+                                    self.g.op(Op::Select, ti, &[lower, r, upper])
+                                }
+                                // clamp to the edge
+                                _ => self.g.ext(ti, GL::SClamp, &[x, zero, max]),
+                            }
+                        } else {
+                            self.g.ext(ti, GL::SClamp, &[x, zero, max])
+                        }
                     })
                     .collect();
                 let at = self.g.op(Op::CompositeConstruct, tiv, &at);

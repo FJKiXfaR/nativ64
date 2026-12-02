@@ -5643,14 +5643,16 @@ pub(crate) mod stage {
             "image_gather4_l v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE";
         let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x492"), &[cube])));
         assert!(op.contains("on dimension 3"), "{op}");
-        // the fetches clamp to the edge and scale normalized coordinates: a constant S# that
-        // wraps (word 0 0x400) or reads unnormalized coordinates (bit 15) is refused
+        // the fetches reproduce clamp, wrap and mirror (and an unnormalized address is a
+        // texel position); the mirror-once and border modes are refused
         let gather =
             "image_gather4_l v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D";
-        for word0 in ["0x400", "0x8492"] {
-            let (_, op) = refused(&ps_tables(&ps_after(&clamped(word0), &[gather])));
-            assert!(op.contains("does not clamp to the edge"), "{word0}: {op}");
+        for word0 in ["0x400", "0x8492", "0x9"] {
+            let w = translate(&ps_tables(&ps_after(&clamped(word0), &[gather])), None);
+            assert_eq!(count_op(&w, 95), 4, "{word0}"); // OpImageFetch
         }
+        let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x16"), &[gather])));
+        assert!(op.contains("does not clamp to the edge"), "{op}");
         // a table S# is not known at translation: accepted, assumed to clamp
         let table = [
             "s_mov_b32 s9, 0",
@@ -5667,6 +5669,8 @@ pub(crate) mod stage {
         l[2] = match word0 {
             "0x400" => "s_movk_i32 s12, 0x400",
             "0x492" => "s_movk_i32 s12, 0x492",
+            "0x9" => "s_movk_i32 s12, 0x9",
+            "0x16" => "s_movk_i32 s12, 0x16",
             _ => "s_movk_i32 s12, 0x8492",
         };
         l
