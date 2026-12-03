@@ -7383,6 +7383,39 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_lane_count_of_an_entry_mask_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        let region = |inner: &[&'static str]| {
+            let mut lines = vec![
+                "[w64] v_cmp_eq_u32 vcc, 0, v0",
+                "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            ];
+            lines.push(if inner.is_empty() {
+                "s_cbranch_execz 3"
+            } else {
+                "s_cbranch_execz 4"
+            });
+            lines.push(SAMPLE_2D);
+            lines.extend(inner);
+            lines.push("[w64] s_bcnt1_i32_b64 s20, vcc");
+            lines.push("[w64] s_mov_b64 exec, s[10:11]");
+            cs_implicit_sample([4, 4, 1], &lines)
+        };
+        // the mask was fixed before the region: every invocation counts its own bit
+        let t = io::translate_stage_on(&region(&[]), &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        // a mask rebuilt inside the region would read the region's EXEC
+        let p = region(&["[w64] v_cmp_eq_u32 vcc, 0, v0"]);
+        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op);
+                assert!(u.op.contains("BallotCount"), "{}", u.op);
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+    }
+
+    #[test]
     fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
         use crate::shader::spirv::Host;
         let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {

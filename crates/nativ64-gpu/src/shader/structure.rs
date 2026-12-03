@@ -925,6 +925,8 @@ fn writes_memory(i: &Inst) -> bool {
 /// or a first-set-bit lane sees exactly the console's lanes (`Guard::Active` instructions and
 /// `FirstLane` read the console's EXEC bit, not the host's active set). `waterfall_ok`: a
 /// waterfall `v_readfirstlane` reads the invocation's own value and never another lane's.
+/// A lane count (`BallotCount`) of a mask every word of which is defined outside `region`
+/// counts, under `cross_ok`, the bits each invocation fixed before the region.
 /// `whole`: the blocks of `region` every invocation of the group reaches (an entered region
 /// outside the per-lane branches it nests), where a quad read that fetches inactive lanes is
 /// exact (`fetches_inactive_quad`).
@@ -964,6 +966,12 @@ fn wide_blocker(
                                 u,
                                 LaneUse::FirstLane | LaneUse::FirstSet | LaneUse::ReadHostLane
                             ))
+                            || (cross_ok
+                                && *u == LaneUse::BallotCount
+                                && i.srcs[0].iter().all(|s| match s {
+                                    Src::Val(v) => own_bit(f, region, *v, &mut Vec::new()),
+                                    _ => true,
+                                }))
                             || (waterfall_ok && *u == LaneUse::Waterfall)
                             || (matches!(u, LaneUse::Quad { .. })
                                 && whole.contains(&b)
@@ -978,6 +986,45 @@ fn wide_blocker(
         }
     }
     None
+}
+
+/// Whether `v` holds, in every invocation, that invocation's own bit as the console had it
+/// before the region: a value defined outside `region`, or one a scalar instruction (run by
+/// every invocation, never selected by a guard) or a join computes from such values. A vector
+/// write in the region keeps the old value in the lanes the guard turns off, so it is not.
+fn own_bit(f: &Func, region: &[BlockId], v: Val, seen: &mut Vec<Val>) -> bool {
+    if seen.contains(&v) {
+        return true;
+    }
+    seen.push(v);
+    match f.vals[v.0 as usize].def {
+        ValDef::Arg => true,
+        ValDef::Phi { block, index } => {
+            !region.contains(&block)
+                || f.blocks[block].phis[index]
+                    .args
+                    .iter()
+                    .all(|(_, s)| match s {
+                        Src::Val(a) => own_bit(f, region, *a, seen),
+                        _ => true,
+                    })
+        }
+        ValDef::Inst { block, index } => {
+            if !region.contains(&block) {
+                return true;
+            }
+            let i = &f.blocks[block].insts[index];
+            !is_vector(&i.instr)
+                && i.srcs
+                    .iter()
+                    .flatten()
+                    .chain(i.imps.iter().map(|(_, s)| s))
+                    .all(|s| match s {
+                        Src::Val(a) => own_bit(f, region, *a, seen),
+                        _ => true,
+                    })
+        }
+    }
 }
 
 /// A DPP quad read with `fi:1`: the console reads the partner's register whatever its EXEC

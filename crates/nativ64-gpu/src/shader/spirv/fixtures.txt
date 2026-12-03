@@ -1856,3 +1856,5 @@ f004027c	[w64] v_cmp_lt_f32 vcc, 0.5, v2
 02071406	v_add_f32 v10, v2, v3
 2804febe	[w64] s_mov_b64 exec, s[40:41]
 0f0800f80405060a	exp mrt0, v4, v5, v6, v10 done
+8000847d	[w64] v_cmp_eq_u32 vcc, 0, v0
+6a1094be	[w64] s_bcnt1_i32_b64 s20, vcc
