@@ -13,7 +13,9 @@
 //! thread is blocked on that thread ([`waiting`]): the title otherwise runs on, and its
 //! sleeps are not stretched for work it does not wait for. A title thread waiting on an event
 //! that a GPU-thread signal sets ([`arm_gpu_event`], a fence's `SetEventOnCompletion`) is
-//! blocked on that thread too.
+//! blocked on that thread too, and so is one in a short `Sleep` ([`short_sleep`]): a title
+//! that polls for its renderer's frame between `Sleep(1)` calls waits on the GPU thread's
+//! compiles without any object to wait on.
 //!
 //! `NATIV64_STALL_TRACE=1` logs every one-second sleep (`watchdog sleep`): how long the title
 //! was held, how long the GPU thread was busy, and whether the sleep was stretched.
@@ -28,9 +30,28 @@ const STALL: Duration = Duration::from_millis(500);
 /// How much past twice its duration a stretched sleep returns.
 const MARGIN: Duration = Duration::from_millis(100);
 
-/// Whether the stretching is on, from the value of `NATIV64_STALL_SHIM`: only `0` turns it off.
-fn enabled(value: Option<&str>) -> bool {
-    value != Some("0")
+/// What `NATIV64_STALL_SHIM` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// `0`: no stretching.
+    Off,
+    /// The default: sleeps overlapping a stall are stretched.
+    On,
+    /// `force` (diagnostics): every one-second sleep is stretched, so no detector fires.
+    Force,
+}
+
+fn mode_of(value: Option<&str>) -> Mode {
+    match value {
+        Some("0") => Mode::Off,
+        Some("force") => Mode::Force,
+        _ => Mode::On,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| mode_of(std::env::var("NATIV64_STALL_SHIM").ok().as_deref()))
 }
 
 /// The stalls of the process.
@@ -176,6 +197,12 @@ impl Stalls {
     fn waiting(&self) -> Waiting<'_> {
         self.state().change(now(), |s| s.waiters += 1);
         Waiting { stalls: self }
+    }
+
+    /// A short sleep of a title thread, counted as a wait for the GPU thread while it lasts.
+    fn short_sleep(&self, duration: Duration) {
+        let _waiting = self.waiting();
+        thread::sleep(duration);
     }
 
     /// The time, the milliseconds spent in calls up to it, and those of the GPU thread's work.
@@ -372,16 +399,33 @@ pub fn busy() -> Busy<'static> {
 
 /// `thread::sleep(duration)`, stretched past twice `duration` when a stall overlaps it.
 pub(crate) fn sleep(duration: Duration) {
-    static ON: OnceLock<bool> = OnceLock::new();
     static TRACE: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| enabled(std::env::var("NATIV64_STALL_SHIM").ok().as_deref())) {
-        let trace =
-            *TRACE.get_or_init(|| std::env::var("NATIV64_STALL_TRACE").is_ok_and(|v| v == "1"));
-        crate::handles::suspend::blocking(|| {
-            STALLS.sleep_traced(duration, trace);
-        })
-    } else {
+    match mode() {
+        Mode::Off => crate::handles::suspend::blocking(|| thread::sleep(duration)),
+        Mode::On => {
+            let trace =
+                *TRACE.get_or_init(|| std::env::var("NATIV64_STALL_TRACE").is_ok_and(|v| v == "1"));
+            crate::handles::suspend::blocking(|| {
+                STALLS.sleep_traced(duration, trace);
+            })
+        }
+        Mode::Force => crate::handles::suspend::blocking(|| {
+            thread::sleep(duration * 2 + MARGIN);
+        }),
+    }
+}
+
+/// A title thread's `Sleep` shorter than the one-second tick of hang detectors: what a title
+/// polling for work of the GPU thread does between two looks (a main thread waiting for its
+/// renderer's frame with `Sleep(1)`), with no object to wait on. While it lasts the thread
+/// counts as blocked on the GPU thread ([`waiting`]): marked work there holds the title up.
+/// A thread that sleeps for any other reason during such work only makes the detector's
+/// sleeps longer while the work goes on.
+pub(crate) fn short_sleep(duration: Duration) {
+    if mode() == Mode::Off {
         crate::handles::suspend::blocking(|| thread::sleep(duration))
+    } else {
+        crate::handles::suspend::blocking(|| STALLS.short_sleep(duration))
     }
 }
 
@@ -415,10 +459,46 @@ mod tests {
     }
 
     #[test]
-    fn only_zero_turns_the_shim_off() {
-        assert!(enabled(None));
-        assert!(enabled(Some("1")));
-        assert!(!enabled(Some("0")));
+    fn only_zero_turns_the_shim_off_and_force_forces_it() {
+        assert_eq!(mode_of(None), Mode::On);
+        assert_eq!(mode_of(Some("1")), Mode::On);
+        assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("force")), Mode::Force);
+    }
+
+    #[test]
+    fn a_title_polling_with_short_sleeps_waits_on_the_gpu_threads_work() {
+        // a main thread waiting for its renderer's frame: `Sleep(1)` between two looks, while
+        // the GPU thread compiles (the title's hang watchdog fired on a cold cache this way)
+        let stalls = Stalls::new();
+        let nap = STALL * 2;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let poll = |stalls: &Stalls| {
+            while !done.load(SeqCst) {
+                stalls.short_sleep(Duration::from_millis(1));
+            }
+        };
+        // without work on the GPU thread, polling is not a stall
+        thread::scope(|s| {
+            s.spawn(|| poll(&stalls));
+            let t = Instant::now();
+            let stretched = stalls.sleep(nap);
+            let took = t.elapsed();
+            done.store(true, SeqCst);
+            assert!(!stretched && took < nap * 2, "{took:?}");
+        });
+        assert_eq!(stalls.state().waiters, 0);
+        done.store(false, SeqCst);
+        let busy = stalls.busy(true);
+        thread::scope(|s| {
+            s.spawn(|| poll(&stalls));
+            let t = Instant::now();
+            let stretched = stalls.sleep(nap);
+            let took = t.elapsed();
+            done.store(true, SeqCst);
+            assert!(stretched && took >= nap * 2 + MARGIN, "{took:?}");
+        });
+        drop(busy);
     }
 
     #[test]
