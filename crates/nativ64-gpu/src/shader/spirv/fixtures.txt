@@ -203,6 +203,7 @@
 003482be	s_abs_i32 s2, s0
 000106bf	s_cmp_eq_u32 s0, s1
 000107bf	s_cmp_lg_u32 s0, s1
+040507bf	s_cmp_lg_u32 s4, s5
 000102bf	s_cmp_gt_i32 s0, s1
 00010abf	s_cmp_lt_u32 s0, s1
 000103bf	s_cmp_ge_i32 s0, s1
