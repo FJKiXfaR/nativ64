@@ -9798,6 +9798,35 @@ pub(crate) mod stage {
             .as_ref()
     }
 
+    /// Times the driver's compile of a module on the device, with no pipeline cache:
+    /// `NATIV64_SPIRV_RUN=1 NATIV64_COMPILE_SPV=<module.spv> [NATIV64_COMPILE_SUBGROUP=<32|64>]
+    /// cargo test --release -p nativ64-gpu compile_time_of_a_module -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn compile_time_of_a_module() {
+        let Some(g) = device() else { return };
+        let Some(path) = std::env::var_os("NATIV64_COMPILE_SPV") else {
+            return;
+        };
+        let required = std::env::var("NATIV64_COMPILE_SUBGROUP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let bytes = std::fs::read(&path).unwrap();
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let took = g.compile_time(&words, required).unwrap();
+        eprintln!(
+            "compile {:?}: {} words, subgroup {required}: {} ms",
+            path,
+            words.len(),
+            took.as_millis()
+        );
+    }
+
     #[test]
     fn dispatch_writes_the_group_and_thread_ids() {
         let Some(g) = device() else { return };

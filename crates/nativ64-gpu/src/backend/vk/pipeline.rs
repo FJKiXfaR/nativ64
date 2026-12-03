@@ -403,7 +403,9 @@ mod trace {
 /// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
 /// minutes, holding its execute (and the title) the whole time; the upscaler's three wave64
 /// passes that write and read its flags are 4.9 to 7.6 MiB and take 40 to 70 seconds
-/// on their first compilation (subsequent runs use the pipeline cache).
+/// on their first compilation (subsequent runs use the pipeline cache). RADV is no faster:
+/// a 7 MB compute module (1.74M words) took 7 min 14 s on an RX 6950 XT without a cache, and
+/// a 9.3 MB one did not finish in 10 minutes (`compile_time_of_a_module`).
 const MAX_MODULE_WORDS: usize = 2 << 20;
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
