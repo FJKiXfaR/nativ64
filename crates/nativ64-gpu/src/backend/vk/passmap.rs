@@ -737,10 +737,14 @@ impl VkBackend<'_> {
             img.info.format,
             if gpu_owned { "gpu" } else { "host" }
         );
-        if img.info.compressed {
-            self.pm.text(format!("{head}: compressed, not sampled"));
-            return;
-        }
+        // A block-compressed image is looked at as raw blocks, one sampled row per block row:
+        // each block counts as a texel whose 4-byte words are its channels.
+        let compressed = img.info.compressed;
+        let (unit_w, unit_h) = if compressed {
+            (w.div_ceil(4), h.div_ceil(4))
+        } else {
+            (w, h)
+        };
         let depth = img.info.aspect.contains(vk::ImageAspectFlags::DEPTH);
         let bytes = if !depth {
             img.info.bytes
@@ -753,8 +757,12 @@ impl VkBackend<'_> {
             4
         };
         let full = self.pm.full_all || self.pm.full.contains(&pass);
-        let rows = sample_rows(h, full);
-        let stride = (u64::from(w) * u64::from(bytes)).next_multiple_of(u64::from(bytes) * 4);
+        let rows = sample_rows(unit_h, full);
+        let stride = if compressed {
+            u64::from(unit_w) * u64::from(bytes)
+        } else {
+            (u64::from(w) * u64::from(bytes)).next_multiple_of(u64::from(bytes) * 4)
+        };
         let size = stride * rows.len() as u64;
         if size == 0 || self.pm.held + size > MAX_BYTES {
             self.pm.text(format!("{head}: not sampled (byte cap)"));
@@ -783,12 +791,12 @@ impl VkBackend<'_> {
                 },
                 image_offset: vk::Offset3D {
                     x: 0,
-                    y: y as i32,
+                    y: if compressed { 4 * y } else { y } as i32,
                     z,
                 },
                 image_extent: vk::Extent3D {
                     width: w,
-                    height: 1,
+                    height: if compressed { (h - 4 * y).min(4) } else { 1 },
                     depth: 1,
                 },
                 ..Default::default()
@@ -803,7 +811,7 @@ impl VkBackend<'_> {
         };
         global_barrier(d, cb);
         self.pm.held += size;
-        let png = full.then(dir).flatten().map(|dir| {
+        let png = (full && !compressed).then(dir).flatten().map(|dir| {
             dir.join(format!(
                 "frame_{:05}_pass_{pass:04}_{k}.png",
                 self.frames + 1
@@ -815,9 +823,13 @@ impl VkBackend<'_> {
                 chunk,
                 offset,
                 size,
-                format: img.info.format,
+                format: match (compressed, bytes) {
+                    (true, 8) => vk::Format::R32G32_UINT,
+                    (true, _) => vk::Format::R32G32B32A32_UINT,
+                    _ => img.info.format,
+                },
                 bytes,
-                width: w,
+                width: unit_w,
                 rows: rows.len() as u32,
                 stride,
                 png,
