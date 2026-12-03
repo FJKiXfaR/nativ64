@@ -17,6 +17,16 @@
 //! the list. The host copies words `1 .. 4 + LIST_CAP` to a host-visible buffer at the end of
 //! the submission and reads the list after the fence (`Feedback::collect`).
 
+/// Lazy whole-heap textures through GPU sampling feedback (the shaders write the registry
+/// indices they sample) are opt-in: `NATIV64_LAZY_TEX=1`. Without it a live run makes what the
+/// whole-heap shaders may read once a frame (`fill_extras`) and the shaders get no feedback
+/// buffer, as a replay. Unit tests exercise the feedback path.
+pub(super) fn lazy_tex() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test)
+        || *ON.get_or_init(|| std::env::var_os("NATIV64_LAZY_TEX").is_some_and(|v| v != "0"))
+}
+
 use super::bindless::HostBuf;
 use super::{vk_try, Gpu, Result, VkError};
 use ash::vk;

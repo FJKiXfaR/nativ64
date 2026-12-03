@@ -413,7 +413,7 @@ impl<'g> DrawState<'g> {
     /// the view table. Submits once to clear it: called outside any recording.
     pub(super) fn feedback(&mut self) -> Option<&Feedback<'g>> {
         if self.feedback.is_none() {
-            let made = if super::restore::replay_mode() {
+            let made = if super::restore::replay_mode() || !super::feedback::lazy_tex() {
                 None
             } else {
                 self.bindless().map(|b| b.count).and_then(|n| {

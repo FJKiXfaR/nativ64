@@ -1615,7 +1615,7 @@ impl<'g> VkBackend<'g> {
             .is_none_or(|(f, s)| f != self.frames || self.tex.submission - s >= FRAME_SUBMISSIONS);
         // Live, the GPU reports what the whole-heap shaders sample (`want_sampled`); a replay
         // sees one frame and has no later frame to report into, so it makes what they may read.
-        let guess = super::restore::replay_mode();
+        let guess = super::restore::replay_mode() || !super::feedback::lazy_tex();
         if guess && due && !self.tex.whole.is_empty() {
             self.tex.extras_at = Some((self.frames, self.tex.submission));
             let indices = super::residency::heap_indices(&self.tex.whole);
