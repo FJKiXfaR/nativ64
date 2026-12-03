@@ -75,6 +75,23 @@ fn sample_rows(h: u32, full: bool) -> Vec<u32> {
         .collect()
 }
 
+/// A mip `w` x `h` texels in blocks of 4x4 (the edge ones included).
+fn block_dims(w: u32, h: u32) -> (u32, u32) {
+    (w.div_ceil(4), h.div_ceil(4))
+}
+
+/// What a sampled block-compressed image holds, byte-wise, like a buffer line.
+fn block_summary(data: &[u8]) -> String {
+    let n = data.len();
+    match data.iter().filter(|&&x| x != 0).count() {
+        0 => format!("ALL ZERO ({n} bytes looked at)"),
+        z => {
+            let hex: String = data.iter().take(8).map(|x| format!("{x:02x}")).collect();
+            format!("nonzero bytes {z}/{n}, first {hex}")
+        }
+    }
+}
+
 /// Which channels of one texel are not zero (bit 0 is the first in memory order).
 fn channels(format: vk::Format, t: &[u8]) -> (u32, u32) {
     use vk::Format as F;
@@ -253,6 +270,8 @@ struct Sample {
     rows: u32,
     stride: u64,
     png: Option<PathBuf>,
+    /// Block-compressed: `width` and `rows` count blocks and `bytes` is one block.
+    compressed: bool,
 }
 
 /// A run of draws on the same attachments.
@@ -738,7 +757,76 @@ impl VkBackend<'_> {
             if gpu_owned { "gpu" } else { "host" }
         );
         if img.info.compressed {
-            self.pm.text(format!("{head}: compressed, not sampled"));
+            let full = self.pm.full_all || self.pm.full.contains(&pass);
+            let (bw, bh) = block_dims(w, h);
+            let block = img.info.bytes;
+            let rows = sample_rows(bh, full);
+            let stride = u64::from(bw) * u64::from(block);
+            let size = stride * rows.len() as u64;
+            if size == 0 || self.pm.held + size > MAX_BYTES {
+                self.pm.text(format!("{head}: not sampled (byte cap)"));
+                return;
+            }
+            let Some((chunk, offset, buffer)) = self.sample_space(size) else {
+                self.pm.text(format!("{head}: no buffer"));
+                return;
+            };
+            let z = (mip_size(img.depth, mip) / 2) as i32;
+            // One row of blocks per region; the last one may be cut by the image edge.
+            let regions: Vec<vk::BufferImageCopy> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, &by)| vk::BufferImageCopy {
+                    buffer_offset: offset + stride * i as u64,
+                    buffer_row_length: bw * 4,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip,
+                        base_array_layer: layer,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D {
+                        x: 0,
+                        y: (by * 4) as i32,
+                        z,
+                    },
+                    image_extent: vk::Extent3D {
+                        width: w,
+                        height: (h - by * 4).min(4),
+                        depth: 1,
+                    },
+                })
+                .collect();
+            self.end_rendering(d, cb);
+            global_barrier(d, cb);
+            // SAFETY: as for an uncompressed image below; the buffer holds `size` bytes.
+            unsafe {
+                d.cmd_copy_image_to_buffer(
+                    cb,
+                    img.image,
+                    vk::ImageLayout::GENERAL,
+                    buffer,
+                    &regions,
+                )
+            };
+            global_barrier(d, cb);
+            self.pm.held += size;
+            self.pm.lines.push(Line::Image(
+                head,
+                Sample {
+                    chunk,
+                    offset,
+                    size,
+                    format: img.info.format,
+                    bytes: block,
+                    width: bw,
+                    rows: rows.len() as u32,
+                    stride,
+                    png: None,
+                    compressed: true,
+                },
+            ));
             return;
         }
         let depth = img.info.aspect.contains(vk::ImageAspectFlags::DEPTH);
@@ -821,6 +909,7 @@ impl VkBackend<'_> {
                 rows: rows.len() as u32,
                 stride,
                 png,
+                compressed: false,
             },
         ));
     }
@@ -1135,10 +1224,14 @@ impl VkBackend<'_> {
                                     .collect();
                                 d.unmap_memory(c.memory);
                                 let texels = u64::from(s.width) * u64::from(s.rows);
-                                text = format!(
-                                    "{head}: {}",
-                                    summary(s.format, s.bytes, &tight, texels)
-                                );
+                                text = if s.compressed {
+                                    format!("{head}: {}", block_summary(&tight))
+                                } else {
+                                    format!(
+                                        "{head}: {}",
+                                        summary(s.format, s.bytes, &tight, texels)
+                                    )
+                                };
                                 if let Some(path) = &s.png {
                                     png_of(path, s, &tight);
                                 }
@@ -1268,6 +1361,21 @@ mod tests {
         assert!(parse_full("").is_empty());
         let f = parse_full("12, 40\n7");
         assert_eq!(f, HashSet::from([7, 12, 40]));
+    }
+
+    #[test]
+    fn block_geometry() {
+        assert_eq!(block_dims(1, 1), (1, 1));
+        assert_eq!(block_dims(4, 8), (1, 2));
+        assert_eq!(block_dims(2049, 5), (513, 2));
+        assert_eq!(block_summary(&[0; 16]), "ALL ZERO (16 bytes looked at)");
+        let mut b = [0u8; 16];
+        b[1] = 0xab;
+        b[9] = 1;
+        assert_eq!(
+            block_summary(&b),
+            "nonzero bytes 2/16, first 00ab000000000000"
+        );
     }
 
     #[test]
