@@ -1784,3 +1784,14 @@ fbff86bf	s_cbranch_vccz -5
 219e0b90	s_lshr_b32 s11, s33, 30
 20810a80	s_add_u32 s10, s32, 1
 18810a80	s_add_u32 s10, s24, 1
+# Workgroup-uniform first-lane tests (LLVM gfx1013).
+020488be	s_mov_b64 s[8:9], s[2:3]
+ff02047e4d000000	v_mov_b32 v2, 77
+6a248abe	s_and_saveexec_b64 s[10:11], vcc
+000034d807020000	ds_write_b32 v7, v2
+0a04febe	s_mov_b64 exec, s[10:11]
+8500827d	[w64] v_cmp_lt_u32 vcc, 5, v0
+82000c34	v_lshlrev_b32 v6, 2, v0
+070086bf	s_cbranch_vccz 7
+7e808a85	[w64] s_cselect_b64 s[10:11], exec, 0
+7e0aea87	[w64] s_and_b64 vcc, exec, s[10:11]

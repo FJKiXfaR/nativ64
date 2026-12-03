@@ -27,7 +27,8 @@ mod lds;
 mod uniform;
 mod wave;
 pub use dependence::{
-    console_exchanges, wave_dependence, wave_exchanges, workgroup_flow, WaveDependence,
+    console_exchanges, promote_uniform_first_lanes, wave_dependence, wave_exchanges,
+    workgroup_flow, WaveDependence,
 };
 use uniform::narrows;
 pub use uniform::{Dom, ExecClass, LaneUse};

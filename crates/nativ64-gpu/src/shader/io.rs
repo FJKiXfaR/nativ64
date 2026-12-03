@@ -874,6 +874,7 @@ pub fn prepare_stage_wave(
         st.thread_ids = (0..io.thread_ids.min(3))
             .map(|a| (a, io.group[a as usize].saturating_sub(1)))
             .collect();
+        structure::promote_uniform_first_lanes(func, st);
     }
     let group_lanes = match &rec.data {
         StageData::Compute(c) => Some(c.group.iter().product()),

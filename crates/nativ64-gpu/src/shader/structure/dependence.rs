@@ -234,6 +234,11 @@ fn lane_equal_values(f: &Func, s: &Structured) -> Vec<bool> {
 /// Start optimistically so constant-initialized scalar loop counters can be proved by
 /// induction. Remove varying values and the regions their branches control to a fixpoint.
 pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
+    workgroup_uniform(f, s).0
+}
+
+/// `workgroup_flow`, with the values every invocation of the workgroup holds the same of.
+pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
     let pdom = post_idoms(f);
     let mut values = vec![true; f.vals.len()];
     let mut blocks = vec![true; f.blocks.len()];
@@ -341,13 +346,16 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                     let lds_read =
                         lds_clean.contains(&(block, index)) || super::uniform::is_sampled_load(i);
                     // A scalar operation writing a lane mask (VCC / EXEC, or a bitwise one on 64
-                    // bits) combines its operands' bit n; so does any operation whose result is a
+                    // bits, a plain copy excepted: a pair of uniform dwords, a 64-bit address,
+                    // stays uniform, and an operation that takes it as a mask checks it itself)
+                    // combines its operands' bit n; so does any operation whose result is a
                     // mask, except a compare, whose bit n is that of the lane's own operands.
                     let mask_scalar = scalar_alu
                         && (i.dsts.iter().any(|(r, v)| {
                             s.masks.is_mask(*v)
                                 || matches!(r, Reg::VccLo | Reg::VccHi | Reg::ExecLo | Reg::ExecHi)
                         }) || (name.ends_with("_b64")
+                            && !name.starts_with("s_mov_")
                             && (bitwise_mask_op(i) || name.starts_with("s_bfm_"))));
                     let mask = mask_scalar || i.dsts.iter().any(|(_, v)| s.masks.is_mask(*v));
                     // the old value of a written VGPR is only read by the lanes EXEC leaves out:
@@ -359,7 +367,11 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                             .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
                             .peekable();
                         execs.peek().is_some()
-                            && execs.all(|(_, a)| matches!(a, Src::Val(v) if full[v.0 as usize]))
+                            && execs.all(|(_, a)| match a {
+                                Src::Val(v) => full[v.0 as usize],
+                                Src::Const(c) => *c == u32::MAX,
+                                _ => false,
+                            })
                     };
                     let old_ok = |r: &Reg, a: &Src, values: &[bool]| {
                         matches!(r, Reg::V(_)) && (all_lanes || matches!(a, Src::Undef))
@@ -444,7 +456,33 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
             }
         }
         if !changed {
-            return blocks;
+            return (blocks, values);
+        }
+    }
+}
+
+/// A `v_readfirstlane` whose source every invocation of the workgroup holds the same value
+/// of reads that value whichever lane is first: a copy, which needs no exchange between the
+/// halves of a wave. A copy's result is uniform in turn, so the promotion runs to a fixed
+/// point.
+pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
+    loop {
+        let (_, values) = workgroup_uniform(f, s);
+        let mut promote = Vec::new();
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if s.masks.lanes.get(&inst.instr.at) == Some(&LaneUse::FirstLane)
+                && inst.instr.name() == "v_readfirstlane_b32"
+                && matches!(inst.srcs.first().and_then(|a| a.first()),
+                    Some(Src::Val(v)) if values[v.0 as usize])
+            {
+                promote.push(inst.instr.at);
+            }
+        }
+        if promote.is_empty() {
+            return;
+        }
+        for at in promote {
+            s.masks.lanes.insert(at, LaneUse::Copy);
         }
     }
 }
