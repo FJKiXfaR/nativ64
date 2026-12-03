@@ -827,9 +827,11 @@ read them. Render target and depth views are the exception: D3D12 consumes them 
 `OMSetRenderTargets` / `Clear*View`, and a title may overwrite those descriptors right after, so
 the recorder reads them then and stores the records in the command (`views`, `depth_view`,
 `view`). What the title cannot observe through a fence is ordered by draining the queue first:
-`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
-have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
-empty queue starved the title in its first run), then maps.
+`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items its queue submitted
+before it have run, and the item the GPU thread is running (sequence numbers, not an empty queue,
+which the render thread keeps filling: waiting for an empty queue starved the title in its first
+run), then maps. It does not wait for other queues' waiting items: a held one would block the
+title thread until the valve, every frame.
 
 Holds: items carry their queue, and the GPU thread serves the oldest item that is the oldest of
 its queue (per-queue order never changes) and ready. The title's lists contain
@@ -846,7 +848,7 @@ do not wake it). Safety valve: an item blocked 2 s with nothing else runnable ru
 100 forcings); `hold #n: queue .. waits [..], ran after N ms, released by ..` logs the first 20
 holds that resolved, then every 1000th (`NATIV64_WAIT_TRACE` logs them all, and every forcing).
 The releaser is the item that completed since the last check, or the CPU when none did. A hold
-only delays a submission: no semaphore waits on the GPU, so a hold cannot hang it. `drain` waits by
+only delays a submission: no semaphore waits on the GPU, so a hold cannot hang it. A drain waits by
 sequence number, since items no longer run in push order.
 
 Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are

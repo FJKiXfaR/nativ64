@@ -221,12 +221,14 @@ fn page_failure(slot: usize, what: std::fmt::Arguments) {
 ///
 /// `pool` is a `RegisterPagePoolX` handle or the pool's address (the first call logs it raw).
 ///
-/// Queue-ordered: the work submitted before it is replayed first (the GPU thread is drained),
-/// then the pages are mapped on the calling thread.
+/// Queue-ordered: the work this queue submitted before it is replayed first, as is what the GPU
+/// thread is running; then the pages are mapped on the calling thread. Other queues' waiting
+/// work is not waited for (a held item would block this thread until the valve).
 ///
-/// shortcut: work other threads submit meanwhile may replay before the remap, not after it.
+/// shortcut: work other queues have queued, or submit meanwhile, may replay after the remap or
+/// before it.
 unsafe extern "win64" fn copy_page_mappings_batch_x(
-    _this: *mut c_void,
+    this: *mut c_void,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -247,7 +249,7 @@ unsafe extern "win64" fn copy_page_mappings_batch_x(
         return E_INVALIDARG;
     }
     // queue-ordered: the earlier submissions see the old mappings
-    backend::worker::drain();
+    backend::worker::drain(this as usize);
     let base = resource::page_pool_address(pool).unwrap_or(pool);
     for b in std::slice::from_raw_parts(batches, count as usize) {
         if b.count == 0 {

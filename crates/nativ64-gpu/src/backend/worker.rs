@@ -66,11 +66,11 @@ fn released_by(before: u64, now: u64, last: &str) -> String {
 
 struct State<W> {
     items: VecDeque<Item<W>>,
-    /// Sequence numbers of the items being run.
-    running: Vec<u64>,
+    /// Sequence number and queue of the items being run.
+    running: Vec<(u64, usize)>,
     /// Presents queued or running.
     presents: usize,
-    /// The next sequence number: `drain` waits for the items below the value it saw, not for
+    /// The next sequence number: a drain waits for items below the value it saw, not for
     /// an empty queue, which other threads may keep filling. Items do not run in push order.
     pushed: u64,
     /// Since when nothing was runnable though items are queued.
@@ -163,12 +163,22 @@ impl<W> Fifo<W> {
         self.cv.notify_all();
     }
 
-    /// Waits until every item pushed before the call has run (not for later ones).
-    pub(crate) fn drain(&self) {
+    /// Waits until the items `queue` pushed before the call have run, and the items being run
+    /// at the call. Not for later items, nor for what other queues have waiting: their holds
+    /// may last until the caller goes on.
+    pub(crate) fn drain(&self, queue: usize) {
         let mut s = self.lock();
         let target = s.pushed;
+        let at_call: Vec<u64> = s.running.iter().map(|r| r.0).collect();
         let mut held = None;
-        while s.items.iter().any(|i| i.seq < target) || s.running.iter().any(|&q| q < target) {
+        while s
+            .items
+            .iter()
+            .any(|i| i.seq < target && (self.queue)(&i.w) == queue)
+            || s.running
+                .iter()
+                .any(|&(n, q)| at_call.contains(&n) || (n < target && q == queue))
+        {
             held.get_or_insert_with(nativ64::stall::waiting);
             s = self.wait(s);
         }
@@ -224,7 +234,7 @@ impl<W> Fifo<W> {
                             );
                         }
                     }
-                    s.running.push(it.seq);
+                    s.running.push((it.seq, (self.queue)(&it.w)));
                     break (it.w, it.seq);
                 }
                 let since = *s.blocked_since.get_or_insert_with(Instant::now);
@@ -241,7 +251,7 @@ impl<W> Fifo<W> {
                         );
                     }
                     let it = s.items.pop_front().expect("items is not empty");
-                    s.running.push(it.seq);
+                    s.running.push((it.seq, (self.queue)(&it.w)));
                     break (it.w, it.seq);
                 }
                 s = self
@@ -255,7 +265,7 @@ impl<W> Fifo<W> {
         let name = (self.name)(&w);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w)));
         let mut s = self.lock();
-        s.running.retain(|&q| q != seq);
+        s.running.retain(|r| r.0 != seq);
         s.done += 1;
         s.last = name;
         if present {
@@ -558,10 +568,10 @@ pub unsafe fn wait(queue: usize, fence: *mut c_void, value: u64) {
     submit(Work::Wait(queue, fence as usize, value));
 }
 
-/// Waits until every item submitted before the call has completed.
-pub fn drain() {
+/// Waits until the items `queue` submitted before the call have completed, and what is running.
+pub fn drain(queue: usize) {
     if let Some(q) = fifo() {
-        q.drain();
+        q.drain(queue);
     }
 }
 
@@ -576,7 +586,7 @@ mod tests {
 
     /// Items are `(id, present, queue, gate)`: ready once `GATES[gate]` is set (255: always).
     type T = (u32, bool, usize, usize);
-    static GATES: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+    static GATES: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
 
     fn t(id: u32, present: bool) -> T {
         (id, present, 0, 255)
@@ -611,7 +621,7 @@ mod tests {
         for id in 0..5 {
             q.push(t(id, false));
         }
-        q.drain();
+        q.drain(0);
         assert_eq!(*done.lock().unwrap(), vec![0, 1, 2, 3, 4]);
         server.join().unwrap();
     }
@@ -624,7 +634,7 @@ mod tests {
         let drainer = {
             let (q, drained) = (q.clone(), drained.clone());
             std::thread::spawn(move || {
-                q.drain();
+                q.drain(0);
                 drained.store(1, Ordering::SeqCst);
             })
         };
@@ -676,7 +686,7 @@ mod tests {
             "the panic is reported"
         );
         assert!(q.serve_one(&mut |(id, ..)| seen.push(id)));
-        q.drain();
+        q.drain(0);
         assert_eq!(seen, vec![1]);
         // the panicked present no longer counts as in flight: another one is queued at once
         q.push(t(2, true));
@@ -771,7 +781,7 @@ mod tests {
         let drainer = {
             let (q, drained) = (q.clone(), drained.clone());
             std::thread::spawn(move || {
-                q.drain();
+                q.drain(1);
                 drained.store(true, Ordering::SeqCst);
             })
         };
@@ -781,6 +791,43 @@ mod tests {
         q.serve_one(&mut |(id, ..)| seen.push(id));
         drainer.join().unwrap();
         assert_eq!(seen, vec![2, 1]);
+    }
+
+    #[test]
+    fn drain_leaves_the_held_items_of_other_queues_but_waits_for_what_runs() {
+        let q = fifo(|| 2);
+        q.push((1, false, 1, 5)); // gate 5 is never set
+        q.push((2, false, 2, 255));
+        let server = {
+            let q = q.clone();
+            std::thread::spawn(move || {
+                q.serve_one(&mut |_| {
+                    while !GATES[6].load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            })
+        };
+        while q.lock().running.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // queue 3 has nothing queued, but item 2 is running
+        let drained = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let (q, drained) = (q.clone(), drained.clone());
+            std::thread::spawn(move || {
+                q.drain(3);
+                drained.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!drained.load(Ordering::SeqCst), "item 2 is running");
+        GATES[6].store(true, Ordering::SeqCst);
+        drainer.join().unwrap();
+        assert!(server.join().unwrap());
+        // queue 1's item is still held: only queue 1 would wait for it
+        q.drain(2);
+        assert_eq!(q.lock().items.len(), 1);
     }
 
     fn wait(address: u64) -> Command {
