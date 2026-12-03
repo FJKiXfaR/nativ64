@@ -683,6 +683,25 @@ fn slot_contiguous(
     Some(contiguous)
 }
 
+/// The end of the consecutive pages from `at`'s on that view the pool, at most `max` bytes after
+/// its page (rounded up to a page); None when `at` is not in a pool page of device memory.
+pub fn pool_run_end(at: usize, max: usize) -> Option<usize> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    if p.chunks.is_empty() {
+        return None;
+    }
+    run_end_in(&p.views, at, max)
+}
+
+fn run_end_in(views: &crate::fx::HashMap<usize, usize>, at: usize, max: usize) -> Option<usize> {
+    let first = at & !(PHYSICAL_PAGE - 1);
+    let pages = (first..first + max)
+        .step_by(PHYSICAL_PAGE)
+        .take_while(|a| views.contains_key(a))
+        .count();
+    (pages > 0).then_some(first + pages * PHYSICAL_PAGE)
+}
+
 /// Profile counter (`NATIV64_PROFILE`): the GPU translates `len` bytes at `at`; a `len` of 1
 /// is a pointer of unknown length. Ranges that do not start in the pool are ignored.
 pub fn note_gpu_access(at: usize, len: usize) {
@@ -1970,6 +1989,20 @@ mod tests {
         assert_eq!(f.take(CHUNK_SLOTS), None);
         assert_eq!(f.take_longest(3), Some((20, 3)));
         assert_eq!(f.total(), CHUNK_SLOTS - 23 + 2);
+    }
+
+    #[test]
+    fn a_pool_run_ends_at_the_first_page_without_a_view() {
+        const P: usize = PHYSICAL_PAGE;
+        let base = 0x7000_0000_0000usize;
+        // scattered slots are one run; page 3 views nothing
+        let views: crate::fx::HashMap<usize, usize> = [(0, 9), (1, 4), (2, 70), (4, 5)]
+            .map(|(i, s)| (base + i * P, s))
+            .into_iter()
+            .collect();
+        assert_eq!(run_end_in(&views, base + 0x40, 8 * P), Some(base + 3 * P));
+        assert_eq!(run_end_in(&views, base + 0x40, 2 * P), Some(base + 2 * P));
+        assert_eq!(run_end_in(&views, base + 3 * P, 8 * P), None);
     }
 
     #[test]

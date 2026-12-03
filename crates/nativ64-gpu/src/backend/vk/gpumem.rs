@@ -26,6 +26,7 @@
 //! `Translated::memory_addresses`).
 
 use super::{log_once, profile, Gpu, HostBuffer};
+use crate::fx::HashMap;
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +73,11 @@ pub struct Mapped {
     /// The device address of the same byte.
     pub address: vk::DeviceAddress,
 }
+
+/// The bytes after a root descriptor's address made reachable in pool memory of the device (cut
+/// where the pool's views end): nothing is pinned for them, and a shader that reads past what is
+/// reachable hangs the GPU. The first title reads a 2.3 MB buffer through one.
+const POOL_ROOT_SPAN: usize = 8 << 20;
 
 /// The most `prepare` merges into one import: windows that only touch (no overlap) stop
 /// merging there. Overlapping windows (an access running past its window) always merge.
@@ -285,6 +291,9 @@ pub struct GpuMemory<'g> {
     refused: BTreeSet<(usize, usize)>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
+    /// Per pool page a span was asked from, the end of what it may reach (the remap gate keeps the
+    /// pool's views as they are during a submission).
+    pool_runs: HashMap<usize, usize>,
     /// Submissions that synced.
     epoch: u64,
     /// The ranges the last `sync` saw changed (the placed images over them go too).
@@ -309,6 +318,7 @@ impl<'g> GpuMemory<'g> {
             imports: BTreeMap::new(),
             refused: BTreeSet::new(),
             retired: Vec::new(),
+            pool_runs: HashMap::default(),
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
@@ -446,6 +456,7 @@ impl<'g> GpuMemory<'g> {
         // a replaced import goes now: what was translated into it (view records) has another
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
+        self.pool_runs.clear();
         let Carried {
             dropped: carried_drops,
             changed: carried_changes,
@@ -560,6 +571,17 @@ impl<'g> GpuMemory<'g> {
         let (at, end) = bounds(va, span)?;
         if span <= 1 {
             return self.translate(va, 1);
+        }
+        if crate::xmem::chunked() {
+            let page = at & !0xffff;
+            let run = match self.pool_runs.get(&page) {
+                Some(&e) => Some(e),
+                None => crate::xmem::pool_run_end(at, POOL_ROOT_SPAN),
+            };
+            if let Some(end) = run {
+                self.pool_runs.insert(page, end);
+                return self.translate(va, (end - at) as u64);
+            }
         }
         // the common case: an import already holds the span
         if let Some(m) = self.hit(at, end) {
@@ -1675,6 +1697,12 @@ mod tests {
             assert_eq!(word(base2 + i * P + 0x4c), 0xB000 + i as u32, "page {i}");
         }
         assert_eq!(m.imports(), 2, "the pages hit the sparse import");
+        // a span of unknown length reaches the last page that views the pool, not past it, and
+        // is the whole run even when it is longer than the pages left
+        let at = base2 as u64 + 0x40;
+        m.translate_span(at, 1 << 20)
+            .expect("a span cut at the end of the run");
+        assert_eq!(m.reach(at), (4 * P - 0x40) as u64);
         // a range that runs from the pool into a page it does not hold is refused, not a hole
         let three = alloc(3).expect("3 pages");
         let base3 = reserve(3);

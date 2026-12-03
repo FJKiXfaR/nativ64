@@ -1838,6 +1838,9 @@ it says otherwise.
      descriptor no size, so the backend imports `ROOT_DESCRIPTOR_SPAN` (1 MiB, cut at the end of the
      committed run) from its address, written by the title or not (`GpuMemory::translate_span`): a
      buffer only the GPU writes would otherwise be imported for one page and a fill past it fault.
+     In a pool in device memory the span is 8 MiB (`POOL_ROOT_SPAN`) cut where the pool's views
+     end: the first title reads a 2.3 MB buffer through a root descriptor, and a read past the
+     span hangs RADV. A longer buffer still would.
    * Images: `image_sample`, `_l`, `_lz`, dmask any, dims 1D, 2D, 3D, cube, 2D array. The T#
      must be `Loaded`: `textures[index]` (`OpTypeImage` f32 per dimension, `UniformConstant`
      runtime array, set 0 binding 0, one variable per dimension aliasing the binding, `NonUniform`
