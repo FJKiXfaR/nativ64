@@ -354,8 +354,8 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         ),
         Some(w) => {
             let (ty, first, layers) = match w[1] {
-                1 => (vk::ImageViewType::TYPE_1D, 0, 1),
-                2 => (vk::ImageViewType::TYPE_1D_ARRAY, w[6], w[7]),
+                2 => (vk::ImageViewType::TYPE_1D, 0, 1),
+                3 => (vk::ImageViewType::TYPE_1D_ARRAY, w[6], w[7]),
                 4 => (vk::ImageViewType::TYPE_2D, 0, 1),
                 5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 8 => (vk::ImageViewType::TYPE_3D, 0, 1),
@@ -2324,8 +2324,8 @@ mod tests {
         let target = texture(16, 8, 28, TARGET);
         let handle = rtv(target);
         let t1 = table();
-        // a 1D view: dimension 1, mip 0, one mip
-        srv(tex, Some([28, 1, 0x1688, 0, 0, 1, 0, 0, 0, 0]), t1 + 0x20);
+        // a 1D view: dimension 2, mip 0, one mip
+        srv(tex, Some([28, 2, 0x1688, 0, 0, 1, 0, 0, 0, 0]), t1 + 0x20);
         let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
         l.extend(textured_draw(pipe, handle, t1));
         b.execute(&[l]);
@@ -2335,6 +2335,32 @@ mod tests {
             .views
             .keys()
             .any(|k| k[0] == vk::ImageViewType::TYPE_1D.as_raw() as u32));
+    }
+
+    #[test]
+    fn a_one_dimensional_array_view_uses_the_array_view_type() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut d = desc(16, 1, 1, 28, 0, 0);
+        d.dimension = TEXTURE1D;
+        d.depth_or_array_size = 2;
+        let bytes: Vec<u8> = (0..32u8).flat_map(|x| [x, 0, 0, 255]).collect();
+        let tex = resource_at(title_memory(&bytes), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let t1 = table();
+        // a 1D array view: dimension 3, mip 0, one mip, first layer 0, two layers
+        srv(tex, Some([28, 3, 0x1688, 0, 0, 1, 0, 2, 0, 0]), t1 + 0x20);
+        let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        l.extend(textured_draw(pipe, handle, t1));
+        b.execute(&[l]);
+        let img = b.images[&tex].as_ref().expect("a 1D array has an image");
+        assert!(img
+            .views
+            .keys()
+            .any(|k| k[0] == vk::ImageViewType::TYPE_1D_ARRAY.as_raw() as u32));
     }
 
     #[test]
