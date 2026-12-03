@@ -28,8 +28,9 @@ use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSende
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The most the directory holds.
-const MAX_BYTES: u64 = 512 << 20;
+/// The most the directory holds: a run of the title writes about 260 MiB of entries, and a
+/// trim to half of a smaller cap dropped the previous run's entries (never warm).
+const MAX_BYTES: u64 = 2048 << 20;
 /// The bytes of entries waiting for the writer; a full queue drops the entry (translated again
 /// next run).
 const QUEUE_BYTES: u64 = 32 << 20;
