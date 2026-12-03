@@ -411,6 +411,35 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
     let name = i.instr.name();
     let src = |a: usize, b: usize| i.srcs.get(a)?.get(b).copied();
     let sub = |s: Src| vbounds(f, s, ex, depth + 1);
+    // An SDWA operand is its selected byte or word, zero-extended; only plain 32-bit results
+    // of the integer ops below are bounded (a partial destination keeps old bits).
+    let sd = i.instr.sdwa;
+    if let Some(sd) = sd {
+        let plain = matches!(
+            name,
+            "v_lshlrev_b32" | "v_lshrrev_b32" | "v_and_b32" | "v_add_nc_u32"
+        ) && dst == 0
+            && sd.dst_sel >= 6
+            && sd.src0_sel >= 6
+            && !(sd.src0_sext || sd.src0_neg || sd.src0_abs)
+            && !(sd.src1_sext || sd.src1_neg || sd.src1_abs);
+        if !plain {
+            return None;
+        }
+    }
+    // the second operand's bounds after the SDWA selection (any value's byte is below 256)
+    let sub1 = |s: Src| -> Option<(u32, u32)> {
+        let sel = sd.map_or(6, |d| d.src1_sel);
+        let (pos, mask) = match sel {
+            0..=3 => (8 * u32::from(sel), 0xffu32),
+            4 | 5 => (16 * u32::from(sel - 4), 0xffff),
+            _ => return sub(s),
+        };
+        Some(match sub(s) {
+            Some((lo, hi)) if pos == 0 && hi <= mask => (lo, hi),
+            _ => (0, mask),
+        })
+    };
     if name.starts_with("v_mbcnt_lo_u32") && dst == 0 && src(0, 0) == Some(Src::Const(u32::MAX)) {
         let (a, b) = sub(src(1, 0)?)?;
         return Some((a, b.checked_add(32)?));
@@ -433,12 +462,12 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
             (hi < 1 << 31).then_some((0, 0))
         }
         "v_lshlrev_b32" if dst == 0 => {
-            let (a, b) = sub(src(1, 0)?)?;
+            let (a, b) = sub1(src(1, 0)?)?;
             let k = k & 31;
             (b.checked_shl(k)? >> k == b).then_some((a << k, b << k))
         }
         "v_lshrrev_b32" if dst == 0 => {
-            let (a, b) = sub(src(1, 0)?)?;
+            let (a, b) = sub1(src(1, 0)?)?;
             Some((a >> (k & 31), b >> (k & 31)))
         }
         // a dword index sign-extended and scaled: the halves are bounded apart
@@ -451,10 +480,13 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
             Some(if dst == 0 { (a << k, b << k) } else { (0, 0) })
         }
         "v_add_nc_u32" if dst == 0 => {
-            let (a, b) = sub(src(1, 0)?)?;
+            let (a, b) = sub1(src(1, 0)?)?;
             Some((a.checked_add(k)?, b.checked_add(k)?))
         }
-        "v_and_b32" if dst == 0 => Some((0, k)),
+        "v_and_b32" if dst == 0 => {
+            let hi = sub1(src(1, 0)?).map_or(k, |b| b.1.min(k));
+            Some((0, hi))
+        }
         _ => None,
     }
 }

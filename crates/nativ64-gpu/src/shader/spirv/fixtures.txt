@@ -2099,3 +2099,10 @@ f1ff84bf	[w64] s_cbranch_scc0 -15
 0802047e	[w64] v_mov_b32 v2, s8
 0902047e	[w64] v_mov_b32 v2, s9
 008070dc05027d00	[w64] global_store_dword v[5:6], v2, off
+
+# SDWA byte and word selection on a table index (LLVM gfx1013, wavefrontsize64).
+08040436	[w64] v_and_b32 v2, s8, v2
+f904063482068600	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:BYTE_0
+f904063482068604	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_0
+f904063482108600	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:BYTE_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD src1_sel:BYTE_0
+82040634	[w64] v_lshlrev_b32 v3, 2, v2

@@ -1413,6 +1413,41 @@ fn pc_relative_global_loads_refuse_unproven_bounds() {
     }
 }
 
+/// An index masked by an unknown SGPR but cut to a byte (or word) by the SDWA select of the
+/// shift that scales it.
+const PC_SDWA_INDEX: [&str; 7] = [
+    "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0",
+    "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2",
+    "[w64] v_and_b32 v2, s8, v2",
+    "[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:BYTE_0",
+    "[w64] v_mov_b32 v4, 0",
+    "[w64] v_add_co_u32 v5, vcc, v3, s0",
+    PC_LANE_CARRY,
+];
+
+#[test]
+fn pc_relative_global_loads_bound_an_sdwa_selected_index() {
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    let f = pc_func(&PC_SDWA_INDEX, &[load], 256);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), 0xff)], &[((Reg::V(7), false), 0x80000000)].into());
+    // a table one word short for the 255 index a byte can reach
+    let f = pc_func(&PC_SDWA_INDEX, &[load], 255);
+    assert!(module_of(&f).is_err());
+    // a word select, a partial destination or the whole dword bound nothing
+    for line in [
+        "[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_0",
+        "[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:BYTE_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD src1_sel:BYTE_0",
+        "[w64] v_lshlrev_b32 v3, 2, v2",
+    ] {
+        let mut lines = PC_SDWA_INDEX;
+        lines[3] = line;
+        let f = pc_func(&lines, &[load], 256);
+        assert!(module_of(&f).is_err(), "{line}");
+    }
+}
+
 #[test]
 fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     // the counted loop of the scalar reads, its load moved through a VGPR pair
