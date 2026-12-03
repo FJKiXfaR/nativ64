@@ -847,7 +847,8 @@ do not wake it). Safety valve: an item blocked 2 s with nothing else runnable ru
 (`held work forced after 2 s: queue .. waits [(address, comparison, reference, value)]`, once per
 100 forcings); `hold #n: queue .. waits [..], ran after N ms, released by ..` logs the first 20
 holds that resolved, then every 1000th (`NATIV64_WAIT_TRACE` logs them all, and every forcing).
-The releaser is the item that completed since the last check, or the CPU when none did. A hold
+The releaser is the item that completed since the last check (named only with
+`NATIV64_WAIT_TRACE`), or the CPU when none did. A hold
 only delays a submission: no semaphore waits on the GPU, so a hold cannot hang it. A drain waits by
 sequence number, since items no longer run in push order.
 

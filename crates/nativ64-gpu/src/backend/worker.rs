@@ -59,6 +59,9 @@ fn released_by(before: u64, now: u64, last: &str) -> String {
     match now.saturating_sub(before) {
         // a write or signal of the title's CPU, between two polls
         0 => "the CPU".into(),
+        // items are named only when tracing
+        1 if last.is_empty() => "an item".into(),
+        n if last.is_empty() => format!("one of {n} items"),
         1 => last.into(),
         n => format!("one of the {n} items up to {last}"),
     }
@@ -97,6 +100,9 @@ pub(crate) struct Fifo<W> {
     describe: fn(&W) -> String,
     /// The item's kind and queue, for the log of the hold it releases.
     name: fn(&W) -> String,
+    /// Whether each item run is named: a string per item, so only when tracing (a field so
+    /// tests can force it).
+    pub(crate) named: fn() -> bool,
     /// The valve's delay (a field so tests can shorten it).
     pub(crate) limit: Duration,
 }
@@ -129,6 +135,7 @@ impl<W> Fifo<W> {
             ready,
             describe,
             name,
+            named: trace,
             limit: VALVE,
         }
     }
@@ -262,7 +269,11 @@ impl<W> Fifo<W> {
             }
         };
         let present = (self.is_present)(&w);
-        let name = (self.name)(&w);
+        let name = if (self.named)() {
+            (self.name)(&w)
+        } else {
+            String::new()
+        };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w)));
         let mut s = self.lock();
         s.running.retain(|r| r.0 != seq);
@@ -719,7 +730,10 @@ mod tests {
             released_by(4, 7, "item 2"),
             "one of the 3 items up to item 2"
         );
-        let q = fifo(|| 2);
+        assert_eq!(released_by(4, 5, ""), "an item");
+        assert_eq!(released_by(4, 7, ""), "one of 3 items");
+        let mut q = fifo(|| 2);
+        Arc::get_mut(&mut q).expect("not shared yet").named = || true;
         q.push((1, false, 2, 4)); // held until gate 4
         q.push((2, false, 1, 255));
         q.serve_one(&mut |_| GATES[4].store(true, Ordering::SeqCst));
