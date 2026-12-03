@@ -1795,3 +1795,11 @@ ff02047e4d000000	v_mov_b32 v2, 77
 070086bf	s_cbranch_vccz 7
 7e808a85	[w64] s_cselect_b64 s[10:11], exec, 0
 7e0aea87	[w64] s_and_b64 vcc, exec, s[10:11]
+# One-channel image store tests (LLVM gfx1013).
+083144f005070640	image_atomic_add v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
+ff02147e00800000	v_mov_b32 v10, 0x8000
+081120f0050a06c0	image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16 d16
+081120f0050a0640	image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16
+081320f0050a0640	image_store v[10:11], v5, s[24:31] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16
+0003147e	v_mov_b32 v10, v0
+81020e7e	v_mov_b32 v7, 1

@@ -7732,6 +7732,60 @@ pub(crate) mod stage {
         assert!(why.contains("word 0"), "{why}");
     }
 
+    /// An atomic and then `store` (one channel, `datum` the move that sets v10) on the UAV at
+    /// table dword 0: with the atomic the view is one 32-bit integer channel.
+    fn cs_counter_store(atomic: bool, datum: &'static str, store: &'static str) -> ParsedShader {
+        let mut lines = vec![
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "v_mov_b32 v11, 0",
+            "s_waitcnt lgkmcnt(0)",
+        ];
+        if atomic {
+            lines.push("v_mov_b32 v7, 1");
+            lines.push(
+                "image_atomic_add v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16",
+            );
+        }
+        lines.extend([datum, store]);
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(3, 0, 5)];
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn a_one_channel_store_to_a_view_the_program_takes_atomics_on_writes_its_bits() {
+        let d16 = "image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16 d16";
+        let plain = "image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16";
+        for (datum, store) in [
+            ("v_mov_b32 v10, 0", d16),
+            ("v_mov_b32 v10, 0", plain),
+            ("v_mov_b32 v10, 0x8000", plain),
+            ("v_mov_b32 v10, v0", plain),
+        ] {
+            let t = translate_full(&cs_counter_store(true, datum, store), None);
+            validate(&t.words);
+            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1, "{datum} {store}");
+        }
+        // a 16-bit datum that may be signed, the same image without the atomic that says
+        // it is one integer channel, and a store of two channels stay refused
+        let (_, why) = refused_cs(&cs_counter_store(true, "v_mov_b32 v10, 0x8000", d16));
+        assert!(why.contains("below 0x8000"), "{why}");
+        let (_, why) = refused_cs(&cs_counter_store(true, "v_mov_b32 v10, v0", d16));
+        assert!(why.contains("below 0x8000"), "{why}");
+        let (_, why) = refused_cs(&cs_counter_store(false, "v_mov_b32 v10, 0", plain));
+        assert!(why.contains("dmask 0x1"), "{why}");
+        let (_, why) = refused_cs(&cs_counter_store(
+            true,
+            "v_mov_b32 v10, 0",
+            "image_store v[10:11], v5, s[24:31] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16",
+        ));
+        assert!(why.contains("dmask 0x3"), "{why}");
+    }
+
     #[test]
     fn a_uav_is_read_and_a_srv_fetched_at_a_mip() {
         let t = translate_full(

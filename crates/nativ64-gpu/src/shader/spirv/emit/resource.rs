@@ -3433,7 +3433,8 @@ impl<'a> Tr<'a> {
         let m = i.img;
         // d16 loads pack the channels as half pairs; a d16 store and the status dword of tfe
         // and lwe are not translated
-        if (m.d16 && store) || m.tfe || m.lwe {
+        let counter = store && m.dmask == 1 && !m.tfe && !m.lwe && self.counter_view(c);
+        if (m.d16 && store && !counter) || m.tfe || m.lwe {
             return refuse(&format!("{name} with d16, tfe or lwe"));
         }
         let dim = match m.dim {
@@ -3441,7 +3442,7 @@ impl<'a> Tr<'a> {
             d => return refuse(&format!("{name} on dimension {d}")),
         };
         let (_, _, ncoord) = Self::image_dim(dim).expect("a dimension that was checked");
-        if store && m.dmask != 0xf {
+        if store && m.dmask != 0xf && !counter {
             return refuse(&format!("{name} with dmask {:#x}", m.dmask));
         }
         let ns = c.srcs.len();
@@ -3471,6 +3472,9 @@ impl<'a> Tr<'a> {
             if (store && kind != 3) || !matches!(kind, 0 | 3) {
                 return refuse(&format!("{name} on a resource of kind {kind}"));
             }
+        }
+        if counter && kind != Some(3) {
+            return refuse(&format!("{name} of one channel on a slot no UAV row names"));
         }
         if kind == Some(3) && mip {
             return refuse(&format!("{name} on a UAV"));
@@ -3511,6 +3515,38 @@ impl<'a> Tr<'a> {
         } else {
             None
         };
+        if store && counter {
+            // One channel into a view the program also takes atomics on: an `R32ui` view, so
+            // the datum is the texel's bits. A 16-bit datum is extended by the view's numeric
+            // type on the console, which is the same number either way only below 0x8000.
+            if c.srcs[0].len() != 1 {
+                return bad("an image store whose data is not one dword");
+            }
+            let datum = match c.inst.srcs[0].first() {
+                Some(&d) if m.d16 => match self.small_constant(d) {
+                    Some(k) => Some(k),
+                    None => {
+                        return refuse(&format!(
+                            "{name} of a 16-bit datum not known to be below 0x8000"
+                        ))
+                    }
+                },
+                _ => None,
+            };
+            let x = match datum {
+                Some(k) => self.g.k(k),
+                None => self.bits_of(c.srcs[0][0]),
+            };
+            let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+            let texel = self.g.op(Op::CompositeConstruct, tv, &[x; 4]);
+            self.guarded(c.active, |t| {
+                let (var, img) = t.atomic_array(dim);
+                let image = t.array_element(var, img, index);
+                t.g.op0(Op::ImageWrite, &[image, coord, texel]);
+                Ok(())
+            })?;
+            return Ok(Some(Vec::new()));
+        }
         if store {
             if c.srcs[0].len() != 4 {
                 return bad("an image store whose data is not four dwords");
@@ -3585,6 +3621,41 @@ impl<'a> Tr<'a> {
             vals.push(self.g.op(Op::CompositeExtract, tf, &[res, ch]));
         }
         Ok(Some(self.image_results(c, vals, m.d16, "an image load")?))
+    }
+
+    /// Whether the descriptor an image store names is also the operand of an atomic of the
+    /// program: its view then holds one 32-bit integer channel.
+    fn counter_view(&mut self, c: &Ctx<Gen>) -> bool {
+        let Some(Src::Val(v)) = c.inst.srcs.last().and_then(|s| s.first()) else {
+            return false;
+        };
+        let f = self.f;
+        let origins = &self.res().analysis.origin;
+        let Some(origin) = origins.get(v).copied() else {
+            return false;
+        };
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let n = i.instr.name();
+            let one = n == "image_atomic_cmpswap" && i.instr.img.dmask == 3
+                || n != "image_atomic_cmpswap" && i.instr.img.dmask == 1;
+            one && n.starts_with("image_atomic_")
+                && !i.instr.img.d16
+                && matches!(i.srcs.last().and_then(|s| s.first()),
+                    Some(Src::Val(a)) if origins.get(a) == Some(&origin))
+        })
+    }
+
+    /// The value of `s` when it is a vector move of a constant below 0x8000.
+    fn small_constant(&self, s: Src) -> Option<u32> {
+        let Src::Val(v) = s else { return None };
+        let ValDef::Inst { block, index } = self.f.vals[v.0 as usize].def else {
+            return None;
+        };
+        let i = &self.f.blocks[block].insts[index];
+        match (i.instr.name(), i.srcs.first().and_then(|s| s.first())) {
+            ("v_mov_b32", Some(&Src::Const(k))) if k < 0x8000 => Some(k),
+            _ => None,
+        }
     }
 
     /// Fetch through the sampled binding or read through the storage binding. Keep the
