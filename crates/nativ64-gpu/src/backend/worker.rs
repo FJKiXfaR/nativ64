@@ -2,7 +2,8 @@
 //! presents and queue signals over and return; one thread replays them on the backend, each
 //! completed on the GPU before the next, so a fence moves only once the work before it is
 //! done. Items of one queue run in submission order; a queue whose oldest item is a fence `Wait`
-//! or a list at a `Wait{32,64}BitValueX` not reached yet is passed over for the other queues. `NATIV64_GPU_SYNC=1` (and unit tests) run them on the calling thread.
+//! or a list at a `Wait{32,64}BitValueX` not reached yet is passed over for the other queues.
+//! `NATIV64_GPU_SYNC=1` (and unit tests) run them on the calling thread.
 
 use crate::d3d12::command::{Command, Rect};
 use crate::d3d12::fence;
@@ -39,8 +40,28 @@ const POLL: Duration = Duration::from_millis(1);
 struct Item<W> {
     w: W,
     seq: u64,
-    /// When `ready` first said no.
-    held_since: Option<Instant>,
+    /// The hold, once `ready` said no.
+    held: Option<Held>,
+}
+
+/// A hold in progress, for its log line.
+struct Held {
+    since: Instant,
+    /// What the item waited for when it was held.
+    what: String,
+    /// Items completed at the last check that said no: the one that released it came after.
+    done: u64,
+}
+
+/// How a hold ended: the item or the CPU that released it, given the items completed at the last
+/// check that said no and now, and the last of them.
+fn released_by(before: u64, now: u64, last: &str) -> String {
+    match now.saturating_sub(before) {
+        // a write or signal of the title's CPU, between two polls
+        0 => "the CPU".into(),
+        1 => last.into(),
+        n => format!("one of the {n} items up to {last}"),
+    }
 }
 
 struct State<W> {
@@ -54,6 +75,9 @@ struct State<W> {
     pushed: u64,
     /// Since when nothing was runnable though items are queued.
     blocked_since: Option<Instant>,
+    /// Items completed, and the name of the last one.
+    done: u64,
+    last: String,
     /// Held items that ran once ready, and forced ones (for the logs).
     resolved: u64,
     forced: u64,
@@ -69,8 +93,10 @@ pub(crate) struct Fifo<W> {
     is_present: fn(&W) -> bool,
     queue: fn(&W) -> usize,
     ready: fn(&W) -> bool,
-    /// What the item waits for, for the log of a forced one.
+    /// What the item waits for, for the log of a hold.
     describe: fn(&W) -> String,
+    /// The item's kind and queue, for the log of the hold it releases.
+    name: fn(&W) -> String,
     /// The valve's delay (a field so tests can shorten it).
     pub(crate) limit: Duration,
 }
@@ -82,6 +108,7 @@ impl<W> Fifo<W> {
         queue: fn(&W) -> usize,
         ready: fn(&W) -> bool,
         describe: fn(&W) -> String,
+        name: fn(&W) -> String,
     ) -> Self {
         Fifo {
             state: Mutex::new(State {
@@ -90,6 +117,8 @@ impl<W> Fifo<W> {
                 presents: 0,
                 pushed: 0,
                 blocked_since: None,
+                done: 0,
+                last: String::new(),
                 resolved: 0,
                 forced: 0,
             }),
@@ -99,6 +128,7 @@ impl<W> Fifo<W> {
             queue,
             ready,
             describe,
+            name,
             limit: VALVE,
         }
     }
@@ -128,11 +158,7 @@ impl<W> Fifo<W> {
             s.presents += 1;
         }
         let seq = s.pushed;
-        s.items.push_back(Item {
-            w,
-            seq,
-            held_since: None,
-        });
+        s.items.push_back(Item { w, seq, held: None });
         s.pushed += 1;
         self.cv.notify_all();
     }
@@ -151,6 +177,7 @@ impl<W> Fifo<W> {
     /// The index of the oldest item that is the oldest of its queue and ready.
     fn runnable(&self, s: &mut State<W>) -> Option<usize> {
         let mut seen: Vec<usize> = Vec::new();
+        let done = s.done;
         for (i, it) in s.items.iter_mut().enumerate() {
             let q = (self.queue)(&it.w);
             if seen.contains(&q) {
@@ -160,7 +187,13 @@ impl<W> Fifo<W> {
             if (self.ready)(&it.w) {
                 return Some(i);
             }
-            it.held_since.get_or_insert_with(Instant::now);
+            it.held
+                .get_or_insert_with(|| Held {
+                    since: Instant::now(),
+                    what: (self.describe)(&it.w),
+                    done,
+                })
+                .done = done;
         }
         None
     }
@@ -179,13 +212,15 @@ impl<W> Fifo<W> {
                 if let Some(i) = self.runnable(&mut s) {
                     s.blocked_since = None;
                     let it = s.items.remove(i).expect("index from runnable");
-                    if let Some(t) = it.held_since {
+                    if let Some(h) = &it.held {
                         s.resolved += 1;
                         let n = s.resolved;
-                        if n <= 20 || n.is_multiple_of(1000) {
+                        if n <= 20 || n.is_multiple_of(1000) || trace() {
                             eprintln!(
-                                "nativ64-gpu: held list ran after {} ms",
-                                t.elapsed().as_millis()
+                                "nativ64-gpu: hold #{n}: {}, ran after {} ms, released by {}",
+                                h.what,
+                                h.since.elapsed().as_millis(),
+                                released_by(h.done, s.done, &s.last)
                             );
                         }
                     }
@@ -198,7 +233,7 @@ impl<W> Fifo<W> {
                     // on is a wrong picture for a while, stopping is a frozen title.
                     s.blocked_since = None;
                     s.forced += 1;
-                    if s.forced % 100 == 1 {
+                    if s.forced % 100 == 1 || trace() {
                         eprintln!(
                             "nativ64-gpu: held work forced after {} s: {}",
                             self.limit.as_secs(),
@@ -217,9 +252,12 @@ impl<W> Fifo<W> {
             }
         };
         let present = (self.is_present)(&w);
+        let name = (self.name)(&w);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w)));
         let mut s = self.lock();
         s.running.retain(|&q| q != seq);
+        s.done += 1;
+        s.last = name;
         if present {
             s.presents -= 1;
         }
@@ -244,7 +282,24 @@ static FIFO: Fifo<Work> = Fifo::new(
     queue_of,
     ready,
     describe,
+    name,
 );
+
+/// `NATIV64_WAIT_TRACE` logs every hold, not only the first 20 and each 1000th.
+fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_WAIT_TRACE").is_some())
+}
+
+fn name(w: &Work) -> String {
+    let q = queue_of(w);
+    match w {
+        Work::Execute(..) => format!("a submission of queue {q:#x}"),
+        Work::Present(..) => format!("a present of queue {q:#x}"),
+        Work::Signal(_, f, v) => format!("the signal of fence {f:#x} to {v} by queue {q:#x}"),
+        Work::Wait(..) => format!("a wait of queue {q:#x}"),
+    }
+}
 
 fn queue_of(w: &Work) -> usize {
     match w {
@@ -521,7 +576,7 @@ mod tests {
 
     /// Items are `(id, present, queue, gate)`: ready once `GATES[gate]` is set (255: always).
     type T = (u32, bool, usize, usize);
-    static GATES: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    static GATES: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
     fn t(id: u32, present: bool) -> T {
         (id, present, 0, 255)
@@ -533,6 +588,7 @@ mod tests {
             |w: &T| w.1,
             |w: &T| w.2,
             |w: &T| w.3 == 255 || GATES[w.3].load(Ordering::SeqCst),
+            |w: &T| format!("item {}", w.0),
             |w: &T| format!("item {}", w.0),
         ))
     }
@@ -646,6 +702,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_names_what_released_it() {
+        assert_eq!(released_by(4, 4, "item 2"), "the CPU");
+        assert_eq!(released_by(4, 5, "item 2"), "item 2");
+        assert_eq!(
+            released_by(4, 7, "item 2"),
+            "one of the 3 items up to item 2"
+        );
+        let q = fifo(|| 2);
+        q.push((1, false, 2, 4)); // held until gate 4
+        q.push((2, false, 1, 255));
+        q.serve_one(&mut |_| GATES[4].store(true, Ordering::SeqCst));
+        let s = q.lock();
+        let h = s.items[0].held.as_ref().expect("item 1 was held");
+        assert_eq!(h.what, "item 1");
+        assert_eq!(released_by(h.done, s.done, &s.last), "item 2");
+    }
+
+    #[test]
     fn items_of_one_queue_keep_their_order_even_if_the_second_is_ready_first() {
         let q = fifo(|| 2);
         q.push((1, false, 7, 3)); // gate 3 is never set here
@@ -672,6 +746,7 @@ mod tests {
             |w: &T| w.1,
             |w: &T| w.2,
             |w: &T| w.3 == 255 || GATES[w.3].load(Ordering::SeqCst),
+            |w: &T| format!("item {}", w.0),
             |w: &T| format!("item {}", w.0),
         );
         f.limit = Duration::from_millis(20);

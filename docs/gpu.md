@@ -843,8 +843,11 @@ when its leading waits hold on the title's memory (uncommitted memory does not h
 comparison does). With nothing runnable the thread re-reads every 1 ms (the title's CPU writes
 do not wake it). Safety valve: an item blocked 2 s with nothing else runnable runs anyway
 (`held work forced after 2 s: queue .. waits [(address, comparison, reference, value)]`, once per
-100 forcings); `held list ran after N ms` logs the first 20 holds that resolved, then every
-1000th. `drain` waits by sequence number, since items no longer run in push order.
+100 forcings); `hold #n: queue .. waits [..], ran after N ms, released by ..` logs the first 20
+holds that resolved, then every 1000th (`NATIV64_WAIT_TRACE` logs them all, and every forcing).
+The releaser is the item that completed since the last check, or the CPU when none did. A hold
+only delays a submission: no semaphore waits on the GPU, so a hold cannot hang it. `drain` waits by
+sequence number, since items no longer run in push order.
 
 Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are
 already queued, and any item blocks while 256 are queued, so the CPU never runs unboundedly
@@ -916,7 +919,7 @@ in the title run (pool peak, frame time).
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
   An MMU fault that keeps the device: `kill -s RTMIN+2 <pid>` prints the draws before the last
   marker set and their pipelines (a later lost device still prints its own report).
-- `NATIV64_VA_LOG=1` (or a path) appends every host import and host buffer with its GPU address and
+- `NATIV64_VA_LOG=1` (or a path) appends every host import, host buffer, pool chunk and sparse buffer with its GPU address and
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048; all imports,
   those of the last two frames included, stay within twice it).

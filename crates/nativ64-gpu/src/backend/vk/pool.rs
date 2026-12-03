@@ -60,6 +60,7 @@ pub struct SparseBuffer<'g> {
 
 impl Drop for SparseBuffer<'_> {
     fn drop(&mut self) {
+        super::va_log(false, "sparse", self.address, self.len, "");
         // SAFETY: the owner drops it with the queue idle (imports are dropped at `sync`).
         unsafe { self.gpu.device.destroy_buffer(self.buffer, None) };
     }
@@ -289,6 +290,8 @@ impl Gpu {
             }
             let address =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            let bound: u64 = pieces.iter().map(|p| p.len).sum();
+            super::va_log(true, "sparse", address, len, &format!("bound={bound:#x}"));
             Ok(SparseBuffer {
                 gpu: self,
                 buffer,
