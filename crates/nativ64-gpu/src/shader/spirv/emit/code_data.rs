@@ -258,12 +258,19 @@ enum Rel {
     Eq,
 }
 
+/// Both halves identify an EXEC domain; wave32 uses an all-ones high sentinel.
+type Exec = (Src, Src);
+
+fn full_exec(e: Exec) -> bool {
+    e == (Src::Const(u32::MAX), Src::Const(u32::MAX))
+}
+
 /// The EXEC an instruction runs under, as the chain of `v_cmpx` that produced it: every lane
 /// of `anc` values' EXEC is a lane of the later ones, and the lanes of the last one satisfy
 /// all of `limits`.
 #[derive(Default, Debug)]
 pub(super) struct Lineage {
-    anc: Vec<Val>,
+    anc: Vec<Exec>,
     all: bool,
     limits: Vec<Limit>,
 }
@@ -349,8 +356,17 @@ fn discard_old(f: &Func) -> Vec<bool> {
         .collect()
 }
 
-fn exec_src(i: &Inst) -> Option<Src> {
-    i.imps.iter().find(|a| a.0 == Reg::ExecLo).map(|a| a.1)
+fn exec_src(i: &Inst) -> Option<Exec> {
+    let lo = i.imps.iter().find(|a| a.0 == Reg::ExecLo)?.1;
+    let hi = if i.instr.wave32 {
+        Src::Const(u32::MAX)
+    } else {
+        i.imps
+            .iter()
+            .find(|a| a.0 == Reg::ExecHi)
+            .map_or(Src::Undef, |a| a.1)
+    };
+    Some((lo, hi))
 }
 
 fn plain(i: &Inst) -> bool {
@@ -402,28 +418,36 @@ fn cmpx_limit(i: &Inst) -> Option<Limit> {
     })
 }
 
-/// The `v_cmpx` chain behind an EXEC value.
-pub(super) fn lineage(f: &Func, exec: Option<Src>) -> Lineage {
+/// The `v_cmpx` chain behind an EXEC pair. A half alone proves neither a shared
+/// definition nor a full wave: scalar writes to EXEC_HI must change the domain too.
+pub(super) fn lineage(f: &Func, exec: Option<Exec>) -> Lineage {
     let mut l = Lineage::default();
     let mut cur = exec;
-    while let Some(s) = cur {
-        match s {
-            Src::Const(u32::MAX) => {
-                l.all = true;
-                break;
-            }
-            Src::Val(v) if !l.anc.contains(&v) && l.anc.len() < 16 => {
-                l.anc.push(v);
-                cur = None;
-                if let ValDef::Inst { block, index } = f.vals[v.0 as usize].def {
-                    let i = &f.blocks[block].insts[index];
-                    if let Some(limit) = cmpx_limit(i) {
-                        l.limits.push(limit);
-                        cur = exec_src(i);
-                    }
+    while let Some(e) = cur {
+        if full_exec(e) {
+            l.all = true;
+            break;
+        }
+        if l.anc.contains(&e) || l.anc.len() >= 16 {
+            break;
+        }
+        l.anc.push(e);
+        cur = None;
+        let (Src::Val(lo), hi) = e else { break };
+        if let ValDef::Inst { block, index } = f.vals[lo.0 as usize].def {
+            let i = &f.blocks[block].insts[index];
+            // Only matching halves of this compare inherit its limit and input EXEC.
+            if i.dsts.contains(&(Reg::ExecLo, lo))
+                && (i.instr.wave32
+                    || i.dsts
+                        .iter()
+                        .any(|d| d.0 == Reg::ExecHi && Src::Val(d.1) == hi))
+            {
+                if let Some(limit) = cmpx_limit(i) {
+                    l.limits.push(limit);
+                    cur = exec_src(i);
                 }
             }
-            _ => break,
         }
     }
     l
@@ -432,13 +456,8 @@ pub(super) fn lineage(f: &Func, exec: Option<Src>) -> Lineage {
 impl Lineage {
     /// Every lane of this EXEC is a lane of `producer`'s EXEC (so a value it wrote is the one
     /// these lanes see).
-    pub(super) fn within(&self, producer: Option<Src>) -> bool {
-        match producer {
-            None => true,
-            Some(Src::Const(u32::MAX)) => true,
-            Some(Src::Val(v)) => self.anc.contains(&v),
-            _ => false,
-        }
+    pub(super) fn within(&self, producer: Option<Exec>) -> bool {
+        producer.is_none_or(|e| full_exec(e) || self.anc.contains(&e))
     }
 }
 
@@ -632,7 +651,7 @@ pub(super) struct CodeValues {
     kinds: Vec<Option<CodeKind>>,
     visited: Vec<bool>,
     /// The EXEC a vector instruction proved a value under: only its lanes hold it.
-    vexec: Vec<Option<Src>>,
+    vexec: Vec<Option<Exec>>,
 }
 
 /// A lane mask a vector add's carry goes to: VCC or an SGPR pair.
@@ -917,7 +936,19 @@ impl CodeValues {
         }
     }
 
-    fn vexec_of(&self, s: Src) -> Option<Src> {
+    fn check_vector_read(&self, f: &Func, i: &Inst, lo: Src, hi: Src) -> R<()> {
+        let ex = lineage(f, exec_src(i));
+        if !ex.within(self.vexec_of(lo)) || !ex.within(self.vexec_of(hi)) {
+            return Err(refusal(
+                i.instr.name(),
+                i.instr.at,
+                "the address was built for other lanes than the load's",
+            ));
+        }
+        Ok(())
+    }
+
+    fn vexec_of(&self, s: Src) -> Option<Exec> {
         match s {
             Src::Val(v) => self.vexec[v.0 as usize],
             _ => None,
@@ -933,7 +964,8 @@ impl CodeValues {
                 return None;
             }
         }
-        self.vexec[v.0 as usize] = exec_src(i).or(Some(Src::Const(u32::MAX)));
+        self.vexec[v.0 as usize] =
+            exec_src(i).or(Some((Src::Const(u32::MAX), Src::Const(u32::MAX))));
         Some(())
     }
 
@@ -1364,14 +1396,7 @@ impl Tr<'_> {
                 "the high address does not match the low address and its carry",
             ));
         }
-        let exec = lineage(self.f, exec_src(i));
-        if !exec.within(self.code_values.vexec_of(*lo))
-            || !exec.within(self.code_values.vexec_of(*hi))
-        {
-            return Err(refuse(
-                "the address was built for other lanes than the load's",
-            ));
-        }
+        self.code_values.check_vector_read(self.f, i, *lo, *hi)?;
         let imm = i64::from(i.instr.mem.offset);
         let (start, end) = (i64::from(base_lo) + imm, i64::from(base_hi) + imm + size);
         let data = self
@@ -1541,5 +1566,75 @@ impl Tr<'_> {
             result.push(self.g.load(tu, address));
         }
         Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::spirv::tests::{pc_func, PC_LANE_CARRY};
+
+    #[test]
+    fn pc_relative_global_loads_refuse_wave64_exec_hi_widening() {
+        // Test the production address guard independently of the earlier structural
+        // mask-pair check: neither analysis may treat a full low half as a full wave.
+        for (narrow, widen) in [
+            (
+                "[w64] s_mov_b64 exec, 0xffffffff",
+                "[w64] s_mov_b64 exec, -1",
+            ),
+            ("[w64] s_mov_b32 exec_hi, 0", "[w64] s_mov_b32 exec_hi, -1"),
+        ] {
+            let lines = [
+                narrow,
+                "[w64] v_mov_b32 v0, s0",
+                "[w64] v_mov_b32 v1, s1",
+                widen,
+            ];
+            let f = pc_func(&lines, &["[w64] global_load_dword v2, v[0:1], off"], 2);
+            let values = CodeValues::new(&f).unwrap();
+            let load = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| is_table_read(i))
+                .unwrap();
+            let [lo, hi] = load.srcs[0][..] else {
+                panic!("address pair")
+            };
+            let producer = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.dsts.iter().any(|d| d.0 == Reg::V(0)))
+                .unwrap();
+            let under = exec_src(producer);
+            let ex = lineage(&f, under);
+            assert!(!ex.all, "a low all-ones word alone is not full EXEC");
+            assert!(
+                ex.within(under),
+                "the same partial pair is still its own domain"
+            );
+            let e = values
+                .check_vector_read(&f, load, lo, hi)
+                .expect_err("REFUSED: upper lanes never built the code address");
+            assert!(e.to_string().contains("PC-relative"), "{narrow}: {e}");
+
+            // Numeric bounds must obey the same pair before the symbolic address add.
+            let lines = [
+                narrow,
+                "[w64] v_mov_b32 v3, 4",
+                widen,
+                "[w64] v_mov_b32 v4, 0",
+                "[w64] v_add_co_u32 v5, vcc, v3, s0",
+                PC_LANE_CARRY,
+            ];
+            let f = pc_func(&lines, &["[w64] global_load_dword v7, v[5:6], off"], 2);
+            let e = match CodeValues::new(&f) {
+                Ok(_) => panic!("REFUSED: upper lanes have no proven offset bounds"),
+                Err(e) => e,
+            };
+            assert!(e.to_string().contains("PC-relative"), "{narrow}: {e}");
+        }
     }
 }

@@ -836,7 +836,7 @@ fn module_of(f: &Func) -> Result<Vec<u32>, SpirvError> {
 }
 
 /// Synthetic appended constants at byte 0x104, addressed from s_getpc at byte 0.
-fn pc_func(offset: &[&str], loads: &[&str], count: usize) -> Func {
+pub(super) fn pc_func(offset: &[&str], loads: &[&str], count: usize) -> Func {
     let mut lines = vec![
         "[w64] s_getpc_b64 s[0:1]",
         "[w64] s_add_u32 s0, s0, 0x100",
@@ -1355,7 +1355,7 @@ const PC_LANE_INDEX: [&str; 6] = [
     "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
     "[w64] v_add_co_u32 v5, vcc, v3, s0",
 ];
-const PC_LANE_CARRY: &str = "[w64] v_add_co_ci_u32 v6, vcc, s1, v4, vcc";
+pub(super) const PC_LANE_CARRY: &str = "[w64] v_add_co_ci_u32 v6, vcc, s1, v4, vcc";
 
 #[test]
 fn pc_relative_global_loads_read_the_table_under_a_cmpx_bound() {
