@@ -937,6 +937,30 @@ in the title run (pool peak, frame time).
   of non-zero texels per channel; buffers (first MiB) show their state after the submission. The
   present line lists the planes. Pass numbers written in the arm file keep every row of those
   passes and write their images as PNGs. At most 40000 passes and 768 MiB of samples a submission.
+- Debug view: `NATIV64_DEBUG_VIEW=<selectors>` shows chosen render targets instead of the title's
+  final image (`backend/vk/debugview.rs`), to find the pass at which a picture dies. Unset, nothing
+  is allocated or recorded; set, it only copies images out between passes (every pass still
+  runs). Selectors, comma separated, shown as a grid read row by row (at most 16 images):
+  - `gbuffer`: every attachment of the G-buffer pass, found as the run of draws with a depth
+    target and the most colour attachments (3 at least; the larger, then the later, on a tie).
+    `gbuffer:<n>` is colour attachment `n` alone, `depth` its depth target. Which plane is albedo
+    or normals is the title's choice: the format printed for each tile tells them apart.
+  - `pass:<k>` (every image the pass writes) or `pass:<k>:<o>` (its image output `o`): pass `k`
+    as numbered in the `NATIV64_PASS_MAP` file of a frame, for the lighting, tonemap or upscaler
+    outputs. Numbers can move from one frame to the next of a live run.
+  - `pipe:<text>` or `pipe:<text>:<o>`: the same for the last pass using a pipeline whose pass map
+    name (`#serial [CS=hash ...]`) contains `text`; a stage hash holds across runs and frames.
+    A run of draws gives its attachments only, not its unordered outputs.
+
+  `@<file>` as the value reads the selectors from that file again after every present, to change
+  what is shown without restarting a run. The image is copied right after the pass (later passes
+  may reuse its memory). Unorm formats show as stored; floats and depth are stretched from their
+  smallest to their largest value with a 1/2.2 curve; infinities and NaN are magenta; alpha is
+  ignored; images are scaled to their tile by nearest texel. A `debug view:` line per tile (when
+  the tiles change and every 60th frame) gives its pass, size, format, zero and non-finite texel
+  counts and value range, over the texels shown. A frame in which nothing matched shows the
+  title's own image. With `NATIV64_DUMP_FRAMES` (and in `nativ64-replay`) dumped frames also write
+  the grid as `frame_NNNNN_view.png`. It reads the images on the CPU at each present: slower.
 - Subgroup size: a wave32 compute, task or mesh program the host would refuse on its default
   subgroups (RADV: 64) is translated for 32 and its pipeline asks for that size
   (`VK_EXT_subgroup_size_control`, `backend/vk/subgroup.rs`); the pass map lists each indirect

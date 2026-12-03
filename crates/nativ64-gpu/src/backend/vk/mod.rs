@@ -10,6 +10,7 @@ mod bindless;
 mod capture;
 mod composite;
 mod compute;
+mod debugview;
 mod device;
 mod draw;
 pub mod dxrender;

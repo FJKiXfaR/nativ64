@@ -24,7 +24,9 @@ use std::sync::OnceLock;
 use super::draw::pipeline_data;
 use super::log_once;
 use super::present::write_png;
-use super::replay::{committed, global_barrier, mip_size, uav_range, view_range, VkBackend};
+use super::replay::{
+    committed, global_barrier, mip_size, uav_range, view_range, TitleImage, VkBackend,
+};
 use super::textures::{placed_desc, PlacedKey};
 use crate::d3d12::command::{Command, Rect};
 use crate::d3d12::descriptor::{view, View};
@@ -164,7 +166,7 @@ fn summary(format: vk::Format, bytes: u32, data: &[u8], texels: u64) -> String {
     )
 }
 
-fn half(v: u16) -> f32 {
+pub(super) fn half(v: u16) -> f32 {
     let (s, e, m) = (v >> 15, i32::from(v >> 10 & 31), f32::from(v & 1023));
     let x = match e {
         0 => m * 2f32.powi(-24),
@@ -179,7 +181,7 @@ fn half(v: u16) -> f32 {
 }
 
 /// An unsigned small float of `bits` bits with a 5 bit exponent (the 11/11/10 formats).
-fn small_float(v: u32, bits: u32) -> f32 {
+pub(super) fn small_float(v: u32, bits: u32) -> f32 {
     let mbits = bits - 5;
     let (e, m) = (v >> mbits, (v & ((1 << mbits) - 1)) as f32);
     let scale = (1u32 << mbits) as f32;
@@ -225,23 +227,23 @@ fn to_rgb8(format: vk::Format, t: &[u8]) -> [u8; 4] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum ImageKey {
+pub(super) enum ImageKey {
     Resource(usize),
     Placed(PlacedKey),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Place {
+pub(super) enum Place {
     Image { key: ImageKey, mip: u32, layer: u32 },
     Buffer { address: u64, size: u64 },
 }
 
 /// One view a pass declares.
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Operand {
-    out: bool,
-    slot: String,
-    place: Place,
+pub(super) struct Operand {
+    pub(super) out: bool,
+    pub(super) slot: String,
+    pub(super) place: Place,
 }
 
 /// A line of the map: text, or a sample whose content is known after the submission.
@@ -357,7 +359,7 @@ fn readable(page: u64) -> bool {
     unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == 1 }
 }
 
-fn is_work(c: &Command) -> bool {
+pub(super) fn is_work(c: &Command) -> bool {
     matches!(
         c,
         Command::Draw { .. }
@@ -378,7 +380,7 @@ fn is_work(c: &Command) -> bool {
     )
 }
 
-fn is_draw(c: &Command) -> bool {
+pub(super) fn is_draw(c: &Command) -> bool {
     matches!(
         c,
         Command::Draw { .. }
@@ -572,8 +574,38 @@ impl VkBackend<'_> {
         found
     }
 
+    /// The views a dispatch, indirect execution, clear, copy or resolve declares, for the
+    /// debug view outside a mapped frame.
+    pub(super) fn written_by(&mut self, c: &Command) -> Vec<Operand> {
+        let v = match c {
+            Command::Dispatch { .. } | Command::ExecuteIndirect { .. } => {
+                let pd = self.bound_pipeline();
+                let mut v = self.operands_of(pd);
+                if pd.is_some_and(|pd| pd.graphics.is_some()) {
+                    v.extend(self.attachments());
+                }
+                v
+            }
+            _ => self.transfer_operands(c),
+        };
+        // the page cache only holds for a submission: a mapped frame clears it itself
+        if !self.pm.active {
+            self.pm.pages.clear();
+        }
+        v
+    }
+
+    /// The image behind a view's key, if the replay holds one.
+    pub(super) fn title_image(&self, key: ImageKey) -> Option<&TitleImage> {
+        match key {
+            ImageKey::Resource(r) => self.images.get(&r),
+            ImageKey::Placed(k) => self.placed.get(&k),
+        }
+        .and_then(Option::as_ref)
+    }
+
     /// The attachments bound for draws.
-    fn attachments(&self) -> Vec<Operand> {
+    pub(super) fn attachments(&self) -> Vec<Operand> {
         let mut v = Vec::new();
         for (i, t) in self.draw.list.targets().iter().enumerate() {
             if let Some(t) = *t {

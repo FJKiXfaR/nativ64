@@ -349,6 +349,8 @@ pub struct VkBackend<'g> {
     pub(super) times: Option<super::gputime::GpuTimes>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
+    /// `NATIV64_DEBUG_VIEW`: the images shown in place of the title's; None when unset.
+    pub(super) view: Option<Box<super::debugview::DebugView>>,
     /// `NATIV64_PASS_MAP`: the map of the frame being recorded.
     pub(super) pm: super::passmap::PassMap,
     /// The addresses of evicted images not made again since (upload counters): at most one
@@ -586,6 +588,7 @@ impl<'g> VkBackend<'g> {
             line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
             dd: Default::default(),
+            view: super::debugview::DebugView::from_env(),
             pm: Default::default(),
             evicted_at: HashSet::default(),
             mem_report: None,
@@ -735,11 +738,13 @@ impl<'g> VkBackend<'g> {
                         self.inspect_command(c);
                     }
                     let tc = super::profile::start();
+                    self.view_before(d, cb, c);
                     self.pass_map_before(d, cb, c);
                     self.record(d, cb, c, &mut staging);
                     super::profile::stop(super::profile::Phase::Cmds, tc);
                     self.snap_after(d, cb, c);
                     self.pass_map_after(d, cb, c);
+                    self.view_after(d, cb, c);
                     if matches!(c, Command::Dispatch { .. }) {
                         super::profile::stop(super::profile::Phase::Disp, tc);
                     }
@@ -759,6 +764,7 @@ impl<'g> VkBackend<'g> {
                         global_barrier(d, cb);
                     }
                 }
+                self.view_flush(d, cb);
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
             }
@@ -2359,6 +2365,9 @@ impl Drop for VkBackend<'_> {
                 c.destroy(&self.gpu.device);
             }
             self.sanitizer.take();
+            if let Some(mut v) = self.view.take() {
+                v.destroy(&self.gpu.device);
+            }
             for (_, t) in std::mem::take(&mut self.images) {
                 if let Some(t) = t {
                     self.destroy(t);

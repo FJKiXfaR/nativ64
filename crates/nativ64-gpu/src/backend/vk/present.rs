@@ -302,7 +302,10 @@ impl<'g> VkBackend<'g> {
         // Alone, the first plane that has an image (not always plane 0) and its rectangle.
         let (resource, rect) = first_drawn(planes, |r| self.colour_image(r).is_some());
         let Some((image, w, h)) = composed.or_else(|| self.colour_image(resource)) else {
-            log_once("PresentX of a resource nothing rendered to: nothing shown".into());
+            drop(remaps);
+            if !self.debug_view_present(window) {
+                log_once("PresentX of a resource nothing rendered to: nothing shown".into());
+            }
             return;
         };
         let source_format = match composed {
@@ -343,26 +346,13 @@ impl<'g> VkBackend<'g> {
         }
         // the blit's own submission takes the gate again (`present_with`), not acquire or vsync
         drop(remaps);
-        let Some(win) = window else { return };
-        if !self.swapchains.contains_key(&win.hwnd) {
-            let sc =
-                match self
-                    .gpu
-                    .create_swapchain_for_format(win.surface, win.size, source_format)
-                {
-                    Ok(sc) => Some(sc),
-                    Err(e) => {
-                        log_once(format!("no swapchain for the window: {e}"));
-                        None
-                    }
-                };
-            self.swapchains.insert(win.hwnd, sc);
+        if self.debug_view_present(window) {
+            return;
         }
-        let Some(Some(sc)) = self.swapchains.get_mut(&win.hwnd) else {
+        let Some(win) = window else { return };
+        let Some(sc) = self.window_swapchain(win, source_format) else {
             return;
         };
-        sc.set_source_format(source_format);
-        sc.resize(win.size.0, win.size.1);
         // The source region: the rectangle clamped to the image, or all of it (the composed
         // image is already the planes' windows).
         let rect = if composed.is_some() { None } else { rect };
@@ -402,6 +392,41 @@ impl<'g> VkBackend<'g> {
         if let Err(e) = result {
             log_once(format!("present failed: {e}"));
         }
+    }
+
+    /// `NATIV64_DEBUG_VIEW`: its grid in place of the title's image. False without it, without
+    /// a window, or when the frame had nothing it asks for.
+    fn debug_view_present(&mut self, window: Option<Window>) -> bool {
+        if self.view.is_none() {
+            return false;
+        }
+        let dir = self.dump.clone().filter(|_| dump_wanted(self.frames));
+        self.view_present(window, dir.as_deref())
+    }
+
+    /// The swapchain of `win` (made on first use), set up for images of `format`.
+    pub(super) fn window_swapchain(
+        &mut self,
+        win: Window,
+        format: vk::Format,
+    ) -> Option<&mut super::Swapchain<'g>> {
+        if !self.swapchains.contains_key(&win.hwnd) {
+            let sc = match self
+                .gpu
+                .create_swapchain_for_format(win.surface, win.size, format)
+            {
+                Ok(sc) => Some(sc),
+                Err(e) => {
+                    log_once(format!("no swapchain for the window: {e}"));
+                    None
+                }
+            };
+            self.swapchains.insert(win.hwnd, sc);
+        }
+        let sc = self.swapchains.get_mut(&win.hwnd)?.as_mut()?;
+        sc.set_source_format(format);
+        sc.resize(win.size.0, win.size.1);
+        Some(sc)
     }
 
     fn dump_frame(&mut self, resource: usize, dir: &Path) {
