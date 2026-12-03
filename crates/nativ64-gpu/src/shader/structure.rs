@@ -1289,7 +1289,15 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
         };
         let exec_test = matches!(op, "s_cbranch_execz" | "s_cbranch_execnz");
         let mut why = if exec_test || exact {
-            wide_blocker(f, s, &region, single, exact, barrier, &none)
+            wide_blocker(
+                f,
+                s,
+                &region,
+                single,
+                exact,
+                barrier || l.derivatives,
+                &none,
+            )
         } else {
             Some(format!(
                 "{op} on a host subgroup that is not the console wave"

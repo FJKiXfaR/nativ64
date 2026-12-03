@@ -7416,6 +7416,39 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_waterfall_or_an_exec_count_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        let wide = |inner: &[&'static str], skip: &'static str| {
+            let mut lines = vec![
+                "v_mov_b32 v18, 0",
+                "[w64] v_cmp_eq_u32 vcc, 0, v0",
+                "[w64] s_and_saveexec_b64 s[10:11], vcc",
+                skip,
+                SAMPLE_2D,
+            ];
+            lines.extend(inner);
+            lines.push("[w64] s_mov_b64 exec, s[10:11]");
+            let p = cs_implicit_sample([4, 4, 1], &lines);
+            let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+            validate(&t.words);
+        };
+        // each invocation runs the loop body once: its own value is the lane it reads
+        wide(
+            &[
+                "[w64] s_mov_b64 s[12:13], exec",
+                "v_readfirstlane_b32 s20, v0",
+                "[w64] v_cmpx_eq_u32 s20, v0",
+                "v_mov_b32 v9, s20",
+                "[w64] s_andn2_wrexec_b64 s[12:13], s[12:13]",
+                "s_cbranch_execnz -5",
+            ],
+            "s_cbranch_execz 8",
+        );
+        // in a wide region EXEC is the invocation's console bit: the count is exact
+        wide(&["[w64] s_bcnt1_i32_b64 s20, exec"], "s_cbranch_execz 3");
+    }
+
+    #[test]
     fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
         use crate::shader::spirv::Host;
         let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {

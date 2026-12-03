@@ -1858,3 +1858,12 @@ f004027c	[w64] v_cmp_lt_f32 vcc, 0.5, v2
 0f0800f80405060a	exp mrt0, v4, v5, v6, v10 done
 8000847d	[w64] v_cmp_eq_u32 vcc, 0, v0
 6a1094be	[w64] s_bcnt1_i32_b64 s20, vcc
+7e048cbe	[w64] s_mov_b64 s[12:13], exec
+1205287e	v_readfirstlane_b32 s20, v18
+1424a47d	[w64] v_cmpx_eq_u32 s20, v18
+1402127e	v_mov_b32 v9, s20
+0c3a8cbe	[w64] s_andn2_wrexec_b64 s[12:13], s[12:13]
+fbff89bf	s_cbranch_execnz -5
+7e1094be	[w64] s_bcnt1_i32_b64 s20, exec
+0005287e	v_readfirstlane_b32 s20, v0
+1400a47d	[w64] v_cmpx_eq_u32 s20, v0
