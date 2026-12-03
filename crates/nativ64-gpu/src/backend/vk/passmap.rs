@@ -391,7 +391,7 @@ pub(super) fn is_draw(c: &Command) -> bool {
 }
 
 impl VkBackend<'_> {
-    fn bound_pipeline(&self) -> Option<&'static PipelineData> {
+    pub(super) fn bound_pipeline(&self) -> Option<&'static PipelineData> {
         let p = self.draw.list.pipeline;
         // SAFETY: the pointer was recorded from a live pipeline object of ours.
         (p != 0).then(|| unsafe { pipeline_data(p) }).flatten()

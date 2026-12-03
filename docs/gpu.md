@@ -941,8 +941,9 @@ in the title run (pool peak, frame time).
   final image (`backend/vk/debugview.rs`), to find the pass at which a picture dies. Unset, nothing
   is allocated or recorded; set, it only copies images out between passes (every pass still
   runs). Selectors, comma separated, shown as a grid read row by row (at most 16 images):
-  - `gbuffer`: every attachment of the G-buffer pass, found as the run of draws with a depth
-    target and the most colour attachments (3 at least; the larger, then the later, on a tie).
+  - `gbuffer`: every attachment of the G-buffer pass, found as the consecutive draws and
+    graphics indirect executions with a depth target and the most colour attachments (3 at
+    least; the larger, then the later, on a tie), copied at their end.
     `gbuffer:<n>` is colour attachment `n` alone, `depth` its depth target. Which plane is albedo
     or normals is the title's choice: the format printed for each tile tells them apart.
   - `pass:<k>` (every image the pass writes) or `pass:<k>:<o>` (its image output `o`): pass `k`

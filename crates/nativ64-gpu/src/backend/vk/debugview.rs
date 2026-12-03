@@ -75,6 +75,13 @@ struct Run {
     pipes: Vec<usize>,
 }
 
+/// Consecutive draws and graphics indirect executions on the same attachments (passes of their
+/// own in the map): what a G-buffer pass is looked for in.
+struct Span {
+    key: Vec<u64>,
+    outputs: Vec<Operand>,
+}
+
 /// A host-visible buffer holding the copy of one image.
 struct Copy {
     buffer: vk::Buffer,
@@ -101,6 +108,7 @@ pub(super) struct DebugView {
     /// The number of the next pass of the frame.
     next: u32,
     run: Option<Run>,
+    span: Option<Span>,
     /// Rank (colour attachments, texels) of the G-buffer pass copied this frame.
     gbuffer: (usize, u64),
     tiles: Vec<Tile>,
@@ -122,6 +130,7 @@ impl DebugView {
             selectors: Vec::new(),
             next: 0,
             run: None,
+            span: None,
             gbuffer: (0, 0),
             tiles: Vec::new(),
             spare: Vec::new(),
@@ -179,15 +188,15 @@ impl DebugView {
 }
 
 impl VkBackend<'_> {
-    /// Before `c` is recorded: ends the run of draws it does not belong to, and notes the draw.
+    /// Before `c` is recorded: ends the run of draws and the span it does not belong to, and
+    /// notes the draw.
     pub(super) fn view_before(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
         if self.view.is_none() || !is_work(c) {
             return;
         }
-        if !is_draw(c) {
-            self.view_flush(d, cb);
-            return;
-        }
+        let graphics = is_draw(c)
+            || (matches!(c, Command::ExecuteIndirect { .. })
+                && self.bound_pipeline().is_some_and(|p| p.graphics.is_some()));
         let key: Vec<u64> = self
             .draw
             .list
@@ -197,12 +206,33 @@ impl VkBackend<'_> {
             .chain([self.draw.list.depth()])
             .map(|t| t.map_or(0, |t| t.resource as u64))
             .collect();
-        let Some(view) = self.view.as_mut() else {
+        if !graphics
+            || self
+                .view
+                .as_ref()
+                .is_some_and(|v| v.span.as_ref().is_some_and(|s| s.key != key))
+        {
+            self.view_end_span(d, cb);
+        }
+        if graphics && self.view.as_ref().is_some_and(|v| v.span.is_none()) {
+            let outputs = self.attachments();
+            if let Some(view) = self.view.as_mut() {
+                view.span = Some(Span {
+                    key: key.clone(),
+                    outputs,
+                });
+            }
+        }
+        if !is_draw(c) {
+            self.view_end_run(d, cb);
             return;
-        };
-        let ends = view.run.as_ref().is_none_or(|r| r.key != key);
+        }
+        let ends = self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.run.as_ref().is_none_or(|r| r.key != key));
         if ends {
-            self.view_flush(d, cb);
+            self.view_end_run(d, cb);
             let outputs = self.attachments();
             if let Some(view) = self.view.as_mut() {
                 if let Some(number) = view.starts_run(&key) {
@@ -223,6 +253,12 @@ impl VkBackend<'_> {
                 }
             }
         }
+    }
+
+    /// At the end of a command list: ends the run of draws and the span in progress.
+    pub(super) fn view_flush(&mut self, d: &Device, cb: vk::CommandBuffer) {
+        self.view_end_span(d, cb);
+        self.view_end_run(d, cb);
     }
 
     /// The `pipe:` selectors the bound pipeline matches.
@@ -247,16 +283,20 @@ impl VkBackend<'_> {
     }
 
     /// Ends the run of draws in progress, copying what the selectors want of it.
-    pub(super) fn view_flush(&mut self, d: &Device, cb: vk::CommandBuffer) {
-        let Some(view) = self.view.as_mut() else {
-            return;
-        };
-        let Some(run) = view.run.take() else {
+    fn view_end_run(&mut self, d: &Device, cb: vk::CommandBuffer) {
+        let Some(run) = self.view.as_mut().and_then(|v| v.run.take()) else {
             return;
         };
         self.view_pass(d, cb, run.number, &run.outputs, &run.pipes);
+    }
+
+    /// Ends the span in progress: copies it if it ranks as the frame's G-buffer pass so far.
+    fn view_end_span(&mut self, d: &Device, cb: vk::CommandBuffer) {
+        let Some(span) = self.view.as_mut().and_then(|v| v.span.take()) else {
+            return;
+        };
         let (colour, depth): (Vec<&Operand>, Vec<&Operand>) =
-            run.outputs.iter().partition(|o| o.slot != "depth");
+            span.outputs.iter().partition(|o| o.slot != "depth");
         let texels = colour
             .first()
             .and_then(|o| self.view_image(o.place))
@@ -273,10 +313,12 @@ impl VkBackend<'_> {
             return;
         }
         view.gbuffer = rank;
+        // the number of the span's last pass
+        let last = view.next.saturating_sub(1);
         let selectors = view.selectors.clone();
         for (i, s) in selectors.iter().enumerate() {
             let wanted: Vec<(usize, &Operand)> = match s {
-                Selector::GBuffer(None) => run.outputs.iter().enumerate().collect(),
+                Selector::GBuffer(None) => span.outputs.iter().enumerate().collect(),
                 Selector::GBuffer(Some(n)) => colour
                     .iter()
                     .filter(|o| o.slot == format!("rt{n}"))
@@ -286,7 +328,7 @@ impl VkBackend<'_> {
                 _ => continue,
             };
             for (k, o) in wanted {
-                let what = format!("gbuffer (pass {}) {}", run.number, o.slot);
+                let what = format!("gbuffer (to pass {last}) {}", o.slot);
                 self.view_copy(d, cb, (i, k), what, o.place);
             }
         }
@@ -572,6 +614,7 @@ impl VkBackend<'_> {
         view.spare.extend(view.tiles.drain(..).map(|t| t.copy));
         view.next = 0;
         view.run = None;
+        view.span = None;
         view.gbuffer = (0, 0);
         view.reload();
         canvas
