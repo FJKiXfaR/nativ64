@@ -121,6 +121,14 @@ pub unsafe fn unhold(this: *mut c_void) {
     XObject::<FenceData>::release(this);
 }
 
+/// The fence's current value.
+///
+/// # Safety
+/// `this` is a live fence.
+pub unsafe fn completed(this: *mut c_void) -> u64 {
+    data(this).value.load(Ordering::Acquire)
+}
+
 unsafe extern "win64" fn get_completed_value(this: *mut c_void) -> u64 {
     data(this).value.load(Ordering::Acquire)
 }

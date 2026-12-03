@@ -26,6 +26,7 @@
 //! `Translated::memory_addresses`).
 
 use super::{log_once, profile, Gpu, HostBuffer};
+use crate::fx::HashMap;
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +72,34 @@ pub struct Mapped {
     pub offset: u64,
     /// The device address of the same byte.
     pub address: vk::DeviceAddress,
+}
+
+/// The bytes after a root descriptor's address made reachable in pool memory of the device (cut
+/// where the pool's views end): nothing is pinned for them, and a shader that reads past what is
+/// reachable hangs the GPU. The first title reads a 2.3 MB buffer through one.
+const POOL_ROOT_SPAN: usize = 8 << 20;
+
+/// An import already holding this many bytes after a root descriptor's address in the pool (or
+/// the span asked for if bigger, or the whole run if shorter) serves it: asking for the run at
+/// every new page would grow a sparse buffer each time.
+const POOL_ROOT_HELD: usize = 4 << 20;
+
+/// What `pool_root` asks for, in bytes from the address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// An import that already holds them.
+    Held(usize),
+    /// Importing them if need be.
+    Import(usize),
+}
+
+/// The device side of a root descriptor whose address starts a pool run of `run` bytes, of
+/// which `span` are asked for: an import already holding enough, else the whole run, else (the
+/// run cannot be imported) the span. None leaves the paths outside the pool to try.
+fn pool_root<T>(span: usize, run: usize, mut get: impl FnMut(Ask) -> Option<T>) -> Option<T> {
+    get(Ask::Held(run.min(span.max(POOL_ROOT_HELD))))
+        .or_else(|| get(Ask::Import(run)))
+        .or_else(|| (span < run).then(|| get(Ask::Import(span))).flatten())
 }
 
 /// The most `prepare` merges into one import: windows that only touch (no overlap) stop
@@ -285,6 +314,9 @@ pub struct GpuMemory<'g> {
     refused: BTreeSet<(usize, usize)>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
+    /// Per pool page a span was asked from, the end of what it may reach (the remap gate keeps the
+    /// pool's views as they are during a submission).
+    pool_runs: HashMap<usize, usize>,
     /// Submissions that synced.
     epoch: u64,
     /// The ranges the last `sync` saw changed (the placed images over them go too).
@@ -309,6 +341,7 @@ impl<'g> GpuMemory<'g> {
             imports: BTreeMap::new(),
             refused: BTreeSet::new(),
             retired: Vec::new(),
+            pool_runs: HashMap::default(),
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
@@ -333,6 +366,20 @@ impl<'g> GpuMemory<'g> {
     /// The ranges the last `sync` saw changed.
     pub fn changed(&self) -> &[(usize, usize)] {
         &self.changed
+    }
+
+    /// The device ranges `(start, end)` a submission in progress may use, sorted: the imports
+    /// those replaced during it, and the pool's chunks (a span replaced by a bigger one leaves
+    /// records into its chunk).
+    pub fn device_ranges(&self) -> Vec<(u64, u64)> {
+        let live = self.imports.iter().map(|(&s, i)| (s, i));
+        let mut out: Vec<(u64, u64)> = live
+            .chain(self.retired.iter().map(|(s, i)| (*s, i)))
+            .map(|(s, i)| (i.buffer.address(), i.buffer.address() + (i.end - s) as u64))
+            .chain(crate::xmem::chunk_ranges())
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// Bytes imported.
@@ -432,6 +479,7 @@ impl<'g> GpuMemory<'g> {
         // a replaced import goes now: what was translated into it (view records) has another
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
+        self.pool_runs.clear();
         let Carried {
             dropped: carried_drops,
             changed: carried_changes,
@@ -546,6 +594,24 @@ impl<'g> GpuMemory<'g> {
         let (at, end) = bounds(va, span)?;
         if span <= 1 {
             return self.translate(va, 1);
+        }
+        if crate::xmem::chunked() {
+            let page = at & !0xffff;
+            let run = match self.pool_runs.get(&page) {
+                Some(&e) => Some(e),
+                None => crate::xmem::pool_run_end(at, POOL_ROOT_SPAN),
+            };
+            if let Some(run_end) = run {
+                self.pool_runs.insert(page, run_end);
+                let span = usize::try_from(span).unwrap_or(usize::MAX);
+                let found = pool_root(span, run_end - at, |ask| match ask {
+                    Ask::Held(n) => self.hit(at, at + n),
+                    Ask::Import(n) => self.translate(va, n as u64),
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
         }
         // the common case: an import already holds the span
         if let Some(m) = self.hit(at, end) {
@@ -1006,6 +1072,34 @@ mod tests {
         assert_eq!(m.reach(near), 0x2000);
         table::release(a).unwrap();
         m.sync();
+    }
+
+    #[test]
+    fn a_root_descriptor_in_the_pool_asks_what_is_held_then_the_run_then_the_span() {
+        const M: usize = 1 << 20;
+        // what is asked, when `ok` is the only request that succeeds
+        let asked = |span: usize, run: usize, ok: Option<Ask>| {
+            let mut asked = Vec::new();
+            let got = pool_root(span, run, |a| {
+                asked.push(a);
+                (Some(a) == ok).then_some(a)
+            });
+            assert_eq!(got, ok);
+            asked
+        };
+        // an import holding enough: nothing grows
+        let held = Ask::Held(4 * M);
+        assert_eq!(asked(M, 8 * M, Some(held)), [held]);
+        // else the run
+        let whole = Ask::Import(8 * M);
+        assert_eq!(asked(M, 8 * M, Some(whole)), [held, whole]);
+        // the run cannot be imported: the span, then the paths outside the pool
+        let part = Ask::Import(M);
+        assert_eq!(asked(M, 8 * M, Some(part)), [held, whole, part]);
+        assert_eq!(asked(M, 8 * M, None), [held, whole, part]);
+        // a run shorter than the span is asked as it is, once
+        let short = [Ask::Held(M / 2), Ask::Import(M / 2)];
+        assert_eq!(asked(M, M / 2, None), short);
     }
 
     #[test]
@@ -1661,6 +1755,12 @@ mod tests {
             assert_eq!(word(base2 + i * P + 0x4c), 0xB000 + i as u32, "page {i}");
         }
         assert_eq!(m.imports(), 2, "the pages hit the sparse import");
+        // a span of unknown length reaches the last page that views the pool, not past it, and
+        // is the whole run even when it is longer than the pages left
+        let at = base2 as u64 + 0x40;
+        m.translate_span(at, 1 << 20)
+            .expect("a span cut at the end of the run");
+        assert_eq!(m.reach(at), (4 * P - 0x40) as u64);
         // a range that runs from the pool into a page it does not hold is refused, not a hole
         let three = alloc(3).expect("3 pages");
         let base3 = reserve(3);

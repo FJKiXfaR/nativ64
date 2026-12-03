@@ -13267,3 +13267,57 @@ fn a_loop_with_a_runaway_count_leaves_at_the_trip_limit() {
     let k = p.outputs.iter().position(|k| *k == (V4, false)).unwrap();
     assert_eq!(got[k], super::emit::LOOP_LIMIT);
 }
+
+/// Two scalar loops, one in the other, each running until its counter equals a count (s5 for
+/// the outer, s1 for the inner); s2 counts the inner trips, s4 the outer ones.
+const NESTED_COUNT_LOOPS: [&str; 10] = [
+    "s_mov_b32 s4, 0",
+    "s_mov_b32 s2, 0",
+    "s_mov_b32 s0, 0",
+    "s_add_u32 s2, s2, 1",
+    "s_add_u32 s0, s0, 1",
+    "s_cmp_lg_u32 s0, s1",
+    "s_cbranch_scc1 -4",
+    "s_add_u32 s4, s4, 1",
+    "s_cmp_lg_u32 s4, s5",
+    "s_cbranch_scc1 -8",
+];
+
+#[test]
+fn nested_runaway_loops_share_one_trip_limit() {
+    let (fun, s) = wave_ok(&NESTED_COUNT_LOOPS);
+    let p = translate(&fun, &s).unwrap();
+    validate(&p.words);
+    // counts that end: every trip runs (the evaluator follows the console)
+    let ins = [(Reg::S(5), 3), (Reg::S(1), 4)];
+    let out = interp(&fun, &s, &ins).unwrap();
+    assert_eq!(get(&out, Reg::S(2)), 12);
+    let run = runner(&p);
+    on_gpu(&run, &p, &NESTED_COUNT_LOOPS, &ins, &out);
+    let Some(run) = run else {
+        return;
+    };
+    // runaway counts in both loops: limited apart, the inner loop would run its limit once per
+    // outer trip (2^40 trips, a lost device); shared, the inner one leaves at the limit and the
+    // outer one right after, to the program's end, which the console program never reaches (it
+    // must end the invocation, not be undefined); the outer count follows the inner loop's own
+    // end, which never came
+    let words: Vec<u32> = p
+        .inputs
+        .iter()
+        .map(|r| {
+            if matches!(r, Reg::S(1) | Reg::S(5)) {
+                u32::MAX
+            } else {
+                0
+            }
+        })
+        .collect();
+    let got = {
+        let _l = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run.go(&words).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let at = |r| p.outputs.iter().position(|k| *k == (r, false)).unwrap();
+    assert_eq!(got[at(Reg::S(2))], super::emit::LOOP_LIMIT);
+    assert_eq!(got[at(Reg::S(4))], 0);
+}

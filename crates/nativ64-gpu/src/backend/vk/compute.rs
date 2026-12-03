@@ -144,13 +144,18 @@ impl VkBackend<'_> {
             return Err(Skip::State("no view table".into()));
         };
         let mem = &mut self.draw.mem;
+        let roots = &mut self.draw.roots;
         let block = rootblock::fill(
             &built.rows,
             &self.draw.list.croot,
             view_table,
             &mut |a, span| {
                 let m = mem.translate_span(a, span)?;
-                Some((m.address, mem.reach(a)))
+                let reach = mem.reach(a);
+                if super::va_logging() {
+                    roots.push((pd.serial, a, m.address, reach));
+                }
+                Some((m.address, reach))
             },
         )
         .map_err(|e| match e {

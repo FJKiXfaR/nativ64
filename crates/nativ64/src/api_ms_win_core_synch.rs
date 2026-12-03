@@ -438,6 +438,9 @@ win32! {
         } else if milliseconds == 1000 {
             // what hang detectors tick with (`stall`)
             crate::stall::sleep(std::time::Duration::from_secs(1));
+        } else if milliseconds < 1000 {
+            // a title polling between short sleeps may be polling for the GPU thread (`stall`)
+            crate::stall::short_sleep(std::time::Duration::from_millis(milliseconds as u64));
         } else {
             crate::handles::suspend::blocking(|| {
                 std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64))

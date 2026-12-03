@@ -1044,6 +1044,10 @@ pub(crate) fn entry() -> Result<Entry> {
 /// How long a fence wait lasts before it logs that the fence is still unsignalled.
 const FENCE_PATIENCE_NS: u64 = 2_000_000_000;
 
+/// Steps of `wait_fence` that ended with the fence unsignalled, in all.
+pub(super) static PATIENCE_RAN_OUT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Waits for `fence` as `wait_for_fences(u64::MAX)` would, but in steps of
 /// `FENCE_PATIENCE_NS`, logging each step the fence is still unsignalled (a hung GPU or a
 /// deadlock shows in the log instead of a silent stall); the time goes to the execute totals.
@@ -1059,10 +1063,13 @@ pub(super) unsafe fn wait_fence(
     let _step = super::profile::step(super::profile::Step::Wait);
     let r = loop {
         match d.wait_for_fences(&[fence], true, FENCE_PATIENCE_NS) {
-            Err(vk::Result::TIMEOUT) => eprintln!(
-                "nativ64-gpu: still waiting for the fence of {what} after {:.1} s",
-                t0.elapsed().as_secs_f64()
-            ),
+            Err(vk::Result::TIMEOUT) => {
+                PATIENCE_RAN_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "nativ64-gpu: still waiting for the fence of {what} after {:.1} s",
+                    t0.elapsed().as_secs_f64()
+                )
+            }
             r => break r,
         }
     };

@@ -791,9 +791,10 @@ for that submission: compiling its misses one after the other can hold it for te
   the stretching off, `=force` (diagnostics) stretches every sleep so no detector fires.
   Compiles and imports now run on the GPU thread (see below): they are marked there, and count
   as a stall only while a title thread is blocked on that thread (a full queue, the frame
-  limit, a drain, or a wait on an event a fence's `SetEventOnCompletion` will set: the queue
-  signal that sets it runs on the GPU thread), since the title otherwise runs on and keeps
-  its sleeps. `NATIV64_STALL_TRACE=1` logs each one-second sleep (`watchdog sleep`: title
+  limit, a drain, a wait on an event a fence's `SetEventOnCompletion` will set: the queue
+  signal that sets it runs on the GPU thread, or a `Sleep` shorter than a second: our title's
+  main thread waits for its renderer's frame by polling between `Sleep(1)` calls, with no
+  object to wait on), since the title otherwise runs on and keeps its sleeps. `NATIV64_STALL_TRACE=1` logs each one-second sleep (`watchdog sleep`: title
   held, GPU thread busy, title threads waiting on it, stretched or kept).
 
 ### Asynchronous queue
@@ -827,10 +828,30 @@ read them. Render target and depth views are the exception: D3D12 consumes them 
 `OMSetRenderTargets` / `Clear*View`, and a title may overwrite those descriptors right after, so
 the recorder reads them then and stores the records in the command (`views`, `depth_view`,
 `view`). What the title cannot observe through a fence is ordered by draining the queue first:
-`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
-have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
-empty queue starved the title in its first run), then maps. Queue
-`Wait` keeps its shortcut (one FIFO serves every queue).
+`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items its queue submitted
+before it have run, and the item the GPU thread is running (sequence numbers, not an empty queue,
+which the render thread keeps filling: waiting for an empty queue starved the title in its first
+run), then maps. It does not wait for other queues' waiting items: a held one would block the
+title thread until the valve, every frame.
+
+Holds: items carry their queue, and the GPU thread serves the oldest item that is the oldest of
+its queue (per-queue order never changes) and ready. The title's lists contain
+`Wait{32,64}BitValueX` (a compute list that starts by waiting for a frame counter that a graphics
+list on another queue writes at its end), which the recorder keeps as `WaitValue`. A submission
+is cut at submission so that every wait comes before a segment's first work (a wait after work
+starts a new `Execute` item; state commands are not work; no waits, one item). The second part of
+a list cut in the middle starts with the state commands of the first, as the replay starts every
+list from the default state. A queue `Wait` is an item too, ready once its fence got there. An `Execute` is ready
+when its leading waits hold on the title's memory (uncommitted memory does not hold; an unknown
+comparison does). With nothing runnable the thread re-reads every 1 ms (the title's CPU writes
+do not wake it). Safety valve: an item blocked 2 s with nothing else runnable runs anyway
+(`held work forced after 2 s: queue .. waits [(address, comparison, reference, value)]`, once per
+100 forcings); `hold #n: queue .. waits [..], ran after N ms, released by ..` logs the first 20
+holds that resolved, then every 1000th (`NATIV64_WAIT_TRACE` logs them all, and every forcing).
+The releaser is the item that completed since the last check (named only with
+`NATIV64_WAIT_TRACE`), or the CPU when none did. A hold
+only delays a submission: no semaphore waits on the GPU, so a hold cannot hang it. A drain waits by
+sequence number, since items no longer run in push order.
 
 Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are
 already queued, and any item blocks while 256 are queued, so the CPU never runs unboundedly
@@ -902,8 +923,11 @@ in the title run (pool peak, frame time).
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
   An MMU fault that keeps the device: `kill -s RTMIN+2 <pid>` prints the draws before the last
   marker set and their pipelines (a later lost device still prints its own report).
-- `NATIV64_VA_LOG=1` (or a path) appends every host import and host buffer with its GPU address and
+- `NATIV64_VA_LOG=1` (or a path) appends every host import, host buffer, pool chunk and sparse buffer with its GPU address and
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
+  RADV reports bits 47:0 of the address (`0x8002..` is `0xffff8002..` in the log). When a
+  submission is lost or the GPU hangs on it for 6 s, `?` lines give the root descriptors it
+  used, the view records that name freed memory and those outside the pool's chunks.
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048; all imports,
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a

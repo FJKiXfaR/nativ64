@@ -295,6 +295,14 @@ const DEFAULT_MAPPING: u32 = 0x1688;
 
 /// The sampled view of `t` that `desc` (a `D3D12_SHADER_RESOURCE_VIEW_DESC` as words; none: the
 /// resource's own) describes, made on first use and cached on the image.
+/// `(most detailed mip, mip levels)` of a texture SRV description. Its union is 8-aligned (a
+/// buffer view's first element is a u64), so the texture fields start at word 4 after a padding
+/// word, each array's slice range (or a cube array's first face and cube count) in words 6-7:
+/// the title's per-mip views of a 5-mip image are `{.., 0, mip, 1}` in words 3-5.
+pub(super) fn srv_mips(w: &[u32; 10]) -> (u32, u32) {
+    (w[4], w[5])
+}
+
 fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<vk::ImageView> {
     let volume = t.desc.dimension == TEXTURE3D;
     let all_mips = mip_count(&t.desc);
@@ -324,10 +332,10 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         Some(w) => {
             let (ty, first, layers) = match w[1] {
                 4 => (vk::ImageViewType::TYPE_2D, 0, 1),
-                5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[5], w[6]),
+                5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 8 => (vk::ImageViewType::TYPE_3D, 0, 1),
                 9 => (vk::ImageViewType::CUBE, 0, 6),
-                10 => (vk::ImageViewType::CUBE_ARRAY, w[5], w[6].saturating_mul(6)),
+                10 => (vk::ImageViewType::CUBE_ARRAY, w[6], w[7].saturating_mul(6)),
                 d => {
                     log_once(format!("no texture view for view dimension {d}"));
                     return None;
@@ -341,7 +349,8 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
                 log_once(format!("a cube view of {:?}", t.desc));
                 return None;
             }
-            (ty, w[0], w[2], w[3], w[4], first, layers)
+            let (mip, mips) = srv_mips(&w);
+            (ty, w[0], w[2], mip, mips, first, layers)
         }
     };
     let mip = mip.min(all_mips - 1);
@@ -2231,10 +2240,10 @@ mod tests {
         // the resource's own view, a swizzled one (red from blue, alpha forced to one), a view
         // that is a sampler (not a texture), and a view of mip 1 only
         srv(tex, None, t1 + 0x20);
-        let swizzled = [28, 4, 2 | 1 << 3 | 5 << 9, 0, 1, 0, 0, 0, 0, 0];
+        let swizzled = [28, 4, 2 | 1 << 3 | 5 << 9, 0, 0, 1, 0, 0, 0, 0];
         srv(tex, Some(swizzled), t2 + 0x20);
         sampler(1, t3 + 0x20);
-        let mip1 = [28, 4, 0x1688, 1, 1, 0, 0, 0, 0, 0];
+        let mip1 = [28, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
         srv(tex, Some(mip1), t4 + 0x20);
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
         let run = |b: &mut VkBackend, table: u64| {
@@ -2470,7 +2479,7 @@ mod tests {
         vd[0] = 28;
         vd[1] = 4;
         vd[2] = 0x1688;
-        vd[4] = 1;
+        vd[5] = 1;
         vd[10] = green as u32;
         vd[11] = (green >> 32) as u32;
         let t2 = table();
@@ -2505,7 +2514,7 @@ mod tests {
         vd[0] = 28;
         vd[1] = 4;
         vd[2] = 0x1688;
-        vd[4] = 1;
+        vd[5] = 1;
         vd[10] = green as u32;
         vd[11] = (green >> 32) as u32;
         let t = table();

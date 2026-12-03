@@ -56,7 +56,7 @@ pub static QUEUE_IIDS: [Guid; 4] = [
 /// null device says 10 MHz, which only matters to the title's own conversions).
 pub const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
-static TABLE: SlotTable<36> =
+static TABLE: SlotTable<38> =
     with_child_methods(SlotTable::new(Iface::CommandQueue).with_iunknown::<QueueData>())
         .with(10, execute_command_lists as *const ())
         .with(11, marker as *const ())
@@ -69,7 +69,8 @@ static TABLE: SlotTable<36> =
         .with(31, copy_page_mappings_batch_x as *const ())
         .with(32, present_x as *const ())
         .with(34, signal_x as *const ())
-        .with(35, execute_command_lists_x as *const ());
+        .with(35, execute_command_lists_x as *const ())
+        .with(37, wait_x as *const ());
 
 unsafe fn data<'a>(this: *mut c_void) -> &'a QueueData {
     XObject::<QueueData>::data(this)
@@ -99,7 +100,7 @@ unsafe extern "win64" fn execute_command_lists(
             .fetch_add(commands.len() as u64, Ordering::Relaxed);
         streams.push(commands);
     }
-    backend::worker::execute(streams, keep);
+    backend::worker::execute(this as usize, streams, keep);
 }
 
 /// Slot 35, `ExecuteCommandListsX(count, lists, frame token, flags)`: frames are not paced, so
@@ -118,12 +119,68 @@ unsafe extern "win64" fn execute_command_lists_x(
 unsafe extern "win64" fn marker(_this: *mut c_void) {}
 
 /// Slot 16, `Signal(fence, value)`: the fence moves once the earlier work is complete.
-unsafe extern "win64" fn signal(_this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+unsafe extern "win64" fn signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    backend::worker::signal(fence, value);
+    note_signal(fence, value);
+    backend::worker::signal(this as usize, fence, value);
     S_OK
+}
+
+/// Highest value a queue `Signal` was submitted with, per fence (`NATIV64_WAIT_TRACE` probe).
+static SUBMITTED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
+    std::sync::Mutex::new(None);
+
+fn wait_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_WAIT_TRACE").is_some())
+}
+
+fn note_signal(fence: *mut c_void, value: u64) {
+    if !wait_trace() {
+        return;
+    }
+    let mut m = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m
+        .get_or_insert_with(Default::default)
+        .entry(fence as usize)
+        .or_insert(0);
+    *e = (*e).max(value);
+}
+
+/// Logs a queue `Wait` for a value no queue `Signal` was submitted for yet (first 40, then every
+/// 1000th): work the console would hold back that the single FIFO replays at once.
+unsafe fn trace_wait(this: *mut c_void, fence: *mut c_void, value: u64) {
+    if !wait_trace() {
+        return;
+    }
+    static AHEAD: AtomicU64 = AtomicU64::new(0);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    let all = ALL.fetch_add(1, Ordering::Relaxed) + 1;
+    let submitted = SUBMITTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .get(&(fence as usize))
+        .copied()
+        .unwrap_or(0);
+    let completed = crate::d3d12::fence::completed(fence);
+    if value <= submitted || value <= completed {
+        return;
+    }
+    let n = AHEAD.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 40 || n.is_multiple_of(1000) {
+        let kind = if this.is_null() {
+            u32::MAX
+        } else {
+            data(this).desc.kind
+        };
+        eprintln!(
+            "nativ64-gpu: wait ahead #{n} of {all}: queue {this:p} kind {kind} fence {fence:p} \
+             value {value} submitted {submitted} completed {completed}"
+        );
+    }
 }
 
 /// Slot 34, the console `Signal` with sync settings for the bottom and top of the pipe.
@@ -164,12 +221,14 @@ fn page_failure(slot: usize, what: std::fmt::Arguments) {
 ///
 /// `pool` is a `RegisterPagePoolX` handle or the pool's address (the first call logs it raw).
 ///
-/// Queue-ordered: the work submitted before it is replayed first (the GPU thread is drained),
-/// then the pages are mapped on the calling thread.
+/// Queue-ordered: the work this queue submitted before it is replayed first, as is what the GPU
+/// thread is running; then the pages are mapped on the calling thread. Other queues' waiting
+/// work is not waited for (a held item would block this thread until the valve).
 ///
-/// shortcut: work other threads submit meanwhile may replay before the remap, not after it.
+/// shortcut: work other queues have queued, or submit meanwhile, may replay after the remap or
+/// before it.
 unsafe extern "win64" fn copy_page_mappings_batch_x(
-    _this: *mut c_void,
+    this: *mut c_void,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -190,7 +249,7 @@ unsafe extern "win64" fn copy_page_mappings_batch_x(
         return E_INVALIDARG;
     }
     // queue-ordered: the earlier submissions see the old mappings
-    backend::worker::drain();
+    backend::worker::drain(this as usize);
     let base = resource::page_pool_address(pool).unwrap_or(pool);
     for b in std::slice::from_raw_parts(batches, count as usize) {
         if b.count == 0 {
@@ -263,19 +322,28 @@ unsafe extern "win64" fn present_x(
             q.submitted_commands.load(Ordering::Relaxed),
         )
     };
-    present::present_x(plane_count, planes, params, lists, commands)
+    present::present_x(this as usize, plane_count, planes, params, lists, commands)
 }
 
-/// Slot 17, `Wait(fence, value)`: one FIFO serves every queue, in submission order, so a signal
-/// submitted before the wait has completed (with the work before it) before the work after it
-/// runs: the wait is already satisfied by that order.
-///
-/// shortcut: a fence value no signal has been submitted for yet does not block the queue.
-unsafe extern "win64" fn wait(_this: *mut c_void, fence: *mut c_void, _value: u64) -> HRESULT {
+/// Slot 17, `Wait(fence, value)`: the queue's later work is held until the fence gets there
+/// (`backend::worker`), while the other queues go on.
+unsafe extern "win64" fn wait(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    trace_wait(this, fence, value);
+    backend::worker::wait(this as usize, fence, value);
     S_OK
+}
+
+/// Slot 37, `WaitX(fence, value, sync settings)`: the whole queue waits, whatever the stage.
+unsafe extern "win64" fn wait_x(
+    this: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+    _top: *const u8,
+) -> HRESULT {
+    wait(this, fence, value)
 }
 
 /// Slot 18, `GetTimestampFrequency(out)`.

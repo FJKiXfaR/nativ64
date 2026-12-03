@@ -60,10 +60,13 @@ impl From<Unsupported> for SpirvError {
 
 type R<T> = Result<T, SpirvError>;
 
-/// The most times one invocation goes round a translated loop before leaving it as if it had
-/// ended. A trip count read from memory the host never wrote, or wrote late, can be billions
-/// (a loop that runs until its counter equals such a count): that keeps the GPU in one
-/// dispatch until the driver loses the device. A loop that ends by itself never comes near.
+/// The most times one invocation goes round translated loops, all of them together, before
+/// each loop it is in leaves as if it had ended. A trip count read from memory the host never
+/// wrote, or wrote late, can be billions (a loop that runs until its counter equals such a
+/// count): that keeps the GPU in one dispatch until the driver loses the device. The count is
+/// the invocation's, not each loop's: two nested runaway loops counted apart make 2^40 trips,
+/// which an NVIDIA card ends as a context switch timeout (Xid 109). A loop that ends by itself
+/// never comes near.
 pub(crate) const LOOP_LIMIT: u32 = 1 << 20;
 
 fn bad<T>(s: &str) -> R<T> {
@@ -646,6 +649,8 @@ struct Tr<'a> {
     /// The variable of each register dword and kind (true: a lane mask).
     vars: BTreeMap<(Reg, bool), u32>,
     target_var: u32,
+    /// The invocation's loop trip counter, once a loop needs it (see `LOOP_LIMIT`).
+    trips: Option<u32>,
     in_buf: u32,
     out_buf: u32,
     /// The condition of each block ending in a branch, computed at the end of its code.
@@ -913,6 +918,7 @@ fn build<'a>(
         g,
         vars,
         target_var,
+        trips: None,
         in_buf,
         out_buf,
         conds: HashMap::default(),
@@ -947,7 +953,10 @@ fn build<'a>(
     }
     t.nodes(&s.tree)?;
     if !t.g.terminated {
-        t.g.term(Op::Unreachable, &[]);
+        // The console program never gets here: it ends at its `s_endpgm`. A loop left at
+        // `LOOP_LIMIT` does, and an `OpUnreachable` reached is undefined (an NVIDIA card spins
+        // on it until the context switch times out): the invocation ends as at its end.
+        t.node(&Node::Return)?;
     }
     let outputs: Vec<(Reg, bool)> = t.vars.keys().copied().collect();
     let tv = t.g.t_void();
@@ -2096,18 +2105,8 @@ impl Tr<'_> {
     ) -> R<()> {
         let (hdr, body_l, cont, merge) =
             (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
-        // A loop's trip counter, reset each time the loop is entered (see `LOOP_LIMIT`).
-        let trips = looping.then(|| {
-            let tu = self.g.t_u32();
-            let pf = self.g.t_ptr(StorageClass::Function, tu);
-            let v = self.g.m.id();
-            self.g
-                .locals
-                .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
-            let z = self.g.k(0);
-            self.g.store(v, z);
-            v
-        });
+        // The invocation's trip counter, shared by all its loops (see `LOOP_LIMIT`).
+        let trips = looping.then(|| self.trips_var());
         self.g.branch(hdr);
         self.g.label(hdr);
         self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
@@ -2144,6 +2143,24 @@ impl Tr<'_> {
             self.forward(t)?;
         }
         Ok(())
+    }
+
+    /// The invocation's trip counter (see `LOOP_LIMIT`): a function variable starting at 0,
+    /// made at the first loop.
+    fn trips_var(&mut self) -> u32 {
+        if let Some(v) = self.trips {
+            return v;
+        }
+        let tu = self.g.t_u32();
+        let pf = self.g.t_ptr(StorageClass::Function, tu);
+        let z = self.g.k(0);
+        let v = self.g.m.id();
+        self.g.locals.extend(inst(
+            Op::Variable,
+            &[pf, v, StorageClass::Function as u32, z],
+        ));
+        self.trips = Some(v);
+        v
     }
 
     /// After a construct's merge: a multi-level `Br` that left through it goes on.
