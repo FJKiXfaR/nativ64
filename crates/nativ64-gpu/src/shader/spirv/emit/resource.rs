@@ -1118,6 +1118,10 @@ const BIND_ATOMIC64: u32 = 3;
 const BIND_SAMPLERS_CMP: u32 = 4;
 /// The set of the static samplers.
 const SET_STATIC: u32 = 1;
+/// Byte offset in the view table of the feedback buffer's address (the unused words 6 and 7
+/// of record 0), and of the first list word in that buffer (`backend/vk/feedback.rs`).
+const FEEDBACK_SLOT: u64 = 24;
+const FEEDBACK_HEADER: u64 = 16;
 
 impl<'a> Tr<'a> {
     fn res(&mut self) -> &mut Res {
@@ -1172,6 +1176,85 @@ impl<'a> Tr<'a> {
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
         let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
         self.g.op0(Op::Store, &[ptr, v, 2, 4]);
+    }
+
+    /// A read-modify-write of the `u32` at a device address, at device scope with relaxed
+    /// semantics: the old value.
+    fn bda_atomic_u32(&mut self, op: Op, addr: u32, data: u32) -> u32 {
+        let tu = self.g.t_u32();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
+        let (scope, sem) = (self.g.k(1), self.g.k(0));
+        self.g.op(op, tu, &[ptr, scope, sem, data])
+    }
+
+    /// `fb + 16 + 4 * (skip + index)`: a word of the feedback buffer's list (`skip` 0) or marks.
+    fn feedback_word(&mut self, fb: u32, skip: u32, index: u32) -> u32 {
+        let (skip, index) = (self.zext(skip), self.zext(index));
+        let t = self.t64();
+        let sum = self.g.op(Op::IAdd, t, &[skip, index]);
+        let two = self.g.k(2);
+        let bytes = self.g.op(Op::ShiftLeftLogical, t, &[sum, two]);
+        let at = self.add64(fb, bytes);
+        self.add_k64(at, FEEDBACK_HEADER)
+    }
+
+    /// Records that the program samples (or reads, or writes) the image of registry index
+    /// `index`, for a program that indexes the whole resource heap (`StageIo::whole_heap`):
+    /// the CPU cannot tell which textures such a program reaches, so the host reads the list
+    /// back after the submission (`backend/vk/feedback.rs`, which has the buffer's layout).
+    /// Nothing is emitted for any other program. Word 6 of view record 0 holds the buffer's
+    /// address, 0 when there is none; the first invocation to touch an index in a frame (its
+    /// mark differs from the frame's stamp) appends it to the list.
+    fn mark_sampled(&mut self, index: u32) {
+        if !self.io().whole_heap() {
+            return;
+        }
+        let vt = self.view_table();
+        let at = self.add_k64(vt, FEEDBACK_SLOT);
+        let t = self.t64();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, t);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[at]);
+        let fb = self.g.op(Op::Load, t, &[ptr, 2, 8]);
+        let (tb, zero) = (self.g.t_bool(), self.k64(0));
+        let has = self.g.op(Op::INotEqual, tb, &[fb, zero]);
+        let done = self.guarded(Some(has), |t| {
+            let at = |t: &mut Self, off: u64| t.add_k64(fb, off);
+            let (a_stamp, a_count, a_cap, a_len) = (at(t, 0), at(t, 4), at(t, 8), at(t, 12));
+            let stamp = t.bda_u32(a_stamp);
+            let cap = t.bda_u32(a_cap);
+            let len = t.bda_u32(a_len);
+            let inside = t.g.op(Op::ULessThan, tb, &[index, len]);
+            t.guarded(Some(inside), |t| {
+                let mark = t.feedback_word(fb, cap, index);
+                let seen = t.bda_u32(mark);
+                let fresh = t.g.op(Op::INotEqual, tb, &[seen, stamp]);
+                t.guarded(Some(fresh), |t| {
+                    let old = t.bda_atomic_u32(Op::AtomicExchange, mark, stamp);
+                    let mine = t.g.op(Op::INotEqual, tb, &[old, stamp]);
+                    t.guarded(Some(mine), |t| {
+                        let one = t.g.k(1);
+                        let n = t.bda_atomic_u32(Op::AtomicIAdd, a_count, one);
+                        let room = t.g.op(Op::ULessThan, tb, &[n, cap]);
+                        t.guarded(Some(room), |t| {
+                            let zero = t.g.k(0);
+                            let slot = t.feedback_word(fb, zero, n);
+                            t.bda_store_u32(slot, index);
+                            Ok(())
+                        })
+                    })
+                })
+            })?;
+            Ok(())
+        });
+        done.expect("a feedback mark cannot fail");
+    }
+
+    /// Element `index` of an image array (sampled or storage), the access recorded for the
+    /// host first (`mark_sampled`).
+    fn image_element(&mut self, var: u32, elem: u32, index: u32) -> u32 {
+        self.mark_sampled(index);
+        self.array_element(var, elem, index)
     }
 
     /// `table_base[n]` (member 1 of the root block).
@@ -2773,7 +2856,7 @@ impl<'a> Tr<'a> {
         } else {
             self.texture_array(dim)
         };
-        let image = self.array_element(var, img, index);
+        let image = self.image_element(var, img, index);
         // the extents the query returns: width, then height or layers, then depth or layers
         let n = match dim {
             0 => 1,
@@ -2989,7 +3072,7 @@ impl<'a> Tr<'a> {
         let (tex, img) = self.texture_array(m.dim);
         let index = self.bits_of(c.srcs[ns - 2][0]);
         self.non_uniform(index);
-        let image = self.array_element(tex, img, index);
+        let image = self.image_element(tex, img, index);
         // the sampler: loaded from a table, or four constant words (a comparison sampler for a
         // depth compare)
         let samp = &c.inst.srcs[ns - 1];
@@ -3485,7 +3568,7 @@ impl<'a> Tr<'a> {
             };
             self.guarded(active, |t| {
                 let (var, img) = t.storage_array(dim);
-                let image = t.array_element(var, img, index);
+                let image = t.image_element(var, img, index);
                 t.g.op0(Op::ImageWrite, &[image, coord, texel]);
                 Ok(())
             })?;
@@ -3549,7 +3632,7 @@ impl<'a> Tr<'a> {
         } else {
             self.texture_array(dim)
         };
-        let image = self.array_element(var, img, index);
+        let image = self.image_element(var, img, index);
         let v4 = self.vec4(Class::Float);
         if storage {
             self.g.op(Op::ImageRead, v4, &[image, coord])
@@ -3736,6 +3819,7 @@ impl<'a> Tr<'a> {
         } else {
             self.atomic_array(dim)
         };
+        self.mark_sampled(index);
         let pimg = self.g.t_ptr(StorageClass::UniformConstant, img);
         let pimg = self.g.op(Op::AccessChain, pimg, &[var, index]);
         self.non_uniform(pimg);

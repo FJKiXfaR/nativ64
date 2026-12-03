@@ -2620,9 +2620,13 @@ it says otherwise.
        uploaded again nor evicted. A submission with only dispatches syncs textures too.
      * Whole-heap shaders (a resource heap row): which slots they read is not known, and the
        heaps hold far more textures than fit (about 12 GiB in the heaviest scene seen
-       **[seen]**), so they mark nothing as wanted: what only they reach takes the room left
-       in the image budget (`VkBackend::fill_extras`, `docs/gpu.md`). Until the shaders report
-       the indices they read, such a texture without room samples the 1x1 zero view.
+       **[seen]**), so the scan marks nothing as wanted. They report what they sample: before each
+       image access by registry index (sample, size, fetch, storage read, write, atomic) the
+       emitted code appends the index to a feedback list (`Tr::mark_sampled`, the buffer's
+       address in bytes 24..32 of view record 0, layout in `backend/vk/feedback.rs`), once per
+       index per execute, and the host makes those textures wanted from the next execute on
+       (`docs/gpu.md`). A texture not resident when first sampled reads the grey hole once.
+       A replay still makes what they may read with `VkBackend::fill_extras`.
      * Deviations: a 3D UAV view is the whole mip (its range of W slices is logged, not applied);
        integer UAV formats are refused (no f32 variable would match); a UAV on a 1D texture, a
        placed UAV or a depth image is a hole. Counter resources are ignored.

@@ -20,6 +20,7 @@
 //! into its first; the viewport and scissor default to the first target's whole area.
 
 use super::bindless::{Bindless, HostBuf, ViewTable};
+use super::feedback::Feedback;
 use super::format::{self, FLAG_RENDER_TARGET};
 use super::gpumem::GpuMemory;
 use super::indirect::{Indirect, Kind};
@@ -175,6 +176,9 @@ pub(super) struct DrawState<'g> {
     pub(super) bindless: Option<Option<Bindless<'g>>>,
     views: Option<ViewTable<'g>>,
     views_ready: bool,
+    /// What the whole-heap shaders sampled (`feedback.rs`); `Some(None)`: tried and failed, or
+    /// not wanted (replay mode).
+    pub(super) feedback: Option<Option<Feedback<'g>>>,
     pub(super) pipelines: Pipelines<'g>,
     image_views: HashMap<ViewKey, vk::ImageView>,
     open: Option<Open>,
@@ -233,6 +237,7 @@ impl<'g> DrawState<'g> {
             bindless: None,
             views: None,
             views_ready: false,
+            feedback: None,
             pipelines: Pipelines::new(gpu),
             image_views: HashMap::default(),
             open: None,
@@ -400,11 +405,38 @@ impl<'g> DrawState<'g> {
         self.bindless.as_ref().and_then(Option::as_ref)
     }
 
+    /// The feedback buffer, made at the first call when there is a bindless set (and this is
+    /// not a replay, which sees one frame and has no loop to feed back into) and published in
+    /// the view table. Submits once to clear it: called outside any recording.
+    pub(super) fn feedback(&mut self) -> Option<&Feedback<'g>> {
+        if self.feedback.is_none() {
+            let made = if super::restore::replay_mode() {
+                None
+            } else {
+                self.bindless().map(|b| b.count).and_then(|n| {
+                    Feedback::new(self.gpu, n)
+                        .map_err(|e| log_once(format!("no feedback buffer: {e}")))
+                        .ok()
+                })
+            };
+            if let (Some(f), Some(v)) = (&made, self.views.as_mut()) {
+                v.set_feedback(f.address);
+            }
+            self.feedback = Some(made);
+        }
+        self.feedback.as_ref().and_then(Option::as_ref)
+    }
+
     /// The view table, with the records of the views registered since the last submission.
     pub(super) fn view_table(&mut self) -> Option<u64> {
         if self.views.is_none() {
             match ViewTable::new(self.gpu) {
-                Ok(v) => self.views = Some(v),
+                Ok(mut v) => {
+                    if let Some(Some(f)) = &self.feedback {
+                        v.set_feedback(f.address);
+                    }
+                    self.views = Some(v);
+                }
                 Err(e) => {
                     log_once(format!("no view table: {e}"));
                     return None;

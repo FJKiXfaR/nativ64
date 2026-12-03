@@ -653,6 +653,9 @@ impl<'g> VkBackend<'g> {
             let scan = super::residency::scan(lists, &mut self.tex.reads);
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
+            if !self.tex.whole.is_empty() {
+                self.want_sampled();
+            }
             drop(prep);
             // The textures are synced in passes of at most `UPLOAD_CAP` staged bytes, each
             // submitted and waited for, so that the staging of a scene change's textures
@@ -684,6 +687,10 @@ impl<'g> VkBackend<'g> {
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
         self.draw.prefetch_pipelines(lists);
+        // the buffer the whole-heap shaders report in, made before the recording starts (it
+        // submits once to clear itself); not for a submission with nothing to sample
+        let feedback = draws > 0 && self.draw.feedback().is_some();
+        let stamp = (self.frames as u32).wrapping_add(1).max(1);
         let patience = &super::device::PATIENCE_RAN_OUT;
         let waited = patience.load(std::sync::atomic::Ordering::Relaxed);
         let r = gpu.submit_once(|d, cb| {
@@ -692,6 +699,15 @@ impl<'g> VkBackend<'g> {
             let mut long = nativ64::stall::busy_after(LONG_RECORD);
             if let Some(t) = self.times.as_mut() {
                 t.begin(d, cb);
+            }
+            if let Some(f) = self
+                .draw
+                .feedback
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|_| feedback)
+            {
+                f.begin(d, cb, stamp);
             }
             for list in lists {
                 self.stats.lists += 1;
@@ -730,6 +746,15 @@ impl<'g> VkBackend<'g> {
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
             }
+            if let Some(f) = self
+                .draw
+                .feedback
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|_| feedback)
+            {
+                f.end(d, cb);
+            }
             host_barrier(d, cb);
             if let Some(t) = self.times.as_ref() {
                 t.end(d, cb);
@@ -748,6 +773,23 @@ impl<'g> VkBackend<'g> {
             Ok(()) => {
                 if let Some(t) = self.times.as_mut() {
                     t.collect(&gpu.device);
+                }
+                if feedback {
+                    let reported = self
+                        .draw
+                        .feedback
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .map(|f| f.collect());
+                    if let Some((indices, overflow)) = reported {
+                        if overflow {
+                            log_once(format!(
+                                "the feedback list overflowed ({} indices kept)",
+                                super::feedback::LIST_CAP
+                            ));
+                        }
+                        self.note_sampled(&indices);
+                    }
                 }
             }
         }
@@ -845,11 +887,16 @@ impl<'g> VkBackend<'g> {
             return None;
         }
         let Some(info) = format::lookup(desc.format, desc.flags) else {
-            log_once(format!("no Vulkan format for DXGI format {}: {desc:?}", desc.format));
+            log_once(format!(
+                "no Vulkan format for DXGI format {}: {desc:?}",
+                desc.format
+            ));
             return None;
         };
         if info.compressed && !self.gpu.caps.bc {
-            log_once(format!("no image in a BC format (the device lacks textureCompressionBC): {desc:?}"));
+            log_once(format!(
+                "no image in a BC format (the device lacks textureCompressionBC): {desc:?}"
+            ));
             return None;
         }
         if desc.sample_count > 1 {
@@ -962,7 +1009,9 @@ impl<'g> VkBackend<'g> {
             let full = self.full_at == Some(self.tex.submission);
             let written = desc.flags & GPU_WRITABLE != 0;
             if full && !written {
-                log_once(format!("no image, the memory is full this submission: {desc:?}"));
+                log_once(format!(
+                    "no image, the memory is full this submission: {desc:?}"
+                ));
                 d.destroy_image(image, None);
                 return None;
             }

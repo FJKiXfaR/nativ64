@@ -135,8 +135,13 @@ separate limits, not total process or device memory measurements.
   the current frame (or not for 256 submissions, when nothing is presented) are destroyed,
   least recently used first (placed images included); they are made and uploaded again at next
   use. A texture that still finds no room reads zero; an image the GPU writes may pass the
-  budget up to `device_budget`. What only a shader that indexes the whole heap could read is
-  made once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round; it
+  budget up to `device_budget`. What a shader that indexes the whole heap samples is
+  reported by the GPU (`feedback.rs`: the shader records the registry indices it samples, the
+  host reads them after the submission); those sampled in the last `KEEP` (4) frames are wanted
+  like the textures of a root table, so they are made within the budget and evicted least
+  recently used. A texture not resident when first sampled reads the grey hole for that frame.
+  A replay, which sees one frame, makes what such a shader could read once a frame in the room
+  left under 7/8 of the budget, 32 MiB of uploads a round (`fill_extras`); it
   evicts nothing and is the first to go. The root block arena is kept across submissions, made in `DrawState::begin`
   before any image, and doubled (or sized to the need if larger) when a submission has more draws.
   `ReplayStats` counts images and placed images alive with their bytes, released and evictions,

@@ -848,6 +848,7 @@ fn pc_relative_loads_use_bounded_constant_arrays() {
         let io = crate::shader::io::StageIo::Compute(crate::shader::io::CsIo {
             user: 8..12,
             tables: Default::default(),
+            whole_heap: false,
             group: [64, 1, 1],
             group_ids: Vec::new(),
             thread_ids: 0,
@@ -1019,6 +1020,7 @@ fn pc_relative_address_shapes() {
         let io = crate::shader::io::StageIo::Compute(crate::shader::io::CsIo {
             user: 8..12,
             tables: Default::default(),
+            whole_heap: false,
             group: [64, 1, 1],
             group_ids: Vec::new(),
             thread_ids: 0,
@@ -4321,6 +4323,12 @@ pub(crate) mod stage {
     }
 
     fn draw_ps_with(pre: &[&'static str], sample: &'static str) -> Vec<u8> {
+        draw_ps_rooted(pre, sample, 3)
+    }
+
+    /// A pixel program like [`draw_ps_with`] whose user SGPR 12 holds a layout row of
+    /// `root_type`: 3 a descriptor table, 5 the resource heap itself.
+    fn draw_ps_rooted(pre: &[&'static str], sample: &'static str, root_type: u32) -> Vec<u8> {
         let lines = ps_after(pre, &[sample]);
         blob_bytes(
             false,
@@ -4328,7 +4336,7 @@ pub(crate) mod stage {
             sigs(),
             sig(&[("SV_Target", 0, 64, 0, 0xf)]),
             |p, e| {
-                put32(p, 0x210, 3); // a descriptor table
+                put32(p, 0x210, root_type);
                 put32(p, 0x218, 1);
                 p[0x220] = 12; // in user SGPR 12 (the vertex programs above use s8 and s9)
                 p[0x221] = 1; // root parameter 1
@@ -4344,6 +4352,13 @@ pub(crate) mod stage {
     /// root parameter 1, user SGPR 12.
     pub(crate) fn draw_ps_sampling_a_texture() -> Vec<u8> {
         draw_ps_sampling(&TABLE_12_TEX_CONST_SAMPLER)
+    }
+
+    /// As [`draw_ps_sampling_a_texture`] with the heap bound as the resource heap (layout row of
+    /// type 5): the T# is at heap + 0x20. The program is the same, but it is one that can read
+    /// any descriptor of the heap, so it reports the textures it samples.
+    pub(crate) fn draw_ps_sampling_a_texture_of_the_heap() -> Vec<u8> {
+        draw_ps_rooted(&TABLE_12_TEX_CONST_SAMPLER, SAMPLE_2D_S16, 5)
     }
 
     /// As [`draw_ps_sampling_a_texture`], the S# a heap sampler at table + 0x40.
@@ -11455,6 +11470,7 @@ fn console_exchange_arrays_do_not_inherit_the_root_layout() {
         let io = StageIo::Compute(CsIo {
             user: 0..0,
             tables: Default::default(),
+            whole_heap: false,
             group: [lanes, 1, 1],
             group_ids: Vec::new(),
             thread_ids: 1,
