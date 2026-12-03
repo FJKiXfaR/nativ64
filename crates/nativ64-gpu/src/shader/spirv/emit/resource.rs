@@ -685,10 +685,13 @@ fn self_compared(
 /// A backwards bit-demand fixed point. Only shader-local analysis data is retained, and
 /// every value's mask grows monotonically (at most 32 bits). Copies, agreeing or mixed
 /// phis, and spills all transfer demand, including cycles; unused joins need no bytes.
+#[allow(clippy::too_many_arguments)]
 fn numeric_demand(
     f: &Func,
     loaded: &HashSet<Val>,
     lanes: &HashMap<usize, LaneUse>,
+    guards: &[Vec<Guard>],
+    cooperative: bool,
     slot_writes: &HashMap<(u16, u8), Vec<Src>>,
     slot_reads: &[(Val, (u16, u8))],
     image_words: &HashMap<Val, u32>,
@@ -704,7 +707,7 @@ fn numeric_demand(
     loop {
         let mut changed = false;
         let mut next = Vec::new();
-        for blk in &f.blocks {
+        for (b, blk) in f.blocks.iter().enumerate() {
             for p in &blk.phis {
                 let mask = demand.get(&p.dst).copied().unwrap_or(0);
                 // A word of a loaded image or sampler descriptor that joins a value the code
@@ -732,7 +735,7 @@ fn numeric_demand(
                     _ => (*s, mask),
                 }));
             }
-            for i in &blk.insts {
+            for (k, i) in blk.insts.iter().enumerate() {
                 if matches!(
                     lanes.get(&i.instr.at),
                     Some(LaneUse::SlotWrite { .. } | LaneUse::SlotRead { .. })
@@ -783,7 +786,26 @@ fn numeric_demand(
                 }
                 // A masked vector write may preserve its old value. Other implicit
                 // operands (EXEC, carry, condition) conservatively consume all bits.
+                // The emitter selects the old value of a plain vector write only in the lanes
+                // an `Active` guard (or a cooperative program) turns off.
+                let old_unused = guards[b][k] != Guard::Active
+                    && !cooperative
+                    && (matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Ds)
+                        || (i.instr.enc == Enc::Mimg
+                            && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)))
+                    && i.instr.sdwa.is_none()
+                    && i.instr.dpp.is_none()
+                    && i.instr.mods == Default::default()
+                    && match lanes.get(&i.instr.at) {
+                        None => true,
+                        Some(LaneUse::Quad { .. }) => i.instr.name() == "ds_swizzle_b32",
+                        _ => false,
+                    }
+                    && !["16", "pk"].iter().any(|t| i.instr.name().contains(t));
                 for (reg, s) in &i.imps {
+                    if old_unused && i.dsts.iter().any(|d| d.0 == *reg) {
+                        continue;
+                    }
                     let mask = i
                         .dsts
                         .iter()
@@ -825,6 +847,8 @@ pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     io: &StageIo,
     lanes: &HashMap<usize, LaneUse>,
+    guards: &[Vec<Guard>],
+    cooperative: bool,
     code: &super::code_data::CodeValues,
 ) -> Result<Analysis, SpirvError> {
     let (tables, spill) = (io.tables(), io.spill());
@@ -1029,6 +1053,8 @@ pub(in crate::shader::spirv) fn analyze(
             f,
             &a.loaded,
             lanes,
+            guards,
+            cooperative,
             &slot_writes,
             &slot_reads,
             &image_words,

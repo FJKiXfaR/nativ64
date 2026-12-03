@@ -440,3 +440,36 @@ fn a_compare_with_another_value_still_reads_the_descriptor_bits() {
     assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
     assert!(op.contains("image operand"), "{op}");
 }
+
+/// A vector write whose old value is the copy of a loaded descriptor word. `lane_branch`
+/// runs the write under a lane-dependent EXEC (the old value survives in the off lanes).
+fn old_descriptor_word(lane_branch: bool) -> ParsedShader {
+    let mut lines = TEX_CONST_SAMPLER.to_vec();
+    lines.extend(VREGS);
+    lines.push("v_mov_b32 v10, s0");
+    if lane_branch {
+        lines.extend([
+            "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+            "[w64] s_and_saveexec_b64 s[40:41], vcc",
+        ]);
+    }
+    lines.push("v_add_f32 v10, v2, v3");
+    if lane_branch {
+        lines.push("[w64] s_mov_b64 exec, s[40:41]");
+    }
+    lines.extend([SAMPLE_2D, "exp mrt0, v4, v5, v6, v10 done"]);
+    ps_tables(&lines)
+}
+
+#[test]
+fn an_old_value_no_lane_keeps_does_not_read_a_descriptor_word() {
+    let t = translate_full(&old_descriptor_word(false), None);
+    assert!(!t.words.is_empty());
+}
+
+#[test]
+fn an_old_value_a_lane_branch_keeps_still_reads_a_descriptor_word() {
+    let (chunk, op) = refused(&old_descriptor_word(true));
+    assert_eq!(chunk, 9);
+    assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
+}

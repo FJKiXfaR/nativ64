@@ -864,7 +864,14 @@ fn build<'a>(
     let stage = match io {
         Some(io) => Some(stage::Stage::new(
             io,
-            resource::analyze(f, io, &s.masks.lanes, &code_values)?,
+            resource::analyze(
+                f,
+                io,
+                &s.masks.lanes,
+                &s.guards,
+                s.cooperative,
+                &code_values,
+            )?,
         )),
         None => None,
     };

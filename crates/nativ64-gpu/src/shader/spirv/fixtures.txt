@@ -1850,3 +1850,9 @@ ff039abe0000f018	s_mov_b32 s26, 0x18f00000
 ebff89bf	s_cbranch_execnz -21
 8002247e	v_mov_b32 v18, 0
 8002267e	v_mov_b32 v19, 0
+0002147e	v_mov_b32 v10, s0
+f004027c	[w64] v_cmp_lt_f32 vcc, 0.5, v2
+6a24a8be	[w64] s_and_saveexec_b64 s[40:41], vcc
+02071406	v_add_f32 v10, v2, v3
+2804febe	[w64] s_mov_b64 exec, s[40:41]
+0f0800f80405060a	exp mrt0, v4, v5, v6, v10 done
