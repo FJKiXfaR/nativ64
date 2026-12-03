@@ -12575,6 +12575,43 @@ fn ds_swizzles_after_the_join_with_the_entry_exec_restored_are_supported() {
 }
 
 #[test]
+fn ds_swizzles_after_a_long_chain_of_restored_regions_are_supported() {
+    // A packing sequence opens and closes many lane-wise regions in a row; each restore reads
+    // the EXEC its saveexec saved, so the chain back to the entry EXEC is long but acyclic.
+    let mut lines = vec![
+        "v_add_nc_u32 v3, 100, v0",
+        "v_mov_b32 v2, 1",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    ];
+    for _ in 0..6 {
+        lines.extend([
+            "[w64] s_and_saveexec_b64 s[8:9], vcc",
+            "s_cbranch_execz 2",
+            "v_mov_b32 v2, 0",
+            "s_add_u32 s0, s0, 1",
+            "[w64] s_mov_b64 exec, s[8:9]",
+        ]);
+    }
+    lines.push("ds_swizzle_b32 v1, v3 offset:8223");
+    let (fun, st) = wave_ok(&lines);
+    assert!(matches!(
+        lane_uses(&lines).last(),
+        Some(LaneUse::Swizzle { .. })
+    ));
+    let mut exchanged = st.clone();
+    exchanged.exchange = crate::shader::io::refuse_wave(&fun, &st, 32, false).unwrap();
+    validate(&translate_wave(&fun, &exchanged, 128).unwrap().words);
+    // a chain broken by an unrelated write is still refused
+    let mut broken = lines.clone();
+    broken.insert(broken.len() - 1, "[w64] s_mov_b64 s[8:9], 0");
+    broken.insert(broken.len() - 1, "[w64] s_mov_b64 exec, s[8:9]");
+    assert_eq!(
+        first_cross_lane(&broken),
+        "ds_swizzle_b32 (source lanes under per-lane control flow are not proved)"
+    );
+}
+
+#[test]
 fn ds_swizzles_after_a_join_with_a_narrowed_exec_stay_refused() {
     let lines = [
         "v_cmp_lt_u32_e32 vcc_lo, 3, v0",

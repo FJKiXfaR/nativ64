@@ -1942,3 +1942,4 @@ fbff89bf	s_cbranch_execnz -5
 010066d712000102	[w64] v_mbcnt_hi_u32_b32 v1, s18, 0
 010065d704000102	[w64] v_mbcnt_lo_u32_b32 v1, s4, 0
 050066d7c10a0202	[w64] v_mbcnt_hi_u32_b32 v5, -1, v5
+1f20d4d803000001	ds_swizzle_b32 v1, v3 offset:8223

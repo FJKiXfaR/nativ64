@@ -1520,7 +1520,7 @@ fn exec_whole(f: &Func, inst: &Inst) -> bool {
     exec.len() == if f.wave32 { 1 } else { 2 }
         && exec.iter().all(|(r, s)| match *s {
             Src::Const(c) => c == u32::MAX,
-            Src::Val(v) => restored_entry_exec(f, v, *r, 8),
+            Src::Val(v) => restored_entry_exec(f, v, *r, 64),
             _ => false,
         })
 }
