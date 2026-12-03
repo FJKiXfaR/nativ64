@@ -21,7 +21,7 @@
 //! * once a frame, what a shader that indexes the whole heap could read besides that gets the
 //!   room left (`VkBackend::fill_extras`): it evicts nothing and goes first;
 //! * the descriptors of the changed entries are written once: a `VkImageView` per resident
-//!   texture (cached on the image by description), a 1x1 zero RGBA8 view for every index that
+//!   texture (cached on the image by description), a 1x1 neutral grey RGBA8 view for every index that
 //!   is not a usable texture or whose image is not resident, a `VkSampler` per heap sampler, a
 //!   default sampler elsewhere, so that no shader reads an unwritten descriptor. After that
 //!   only the image descriptor of an index is written again: when its image was replaced,
@@ -50,7 +50,7 @@
 
 use super::format::FormatInfo;
 use super::profile::{self, Count, Exec, Phase};
-use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, GPU_WRITABLE, NEVER};
+use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, NEVER};
 use super::sampler::Spec;
 use super::{log_once, Gpu};
 use crate::d3d12::descriptor::{view_at, Consumer, View};
@@ -164,6 +164,8 @@ pub(super) const UPLOAD_CAP: u64 = 64 << 20;
 /// A round of `fill_extras` makes no further image once it staged this much: what only a
 /// whole-heap shader could read comes in over several frames instead of stalling one.
 const EXTRA_UPLOAD: u64 = 32 << 20;
+/// What a sampled hole reads: neutral grey, opaque.
+const NEUTRAL: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 
 /// Submissions after which an image of the current frame may be evicted, and after which a new
 /// round of `fill_extras` runs, when nothing is presented (scene loads).
@@ -1085,7 +1087,7 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// The 1x1 zero RGBA8 view every index that is not a texture holds (`storage`: the one of
+    /// The 1x1 neutral grey RGBA8 view every index that is not a texture holds (`storage`: the one of
     /// binding 1, a storage image of its own, since shaders may write to it).
     fn hole(&mut self, d: &Device, cb: vk::CommandBuffer, storage: bool) -> Option<vk::ImageView> {
         self.hole_of(d, cb, storage, false)
@@ -1205,7 +1207,12 @@ impl<'g> VkBackend<'g> {
                     cb,
                     image,
                     vk::ImageLayout::GENERAL,
-                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &vk::ClearColorValue {
+                        // a sampled hole is neutral grey, opaque: a material read from an
+                        // absent texture keeps its alpha and its colour range; storage
+                        // holes stay zero
+                        float32: if storage { [0.0; 4] } else { NEUTRAL },
+                    },
                     &[sub],
                 );
             }
@@ -1346,11 +1353,27 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// The rank of registry index `i` among the extras: the textures the GPU does not write
+    /// first, each class by its texel count, the others (holes, samplers) last.
+    fn extra_order(&self, i: u32) -> u64 {
+        let rank = |d: &ResourceDesc| {
+            let texels = d.width * u64::from(d.height) * u64::from(d.depth_or_array_size.max(1));
+            (u64::from(d.flags & super::replay::GPU_WRITABLE != 0) << 62) | (texels & !(3 << 62))
+        };
+        match self.tex.entries.get(i as usize) {
+            Some(Entry::Placed { key, .. }) => rank(&placed_desc(&key.1)),
+            Some(&Entry::Texture { res, .. }) => {
+                info_of_checked(res as *mut _).map_or(u64::MAX, |(d, _)| rank(&d))
+            }
+            _ => u64::MAX,
+        }
+    }
+
     /// What a whole-heap shader can read among the registry indices `indices`: the resident
     /// textures are uploaded again when the host changed them, and the others get an image
     /// while there is room under `extra_budget`, until `EXTRA_UPLOAD` bytes are staged.
     /// Nothing is evicted for them, none is marked used (they are the first to go when a
-    /// table names something else) and nothing the GPU can write is made: an unordered or
+    /// table names something else) and what the GPU can write is made too: an unordered or
     /// target view in a heap says nothing about a write. True when a copy was recorded.
     pub(super) fn fill_extras(
         &mut self,
@@ -1364,7 +1387,15 @@ impl<'g> VkBackend<'g> {
         let mut done_placed = HashSet::default();
         self.extra = true;
         self.extra_full = false;
-        for &i in indices {
+        // The room is the device's, not the heap's: what the title writes the least and what is
+        // smallest comes first, so that the most textures a shader may name are in before it
+        // is full (`extra_order`).
+        let mut order: Vec<(u64, u32)> = indices
+            .iter()
+            .map(|&i| (self.extra_order(i), i))
+            .collect();
+        order.sort_by_key(|&(k, _)| k);
+        for &(_, i) in &order {
             if self.tex.wanted.contains(&i) {
                 continue;
             }
@@ -1375,9 +1406,6 @@ impl<'g> VkBackend<'g> {
                     let Some((desc, address)) = info_of_checked(res as *mut _) else {
                         continue;
                     };
-                    if desc.flags & GPU_WRITABLE != 0 {
-                        continue;
-                    }
                     let mut t = match self.images.remove(&res) {
                         Some(Some(t)) if t.desc == desc => t,
                         // a stale image is left to `image`, which replaces it
@@ -1412,9 +1440,7 @@ impl<'g> VkBackend<'g> {
                         }
                         None => {
                             let desc = placed_desc(&key.1);
-                            let made = (room && desc.flags & GPU_WRITABLE == 0)
-                                .then(|| self.make_image(d, cb, desc, key.0))
-                                .flatten();
+                            let made = room.then(|| self.make_image(d, cb, desc, key.0)).flatten();
                             let Some(t) = made else {
                                 continue;
                             };
@@ -2220,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn a_texture_view_is_sampled_with_its_mapping_and_a_hole_reads_zero() {
+    fn a_texture_view_is_sampled_with_its_mapping_and_a_hole_reads_grey() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
         let mut b = VkBackend::new(&g);
@@ -2258,8 +2284,9 @@ mod tests {
         assert!(all_pixels(&r, [200, 100, 50, 10]), "{:?}", pixel(&r, 3, 3));
         assert!(all_pixels(&run(&mut b, t2), [50, 100, 200, 255]));
         assert!(
-            all_pixels(&run(&mut b, t3), [0, 0, 0, 0]),
-            "a hole reads zero"
+            all_pixels(&run(&mut b, t3), [128, 128, 128, 255]),
+            "a hole reads neutral grey: {:?}",
+            pixel(&run(&mut b, t3), 3, 3)
         );
         assert!(all_pixels(&run(&mut b, t4), [0, 0, 255, 255]), "mip 1 only");
         assert_eq!(uploads_of(&b, tex), 1, "uploaded once, used four times");
@@ -2577,7 +2604,7 @@ mod tests {
         );
         assert!(!b.tex.sources.contains(&tex) && !b.tex.by_res.contains_key(&tex));
         assert!(
-            all_pixels(&b.read_back(target).unwrap(), [0, 0, 0, 0]),
+            all_pixels(&b.read_back(target).unwrap(), [128, 128, 128, 255]),
             "the descriptor reads the hole"
         );
     }
@@ -2689,10 +2716,6 @@ mod tests {
         b.tex.ring.end_submission(&g);
         assert!(b.image_live > one && b.image_live <= extra_budget(b.budget.unwrap()));
         assert_eq!(b.stats.evictions, 0);
-        assert!(
-            !b.images.contains_key(&written),
-            "nothing the GPU can write"
-        );
         let extras = |b: &VkBackend| {
             b.images
                 .values()
@@ -2723,6 +2746,31 @@ mod tests {
         assert_eq!(b.stats.evictions, 1);
         assert_eq!(extras(&b), made - 1);
         assert!(b.images[&missing].is_some() && b.images[&all[0]].is_some());
+    }
+
+    #[test]
+    fn a_whole_heap_shader_can_sample_a_texture_the_gpu_can_write() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // a view in a heap says nothing about a write: such a texture is sampled like any
+        let written = texture(8, 8, 28, TARGET);
+        let t = table();
+        srv(written, None, t);
+        // SAFETY: the slot of the table above.
+        let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[textured_draw(pipe, rtv(target), table())]);
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            b.frames += 1;
+            b.tex.wanted.clear();
+            b.fill_extras(d, cb, &[index]);
+        })
+        .unwrap();
+        b.tex.ring.end_submission(&g);
+        assert!(b.images.get(&written).is_some_and(|t| t.is_some()));
     }
 
     #[test]

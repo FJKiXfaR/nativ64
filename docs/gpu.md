@@ -1031,7 +1031,9 @@ Shortcuts and aids:
   put back each time) and the last line says whether every plane hash was the same each time.
   Images the GPU first wrote inside the window stay as the previous run left them.
 - Replay mode makes every texture that only a whole-heap shader could read in the first round
-  instead of 32 MiB a frame, so the first replayed frame has them all; the live run may have
+  instead of 32 MiB a frame, under the device budget instead of 7/8 of the texture budget
+  (all of a world frame's textures are 8.6 GB), GPU-writable ones included, so the first
+  replayed frame has them all; the live run may have
   had fewer (a difference in draws is then visible in the `drawn=` lines).
 - Not captured, so not restored: multisampled render images, memory the
   backend never noted, anything the title changes between two reads in one execute.
