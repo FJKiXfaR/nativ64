@@ -19,6 +19,7 @@ pub struct Gpu {
     mem_type: u32,
     /// The smallest and largest subgroup the device may run a shader with.
     pub subgroup_sizes: (u32, u32),
+    pub subgroups: Subgroups,
     /// 64-bit image atomics are enabled (`R64_UINT` views of `R32G32_UINT` images).
     pub image_int64: bool,
     pub shared_int64: bool,
@@ -81,7 +82,10 @@ impl Gpu {
         // everything the device supports: the stage tests need 64-bit integers, bindless
         // arrays and formatless storage images
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut f12)
+            .push_next(&mut f13);
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         let sg = Subgroups::query(&instance, pd);
         let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
@@ -147,12 +151,37 @@ impl Gpu {
             pool,
             mem_type,
             subgroup_sizes,
+            subgroups: sg,
             image_int64,
             shared_int64: f12.shader_shared_int64_atomics != 0,
         })
     }
 
     pub fn load(&self, words: &[u32], n_in: usize, n_out: usize) -> Result<Run<'_>, String> {
+        self.load_subgroups(words, n_in, n_out, false)
+    }
+
+    pub fn load_full_wave32(
+        &self,
+        words: &[u32],
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<Run<'_>, String> {
+        self.load_subgroups(words, n_in, n_out, true)
+    }
+
+    fn load_subgroups(
+        &self,
+        words: &[u32],
+        n_in: usize,
+        n_out: usize,
+        full: bool,
+    ) -> Result<Run<'_>, String> {
+        let required = if full {
+            self.subgroups.full_wave32_size()?
+        } else {
+            0
+        };
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         unsafe {
@@ -181,10 +210,18 @@ impl Gpu {
                     None,
                 )
                 .map_err(e)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(required);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(shader)
                 .name(c"main");
+            if full {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            if required != 0 {
+                stage = stage.push_next(&mut size);
+            }
             let pipeline = d
                 .create_compute_pipelines(
                     vk::PipelineCache::null(),

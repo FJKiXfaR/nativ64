@@ -1935,6 +1935,15 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         })
         .collect();
     divergent_scalar(f, &masks, &mut branches)?;
+    if masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+        // Rank needs every EXEC bit, including lanes a scalar VCC branch would otherwise
+        // skip in the lane-wise lowering. The launch gate makes one subgroup one wave.
+        for branch in &mut branches {
+            if let Some(BranchKind::Lane(t)) = branch {
+                *branch = Some(BranchKind::Wave(t.clone()));
+            }
+        }
+    }
     let guards = guards(f, &masks, &branches);
     let demotes = demotes(f);
     let tree = build_tree(f)?;

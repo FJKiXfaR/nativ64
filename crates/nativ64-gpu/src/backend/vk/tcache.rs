@@ -39,7 +39,7 @@ const QUEUE_BYTES: u64 = 32 << 20;
 const REPORT: Duration = Duration::from_secs(30);
 const MAGIC: &[u8; 4] = b"N64T";
 /// Bumped when the file layout changes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const TRANSLATOR: &str = env!("NATIV64_TRANSLATOR_HASH");
 
 type Key = [u8; 16];
@@ -311,6 +311,7 @@ fn put_translated(out: &mut Vec<u8>, t: &Translated) {
         images,
         storage_images,
         memory_addresses,
+        full_subgroups,
     } = t;
     out.extend((words.len() as u32).to_le_bytes());
     for w in words {
@@ -351,6 +352,7 @@ fn put_translated(out: &mut Vec<u8>, t: &Translated) {
         u8::from(*images),
         u8::from(*storage_images),
         u8::from(*memory_addresses),
+        u8::from(*full_subgroups),
     ]);
 }
 
@@ -445,6 +447,7 @@ fn get_translated(r: &mut Reader) -> Option<Translated> {
         images: r.flag()?,
         storage_images: r.flag()?,
         memory_addresses: r.flag()?,
+        full_subgroups: r.flag()?,
     })
 }
 
@@ -606,6 +609,7 @@ mod tests {
             images: true,
             storage_images: false,
             memory_addresses: true,
+            full_subgroups: true,
         }
     }
 

@@ -2989,6 +2989,9 @@ impl<'a> Tr<'a> {
         if !explicit {
             match self.io() {
                 StageIo::Compute(cs) => {
+                    if self.s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+                        return refuse(&format!("{name} with implicit compute derivatives and subgroup-ordered logical IDs: derivative quad mapping is not proven"));
+                    }
                     // Console compute quads are lanes 4k..4k+3; console lanes here are
                     // LocalInvocationIndex modulo wave size. QuadsKHR instead groups x/y
                     // coordinates, which disagrees for most workgroup shapes.

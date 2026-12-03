@@ -22,6 +22,35 @@ impl Tr<'_> {
     }
 
     pub(super) fn console_index(&mut self) -> u32 {
+        if self
+            .s
+            .masks
+            .lanes
+            .values()
+            .any(|u| *u == super::LaneUse::Rank)
+        {
+            // A permutation of physical workgroup invocations: every logical wave is a
+            // full subgroup, with logical thread IDs derived from exactly the same index.
+            let tu = self.g.t_u32();
+            let var = match self.subgroup_number {
+                Some(v) => v,
+                None => {
+                    let ptr = self.g.t_ptr(StorageClass::Input, tu);
+                    let v = self.g.m.global_var(ptr, StorageClass::Input, None);
+                    self.g
+                        .m
+                        .decorate(v, spirv::Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
+                    self.extra_iface.push(v);
+                    self.subgroup_number = Some(v);
+                    v
+                }
+            };
+            let wave = self.g.load(tu, var);
+            let five = self.g.k(5);
+            let base = self.g.ibin(IBin::Shl, wave, five);
+            let lane = self.subgroup_id();
+            return self.g.ibin(IBin::Add, base, lane);
+        }
         let tu = self.g.t_u32();
         if self.stage.is_some() {
             self.load_builtin(BuiltIn::LocalInvocationIndex, tu)

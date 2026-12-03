@@ -3080,7 +3080,9 @@ The operand representations determine the lowering:
 | Numeric SGPR, VGPR or loaded dword | Cross-lane structuring refusal; the ALU table also refused non-`-1` masks | Lane-local integer arithmetic, even under divergent flow |
 | EXEC, VCC/compare mask, bitwise mask or copied mask dword with proved half provenance | Host ballot rank for `lo`, then ignored a following `hi`; mixing with a console lane index was refused | Reconstruct the operand's original console word, then count the opcode's own prefix |
 | Abstract mask proved identical in all 32 bit positions | Restricted by the general mask-count path | Expand the boolean to `0` or `0xffffffff` locally, preserving bits of unlaunched lanes |
-| Abstract mask with unproved half provenance or reconstruction flow | Refused | Refused with a provenance or convergence diagnostic |
+| Same-half acyclic mask phi | Refused | Reconstruct the proved console word |
+| Current EXEC under divergent wave32 flow | Refused by the exact-word path | Exact rank with logical subgroup32 invocation layout and an explicit full-subgroup launch contract |
+| Other abstract mask with unproved half provenance or reconstruction flow | Refused | Refused with a provenance or convergence diagnostic |
 
 Both source and accumulator may need reconstruction, independently; a high mask
 word can legally feed `lo`, and a low mask word can feed `hi`. Mask words are
@@ -3097,11 +3099,37 @@ MBCNT itself reads only this invocation's word, accumulator and console index;
 it never reads another invocation's registers. `LaneUse::LaneIndex` therefore
 accepts numeric words without a cross-lane or convergence restriction.
 `LaneUse::MbcntMask` records the half provenance of each abstract operand and
-retains the workgroup-convergence requirement for reconstruction. The obsolete
-host-rank shortcut is removed. An abstract mask phi or spill whose half cannot
-be proved stays refused; modifiers and missing console lane indices also stay
-refused. Vertex/pixel entry points still have no proved console lane index;
-the host-composed partial-wave policy does not supply that proof.
+retains the workgroup-convergence requirement for reconstruction. Same-half
+phis preserve that proof, including loop phis: every incoming edge and operation
+must preserve the same half and the graph must reach a grounded mask definition.
+Mixed halves, WQM transforms and ungrounded cycles stay refused. Each half proof
+visits shared definitions once, rather than expanding every path through a phi graph.
+Divergent wave64 counts retain their exact structuring classification, while the
+stage convergence gate refuses an unproved exchange. A high count is never
+silently dropped. Modifiers and missing console lane indices also stay refused.
+
+The wave32 current-EXEC fallback, `LaneUse::Rank`, uses an exclusive subgroup
+ballot count plus the numeric accumulator. Such compute stages assign logical
+invocation index `SubgroupId * 32 + SubgroupLocalInvocationId`, deriving all
+thread x/y/z inputs and console indices from it. This permutes physical
+invocations without changing any logical thread's work, and makes console waves
+exactly the host subgroups in console order. Scalar mask branches retain wave-wide
+votes, so the ballot sees every EXEC bit. Arbitrary predicate masks, saved EXEC
+values and mask accumulators cannot use this fallback: their bits may belong to
+invocations absent from the branch. Numeric accumulators wrap as usual.
+
+The launch gate requires a compute local size X divisible by 32 and a host subgroup
+of 32. The translated stage carries a `full_subgroups` contract through the
+persistent translation cache (format 2). The Vulkan backend enables
+`computeFullSubgroups`, requests `REQUIRE_FULL_SUBGROUPS`, and requests size 32
+where size control is available. `shaderMaximalReconvergence` must also be enabled
+so every subgroup lane rejoins after predicated vector writes. Missing features
+or an unavailable size are explicit pipeline refusals. Vertex/pixel and mesh stages cannot use the fallback.
+The layout adds no workgroup array or per-invocation stored copy. This follows the
+Vulkan [full-subgroup logical index contract](https://docs.vulkan.org/refpages/latest/refpages/source/SubgroupLocalInvocationId.html);
+physical `LocalInvocationIndex` has no specified relation to subgroup lane order.
+Vertex/pixel entry points still have no proved console lane index; the
+host-composed partial-wave policy does not supply that proof.
 
 The ALU table uses `BitCount(mask & prefix) + acc`. It masks every shift amount
 below 32, including expressions whose result a later `Select` discards. Prefixes
@@ -3116,15 +3144,19 @@ uses. A separate bit-position oracle checks every lane with simulated host width
 points and probe modules are validated with `spirv-val --target-env vulkan1.2`.
 An opt-in Vulkan test checks emitted words and masks against the same independent
 oracle (`NATIV64_SPIRV_RUN=1`, test filter `mbcnt_emitted`).
-The focused local run passed all 17 MBCNT tests, including emitted SPIR-V
-execution on llvmpipe. That device run uses its default subgroup width; the
-32/64 coverage above is translation, validation and CPU simulation.
+The focused remote run passed all 27 MBCNT tests, including emitted SPIR-V
+execution on an NVIDIA GeForce RTX 2070. The EXEC-rank execution test explicitly
+requires full subgroup32 and checks sparse and empty EXEC, wrapping accumulators,
+and logical console indices against an independent count over returned lane IDs.
+The 32/64 word coverage also includes translation, validation and CPU simulation.
+Loop-mask tests check both half counts, a corrupted phi input and WQM refusal.
 
-The checked-in fixtures are synthetic, not a census of real shader operands.
-They contain `-1`, an SGPR, VCC, EXEC and VGPR forms; they do not establish which
-of the reported 23 unsupported and 17 structuring refusals use each shape.
-No private corpus was available in this local checkout, so no corpus reduction
-or hardware subgroup-32/64 execution result is claimed here.
+The checked-in fixtures remain synthetic. Remote checks of the seven previously
+regressed compute programs recover five wave32 translations and both wave64
+structuring results. The latter still fail translation at existing limitations;
+neither high-word count is approximated or dropped. Corpus translation and
+SPIR-V validation are separate from synthetic Vulkan execution: no execution of
+private corpus programs is claimed here.
 
 ## Open questions
 

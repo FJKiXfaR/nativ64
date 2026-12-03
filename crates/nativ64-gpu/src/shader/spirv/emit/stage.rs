@@ -18,6 +18,7 @@ use crate::shader::gfx10::{Enc, Operand, Slot};
 use crate::shader::io::{Class, HalfInput, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
 use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
+use crate::shader::structure::LaneUse;
 
 /// The root block's user dwords past the first 32 (`user_high`, `backend/vk/rootblock.rs`).
 pub(super) const USER_HIGH_DWORDS: u32 = 30;
@@ -231,21 +232,21 @@ impl<'a> Tr<'a> {
     }
 
     /// The value of an entry register, as a `Src` the program reads.
-    /// The console lane index of this invocation: `LocalInvocationIndex` modulo the wave size
-    /// in compute (0 in the probe). A vertex or pixel invocation cannot tell it: `None`.
+    /// The console index modulo the wave size: local index normally, logical subgroup-order
+    /// index for full-subgroup32 rank stages. Vertex/pixel invocations have no index: `None`.
     pub(super) fn lane_index(&mut self, wave32: bool) -> R<Option<u32>> {
         let tu = self.g.t_u32();
         match self.stage.as_ref().map(|s| s.io) {
             None => match self.wave_lanes {
                 None => Ok(Some(self.g.k(0))),
                 Some(_) => {
-                    let i = self.local_index();
+                    let i = self.console_index();
                     let mask = self.g.k(if wave32 { 31 } else { 63 });
                     Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
                 }
             },
             Some(StageIo::Compute(_) | StageIo::Mesh(_)) => {
-                let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
+                let i = self.console_index();
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
             }
@@ -275,7 +276,7 @@ impl<'a> Tr<'a> {
     }
 
     /// `SubgroupLocalInvocationId`: the host lane, whose low two bits are the lane of the quad.
-    fn subgroup_id(&mut self) -> u32 {
+    pub(super) fn subgroup_id(&mut self) -> u32 {
         let tu = self.g.t_u32();
         let var = match self.sg_id {
             Some(v) => v,
@@ -343,11 +344,7 @@ impl<'a> Tr<'a> {
         exchange: bool,
     ) -> R<u32> {
         let id = if exchange {
-            let tu = self.g.t_u32();
-            match self.stage {
-                Some(_) => self.load_builtin(BuiltIn::LocalInvocationIndex, tu),
-                None => self.local_index(),
-            }
+            self.console_index()
         } else {
             self.subgroup_id()
         };
@@ -637,6 +634,15 @@ impl<'a> Tr<'a> {
             StageIo::Compute(c) => {
                 if n >= c.thread_ids {
                     return unsupported(&format!("entry v{n}"));
+                }
+                if self.s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+                    let mut index = self.console_index();
+                    for axis in 0..n {
+                        let size = self.g.k(c.group[axis as usize]);
+                        index = self.g.op(Op::UDiv, tu, &[index, size]);
+                    }
+                    let size = self.g.k(c.group[n as usize]);
+                    return Ok(self.g.op(Op::UMod, tu, &[index, size]));
                 }
                 let v3 = self.g.m.global(Op::TypeVector, None, &[tu, 3]);
                 let id = self.load_builtin(BuiltIn::LocalInvocationId, v3);

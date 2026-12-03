@@ -62,6 +62,10 @@ pub enum LaneUse {
     /// describes its operand's provenance, independently of the opcode's lo/hi;
     /// `None` is a numeric word or a proved all-zero/all-one mask.
     MbcntMask { halves: [Option<u8>; 2] },
+    /// Exact wave32 rank of the current EXEC. Compute stages using this fallback assign
+    /// logical invocation IDs in subgroup order and require full subgroups of 32 lanes.
+    /// No arbitrary mask can use it: bits outside the current EXEC would be lost.
+    Rank,
     /// `s_cmp_eq/lg` of a lane mask with zero: SCC is "no invocation has its bit set"
     /// (`eq`) or "some invocation does".
     MaskZero { eq: bool },
@@ -133,75 +137,141 @@ fn mask_operand(m: &Masks, inst: &Inst, k: usize) -> bool {
             .all(|s| is_mask(s) || matches!(s, Src::Const(0) | Src::Undef))
 }
 
-/// The console half represented by a mask dword. Do not reinterpret a high half as a
-/// low half, or accept a phi whose halves have been mixed. Cycles remain unproved.
+/// A subgroup ballot represents the current EXEC only. The stage gate supplies a logical
+/// invocation layout in which every console wave is a full subgroup in console lane order.
+pub(super) fn rank_use(f: &Func, m: &Masks, inst: &Inst) -> Option<LaneUse> {
+    let i = &inst.instr;
+    let exec = inst.imps.iter().find(|(r, _)| *r == Reg::ExecLo)?.1;
+    (f.wave32
+        && i.name() == "v_mbcnt_lo_u32_b32"
+        && i.sdwa.is_none()
+        && i.dpp.is_none()
+        && i.mods == Default::default()
+        && inst.srcs.first().map(Vec::as_slice) == Some(&[exec])
+        && matches!(exec, Src::Val(v) if m.is_mask(v))
+        && !mask_operand(m, inst, 1))
+    .then_some(LaneUse::Rank)
+}
+
+/// Prove a word's console half by checking every definition reachable through its
+/// copies, bitwise operations and phis. Each query is conjunctive: revisiting a value
+/// closes a loop, while every external input and every operation must still preserve
+/// the same half. Keep successful visits too, bounding shared phi graphs to one visit.
 fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8> {
-    if !seen.insert(v) {
-        return None;
-    }
-    let value = &f.vals[v.0 as usize];
-    let result = match value.def {
-        ValDef::Arg => match value.reg {
-            Reg::ExecLo => Some(0),
-            Reg::ExecHi => Some(1),
-            _ => None,
-        },
-        ValDef::Phi { .. } => None,
-        ValDef::Inst { block, index } => {
-            let i = &f.blocks[block].insts[index];
-            let k = i.dsts.iter().position(|&(_, x)| x == v)?;
-            let half = (k % if f.wave32 { 1 } else { 2 }) as u8;
-            if i.instr.name().starts_with("v_cmp") {
-                Some(half)
-            } else if super::mask_op_of(i).is_some_and(|o| o.copy) {
-                // a copy of one dword denotes the console half its source does
-                match i.srcs.first().and_then(|d| d.first()) {
-                    Some(Src::Val(x)) if m.masks.contains(x) => mask_half(f, m, *x, seen),
-                    _ => None,
+    fn proves(
+        f: &Func,
+        m: &Masks,
+        v: Val,
+        want: u8,
+        seen: &mut HashSet<Val>,
+        grounded: &mut bool,
+    ) -> bool {
+        if !seen.insert(v) {
+            return true;
+        }
+        let value = &f.vals[v.0 as usize];
+        match value.def {
+            ValDef::Arg => {
+                let valid = matches!((value.reg, want), (Reg::ExecLo, 0) | (Reg::ExecHi, 1));
+                *grounded |= valid;
+                valid
+            }
+            ValDef::Phi { block, index } => {
+                let args = &f.blocks[block].phis[index].args;
+                !args.is_empty()
+                    && args.iter().all(|(_, src)| match src {
+                        Src::Val(x) => proves(f, m, *x, want, seen, grounded),
+                        _ => false,
+                    })
+            }
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                let Some(k) = i.dsts.iter().position(|&(_, x)| x == v) else {
+                    return false;
+                };
+                let half = (k % if f.wave32 { 1 } else { 2 }) as u8;
+                if i.instr.name().starts_with("v_cmp") {
+                    let valid = half == want;
+                    *grounded |= valid;
+                    return valid;
                 }
-            } else if super::mask_op_of(i).is_some() {
-                let mut valid = true;
-                for src in i.srcs.iter().filter_map(|d| d.get(half as usize)) {
-                    valid &= match src {
-                        Src::Const(c) => *c == 0 || *c == u32::MAX,
-                        Src::Val(x) if m.masks.contains(x) => {
-                            m.uniform.get(x) == Some(&None)
-                                || mask_half(f, m, *x, seen) == Some(half)
+                let Some(op) = super::mask_op_of(i) else {
+                    return false;
+                };
+                if op.copy {
+                    return match i.srcs.first().and_then(|d| d.first()) {
+                        Some(Src::Val(x)) if m.is_mask(*x) => {
+                            proves(f, m, *x, want, seen, grounded)
                         }
                         _ => false,
                     };
                 }
-                // The current ALU expands non-mask scalar operands from their low word.
-                // Do not broaden that model to different scalar low/high words here.
-                for dwords in &i.srcs {
-                    if dwords.len() == 2 && dwords.iter().any(|s| matches!(s, Src::Const(_))) {
-                        valid &= dwords[0] == dwords[1];
+                if half != want
+                    || i.instr.name().starts_with("s_wqm")
+                    || i.imps.iter().any(|(r, src)| {
+                        *r == Reg::Scc && matches!(src, Src::Val(x) if m.scc_of.contains_key(x))
+                    })
+                {
+                    return false;
+                }
+                for src in i.srcs.iter().filter_map(|d| d.get(half as usize)) {
+                    let valid = match src {
+                        Src::Const(c) if *c == 0 || *c == u32::MAX => {
+                            *grounded = true;
+                            true
+                        }
+                        Src::Val(x) if m.is_mask(*x) => {
+                            if m.uniform.get(x) == Some(&None) {
+                                *grounded = true;
+                                true
+                            } else {
+                                proves(f, m, *x, want, seen, grounded)
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        return false;
                     }
                 }
-                // WQM needs quad-wise reasoning about the mask, not a bitwise copy.
-                valid &= !i.instr.name().starts_with("s_wqm");
-                valid &= !i.imps.iter().any(|(r, src)| {
-                    *r == Reg::Scc && matches!(src, Src::Val(x) if m.scc_of.contains_key(x))
-                });
+                // The scalar ALU repeats numeric low words; unequal constants cannot
+                // describe the original two-word mask through that representation.
+                if i.srcs.iter().any(|words| {
+                    words.len() == 2
+                        && words.iter().any(|s| matches!(s, Src::Const(_)))
+                        && words[0] != words[1]
+                }) {
+                    return false;
+                }
                 for (_, src) in i
                     .imps
                     .iter()
                     .filter(|(r, _)| *r == if half == 0 { Reg::ExecLo } else { Reg::ExecHi })
                 {
-                    valid &= match src {
-                        Src::Val(x) => mask_half(f, m, *x, seen) == Some(half),
-                        Src::Const(c) => *c == 0 || *c == u32::MAX,
+                    let valid = match src {
+                        Src::Val(x) => proves(f, m, *x, want, seen, grounded),
+                        Src::Const(c) if *c == 0 || *c == u32::MAX => {
+                            *grounded = true;
+                            true
+                        }
                         _ => false,
                     };
+                    if !valid {
+                        return false;
+                    }
                 }
-                valid.then_some(half)
-            } else {
-                None
+                true
             }
         }
-    };
-    seen.remove(&v);
-    result
+    }
+    for half in 0..2 {
+        seen.clear();
+        let mut grounded = false;
+        if proves(f, m, v, half, seen, &mut grounded) && grounded {
+            return Some(half);
+        }
+    }
+    None
 }
 
 /// Recover an exact stored scalar from an already-proved spill slot. A phi is
@@ -1549,11 +1619,14 @@ pub(super) fn lane_use(
         }
         let mut halves = [None; 2];
         for (k, half) in halves.iter_mut().enumerate() {
-            match src(k)? {
-                Src::Val(v) if m.is_mask(v) && m.uniform.get(&v) != Some(&None) => {
-                    *half = Some(mask_half(f, m, v, &mut HashSet::default())?);
+            match src(k) {
+                Some(Src::Val(v)) if m.is_mask(v) && m.uniform.get(&v) != Some(&None) => {
+                    match mask_half(f, m, v, &mut HashSet::default()) {
+                        Some(h) => *half = Some(h),
+                        None => return rank_use(f, m, inst),
+                    }
                 }
-                Src::Const(_) | Src::Val(_) => {}
+                Some(Src::Const(_) | Src::Val(_)) => {}
                 _ => return None,
             }
         }
@@ -1804,6 +1877,11 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                         && !inside.contains(&b)
                         && exec_whole(f, inst);
                     if (divergent.contains(&b) && !rejoined) || looping.contains(&b) {
+                        // the exact words need the whole workgroup to converge here; a
+                        // current-EXEC wave32 count can use its launch-checked subgroup rank
+                        if matches!(u, LaneUse::MbcntMask { .. }) {
+                            out.insert(inst.instr.at, rank_use(f, m, inst).unwrap_or(u));
+                        }
                         continue;
                     }
                 }
@@ -1814,7 +1892,8 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     let (compares, unused) = first_active_compares(f);
     out.extend(compares.into_iter().map(|at| (at, LaneUse::FirstActive)));
     out.extend(unused.into_iter().map(|at| (at, LaneUse::Unused)));
-    // a ballot numbers the host's lanes: those numbers never meet a console lane index
+    // Ordinary ballot indices cannot mix with console indices. Rank stages instead
+    // assign logical IDs in subgroup order, so their two index forms agree.
     if out.values().any(|u| matches!(u, LaneUse::LaneIndex { .. })) {
         out.retain(|_, u| !matches!(u, LaneUse::FirstSet | LaneUse::ReadHostLane));
     }
