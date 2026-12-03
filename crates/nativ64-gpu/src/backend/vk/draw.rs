@@ -175,6 +175,9 @@ pub(super) struct DrawState<'g> {
     gpu: &'g Gpu,
     pub(super) list: ListState,
     pub(super) mem: GpuMemory<'g>,
+    /// Dropped before `bindless`: its slow compile thread may still use the pipeline layouts
+    /// that `Bindless` destroys.
+    pub(super) pipelines: Pipelines<'g>,
     /// `Some(None)`: tried and failed.
     pub(super) bindless: Option<Option<Bindless<'g>>>,
     views: Option<ViewTable<'g>>,
@@ -182,7 +185,6 @@ pub(super) struct DrawState<'g> {
     /// What the whole-heap shaders sampled (`feedback.rs`); `Some(None)`: tried and failed, or
     /// not wanted (replay mode).
     pub(super) feedback: Option<Option<Feedback<'g>>>,
-    pub(super) pipelines: Pipelines<'g>,
     image_views: HashMap<ViewKey, vk::ImageView>,
     open: Option<Open>,
     /// The submission's root blocks: the buffer and the bytes used.

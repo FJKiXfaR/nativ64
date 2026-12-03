@@ -336,10 +336,6 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         None => (
             if volume {
                 vk::ImageViewType::TYPE_3D
-            } else if line && all_layers > 1 {
-                vk::ImageViewType::TYPE_1D_ARRAY
-            } else if line {
-                vk::ImageViewType::TYPE_1D
             } else if all_layers > 1 {
                 vk::ImageViewType::TYPE_2D_ARRAY
             } else {
@@ -354,8 +350,9 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         ),
         Some(w) => {
             let (ty, first, layers) = match w[1] {
-                2 => (vk::ImageViewType::TYPE_1D, 0, 1),
-                3 => (vk::ImageViewType::TYPE_1D_ARRAY, w[6], w[7]),
+                // 1D views are 2D views of the one-row image (`image_dim`)
+                2 => (vk::ImageViewType::TYPE_2D, 0, 1),
+                3 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 4 => (vk::ImageViewType::TYPE_2D, 0, 1),
                 5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 8 => (vk::ImageViewType::TYPE_3D, 0, 1),
@@ -366,10 +363,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
                     return None;
                 }
             };
-            let is_line = matches!(
-                ty,
-                vk::ImageViewType::TYPE_1D | vk::ImageViewType::TYPE_1D_ARRAY
-            );
+            let is_line = matches!(w[1], 2 | 3);
             if (ty == vk::ImageViewType::TYPE_3D) != volume || is_line != line {
                 log_once(format!("a view of dimension {} of {:?}", w[1], t.desc));
                 return None;
@@ -2334,7 +2328,7 @@ mod tests {
         assert!(img
             .views
             .keys()
-            .any(|k| k[0] == vk::ImageViewType::TYPE_1D.as_raw() as u32));
+            .any(|k| k[0] == vk::ImageViewType::TYPE_2D.as_raw() as u32));
     }
 
     #[test]
@@ -2360,7 +2354,7 @@ mod tests {
         assert!(img
             .views
             .keys()
-            .any(|k| k[0] == vk::ImageViewType::TYPE_1D_ARRAY.as_raw() as u32));
+            .any(|k| k[0] == vk::ImageViewType::TYPE_2D_ARRAY.as_raw() as u32));
     }
 
     #[test]

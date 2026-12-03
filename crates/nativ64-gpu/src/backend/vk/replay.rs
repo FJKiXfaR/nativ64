@@ -975,9 +975,9 @@ impl<'g> VkBackend<'g> {
         }
         let image_type = if volume {
             vk::ImageType::TYPE_3D
-        } else if line {
-            vk::ImageType::TYPE_1D
         } else {
+            // a 1D texture is a 2D image of one row: the shaders declare 2D images for it
+            // (`image_dim`), and a 1D view in a 2D descriptor slot is invalid
             vk::ImageType::TYPE_2D
         };
         let n = u32::from(desc.depth_or_array_size).max(1);
