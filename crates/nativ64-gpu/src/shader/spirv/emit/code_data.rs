@@ -273,6 +273,82 @@ pub(super) fn old_value(i: &Inst, a: &(Reg, Src)) -> bool {
     matches!(a.0, Reg::V(_)) && i.dsts.iter().any(|d| d.0 == a.0)
 }
 
+/// A discarded inactive value must never be observed after EXEC widens. Follow phi
+/// readers as well: a join can preserve the value until a later vector instruction.
+fn discard_old(f: &Func) -> Vec<bool> {
+    enum Reader {
+        Inst(usize, usize),
+        Phi(Val),
+        Term,
+    }
+    let mut readers: Vec<Vec<Reader>> = (0..f.vals.len()).map(|_| Vec::new()).collect();
+    let mut add = |s: Src, reader| {
+        if let Src::Val(v) = s {
+            readers[v.0 as usize].push(reader);
+        }
+    };
+    for (b, block) in f.blocks.iter().enumerate() {
+        for p in &block.phis {
+            for (_, s) in &p.args {
+                add(*s, Reader::Phi(p.dst));
+            }
+        }
+        for (k, i) in block.insts.iter().enumerate() {
+            for s in i.srcs.iter().flatten() {
+                add(*s, Reader::Inst(b, k));
+            }
+            for a in &i.imps {
+                if old_value(i, a) {
+                    // A preserved lane can travel through more writes before being read.
+                    let dst = i.dsts.iter().find(|d| d.0 == a.0).unwrap().1;
+                    add(a.1, Reader::Phi(dst));
+                } else {
+                    add(a.1, Reader::Inst(b, k));
+                }
+            }
+        }
+        if let Term::Branch { cond, .. } = &block.term {
+            for (_, s) in cond {
+                add(*s, Reader::Term);
+            }
+        }
+    }
+    f.vals
+        .iter()
+        .enumerate()
+        .map(|(n, info)| {
+            let ValDef::Inst { block, index } = info.def else {
+                return false;
+            };
+            let produced = exec_src(&f.blocks[block].insts[index]);
+            let mut pending = vec![Val(n as u32)];
+            let mut k = 0;
+            while let Some(&v) = pending.get(k) {
+                k += 1;
+                if k > 64 {
+                    return false;
+                }
+                for reader in &readers[v.0 as usize] {
+                    match *reader {
+                        Reader::Inst(b, k) => {
+                            if !lineage(f, exec_src(&f.blocks[b].insts[k])).within(produced) {
+                                return false;
+                            }
+                        }
+                        Reader::Phi(v) => {
+                            if !pending.contains(&v) {
+                                pending.push(v);
+                            }
+                        }
+                        Reader::Term => return false,
+                    }
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 fn exec_src(i: &Inst) -> Option<Src> {
     i.imps.iter().find(|a| a.0 == Reg::ExecLo).map(|a| a.1)
 }
@@ -467,7 +543,9 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
             };
         }
         "v_lshl_add_u32" if dst == 0 => {
-            let Src::Const(k) = src(1, 0)? else { return None };
+            let Src::Const(k) = src(1, 0)? else {
+                return None;
+            };
             let (a, b) = sub(src(0, 0)?)?;
             let (c, d) = sub(src(2, 0)?)?;
             let k = k & 31;
@@ -537,6 +615,7 @@ pub(super) enum CodeKind {
 
 pub(super) struct CodeValues {
     tainted: Vec<bool>,
+    discard_old: Vec<bool>,
     kinds: Vec<Option<CodeKind>>,
     visited: Vec<bool>,
     /// The EXEC a vector instruction proved a value under: only its lanes hold it.
@@ -574,6 +653,16 @@ fn refusal(name: &str, at: usize, reason: &str) -> SpirvError {
 }
 
 impl CodeValues {
+    pub(super) fn ignores_old(&self, i: &Inst, a: &(Reg, Src)) -> bool {
+        old_value(i, a)
+            && i.dsts.iter().find(|d| d.0 == a.0).is_some_and(|d| {
+                self.discard_old
+                    .get(d.1 .0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
+    }
+
     pub(super) fn has(&self, s: Src) -> bool {
         match s {
             Src::CodeLo(_) | Src::CodeHi => true,
@@ -606,6 +695,7 @@ impl CodeValues {
         }) {
             return Ok(Self {
                 tainted: Vec::new(),
+                discard_old: Vec::new(),
                 kinds: Vec::new(),
                 visited: Vec::new(),
                 vexec: Vec::new(),
@@ -613,12 +703,20 @@ impl CodeValues {
         }
         let mut this = Self {
             tainted: vec![false; f.vals.len()],
+            discard_old: discard_old(f),
             kinds: vec![None; f.vals.len()],
             visited: vec![false; f.vals.len()],
             vexec: vec![None; f.vals.len()],
         };
         // Propagate provenance even through unsupported instructions. Otherwise a copy,
         // phi or SCC use could disguise a code address as an ordinary numeric operand.
+        let ignored = |i: &Inst, a: &(Reg, Src)| {
+            old_value(i, a)
+                && i.dsts
+                    .iter()
+                    .find(|d| d.0 == a.0)
+                    .is_some_and(|d| this.discard_old[d.1 .0 as usize])
+        };
         let mut users = vec![Vec::new(); f.vals.len()];
         let mut work = Vec::new();
         let mut edges = |dst: Val, srcs: Vec<Src>| {
@@ -643,6 +741,17 @@ impl CodeValues {
                     continue;
                 }
                 if is_table_read(i) {
+                    // The address is consumed, but inactive destination lanes still survive.
+                    for (_, dst) in &i.dsts {
+                        edges(
+                            *dst,
+                            i.imps
+                                .iter()
+                                .filter(|a| old_value(i, a) && !ignored(i, a))
+                                .map(|a| a.1)
+                                .collect(),
+                        );
+                    }
                     continue;
                 }
                 for (_, dst) in &i.dsts {
@@ -652,7 +761,7 @@ impl CodeValues {
                             .iter()
                             .flatten()
                             .copied()
-                            .chain(i.imps.iter().filter(|a| !old_value(i, a)).map(|a| a.1))
+                            .chain(i.imps.iter().filter(|a| !ignored(i, a)).map(|a| a.1))
                             .collect(),
                     );
                 }
@@ -690,7 +799,12 @@ impl CodeValues {
                     .srcs
                     .iter()
                     .flatten()
-                    .chain(i.imps.iter().filter(|a| !old_value(i, a)).map(|a| &a.1))
+                    .chain(
+                        i.imps
+                            .iter()
+                            .filter(|a| !this.ignores_old(i, a))
+                            .map(|a| &a.1),
+                    )
                     .any(|s| this.has(*s))
                 {
                     continue;
@@ -769,11 +883,9 @@ impl CodeValues {
                         kill(*s, &mut dead);
                     }
                     let proven = is_table_read(i)
-                        || i.dsts
-                            .iter()
-                            .any(|d| self.kind(Src::Val(d.1)).is_some());
-                    if !proven {
-                        for a in i.imps.iter().filter(|a| !old_value(i, a)) {
+                        || i.dsts.iter().any(|d| self.kind(Src::Val(d.1)).is_some());
+                    for a in &i.imps {
+                        if !self.ignores_old(i, a) && (!proven || old_value(i, a)) {
                             kill(a.1, &mut dead);
                         }
                     }
@@ -844,7 +956,10 @@ impl CodeValues {
                 }
                 // Vector values only hold for the lanes their producer ran: the phi keeps them
                 // when every incoming value was built under the very same EXEC.
-                let mut under = f.blocks[block].phis[index].args.iter().map(|(_, a)| self.vexec_of(*a));
+                let mut under = f.blocks[block].phis[index]
+                    .args
+                    .iter()
+                    .map(|(_, a)| self.vexec_of(*a));
                 let first = under.next().flatten();
                 if under.any(|e| e != first) {
                     return None;
@@ -890,7 +1005,8 @@ impl CodeValues {
                         if u64::from(hi) >= end {
                             return None;
                         }
-                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0)) {
+                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0))
+                        {
                             CodeKind::Carry
                         } else {
                             CodeKind::Low(lo, hi)
@@ -929,7 +1045,8 @@ impl CodeValues {
                             self.vector_over(f, i, &high, v)?;
                         }
                         // The high result's SCC is deliberately not a numeric zero.
-                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0)) {
+                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0))
+                        {
                             CodeKind::Carry
                         } else {
                             CodeKind::High
@@ -1225,9 +1342,12 @@ impl Tr<'_> {
             ));
         }
         let exec = lineage(self.f, exec_src(i));
-        if !exec.within(self.code_values.vexec_of(*lo)) || !exec.within(self.code_values.vexec_of(*hi))
+        if !exec.within(self.code_values.vexec_of(*lo))
+            || !exec.within(self.code_values.vexec_of(*hi))
         {
-            return Err(refuse("the address was built for other lanes than the load's"));
+            return Err(refuse(
+                "the address was built for other lanes than the load's",
+            ));
         }
         let imm = i64::from(i.instr.mem.offset);
         let (start, end) = (i64::from(base_lo) + imm, i64::from(base_hi) + imm + size);
@@ -1289,12 +1409,13 @@ impl Tr<'_> {
             if let Some(act) = self.exec_pred(b, k, i)? {
                 let reg = i.dsts[j].0;
                 if let Some(&(_, s)) = i.imps.iter().find(|a| a.0 == reg) {
-                    let old = if self.code_values.has(s) {
-                        self.g.k(0)
-                    } else {
-                        let o = self.read(s)?;
-                        self.bits_of(o)
-                    };
+                    let old =
+                        if self.code_values.has(s) && self.code_values.ignores_old(i, &(reg, s)) {
+                            self.g.k(0)
+                        } else {
+                            let o = self.read(s)?;
+                            self.bits_of(o)
+                        };
                     value = self.g.select(act, value, old);
                 }
             }

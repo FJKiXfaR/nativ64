@@ -1361,15 +1361,29 @@ const PC_LANE_CARRY: &str = "[w64] v_add_co_ci_u32 v6, vcc, s1, v4, vcc";
 fn pc_relative_global_loads_read_the_table_under_a_cmpx_bound() {
     for (load, words, want) in [
         ("[w64] global_load_dword v7, v[5:6], off", 9, 0x80000000),
-        ("[w64] global_load_ushort v7, v[5:6], off offset:2", 9, 0x8000),
+        (
+            "[w64] global_load_ushort v7, v[5:6], off offset:2",
+            9,
+            0x8000,
+        ),
         // 16-bit read of the last word of the table
-        ("[w64] global_load_ushort v7, v[5:6], off offset:2", 9, 0x8000),
+        (
+            "[w64] global_load_ushort v7, v[5:6], off offset:2",
+            9,
+            0x8000,
+        ),
     ] {
         let lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
         let f = pc_func(&lines, &[load], words);
         let p = translate(&f, &structure(&f).unwrap()).unwrap();
         validate(&p.words);
-        on_gpu(&runner(&p), &p, &[], &[], &[((Reg::V(7), false), want)].into());
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[],
+            &[((Reg::V(7), false), want)].into(),
+        );
     }
 }
 
@@ -1402,14 +1416,60 @@ fn pc_relative_global_loads_refuse_unproven_bounds() {
         // a signed compare keeps negative indices: an unknown index is not known non-negative
         (negative, 9, load),
         // the offset reaches past the table
-        (with(5, PC_LANE_INDEX[5]), 9, "[w64] global_load_dword v7, v[5:6], off offset:4"),
+        (
+            with(5, PC_LANE_INDEX[5]),
+            9,
+            "[w64] global_load_dword v7, v[5:6], off offset:4",
+        ),
         // a store through the address, and a wider read
-        (with(5, PC_LANE_INDEX[5]), 9, "[w64] global_store_dword v[5:6], v2, off"),
-        (with(5, PC_LANE_INDEX[5]), 9, "[w64] global_load_dwordx2 v[7:8], v[5:6], off"),
+        (
+            with(5, PC_LANE_INDEX[5]),
+            9,
+            "[w64] global_store_dword v[5:6], v2, off",
+        ),
+        (
+            with(5, PC_LANE_INDEX[5]),
+            9,
+            "[w64] global_load_dwordx2 v[7:8], v[5:6], off",
+        ),
     ] {
         let f = pc_func(&lines, &[load], words);
         let e = module_of(&f).unwrap_err();
-        assert!(e.to_string().contains("PC-relative") || e.to_string().contains("program's own"), "{lines:?} {load}: {e}");
+        assert!(
+            e.to_string().contains("PC-relative") || e.to_string().contains("program's own"),
+            "{lines:?} {load}: {e}"
+        );
+    }
+}
+
+#[test]
+fn pc_relative_global_loads_refuse_old_code_lanes_after_exec_widens() {
+    // No EXEC branch or phi: inactive lanes keep the code address when a numeric
+    // pointer overwrites the active lanes, then become readers after EXEC is restored.
+    let lines = [
+        "[w64] v_mov_b32 v0, s0",
+        "[w64] v_mov_b32 v1, s1",
+        "[w64] v_mov_b32 v2, s8",
+        "[w64] v_cmp_ne_u32 vcc, 0, v2",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "[w64] v_mov_b32 v0, s10",
+        "[w64] v_mov_b32 v1, s11",
+        "[w64] s_or_b64 exec, exec, s[2:3]",
+    ];
+    for copies in 1..=2 {
+        let mut lines = lines.to_vec();
+        if copies == 2 {
+            // An intermediate write must not hide the retained lanes from the proof.
+            let at = lines.len() - 1;
+            lines.splice(
+                at..at,
+                ["[w64] v_mov_b32 v0, s10", "[w64] v_mov_b32 v1, s11"],
+            );
+        }
+        let f = pc_func(&lines, &["[w64] global_load_dword v2, v[0:1], off"], 1);
+        assert!(f.blocks.iter().all(|b| b.phis.is_empty()));
+        let e = module_of(&f).expect_err("REFUSED: old code lanes survive the overwrite");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
     }
 }
 
@@ -1431,7 +1491,13 @@ fn pc_relative_global_loads_bound_an_sdwa_selected_index() {
     let f = pc_func(&PC_SDWA_INDEX, &[load], 256);
     let p = translate(&f, &structure(&f).unwrap()).unwrap();
     validate(&p.words);
-    on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), 0xff)], &[((Reg::V(7), false), 0x80000000)].into());
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 0xff)],
+        &[((Reg::V(7), false), 0x80000000)].into(),
+    );
     // a table one word short for the 255 index a byte can reach
     let f = pc_func(&PC_SDWA_INDEX, &[load], 255);
     assert!(module_of(&f).is_err());
@@ -1459,23 +1525,42 @@ fn pc_relative_global_loads_bound_median_shift_add_and_select_indices() {
     ];
     let build = |head: &[&'static str]| [&["[w64] v_mov_b32 v1, s8"][..], head, &tail[..]].concat();
     // 3 clamped to 0..=8, then times 5: index 15
-    let exact = build(&["[w64] v_med3_i32 v2, 3, 0, 8", "[w64] v_lshl_add_u32 v2, v2, 2, v2"]);
+    let exact = build(&[
+        "[w64] v_med3_i32 v2, 3, 0, 8",
+        "[w64] v_lshl_add_u32 v2, v2, 2, v2",
+    ]);
     let f = pc_func(&exact, &[load], 16);
     let p = translate(&f, &structure(&f).unwrap()).unwrap();
     validate(&p.words);
-    on_gpu(&runner(&p), &p, &[], &[], &[((Reg::V(7), false), 0x8000000f)].into());
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[],
+        &[((Reg::V(7), false), 0x8000000f)].into(),
+    );
     assert!(module_of(&pc_func(&exact, &[load], 15)).is_err());
     // an unknown value clamped between constant limits, and a select of two constants
     for (head, words) in [
         (&["[w64] v_med3_i32 v2, v1, 0, 8"][..], 9),
         (&["[w64] v_med3_u32 v2, v1, 0, 8"][..], 9),
-        (&["[w64] v_cmp_gt_u32 vcc, 4, v1", "[w64] v_cndmask_b32_e64 v2, 2, 3, vcc"][..], 4),
+        (
+            &[
+                "[w64] v_cmp_gt_u32 vcc, 4, v1",
+                "[w64] v_cndmask_b32_e64 v2, 2, 3, vcc",
+            ][..],
+            4,
+        ),
     ] {
         let lines = build(head);
         let f = pc_func(&lines, &[load], words);
-        let p = translate(&f, &structure(&f).unwrap()).unwrap_or_else(|e| panic!("{head:?}: {e:?}"));
+        let p =
+            translate(&f, &structure(&f).unwrap()).unwrap_or_else(|e| panic!("{head:?}: {e:?}"));
         validate(&p.words);
-        assert!(module_of(&pc_func(&lines, &[load], words - 1)).is_err(), "{head:?}");
+        assert!(
+            module_of(&pc_func(&lines, &[load], words - 1)).is_err(),
+            "{head:?}"
+        );
     }
     // a signed clamp with a negative limit keeps negative indices
     let f = pc_func(&build(&["[w64] v_med3_i32 v2, v1, -1, 8"]), &[load], 9);
@@ -1501,7 +1586,13 @@ fn pc_relative_global_loads_join_addresses_built_under_the_same_exec() {
     let p = translate(&f, &structure(&f).unwrap()).unwrap();
     validate(&p.words);
     for (s8, want) in [(0, 0x80000001), (1, 0x80000002)] {
-        on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), s8)], &[((Reg::V(7), false), want)].into());
+        on_gpu(
+            &runner(&p),
+            &p,
+            &[],
+            &[(Reg::S(8), s8)],
+            &[((Reg::V(7), false), want)].into(),
+        );
     }
     // the table stops before the larger index
     assert!(module_of(&pc_func(&lines, &[load], 2)).is_err());
@@ -1530,7 +1621,13 @@ fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     let f = pc_func(&lines, &[], 4);
     let p = translate(&f, &structure(&f).unwrap()).unwrap();
     validate(&p.words);
-    on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), 0)], &[((Reg::S(4), false), 6)].into());
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 0)],
+        &[((Reg::S(4), false), 6)].into(),
+    );
     // a table one word short: the last iteration reads past it
     let f = pc_func(&lines, &[], 3);
     assert!(module_of(&f).is_err());
