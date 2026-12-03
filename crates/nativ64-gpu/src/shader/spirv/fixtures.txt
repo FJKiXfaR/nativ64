@@ -2126,3 +2126,6 @@ f904063482108600	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:BYTE_0 dst_unused:UN
 0b02027e	[w64] v_mov_b32 v1, s11
 7e02fe88	[w64] s_or_b64 exec, exec, s[2:3]
 80048a7d	[w64] v_cmp_ne_u32 vcc, 0, v2
+0503007e	[w64] v_mov_b32 v0, v5
+0603027e	[w64] v_mov_b32 v1, v6
+8302047e	[w64] v_mov_b32 v2, 3

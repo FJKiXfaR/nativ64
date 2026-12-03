@@ -1568,6 +1568,201 @@ fn pc_relative_global_loads_bound_median_shift_add_and_select_indices() {
 }
 
 #[test]
+fn pc_relative_global_loads_refuse_unproved_modifiers() {
+    use crate::shader::gfx10::{Dpp, DppKind, Mods};
+
+    let copied = [
+        &PC_LANE_INDEX[..],
+        &[
+            PC_LANE_CARRY,
+            "[w64] v_mov_b32 v0, v5",
+            "[w64] v_mov_b32 v1, v6",
+        ],
+    ]
+    .concat();
+    let tail = [
+        "[w64] v_lshlrev_b32 v3, 2, v2",
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+    ];
+    let moved = [&["[w64] v_mov_b32 v2, 3"][..], &tail].concat();
+    let selected = [
+        &[
+            "[w64] v_mov_b32 v1, s8",
+            "[w64] v_cmp_gt_u32 vcc, 4, v1",
+            "[w64] v_cndmask_b32_e64 v2, 2, 3, vcc",
+        ][..],
+        &tail,
+    ]
+    .concat();
+    let sdwa = pc_func(&PC_SDWA_INDEX, &[], 256).blocks[0]
+        .insts
+        .iter()
+        .find_map(|i| i.instr.sdwa)
+        .unwrap();
+    let dpp = Dpp {
+        kind: DppKind::Dpp16,
+        ctrl: 0x111,
+        bound_ctrl: true,
+        fi: false,
+        src0_neg: false,
+        src0_abs: false,
+        src1_neg: false,
+        src1_abs: false,
+        bank_mask: 15,
+        row_mask: 15,
+        sel: [0; 8],
+    };
+    for (lines, load, target) in [
+        (
+            &copied,
+            "[w64] global_load_dword v2, v[0:1], off",
+            "v_cmpx_gt_i32",
+        ),
+        (
+            &copied,
+            "[w64] global_load_dword v2, v[0:1], off",
+            "v_mov_b32",
+        ),
+        (
+            &copied,
+            "[w64] global_load_dword v2, v[0:1], off",
+            "v_add_co_u32",
+        ),
+        (
+            &copied,
+            "[w64] global_load_dword v2, v[0:1], off",
+            "v_add_co_ci_u32",
+        ),
+        (
+            &moved,
+            "[w64] global_load_dword v7, v[5:6], off",
+            "v_mov_b32",
+        ),
+        (
+            &selected,
+            "[w64] global_load_dword v7, v[5:6], off",
+            "v_cndmask_b32",
+        ),
+    ] {
+        let plain = pc_func(lines, &[load], 9);
+        module_of(&plain).unwrap();
+        // Exercise the address proof directly on the same CFG, independently of
+        // earlier structural refusals of these modifiers.
+        let st = structure(&plain).unwrap();
+        for variant in 0..8 {
+            let mut f = plain.clone();
+            let i = f
+                .blocks
+                .iter_mut()
+                .flat_map(|b| &mut b.insts)
+                .find(|i| i.instr.name() == target)
+                .unwrap();
+            match variant {
+                0 => i.instr.dpp = Some(dpp),
+                1 => i.instr.sdwa = Some(sdwa),
+                2 => {
+                    i.instr.mods = Mods {
+                        abs: 1,
+                        ..Mods::default()
+                    }
+                }
+                3 => {
+                    i.instr.mods = Mods {
+                        neg: 1,
+                        ..Mods::default()
+                    }
+                }
+                4 => {
+                    i.instr.mods = Mods {
+                        opsel: 1,
+                        ..Mods::default()
+                    }
+                }
+                5 => {
+                    i.instr.mods = Mods {
+                        clamp: true,
+                        ..Mods::default()
+                    }
+                }
+                6 => {
+                    i.instr.mods = Mods {
+                        omod: 1,
+                        ..Mods::default()
+                    }
+                }
+                7 => {
+                    i.instr.mods = Mods {
+                        opsel_hi: 1,
+                        ..Mods::default()
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let e =
+                translate(&f, &st).expect_err("REFUSED: modified operands need their own proof");
+            assert!(
+                e.to_string().contains("PC-relative"),
+                "{target} variant {variant}: {e}"
+            );
+        }
+    }
+    // A numeric partial write can keep code bits inside EXEC as well. Its old
+    // destination is still a symbolic input, even when EXEC never changes.
+    let lines = [
+        "[w64] v_mov_b32 v0, s0",
+        "[w64] v_mov_b32 v1, s1",
+        "[w64] v_mov_b32 v0, s10",
+        "[w64] v_mov_b32 v1, s11",
+    ];
+    let plain = pc_func(&lines, &["[w64] global_load_dword v2, v[0:1], off"], 1);
+    let st = structure(&plain).unwrap();
+    for sdwa_write in [false, true] {
+        let mut f = plain.clone();
+        let i = f
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.insts)
+            .filter(|i| i.dsts.iter().any(|d| d.0 == Reg::V(0)))
+            .nth(1)
+            .unwrap();
+        if sdwa_write {
+            let mut partial = sdwa;
+            partial.dst_sel = 0;
+            partial.dst_unused = 2; // UNUSED_PRESERVE
+            i.instr.sdwa = Some(partial);
+        } else {
+            let mut partial = dpp;
+            partial.row_mask = 1;
+            i.instr.dpp = Some(partial);
+        }
+        let e = translate(&f, &st).expect_err("REFUSED: a partial numeric write retains code bits");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+    // Even the supported SDWA byte select must have plain source/result modifiers.
+    for result in [false, true] {
+        let mut f = pc_func(
+            &PC_SDWA_INDEX,
+            &["[w64] global_load_dword v7, v[5:6], off"],
+            256,
+        );
+        let sd = f.blocks[0]
+            .insts
+            .iter_mut()
+            .find_map(|i| i.instr.sdwa.as_mut())
+            .unwrap();
+        if result {
+            sd.clamp = true;
+        } else {
+            sd.omod = 1;
+        }
+        let e = module_of(&f).expect_err("REFUSED: SDWA result modifier");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+}
+
+#[test]
 fn pc_relative_global_loads_join_addresses_built_under_the_same_exec() {
     // two paths build the address pair, a phi joins them: an index of 1 or 2
     let lines = [

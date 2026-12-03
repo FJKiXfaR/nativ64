@@ -4,7 +4,7 @@
 use spirv::{Op, StorageClass};
 
 use super::{SpirvError, Tr, R};
-use crate::shader::gfx10::Enc;
+use crate::shader::gfx10::{Enc, Mods};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::spirv::alu::{Backend, IBin, Unsupported};
 
@@ -353,8 +353,15 @@ fn exec_src(i: &Inst) -> Option<Src> {
     i.imps.iter().find(|a| a.0 == Reg::ExecLo).map(|a| a.1)
 }
 
+fn plain(i: &Inst) -> bool {
+    i.instr.dpp.is_none() && i.instr.sdwa.is_none() && i.instr.mods == Mods::default()
+}
+
 /// The `v_cmpx` limit on one value, when `i` is `v_cmpx_<rel>_<i32|u32>` against a constant.
 fn cmpx_limit(i: &Inst) -> Option<Limit> {
+    if !plain(i) {
+        return None;
+    }
     let rest = i.instr.name().strip_prefix("v_cmpx_")?;
     let (rel, ty) = rest.split_once('_')?;
     let signed = match ty {
@@ -483,6 +490,9 @@ pub(super) fn vbounds(f: &Func, s: Src, ex: &Lineage, depth: u32) -> Option<(u32
 }
 
 fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option<(u32, u32)> {
+    if i.instr.dpp.is_some() || i.instr.mods != Mods::default() {
+        return None;
+    }
     let dst = i.dsts.iter().position(|d| d.1 == v)?;
     let name = i.instr.name();
     let src = |a: usize, b: usize| i.srcs.get(a)?.get(b).copied();
@@ -495,8 +505,11 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
             name,
             "v_lshlrev_b32" | "v_lshrrev_b32" | "v_and_b32" | "v_add_nc_u32"
         ) && dst == 0
-            && sd.dst_sel >= 6
-            && sd.src0_sel >= 6
+            && sd.dst_sel == 6
+            && sd.src0_sel == 6
+            && sd.src1_sel <= 6
+            && !sd.clamp
+            && sd.omod == 0
             && !(sd.src0_sext || sd.src0_neg || sd.src0_abs)
             && !(sd.src1_sext || sd.src1_neg || sd.src1_abs);
         if !plain {
@@ -655,6 +668,7 @@ fn refusal(name: &str, at: usize, reason: &str) -> SpirvError {
 impl CodeValues {
     pub(super) fn ignores_old(&self, i: &Inst, a: &(Reg, Src)) -> bool {
         old_value(i, a)
+            && plain(i)
             && i.dsts.iter().find(|d| d.0 == a.0).is_some_and(|d| {
                 self.discard_old
                     .get(d.1 .0 as usize)
@@ -712,6 +726,7 @@ impl CodeValues {
         // phi or SCC use could disguise a code address as an ordinary numeric operand.
         let ignored = |i: &Inst, a: &(Reg, Src)| {
             old_value(i, a)
+                && plain(i)
                 && i.dsts
                     .iter()
                     .find(|d| d.0 == a.0)
@@ -970,6 +985,14 @@ impl CodeValues {
             ValDef::Inst { block, index } => {
                 let i = &f.blocks[block].insts[index];
                 let dst = i.dsts.iter().position(|a| a.1 == v)?;
+                // No symbolic address proof models lane permutations, subword writes or
+                // source/result modifiers. They must not bypass ordinary ALU validation.
+                if i.instr.dpp.is_some()
+                    || i.instr.sdwa.is_some()
+                    || i.instr.mods != Mods::default()
+                {
+                    return None;
+                }
                 match i.instr.name() {
                     "s_mov_b32" | "s_mov_b64" => {
                         self.prove(f, *i.srcs.first()?.get(dst)?, depth + 1)?
