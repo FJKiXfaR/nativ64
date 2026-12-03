@@ -1485,11 +1485,33 @@ impl<'g> VkBackend<'g> {
 
     /// With whole-heap shaders in the submission, the textures they sampled in the last `KEEP`
     /// frames join `wanted`: they get their image like those a root table names, within the
-    /// budget, and the others are evicted for them in least recently used order.
-    pub(super) fn want_sampled(&mut self) {
+    /// budget, and the others are evicted for them in least recently used order. Returns the
+    /// indices only the feedback wants that have no view yet (for `viewed`).
+    pub(super) fn want_sampled(&mut self) -> Vec<u32> {
         let frames = self.frames;
         self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
+        let lazy = self
+            .tex
+            .sampled
+            .keys()
+            .copied()
+            .filter(|i| !self.tex.wanted.contains(i) && !self.has_view(*i))
+            .collect();
         self.tex.wanted.extend(self.tex.sampled.keys().copied());
+        lazy
+    }
+
+    /// Whether the descriptor of registry index `i` holds a view (sampled or storage).
+    fn has_view(&self, i: u32) -> bool {
+        let i = i as usize;
+        [&self.tex.bound, &self.tex.bound1]
+            .iter()
+            .any(|b| b.get(i).is_some_and(|v| *v != vk::ImageView::null()))
+    }
+
+    /// How many of `indices` have a view now.
+    pub(super) fn viewed(&self, indices: &[u32]) -> usize {
+        indices.iter().filter(|&&i| self.has_view(i)).count()
     }
 
     /// The first step of a submission with draws: see the module documentation.
