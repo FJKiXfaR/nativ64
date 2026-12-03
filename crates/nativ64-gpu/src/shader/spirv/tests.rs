@@ -7449,6 +7449,44 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_vote_over_the_first_active_lane_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        let vote = |lane: &'static str| {
+            let lines = vec![
+                "[w64] v_cmp_eq_u32 vcc, 0, v0",
+                "[w64] s_and_saveexec_b64 s[10:11], vcc",
+                "s_cbranch_execz 10",
+                SAMPLE_2D,
+                "[w64] s_and_b64 s[0:1], s[10:11], exec",
+                "[w64] s_ff1_i32_b64 s2, s[0:1]",
+                lane,
+                "[w64] v_cmp_eq_u32 vcc, s2, v0",
+                "[w64] s_and_b64 s[0:1], s[10:11], exec",
+                "[w64] s_and_b64 s[0:1], vcc, s[0:1]",
+                "[w64] s_bcnt1_i32_b64 s4, s[0:1]",
+                "[w64] s_mov_b64 exec, s[10:11]",
+            ];
+            io::translate_stage_on(
+                &cs_implicit_sample([4, 4, 1], &lines),
+                &[],
+                None,
+                64,
+                Host::default(),
+            )
+        };
+        // the lane is the first one the mask sets: an invocation EXEC has, and an empty mask
+        // clears every bit of the count
+        validate(&vote("v_readlane_b32 s2, v0, s2").unwrap().words);
+        // a constant lane may be one EXEC leaves out
+        match vote("v_readlane_b32 s2, v0, 5") {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op)
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+    }
+
+    #[test]
     fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
         use crate::shader::spirv::Host;
         let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {
