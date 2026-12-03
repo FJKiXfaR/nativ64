@@ -899,7 +899,7 @@ impl<'g> VkBackend<'g> {
             Outcome::Pending(_) => {
                 return skip(Skip::Compiling(
                     "the pipeline is still being compiled".into(),
-                ))
+                ));
             }
             Outcome::Failed(w) => return skip(Skip::Pipeline(w.clone())),
         };
@@ -1097,7 +1097,7 @@ impl<'g> VkBackend<'g> {
                     return skip(Skip::State(format!(
                         "topology {} for this pipeline",
                         list.topology
-                    )))
+                    )));
                 }
             }
         };
@@ -1916,6 +1916,33 @@ pub(super) mod tests {
         for (x, y) in [(0, 0), (15, 0), (0, 7), (15, 7), (8, 4), (3, 6), (12, 1)] {
             assert_eq!(pixel(&r, x, y), [255, 0, 0, 255], "({x}, {y})");
         }
+    }
+
+    /// With every compile deferred, the first draw is skipped (counted as compiling) rather
+    /// than waited for, and the same draw lands once the compile thread is done.
+    #[test]
+    fn a_draw_is_skipped_while_its_pipeline_compiles_then_lands() {
+        use super::super::pipeline::TEST_ASYNC_WORDS;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let verts = title_memory(&floats(&QUAD));
+        let list = quad_list(quad_pipeline(), handle, verts, 19);
+        let mut list = list;
+        list.push(draw(4));
+        let start = std::time::Instant::now();
+        while b.stats.drawn == 0 {
+            assert!(start.elapsed().as_secs() < 60, "never built: {:?}", b.stats);
+            b.execute(&[list.clone()]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(b.draw.pipelines.pending(), 0);
+        let r = b.read_back(target).unwrap();
+        assert_eq!(pixel(&r, 8, 4), [255, 0, 0, 255]);
     }
 
     #[test]
