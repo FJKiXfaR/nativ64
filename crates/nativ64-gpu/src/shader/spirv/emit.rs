@@ -1223,6 +1223,9 @@ impl Tr<'_> {
             if self.stage.as_ref().is_some_and(|s| s.skip_interpolation(i)) {
                 continue;
             }
+            if let Some(s) = self.stage.as_mut() {
+                s.note(&i.instr);
+            }
             // Multi-wave cooperation excludes all LDS and device-memory writes. These
             // rendezvous carry no observable communication; outputs rendezvous in the
             // mesh wrapper after every console wave has completed.

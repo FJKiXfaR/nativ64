@@ -302,6 +302,15 @@ pub struct ReplayStats {
     /// Released resources drained, and host-owned images freed to make room.
     pub released: u64,
     pub evictions: u64,
+    /// Registry indices the whole-heap shaders reported sampling (`feedback.rs`): all
+    /// submissions, and the last one.
+    pub feedback_reported: u64,
+    pub feedback_last: u64,
+    /// Textures that got a view because the feedback reported them, not a root table.
+    pub lazy_made: u64,
+    /// Draw submissions (record and GPU wait, texture sync excluded) and their time.
+    pub draw_submits: u64,
+    pub draw_submit_ns: u64,
 }
 
 /// A read-back image: `bytes` are rows of `width * bytes_per_texel`, top row first.
@@ -347,6 +356,8 @@ pub struct VkBackend<'g> {
     pub(super) evicted_at: HashSet<u64>,
     /// When the last `NATIV64_MEM_REPORT` line was printed.
     mem_report: Option<std::time::Instant>,
+    /// When the last memory line was made, the frame, draw submissions and their time then.
+    line_prev: Option<(std::time::Instant, u64, u64, u64)>,
     /// Device bytes of the images alive (`images` and `placed`), kept up to date.
     pub(super) image_live: u64,
     /// The most live image and indirect scratch bytes may reach, read at each execute
@@ -572,6 +583,7 @@ impl<'g> VkBackend<'g> {
             swapchains: HashMap::default(),
             dump: None,
             frames: 0,
+            line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
             dd: Default::default(),
             pm: Default::default(),
@@ -653,6 +665,11 @@ impl<'g> VkBackend<'g> {
             let scan = super::residency::scan(lists, &mut self.tex.reads);
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
+            let lazy = if self.tex.whole.is_empty() {
+                Vec::new()
+            } else {
+                self.want_sampled()
+            };
             drop(prep);
             // The textures are synced in passes of at most `UPLOAD_CAP` staged bytes, each
             // submitted and waited for, so that the staging of a scene change's textures
@@ -676,6 +693,7 @@ impl<'g> VkBackend<'g> {
                 }
             }
             self.tex.capped = false;
+            self.stats.lazy_made += self.viewed(&lazy) as u64;
         }
         super::profile::stop(super::profile::Phase::Sync, ts);
         let sync = t_sync.elapsed();
@@ -684,14 +702,28 @@ impl<'g> VkBackend<'g> {
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
         self.draw.prefetch_pipelines(lists);
+        // the buffer the whole-heap shaders report in, made before the recording starts (it
+        // submits once to clear itself); not for a submission with nothing to sample
+        let feedback = draws > 0 && self.draw.feedback().is_some();
+        let stamp = (self.frames as u32).wrapping_add(1).max(1);
         let patience = &super::device::PATIENCE_RAN_OUT;
         let waited = patience.load(std::sync::atomic::Ordering::Relaxed);
+        let t_submit = std::time::Instant::now();
         let r = gpu.submit_once(|d, cb| {
             // Recording that goes on for seconds is host work the title waits for, as a compile
             // is (`nativ64::stall`); the wait for the GPU after it is not marked.
             let mut long = nativ64::stall::busy_after(LONG_RECORD);
             if let Some(t) = self.times.as_mut() {
                 t.begin(d, cb);
+            }
+            if let Some(f) = self
+                .draw
+                .feedback
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|_| feedback)
+            {
+                f.begin(d, cb, stamp);
             }
             for list in lists {
                 self.stats.lists += 1;
@@ -730,12 +762,25 @@ impl<'g> VkBackend<'g> {
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
             }
+            if let Some(f) = self
+                .draw
+                .feedback
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|_| feedback)
+            {
+                f.end(d, cb);
+            }
             host_barrier(d, cb);
             if let Some(t) = self.times.as_ref() {
                 t.end(d, cb);
             }
         });
         let done = r.is_ok();
+        if draws > 0 {
+            self.stats.draw_submits += 1;
+            self.stats.draw_submit_ns += t_submit.elapsed().as_nanos() as u64;
+        }
         // RADV ends the wait of the submission that faulted as a success, after its reset of
         // the GPU (about 10 s): only the next one fails
         let waited = patience.load(std::sync::atomic::Ordering::Relaxed) - waited;
@@ -748,6 +793,25 @@ impl<'g> VkBackend<'g> {
             Ok(()) => {
                 if let Some(t) = self.times.as_mut() {
                     t.collect(&gpu.device);
+                }
+                if feedback {
+                    let reported = self
+                        .draw
+                        .feedback
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .map(|f| f.collect());
+                    if let Some((indices, overflow)) = reported {
+                        self.stats.feedback_reported += indices.len() as u64;
+                        self.stats.feedback_last = indices.len() as u64;
+                        if overflow {
+                            log_once(format!(
+                                "the feedback list overflowed ({} indices kept)",
+                                super::feedback::LIST_CAP
+                            ));
+                        }
+                        self.note_sampled(&indices);
+                    }
                 }
             }
         }
@@ -845,11 +909,16 @@ impl<'g> VkBackend<'g> {
             return None;
         }
         let Some(info) = format::lookup(desc.format, desc.flags) else {
-            log_once(format!("no Vulkan format for DXGI format {}: {desc:?}", desc.format));
+            log_once(format!(
+                "no Vulkan format for DXGI format {}: {desc:?}",
+                desc.format
+            ));
             return None;
         };
         if info.compressed && !self.gpu.caps.bc {
-            log_once(format!("no image in a BC format (the device lacks textureCompressionBC): {desc:?}"));
+            log_once(format!(
+                "no image in a BC format (the device lacks textureCompressionBC): {desc:?}"
+            ));
             return None;
         }
         if desc.sample_count > 1 {
@@ -962,7 +1031,9 @@ impl<'g> VkBackend<'g> {
             let full = self.full_at == Some(self.tex.submission);
             let written = desc.flags & GPU_WRITABLE != 0;
             if full && !written {
-                log_once(format!("no image, the memory is full this submission: {desc:?}"));
+                log_once(format!(
+                    "no image, the memory is full this submission: {desc:?}"
+                ));
                 d.destroy_image(image, None);
                 return None;
             }
@@ -1213,10 +1284,39 @@ impl<'g> VkBackend<'g> {
         let keys = self.tex.placed_keys();
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();
         let s = &self.stats;
+        let now = std::time::Instant::now();
+        let (fps, avg_ms) = match self.line_prev {
+            Some((t, f, n, ns)) => {
+                let secs = now.duration_since(t).as_secs_f64().max(1e-6);
+                let n = s.draw_submits.saturating_sub(n).max(1);
+                let ns = s.draw_submit_ns.saturating_sub(ns);
+                (
+                    self.frames.saturating_sub(f) as f64 / secs,
+                    ns as f64 / n as f64 / 1e6,
+                )
+            }
+            None => (0.0, 0.0),
+        };
+        self.line_prev = Some((now, self.frames, s.draw_submits, s.draw_submit_ns));
+        let feedback = format!(
+            "feedback reported {} (last {}), recent {}, lazily made {}, pixel modules with \
+             marks early {} late {} (discard {} depth {} write {}); {fps:.1} fps, draw submission {avg_ms:.2} ms since the \
+             last line",
+            s.feedback_reported,
+            s.feedback_last,
+            self.tex.sampled.len(),
+            s.lazy_made,
+            super::pipeline::FEEDBACK_EARLY.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE_DISCARD.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE_DEPTH.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE_WRITE.load(std::sync::atomic::Ordering::Relaxed),
+        );
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
              released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
              mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); \
+             {feedback}; \
              indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}",
             self.frames,
             s.images,

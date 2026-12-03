@@ -38,6 +38,8 @@ use ash::vk;
 const MAX_BINDLESS: u32 = 1 << 20;
 /// Bytes of one view record.
 pub const RECORD: usize = 32;
+/// Where record 0 keeps the address of the feedback buffer (`ViewTable::set_feedback`).
+const FEEDBACK_AT: usize = 24;
 
 /// A host-visible buffer with a device address, mapped for its whole life.
 pub struct HostBuf<'g> {
@@ -61,7 +63,8 @@ impl<'g> HostBuf<'g> {
                     &vk::BufferCreateInfo::default().size(size as u64).usage(
                         vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                             | vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::INDEX_BUFFER,
+                            | vk::BufferUsageFlags::INDEX_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST,
                     ),
                     None,
                 ),
@@ -738,6 +741,9 @@ pub struct ViewTable<'g> {
     retry: Vec<usize>,
     /// Per index, the title address span its record points into (empty when it has none).
     spans: Vec<(u64, u64)>,
+    /// The device address of the feedback buffer, kept in bytes 24..32 of record 0 (kind 0,
+    /// whose words 6 and 7 no reader looks at): 0 when there is none.
+    feedback: u64,
 }
 
 impl<'g> ViewTable<'g> {
@@ -750,7 +756,14 @@ impl<'g> ViewTable<'g> {
             changes: crate::d3d12::descriptor::Consumer::new(),
             retry: Vec::new(),
             spans: vec![(0, 0); capacity],
+            feedback: 0,
         })
+    }
+
+    /// Publishes the feedback buffer to the shaders (`feedback.rs`), 0 to withdraw it.
+    pub fn set_feedback(&mut self, address: u64) {
+        self.feedback = address;
+        self.buf.write(FEEDBACK_AT, &address.to_le_bytes());
     }
 
     /// The device address of record 0.
@@ -815,6 +828,7 @@ impl<'g> ViewTable<'g> {
         let mut new = HostBuf::new(self.gpu, capacity * RECORD)?;
         let old = self.buf.read(0, self.capacity * RECORD);
         new.write(0, &old);
+        new.write(FEEDBACK_AT, &self.feedback.to_le_bytes());
         self.buf = new;
         self.capacity = capacity;
         self.spans.resize(capacity, (0, 0));
@@ -823,6 +837,13 @@ impl<'g> ViewTable<'g> {
 
     /// Stores the record of `index`; a record that went (None, memory lost) is zeroed: kind 0.
     fn put(&mut self, index: usize, rec: Rec) {
+        self.put_record(index, rec);
+        if index == 0 {
+            self.buf.write(FEEDBACK_AT, &self.feedback.to_le_bytes());
+        }
+    }
+
+    fn put_record(&mut self, index: usize, rec: Rec) {
         self.spans[index] = (0, 0);
         match rec {
             Rec::Buffer(r, span) => {

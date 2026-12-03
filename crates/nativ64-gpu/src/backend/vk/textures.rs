@@ -18,8 +18,15 @@
 //! * the host images that neither this submission nor an earlier one of the frame reads are
 //!   freed, least recently used first, while the images exceed the budget
 //!   (`Gpu::image_budget`, `VkBackend::trim`);
-//! * once a frame, what a shader that indexes the whole heap could read besides that gets the
-//!   room left (`VkBackend::fill_extras`): it evicts nothing and goes first;
+//! * a shader that indexes the whole heap (a layout row of type 5) reads its texture index from
+//!   a buffer the GPU wrote, so the scan cannot name its textures. Live, it records the
+//!   registry indices it samples in a feedback buffer (`feedback.rs`); the host reads them after
+//!   the submission (`VkBackend::note_sampled`) and those sampled in the last `KEEP` frames join
+//!   `wanted` (`VkBackend::want_sampled`), so that they are made, uploaded and evicted like the
+//!   rest. A texture that is not resident the first time a shader samples it reads as the
+//!   neutral grey hole in that frame and is there in the next. In a replay (one frame, no
+//!   feedback loop), once a frame, what such a shader could read gets the room left
+//!   (`VkBackend::fill_extras`): it evicts nothing and goes first;
 //! * the descriptors of the changed entries are written once: a `VkImageView` per resident
 //!   texture (cached on the image by description), a 1x1 neutral grey RGBA8 view for every index that
 //!   is not a usable texture or whose image is not resident, a `VkSampler` per heap sampler, a
@@ -121,6 +128,10 @@ pub(super) struct TexState {
     pub(super) wanted: HashSet<u32>,
     /// The heaps a shader of the submission can index anywhere (`residency::Scan::whole`).
     pub(super) whole: Vec<super::residency::Heap>,
+    /// By registry index, the last frame whose submission had a shader sample it, as the GPU
+    /// reported (`feedback.rs`): what the whole-heap shaders reached, joined to `wanted` while
+    /// recent (`VkBackend::want_sampled`).
+    pub(super) sampled: HashMap<u32, u64>,
     /// The frame and submission of the last round of `fill_extras`.
     extras_at: Option<(u64, u64)>,
     /// By pipeline serial: what its shaders read of the resource heap.
@@ -164,6 +175,10 @@ pub(super) const UPLOAD_CAP: u64 = 64 << 20;
 /// A round of `fill_extras` makes no further image once it staged this much: what only a
 /// whole-heap shader could read comes in over several frames instead of stalling one.
 const EXTRA_UPLOAD: u64 = 32 << 20;
+/// Frames a texture a whole-heap shader sampled stays wanted after the last frame that
+/// sampled it: the shader may skip it for a few frames (a cut, a fade) and the texture would
+/// otherwise be made and uploaded again each time it comes back.
+pub(super) const KEEP: u64 = 4;
 /// What a sampled hole reads: neutral grey, opaque.
 const NEUTRAL: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 
@@ -1390,10 +1405,8 @@ impl<'g> VkBackend<'g> {
         // The room is the device's, not the heap's: what the title writes the least and what is
         // smallest comes first, so that the most textures a shader may name are in before it
         // is full (`extra_order`).
-        let mut order: Vec<(u64, u32)> = indices
-            .iter()
-            .map(|&i| (self.extra_order(i), i))
-            .collect();
+        let mut order: Vec<(u64, u32)> =
+            indices.iter().map(|&i| (self.extra_order(i), i)).collect();
         order.sort_by_key(|&(k, _)| k);
         for &(_, i) in &order {
             if self.tex.wanted.contains(&i) {
@@ -1458,6 +1471,47 @@ impl<'g> VkBackend<'g> {
         }
         self.extra = false;
         uploaded
+    }
+
+    /// Records the registry indices the whole-heap shaders of the last submission sampled
+    /// (`indices`, from the feedback buffer) as sampled in this frame.
+    pub(super) fn note_sampled(&mut self, indices: &[u32]) {
+        let frames = self.frames;
+        self.tex
+            .sampled
+            .extend(indices.iter().map(|&i| (i, frames)));
+        self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
+    }
+
+    /// With whole-heap shaders in the submission, the textures they sampled in the last `KEEP`
+    /// frames join `wanted`: they get their image like those a root table names, within the
+    /// budget, and the others are evicted for them in least recently used order. Returns the
+    /// indices only the feedback wants that have no view yet (for `viewed`).
+    pub(super) fn want_sampled(&mut self) -> Vec<u32> {
+        let frames = self.frames;
+        self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
+        let lazy = self
+            .tex
+            .sampled
+            .keys()
+            .copied()
+            .filter(|i| !self.tex.wanted.contains(i) && !self.has_view(*i))
+            .collect();
+        self.tex.wanted.extend(self.tex.sampled.keys().copied());
+        lazy
+    }
+
+    /// Whether the descriptor of registry index `i` holds a view (sampled or storage).
+    fn has_view(&self, i: u32) -> bool {
+        let i = i as usize;
+        [&self.tex.bound, &self.tex.bound1]
+            .iter()
+            .any(|b| b.get(i).is_some_and(|v| *v != vk::ImageView::null()))
+    }
+
+    /// How many of `indices` have a view now.
+    pub(super) fn viewed(&self, indices: &[u32]) -> usize {
+        indices.iter().filter(|&&i| self.has_view(i)).count()
     }
 
     /// The first step of a submission with draws: see the module documentation.
@@ -1559,14 +1613,17 @@ impl<'g> VkBackend<'g> {
             .tex
             .extras_at
             .is_none_or(|(f, s)| f != self.frames || self.tex.submission - s >= FRAME_SUBMISSIONS);
-        if due && !self.tex.whole.is_empty() {
+        // Live, the GPU reports what the whole-heap shaders sample (`want_sampled`); a replay
+        // sees one frame and has no later frame to report into, so it makes what they may read.
+        let guess = super::restore::replay_mode();
+        if guess && due && !self.tex.whole.is_empty() {
             self.tex.extras_at = Some((self.frames, self.tex.submission));
             let indices = super::residency::heap_indices(&self.tex.whole);
             if self.fill_extras(d, cb, &indices) {
                 global_barrier(d, cb);
             }
         }
-        if !self.tex.whole.is_empty() {
+        if guess && !self.tex.whole.is_empty() {
             self.hold_extras();
         }
         let _descr = profile::exec_timer(Exec::DescrNs);
@@ -2790,6 +2847,162 @@ mod tests {
         // SAFETY: a slot of the table above.
         let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
         assert_eq!(heap_indices(&[heap]), vec![index]);
+    }
+
+    /// A resource heap of `slots` view slots placed at `start` (title memory).
+    fn heap_at(start: u64, slots: u32) -> usize {
+        #[repr(C)]
+        struct Placed(crate::d3d12::descriptor::HeapDesc, u64, u64);
+        let p = Placed(
+            crate::d3d12::descriptor::HeapDesc {
+                kind: 0,
+                count: slots,
+                flags: 1,
+                node_mask: 0,
+            },
+            start,
+            32 * u64::from(slots),
+        );
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a plain description followed by the placement, as titles pass it.
+        let hr = unsafe {
+            crate::d3d12::descriptor::create_descriptor_heap(
+                std::ptr::null_mut(),
+                (&p as *const Placed).cast(),
+                &crate::d3d12::descriptor::DESCRIPTOR_HEAP_IIDS[0],
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0);
+        out as usize
+    }
+
+    /// A draw of the full-screen triangle whose pixel program indexes the whole resource heap
+    /// `heap` (its T# is the slot at +0x20).
+    fn heap_draw(pipe: usize, target: u64, heap: usize) -> Vec<Command> {
+        let verts = title_memory(&floats(&TRIANGLE));
+        let mut l = state(pipe, target);
+        l.extend([
+            Command::Heaps(vec![heap]),
+            Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address: verts,
+            },
+            draw(3),
+        ]);
+        l
+    }
+
+    fn heap_pipeline() -> usize {
+        pipeline(
+            stage::draw_vs_pulling_from_a_root_buffer(),
+            stage::draw_ps_sampling_a_texture_of_the_heap(),
+            None,
+        )
+    }
+
+    fn registry_index(slot: u64) -> u32 {
+        // SAFETY: a slot of a table made by the test.
+        unsafe { crate::d3d12::descriptor::registry_index_at(slot) }.unwrap()
+    }
+
+    /// Whether every pixel is the neutral grey of a hole (to a rounding step).
+    fn all_grey(r: &super::super::replay::Readback) -> bool {
+        r.bytes
+            .chunks(4)
+            .all(|p| p[..3].iter().all(|&c| (127..=129).contains(&c)) && p[3] == 255)
+    }
+
+    #[test]
+    fn a_whole_heap_shader_reports_the_textures_it_samples() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        // the program samples the slot at +0x20; its neighbours are in the heap and unread
+        for (k, rgba) in [[9, 9, 9, 255], [10, 200, 30, 255], [250, 0, 0, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            srv(flat(rgba), None, t + 0x20 * k as u64);
+        }
+        let heap = heap_at(t, 8);
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
+        assert!(b.draw.feedback.as_ref().is_some_and(Option::is_some));
+        let got: HashMap<u32, u64> = b.tex.sampled.clone();
+        assert_eq!(got, HashMap::from_iter([(registry_index(t + 0x20), 0)]));
+        // reported once per frame, and again in the next
+        b.frames += 1;
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
+        assert_eq!(b.tex.sampled[&registry_index(t + 0x20)], 1);
+        assert_eq!(b.tex.sampled.len(), 1);
+    }
+
+    #[test]
+    fn a_texture_only_the_whole_heap_reaches_is_grey_once_then_its_own() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        let tex = flat([10, 200, 30, 255]);
+        srv(tex, None, t + 0x20);
+        let heap = heap_at(t, 8);
+        let target = texture(16, 8, 28, TARGET);
+        let list = [heap_draw(heap_pipeline(), rtv(target), heap)];
+        b.execute(&list);
+        assert!(all_grey(&b.read_back(target).unwrap()), "not resident yet");
+        assert!(!b.images.contains_key(&tex), "no guess, no image");
+        b.frames += 1;
+        b.execute(&list);
+        assert!(all_pixels(
+            &b.read_back(target).unwrap(),
+            [10, 200, 30, 255]
+        ));
+        assert_eq!(uploads_of(&b, tex), 1);
+    }
+
+    #[test]
+    fn a_whole_heap_texture_not_sampled_for_a_while_gives_its_room_to_a_new_one() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (t1, t2) = (table(), table());
+        let (a, c) = (flat([0, 0, 255, 255]), flat([255, 255, 0, 255]));
+        srv(a, None, t1 + 0x20);
+        srv(c, None, t2 + 0x20);
+        let (h1, h2) = (heap_at(t1, 8), heap_at(t2, 8));
+        let pipe = heap_pipeline();
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        b.execute(&[heap_draw(pipe, handle, h1)]);
+        b.frames += 1;
+        b.execute(&[heap_draw(pipe, handle, h1)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
+        // room for one of them
+        b.budget = Some(b.image_live);
+        // the shader reads the other one from now on: `a` was sampled last in frame 1
+        for frame in 2..=1 + KEEP {
+            b.frames = frame;
+            b.execute(&[heap_draw(pipe, handle, h2)]);
+            assert!(b.images[&a].is_some(), "frame {frame}: still wanted");
+            assert!(
+                !matches!(b.images.get(&c), Some(Some(_))),
+                "frame {frame}: no room"
+            );
+        }
+        assert!(all_grey(&b.read_back(target).unwrap()));
+        assert_eq!(b.stats.evictions, 0);
+        b.frames = 2 + KEEP;
+        b.execute(&[heap_draw(pipe, handle, h2)]);
+        assert!(all_pixels(
+            &b.read_back(target).unwrap(),
+            [255, 255, 0, 255]
+        ));
+        assert!(!matches!(b.images.get(&a), Some(Some(_))), "evicted");
+        assert_eq!(b.stats.evictions, 1);
     }
 
     #[test]

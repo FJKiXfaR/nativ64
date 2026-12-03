@@ -50,7 +50,8 @@ use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -950,6 +951,170 @@ fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
     parse(bytes).map_err(|e| format!("the {what} blob: {e}"))
 }
 
+/// Whole-heap pixel modules made with early depth tests, and those with the feedback marks but
+/// without (a discard, a write, a depth output or `NATIV64_FEEDBACK_EARLY=0`); for the frame line.
+pub(super) static FEEDBACK_EARLY: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE: AtomicU64 = AtomicU64::new(0);
+/// The late ones by reason: a discard, a depth or stencil export, otherwise a memory write.
+pub(super) static FEEDBACK_LATE_DISCARD: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE_DEPTH: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE_WRITE: AtomicU64 = AtomicU64::new(0);
+
+const OP_ENTRY_POINT: u32 = 15;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_ATOMIC_EXCHANGE: u32 = 229;
+const OP_KILL: u32 = 252;
+const OP_TERMINATE_INVOCATION: u32 = 4416;
+const OP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5380;
+const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
+const MODE_DEPTH_REPLACING: u32 = 12;
+const MODE_DEPTH_GREATER: u32 = 14;
+const MODE_DEPTH_LESS: u32 = 15;
+const MODE_DEPTH_UNCHANGED: u32 = 16;
+const MODE_STENCIL_REF_REPLACING: u32 = 5027;
+const MODEL_FRAGMENT: u32 = 4;
+
+/// `NATIV64_FEEDBACK_EARLY`: unset keeps the modules as made; `0` strips their
+/// `EarlyFragmentTests` to time the late depth tests the marks would otherwise force; `all`
+/// (debug, timing only: a discarding shader may render wrong) adds `EarlyFragmentTests` to every
+/// marked module that can take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedbackEarly {
+    On,
+    Off,
+    All,
+}
+
+impl FeedbackEarly {
+    fn parse(v: Option<&str>) -> Self {
+        match v {
+            Some("0") => Self::Off,
+            Some("all") => Self::All,
+            _ => Self::On,
+        }
+    }
+
+    fn get() -> Self {
+        static MODE: std::sync::OnceLock<FeedbackEarly> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            Self::parse(std::env::var("NATIV64_FEEDBACK_EARLY").ok().as_deref())
+        })
+    }
+}
+
+/// `words` without every `OpExecutionMode <id> EarlyFragmentTests` (a copy).
+fn without_early_tests(words: &[u32]) -> Vec<u32> {
+    let mut out = words[..words.len().min(5)].to_vec();
+    let mut at = 5;
+    while at < words.len() {
+        let n = ((words[at] >> 16) as usize).max(1).min(words.len() - at);
+        let early = words[at] & 0xffff == OP_EXECUTION_MODE
+            && n >= 3
+            && words[at + 2] == MODE_EARLY_FRAGMENT_TESTS;
+        if !early {
+            out.extend_from_slice(&words[at..at + n]);
+        }
+        at += n;
+    }
+    out
+}
+
+/// What a pixel module's words say about its feedback marks and depth tests.
+#[derive(Default)]
+struct PixelScan {
+    early: bool,
+    marked: bool,
+    discards: bool,
+    /// A depth or stencil reference export, which forbids early tests.
+    exports: bool,
+    /// The fragment entry point's id and the word index just after the last `OpEntryPoint`.
+    entry: Option<u32>,
+    after_entries: usize,
+}
+
+fn scan_pixel(words: &[u32]) -> PixelScan {
+    let mut s = PixelScan::default();
+    let mut at = 5;
+    while at < words.len() {
+        let n = ((words[at] >> 16) as usize).max(1);
+        match words[at] & 0xffff {
+            OP_ENTRY_POINT => {
+                if s.entry.is_none() && words.get(at + 1) == Some(&MODEL_FRAGMENT) {
+                    s.entry = words.get(at + 2).copied();
+                }
+                s.after_entries = (at + n).min(words.len());
+            }
+            OP_EXECUTION_MODE => match words.get(at + 2).copied() {
+                Some(MODE_EARLY_FRAGMENT_TESTS) => s.early = true,
+                Some(
+                    MODE_DEPTH_REPLACING
+                    | MODE_DEPTH_GREATER
+                    | MODE_DEPTH_LESS
+                    | MODE_DEPTH_UNCHANGED
+                    | MODE_STENCIL_REF_REPLACING,
+                ) => s.exports = true,
+                _ => {}
+            },
+            OP_ATOMIC_EXCHANGE => s.marked = true,
+            OP_KILL | OP_TERMINATE_INVOCATION | OP_DEMOTE_TO_HELPER_INVOCATION => {
+                s.discards = true
+            }
+            _ => {}
+        }
+        at += n;
+    }
+    s
+}
+
+/// `words` with `OpExecutionMode <entry> EarlyFragmentTests` right after the entry points.
+fn with_early_tests(words: &[u32], entry: u32, at: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(words.len() + 3);
+    out.extend_from_slice(&words[..at]);
+    out.extend_from_slice(&[(3 << 16) | OP_EXECUTION_MODE, entry, MODE_EARLY_FRAGMENT_TESTS]);
+    out.extend_from_slice(&words[at..]);
+    out
+}
+
+/// Counts a late marked module by why it cannot test depth early; a discard wins over a depth
+/// export, and a module with neither is held back by the memory the program writes.
+fn count_late(s: &PixelScan) {
+    FEEDBACK_LATE.fetch_add(1, Ordering::Relaxed);
+    let reason = if s.discards {
+        &FEEDBACK_LATE_DISCARD
+    } else if s.exports {
+        &FEEDBACK_LATE_DEPTH
+    } else {
+        &FEEDBACK_LATE_WRITE
+    };
+    reason.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The words of the pixel module to create, counting the whole-heap ones (they have the
+/// feedback marks, whose `OpAtomicExchange` is the telltale) by whether they test depth early.
+fn pixel_words(words: &[u32]) -> Cow<'_, [u32]> {
+    let s = scan_pixel(words);
+    if !s.marked {
+        return Cow::Borrowed(words);
+    }
+    let mode = FeedbackEarly::get();
+    if s.early && mode == FeedbackEarly::Off {
+        count_late(&s);
+        return Cow::Owned(without_early_tests(words));
+    }
+    if !s.early && mode == FeedbackEarly::All && !s.exports {
+        if let Some(entry) = s.entry {
+            FEEDBACK_EARLY.fetch_add(1, Ordering::Relaxed);
+            return Cow::Owned(with_early_tests(words, entry, s.after_entries));
+        }
+    }
+    if s.early {
+        FEEDBACK_EARLY.fetch_add(1, Ordering::Relaxed);
+    } else {
+        count_late(&s);
+    }
+    Cow::Borrowed(words)
+}
+
 /// `NATIV64_SHADER_VALIDATE`: runs the module through `spirv-val` and logs a failure.
 fn validate(words: &[u32], what: &str) {
     if std::env::var_os("NATIV64_SHADER_VALIDATE").is_none() {
@@ -1379,7 +1544,11 @@ fn build(
                 .map_err(|e| format!("vkCreateShaderModule: {e}"))
         };
         let vm = module(&tv.words)?;
-        let pm = match tp.as_ref().map(|t| module(&t.words)).transpose() {
+        let pm = match tp
+            .as_ref()
+            .map(|t| module(&pixel_words(&t.words)))
+            .transpose()
+        {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_shader_module(vm, None);
@@ -1911,11 +2080,101 @@ mod size_tests {
 #[cfg(test)]
 mod tests {
     use super::constant_bias;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn the_console_depth_bias_counts_in_16_bit_steps() {
         assert_eq!(constant_bias(40, 100), 100.0);
         let step = constant_bias(118, 1) * 2f32.powi(-24);
         assert!((step - 1.0 / 65535.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stripping_the_early_tests_keeps_every_other_instruction() {
+        let inst = |op: u32, ops: &[u32]| {
+            let mut w = vec![((ops.len() as u32 + 1) << 16) | op];
+            w.extend_from_slice(ops);
+            w
+        };
+        let head = [0x0723_0203, 0x10600, 0, 9, 0];
+        let keep = [
+            inst(17, &[1]),
+            inst(16, &[4, 7]),
+            inst(229, &[1, 2, 3, 4, 5, 6]),
+        ];
+        let mut words = head.to_vec();
+        words.extend(keep[..2].concat());
+        words.extend(inst(16, &[4, 9])); // EarlyFragmentTests
+        words.extend(keep[2].clone());
+        let mut want = head.to_vec();
+        want.extend(keep.concat());
+        assert_eq!(super::without_early_tests(&words), want);
+    }
+
+    fn inst(op: u32, ops: &[u32]) -> Vec<u32> {
+        let mut w = vec![((ops.len() as u32 + 1) << 16) | op];
+        w.extend_from_slice(ops);
+        w
+    }
+
+    fn module(body: &[Vec<u32>]) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x10600, 0, 9, 0];
+        w.extend(body.concat());
+        w
+    }
+
+    #[test]
+    fn the_early_tests_are_inserted_for_the_entry_point_only() {
+        let entry = inst(15, &[4, 7, 0x6e69_616d, 0]);
+        let marked = inst(229, &[1, 2, 3, 4, 5, 6]);
+        let words = module(&[inst(17, &[1]), entry.clone(), marked.clone()]);
+        let s = super::scan_pixel(&words);
+        assert!(s.marked && !s.early && !s.exports);
+        assert_eq!(s.entry, Some(7));
+        let out = super::with_early_tests(&words, 7, s.after_entries);
+        assert_eq!(
+            out,
+            module(&[inst(17, &[1]), entry, inst(16, &[7, 9]), marked])
+        );
+        assert!(super::scan_pixel(&out).early);
+
+        let depth = module(&[inst(15, &[4, 7, 0]), inst(16, &[7, 12]), inst(229, &[1])]);
+        let s = super::scan_pixel(&depth);
+        assert!(s.exports && !s.early);
+        let before = super::FEEDBACK_EARLY.load(Ordering::Relaxed);
+        // only the pure helper decides: a module with exports never reaches `with_early_tests`
+        assert!(!(s.entry.is_some() && !s.early && !s.exports));
+        assert_eq!(super::FEEDBACK_EARLY.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn the_late_reason_comes_from_the_words() {
+        let reason = |ops: &[Vec<u32>]| {
+            let mut body = vec![inst(15, &[4, 7, 0]), inst(229, &[1])];
+            body.extend_from_slice(ops);
+            let s = super::scan_pixel(&module(&body));
+            assert!(s.marked);
+            (s.discards, s.exports)
+        };
+        assert_eq!(reason(&[]), (false, false));
+        assert_eq!(reason(&[inst(5380, &[])]), (true, false));
+        assert_eq!(reason(&[inst(252, &[])]), (true, false));
+        assert_eq!(reason(&[inst(4416, &[])]), (true, false));
+        for mode in [12, 14, 15, 16, 5027] {
+            assert_eq!(reason(&[inst(16, &[7, mode])]), (false, true));
+        }
+        assert_eq!(
+            reason(&[inst(16, &[7, 12]), inst(252, &[])]),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn the_feedback_early_env_parses() {
+        use super::FeedbackEarly as F;
+        assert_eq!(F::parse(None), F::On);
+        assert_eq!(F::parse(Some("0")), F::Off);
+        assert_eq!(F::parse(Some("all")), F::All);
+        assert_eq!(F::parse(Some("1")), F::On);
     }
 }

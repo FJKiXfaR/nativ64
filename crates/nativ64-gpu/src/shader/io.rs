@@ -114,6 +114,9 @@ pub struct VsIo {
     pub user: Range<u16>,
     /// The user SGPRs the layout marks as tables or heaps (root types 3, 5, 6).
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     pub attrs: Vec<VsAttr>,
     /// `exp param n` → location (an output nothing reads has none and is dropped).
     pub params: BTreeMap<u8, u32>,
@@ -172,6 +175,9 @@ pub struct PsAttr {
 pub struct PsIo {
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     pub vgprs: BTreeMap<u16, PsVgpr>,
     pub attrs: BTreeMap<u8, PsAttr>,
     /// Class of each render target (`Float` past the end).
@@ -202,6 +208,9 @@ pub struct CsUsed {
 pub struct CsIo {
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     /// Thread-group size (`LocalSize`).
     pub group: [u32; 3],
     /// The SGPR of each enabled thread-group id and its axis (0 x, 1 y, 2 z).
@@ -224,6 +233,9 @@ pub struct MeshIo {
     /// The user SGPRs: s8 is user dword 0 (`MESH_USER_SGPR`).
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     /// Thread-group size in lanes (`LocalSize` x).
     pub group_lanes: u32,
     pub max_vertices: u32,
@@ -267,6 +279,16 @@ impl StageIo {
     /// A compute program that reads its user data past 16 through user dwords 0-1.
     pub fn spill(&self) -> bool {
         matches!(self, Self::Compute(c) if c.spill)
+    }
+
+    /// Whether the program can sample any descriptor of the resource heap (`VsIo::whole_heap`).
+    pub fn whole_heap(&self) -> bool {
+        match self {
+            Self::Vertex(v) => v.whole_heap,
+            Self::Pixel(p) => p.whole_heap,
+            Self::Compute(c) => c.whole_heap,
+            Self::Mesh(m) => m.whole_heap,
+        }
     }
 
     pub fn tables(&self) -> &BTreeSet<u16> {
@@ -321,6 +343,11 @@ fn table_sgprs(rec: &Record) -> BTreeSet<u16> {
         .filter(|l| matches!(l.root_type, 3 | 5 | 6) && l.user_sgprs > 0)
         .map(|l| u16::from(l.first_user_dword))
         .collect()
+}
+
+/// Whether the layout has a row of the resource heap itself (type 5).
+fn whole_heap(rec: &Record) -> bool {
+    rec.layout.iter().any(|l| l.root_type == 5)
 }
 
 /// The locations a VS+PS pair shares.
@@ -561,6 +588,7 @@ fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
     Some(VsIo {
         user: ir::user_range(rec),
         tables: table_sgprs(rec),
+        whole_heap: whole_heap(rec),
         attrs,
         params,
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
@@ -626,6 +654,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
     Some(PsIo {
         user: ir::user_range(rec),
         tables: table_sgprs(rec),
+        whole_heap: whole_heap(rec),
         vgprs,
         attrs,
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
@@ -650,6 +679,7 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
     Some(CsIo {
         user: 0..d.user_sgprs(),
         tables: table_sgprs(rec),
+        whole_heap: whole_heap(rec),
         group: d.group,
         group_ids,
         thread_ids: d.thread_id_vgprs(),
@@ -688,6 +718,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
             .into_iter()
             .map(|n| MESH_USER_SGPR + n)
             .collect(),
+        whole_heap: whole_heap(rec),
         group_lanes: u32::from(d.group_lanes),
         max_vertices: u32::from(d.max_vertices),
         max_primitives: u32::from(d.max_primitives),
