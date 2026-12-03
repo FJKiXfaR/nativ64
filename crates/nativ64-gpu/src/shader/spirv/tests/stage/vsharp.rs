@@ -306,7 +306,7 @@ fn two_loads_joined_by_a_phi_switch_together_or_not_at_all() {
 #[test]
 fn the_numeric_t_sharp_words_one_to_four_are_the_words_of_the_record() {
     // the bits of each word the view record rebuilds (`numeric_fields`)
-    let masks = [0xc000_0000u32, 0x3fff_ffff, 0xf00f_f000, 0xffff_1fff];
+    let masks = [0xc000_0000u32, 0x3fff_ffff, 0xf00f_f000, u32::MAX];
     let words: Vec<Vec<u32>> = masks
         .iter()
         .enumerate()

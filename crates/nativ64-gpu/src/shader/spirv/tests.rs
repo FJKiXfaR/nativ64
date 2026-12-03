@@ -5893,6 +5893,17 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_t_sharp_depth_read_as_sixteen_bits_is_the_view_record() {
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre.push("s_and_b32 s10, s4, 0xffff");
+        let t = translate_full(
+            &ps_tables(&ps_after(&pre, &[SAMPLE_2D, "v_mov_b32 v4, s10"])),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    #[test]
     fn image_get_lod_queries_the_level_of_the_sampled_image() {
         const OP_IMAGE_QUERY_LOD: u32 = 105;
         for sample in [
