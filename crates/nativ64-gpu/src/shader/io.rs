@@ -43,6 +43,18 @@ pub fn a8_target(format: u32) -> bool {
     format == 65
 }
 
+/// The largest colour a render target of this format holds on the console, for the unsigned
+/// HDR formats a host half float would overflow: R9G9B9E5 (67, held in R16G16B16A16_SFLOAT,
+/// `docs/gpu.md` Texture and view formats) clamps at 65408, R11G11B10_FLOAT (26) at 65024. A
+/// host half float stores a larger value as infinity, which a tonemap turns into black.
+pub fn hdr_max(format: u32) -> Option<f32> {
+    match format {
+        67 => Some(65408.0),
+        26 => Some(65024.0),
+        _ => None,
+    }
+}
+
 fn sig_class(e: Option<&SigElement>) -> Class {
     match e.map(|e| e.component_type) {
         Some(1) => Class::Uint,
@@ -166,6 +178,9 @@ pub struct PsIo {
     pub targets: Vec<Class>,
     /// Targets of format A8_UNORM (stored as R8: the exported alpha lands in red, see `a8_target`).
     pub a8: Vec<bool>,
+    /// Per target, the bits of the largest red, green and blue an unsigned HDR target holds
+    /// (`hdr_max`): exports are held to [0, it], a NaN written as it is.
+    pub hdr: Vec<Option<u32>>,
     /// MRT1 is the second source for target 0, rather than a separate render target.
     pub dual_source: bool,
 }
@@ -615,6 +630,10 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
         attrs,
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
+        hdr: targets
+            .iter()
+            .map(|&f| hdr_max(f).map(f32::to_bits))
+            .collect(),
         dual_source: false,
     })
 }

@@ -50,7 +50,10 @@ use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 /// A built pipeline and what a draw needs to know about it.
@@ -79,14 +82,151 @@ pub struct Built {
 
 pub enum Outcome {
     Built(Built),
+    /// A big compute module the slow compiler is making (its `pipeline` is null until then);
+    /// its dispatches are skipped, never waited for.
+    Pending(Built),
     Failed(String),
+}
+
+/// What `build` makes: a pipeline, or a compute module that is too big to compile on the
+/// calling thread (the `Built` without its pipeline, the module and the required subgroup size).
+enum Made {
+    Ready(Built),
+    Deferred(Built, Vec<u32>, u32, bool),
+}
+
+/// A pipeline's key: its serial, whether it is the rectangle-list variant (it has a geometry
+/// stage), the replaced target formats and the subgroup size the stages are translated for.
+type Key = (u64, bool, Vec<u32>, u32);
+
+/// A compute module for the slow compiler.
+struct Slow {
+    key: Key,
+    words: Vec<u32>,
+    required: u32,
+    /// Compute logical IDs follow subgroup order: the stage requires full subgroups.
+    full: bool,
+    layout: vk::PipelineLayout,
+    device: ash::Device,
+    cache: vk::PipelineCache,
+}
+
+/// The slow compiler's answer: the pipeline or the refusal, and the time it took.
+struct Done {
+    key: Key,
+    made: Result<vk::Pipeline, String>,
+    ms: u128,
+}
+
+/// The thread that makes the pipelines of big compute modules, one at a time, the smallest module first.
+struct Worker {
+    jobs: Option<Sender<Slow>>,
+    done: Receiver<Done>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn() -> Option<Worker> {
+        let (jobs, queue) = channel::<Slow>();
+        let (sent, done) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("nativ64-slow-compile".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                nativ64::handles::unpin_current_thread();
+                // SAFETY: the calling thread's own priority; a refusal leaves it as it was.
+                unsafe {
+                    let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                    libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+                }
+                let mut ready: Vec<Slow> = Vec::new();
+                loop {
+                    if ready.is_empty() {
+                        match queue.recv() {
+                            Ok(job) => ready.push(job),
+                            Err(_) => break,
+                        }
+                    }
+                    ready.extend(queue.try_iter());
+                    // the owner is leaving: queued jobs are dropped, only the one in flight ends
+                    if halt.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // the smallest module first: a 2M-word one takes RADV over ten minutes,
+                    // and the many of a few hundred thousand words queued behind it would
+                    // have their dispatches skipped all that time
+                    let Some(at) = (0..ready.len()).min_by_key(|&i| ready[i].words.len()) else {
+                        continue;
+                    };
+                    let job = ready.swap_remove(at);
+                    let t0 = Instant::now();
+                    let made = compile_slow(&job);
+                    let ms = t0.elapsed().as_millis();
+                    let _ = sent.send(Done {
+                        key: job.key,
+                        made,
+                        ms,
+                    });
+                }
+            })
+            .ok()?;
+        Some(Worker {
+            jobs: Some(jobs),
+            done,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// The driver's compile of a deferred compute module (the worker thread).
+fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
+    let d = &job.device;
+    // SAFETY: the module is destroyed before returning; the pipeline goes to its owner. The
+    // device outlives the worker (`Pipelines` joins it before its own drop ends).
+    unsafe {
+        let module = d
+            .create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&job.words),
+                None,
+            )
+            .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
+        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(job.required);
+        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        if job.full {
+            stage_info =
+                stage_info.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        }
+        if job.required != 0 {
+            stage_info = stage_info.push_next(&mut size);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage_info)
+            .layout(job.layout);
+        let made = d.create_compute_pipelines(job.cache, &[info], None);
+        d.destroy_shader_module(module, None);
+        match made {
+            Ok(p) => Ok(p[0]),
+            Err((_, e)) => Err(format!("vkCreateComputePipelines: {e}")),
+        }
+    }
 }
 
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
-    /// By serial, whether the pipeline is the rectangle-list variant (it has a geometry stage),
-    /// the replaced target formats and the subgroup size the stages are translated for.
-    map: HashMap<(u64, bool, Vec<u32>, u32), Outcome>,
+    map: HashMap<Key, Outcome>,
+    /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, so
+    /// that a module the driver takes ten minutes for holds back none of the others.
+    worker: [Option<Worker>; 2],
+    /// A compute module above this many words is made by the worker.
+    async_words: usize,
 }
 
 impl<'g> Pipelines<'g> {
@@ -99,6 +239,89 @@ impl<'g> Pipelines<'g> {
         Pipelines {
             gpu,
             map: HashMap::default(),
+            worker: [None, None],
+            async_words: async_words(),
+        }
+    }
+
+    /// Takes in what the slow compiler finished: a pending outcome becomes built (or failed).
+    fn drain(&mut self) {
+        loop {
+            let done = self
+                .worker
+                .iter()
+                .flatten()
+                .find_map(|w| w.done.try_recv().ok());
+            let Some(done) = done else { return };
+            let serial = done.key.0;
+            eprintln!(
+                "nativ64-gpu: slow pipeline {serial} compiled in {} ms",
+                done.ms
+            );
+            let Some(slot) = self.map.get_mut(&done.key) else {
+                continue;
+            };
+            let Outcome::Pending(b) = slot else { continue };
+            *slot = match done.made {
+                Ok(pipeline) => {
+                    self.gpu.pipeline_added();
+                    Outcome::Built(Built {
+                        pipeline,
+                        ..b.clone()
+                    })
+                }
+                Err(why) => {
+                    log_once(format!("pipeline {serial} is not replayed: {why}"));
+                    Outcome::Failed(why)
+                }
+            };
+        }
+    }
+
+    /// The outcome of a build; a deferred compute module goes to the worker.
+    fn settle(
+        &mut self,
+        key: &Key,
+        pd: &PipelineData,
+        rect: bool,
+        made: Result<Made, String>,
+    ) -> Outcome {
+        match made {
+            Ok(Made::Ready(b)) => outcome(pd, rect, Ok(b)),
+            Ok(Made::Deferred(b, words, required, full)) => {
+                let n = words.len();
+                let lane = usize::from(n > GIANT_WORDS);
+                if self.worker[lane].is_none() {
+                    self.worker[lane] = Worker::spawn();
+                }
+                let job = Slow {
+                    key: key.clone(),
+                    words,
+                    required,
+                    full,
+                    layout: b.layouts.layout,
+                    device: self.gpu.device.clone(),
+                    cache: self.gpu.pipeline_cache(),
+                };
+                let sent = self.worker[lane]
+                    .as_ref()
+                    .and_then(|w| w.jobs.as_ref())
+                    .is_some_and(|j| j.send(job).is_ok());
+                if sent {
+                    eprintln!(
+                        "nativ64-gpu: slow pipeline {} sent to its own thread ({n} words)",
+                        pd.serial
+                    );
+                    Outcome::Pending(b)
+                } else {
+                    outcome(
+                        pd,
+                        rect,
+                        Err("the slow compile thread is not running".into()),
+                    )
+                }
+            }
+            Err(why) => outcome(pd, rect, Err(why)),
         }
     }
 
@@ -116,8 +339,9 @@ impl<'g> Pipelines<'g> {
         formats: &[u32],
     ) -> &Outcome {
         let gpu = self.gpu;
+        self.drain();
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
-        self.map.entry(key).or_insert_with(|| {
+        if !self.map.contains_key(&key) {
             // the title waits for this compile (`nativ64::stall`)
             let _busy = nativ64::stall::busy();
             let _step = profile::step(profile::Step::Pipeline);
@@ -127,12 +351,15 @@ impl<'g> Pipelines<'g> {
                 pd,
                 rect,
                 injected: injected(pd.serial),
+                async_words: self.async_words,
             };
             let built = compile(gpu, &layouts_of(&shared), &job, formats);
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
-            outcome(pd, rect, built)
-        })
+            let o = self.settle(&key, pd, rect, built);
+            self.map.insert(key.clone(), o);
+        }
+        &self.map[&key]
     }
 
     /// Builds together, on several threads, those of `wanted` (pipeline, rectangle variant;
@@ -146,6 +373,8 @@ impl<'g> Pipelines<'g> {
         wanted: &[(&PipelineData, bool)],
     ) {
         let gpu = self.gpu;
+        self.drain();
+        let async_words = self.async_words;
         let key = |pd: &PipelineData, rect| (pd.serial, rect, Vec::new(), gpu.subgroups.size);
         let mut seen = HashSet::default();
         let jobs: Vec<Job> = wanted
@@ -157,6 +386,7 @@ impl<'g> Pipelines<'g> {
                 pd,
                 rect,
                 injected: injected(pd.serial),
+                async_words,
             })
             .collect();
         if jobs.is_empty() {
@@ -185,8 +415,9 @@ impl<'g> Pipelines<'g> {
             );
         }
         for (job, built) in jobs.iter().zip(built) {
-            self.map
-                .insert(key(job.pd, job.rect), outcome(job.pd, job.rect, built));
+            let k = key(job.pd, job.rect);
+            let o = self.settle(&k, job.pd, job.rect, built);
+            self.map.insert(k, o);
         }
     }
 
@@ -198,10 +429,30 @@ impl<'g> Pipelines<'g> {
             .filter(|o| matches!(o, Outcome::Built(_)))
             .count()
     }
+
+    /// How many pipelines the slow compiler has not finished (tests).
+    #[cfg(test)]
+    pub fn pending(&self) -> usize {
+        self.map
+            .values()
+            .filter(|o| matches!(o, Outcome::Pending(_)))
+            .count()
+    }
 }
 
 impl Drop for Pipelines<'_> {
     fn drop(&mut self) {
+        // queued jobs are dropped, the one in flight ends, and what it made is ours to destroy
+        for w in self.worker.iter_mut().flatten() {
+            w.stop.store(true, Ordering::Release);
+            w.jobs = None;
+        }
+        for w in self.worker.iter_mut().flatten() {
+            if let Some(t) = w.thread.take() {
+                let _ = t.join();
+            }
+        }
+        self.drain();
         for o in self.map.values() {
             if let Outcome::Built(b) = o {
                 // SAFETY: built by us; the queue is idle when the backend drops.
@@ -215,6 +466,8 @@ impl Drop for Pipelines<'_> {
 struct Job<'a> {
     pd: &'a PipelineData,
     rect: bool,
+    /// A compute module above this many words is deferred to the slow compiler.
+    async_words: usize,
     /// Taken on the replay thread: the tests' injected modules are its own.
     injected: Option<Injected>,
 }
@@ -238,7 +491,7 @@ fn compile(
     layouts: &LayoutsOf<'_>,
     job: &Job<'_>,
     formats: &[u32],
-) -> Result<Built, String> {
+) -> Result<Made, String> {
     let t0 = Instant::now();
     trace::begin(job.pd, job.rect, formats);
     let built = build(
@@ -248,6 +501,7 @@ fn compile(
         job.rect,
         formats,
         job.injected.as_ref(),
+        job.async_words,
     );
     trace::end(job.pd, t0.elapsed());
     built
@@ -403,25 +657,69 @@ mod trace {
 /// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
 /// minutes, holding its execute (and the title) the whole time; the upscaler's three wave64
 /// passes that write and read its flags are 4.9 to 7.6 MiB and take 40 to 70 seconds
-/// on their first compilation (subsequent runs use the pipeline cache).
+/// on their first compilation (subsequent runs use the pipeline cache). RADV is no faster:
+/// a 7 MB compute module (1.74M words) took 7 min 14 s on an RX 6950 XT without a cache, and
+/// a 9.3 MB one did not finish in 10 minutes (`compile_time_of_a_module`). Bigger compute
+/// modules (up to `MAX_ASYNC_MODULE_WORDS`) are compiled off the replay thread.
 const MAX_MODULE_WORDS: usize = 2 << 20;
+
+/// A compute module above this many words (1 MiB) is compiled by the slow compiler thread
+/// (`Worker`), its dispatches skipped until it is done.
+const ASYNC_WORDS: usize = 256 * 1024;
+
+/// A deferred module above this many words (4 MiB) has a slow compiler thread of its own:
+/// RADV took 7 min for one of 1.74M words.
+const GIANT_WORDS: usize = 1 << 20;
+
+/// The largest compute module given to the slow compiler, in words (12 MiB): it holds no
+/// title thread, only a core.
+const MAX_ASYNC_MODULE_WORDS: usize = 3 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The threshold of `ASYNC_WORDS` that the `Pipelines` made by this thread start with.
+    pub(super) static TEST_ASYNC_WORDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(ASYNC_WORDS) };
+}
+
+#[cfg(test)]
+fn async_words() -> usize {
+    TEST_ASYNC_WORDS.with(|c| c.get())
+}
+
+/// The slow compiler is opt-in (`NATIV64_ASYNC_COMPILE=1`): without it no module is deferred
+/// and the compile stays on the replay thread under `MAX_MODULE_WORDS`, as before.
+#[cfg(not(test))]
+fn async_words() -> usize {
+    if std::env::var_os("NATIV64_ASYNC_COMPILE").is_some_and(|v| v != "0") {
+        ASYNC_WORDS
+    } else {
+        usize::MAX
+    }
+}
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
 fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
-    match modules.iter().find(|(_, w)| w.len() > MAX_MODULE_WORDS) {
+    fits(modules, MAX_MODULE_WORDS)
+}
+
+/// Refuses a module (or modules in all) above `cap` words.
+fn fits(modules: &[(&str, &[u32])], cap: usize) -> Result<(), String> {
+    match modules.iter().find(|(_, w)| w.len() > cap) {
         Some((what, w)) => Err(format!(
             "the {what} module is {:.1} MiB of SPIR-V, above the {} MiB the driver is given",
             (w.len() * 4) as f64 / f64::from(1 << 20),
-            (MAX_MODULE_WORDS * 4) >> 20
+            (cap * 4) >> 20
         )),
         None => {
             let total = modules
                 .iter()
                 .fold(0usize, |n, (_, w)| n.saturating_add(w.len()));
-            if total > MAX_MODULE_WORDS {
+            if total > cap {
                 return Err(format!(
-                    "the pipeline modules total {:.1} MiB of SPIR-V, above the 8 MiB the driver is given",
-                    total as f64 * 4.0 / f64::from(1 << 20)
+                    "the pipeline modules total {:.1} MiB of SPIR-V, above the {} MiB the driver is given",
+                    total as f64 * 4.0 / f64::from(1 << 20),
+                    (cap * 4) >> 20
                 ));
             }
             Ok(())
@@ -799,9 +1097,10 @@ fn build(
     rect: bool,
     formats: &[u32],
     injected: Option<&Injected>,
-) -> Result<Built, String> {
+    async_words: usize,
+) -> Result<Made, String> {
     let Some(g) = pd.graphics.as_ref() else {
-        return build_compute(gpu, layouts_of, pd, injected);
+        return build_compute(gpu, layouts_of, pd, injected, async_words);
     };
     let varied;
     let g = if formats.is_empty() {
@@ -1262,7 +1561,7 @@ fn build(
             Err((_, e)) => return Err(format!("vkCreateGraphicsPipelines: {e}")),
         };
         gpu.pipeline_added();
-        Ok(Built {
+        Ok(Made::Ready(Built {
             pipeline,
             mesh,
             task: task.is_some(),
@@ -1274,7 +1573,7 @@ fn build(
             strip_cut: fixed.strip_cut != 0,
             topology: topo,
             topology_type: g.topology_type,
-        })
+        }))
     }
 }
 
@@ -1306,7 +1605,8 @@ fn build_compute(
     layouts_of: &LayoutsOf<'_>,
     pd: &PipelineData,
     injected: Option<&Injected>,
-) -> Result<Built, String> {
+    async_words: usize,
+) -> Result<Made, String> {
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
@@ -1355,51 +1655,44 @@ fn build_compute(
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
     let layouts = layouts_of(&static_samplers)?;
     validate(&words, "compute");
-    fits_the_driver(&[("compute", &words)])?;
+    let deferred = words.len() > async_words;
+    fits(
+        &[("compute", &words)],
+        if deferred {
+            MAX_ASYNC_MODULE_WORDS
+        } else {
+            MAX_MODULE_WORDS
+        },
+    )?;
     trace::driver(pd, &[("compute", &words)]);
-    let d = &gpu.device;
-    // SAFETY: the module is destroyed before returning; the pipeline is owned by the `Built`.
-    unsafe {
-        let module = d
-            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-            .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(required);
-        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        if full_subgroups {
-            stage_info =
-                stage_info.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
-        }
-        if required != 0 {
-            stage_info = stage_info.push_next(&mut size);
-        }
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage_info)
-            .layout(layouts.layout);
-        let made = d.create_compute_pipelines(gpu.pipeline_cache(), &[info], None);
-        d.destroy_shader_module(module, None);
-        let pipeline = match made {
-            Ok(p) => p[0],
-            Err((_, e)) => return Err(format!("vkCreateComputePipelines: {e}")),
-        };
-        gpu.pipeline_added();
-        Ok(Built {
-            pipeline,
-            mesh: false,
-            task: false,
-            layouts,
-            rows,
-            color: Vec::new(),
-            depth: None,
-            vertex_slots: Vec::new(),
-            strip_cut: false,
-            topology_type: 0,
-            topology: vk::PrimitiveTopology::POINT_LIST,
-        })
+    let mut built = Built {
+        pipeline: vk::Pipeline::null(),
+        mesh: false,
+        task: false,
+        layouts,
+        rows,
+        color: Vec::new(),
+        depth: None,
+        vertex_slots: Vec::new(),
+        strip_cut: false,
+        topology_type: 0,
+        topology: vk::PrimitiveTopology::POINT_LIST,
+    };
+    if deferred {
+        return Ok(Made::Deferred(built, words, required, full_subgroups));
     }
+    let job = Slow {
+        key: (pd.serial, false, Vec::new(), 0),
+        words,
+        required,
+        full: full_subgroups,
+        layout: built.layouts.layout,
+        device: gpu.device.clone(),
+        cache: gpu.pipeline_cache(),
+    };
+    built.pipeline = compile_slow(&job)?;
+    gpu.pipeline_added();
+    Ok(Made::Ready(built))
 }
 
 /// The state the backend refuses rather than approximates.
@@ -1597,6 +1890,21 @@ mod size_tests {
             e,
             "the pixel module is 16.0 MiB of SPIR-V, above the 8 MiB the driver is given"
         );
+    }
+
+    #[test]
+    fn a_deferred_compute_module_is_refused_above_its_own_cap() {
+        const _: () =
+            assert!(ASYNC_WORDS < MAX_MODULE_WORDS && MAX_MODULE_WORDS < MAX_ASYNC_MODULE_WORDS);
+        let at_cap = vec![0u32; MAX_ASYNC_MODULE_WORDS];
+        assert_eq!(
+            fits(&[("compute", &at_cap)], MAX_ASYNC_MODULE_WORDS),
+            Ok(())
+        );
+        assert!(fits_the_driver(&[("compute", &at_cap)]).is_err());
+        let over = vec![0u32; MAX_ASYNC_MODULE_WORDS + 1];
+        let e = fits(&[("compute", &over)], MAX_ASYNC_MODULE_WORDS).unwrap_err();
+        assert!(e.contains("12 MiB"), "{e}");
     }
 }
 

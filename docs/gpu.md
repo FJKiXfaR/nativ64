@@ -407,8 +407,12 @@ title memory meets the image: the upload of the host's memory and copies from a 
 (decode) and copies to a buffer (encode). Half floats hold every 9e5 value exactly.
 A render target clear is rounded to 9e5 precision first (negative values to 0, the shared
 exponent picked by the largest component), so it writes what the console's texel holds.
-Deviations: shader writes and blends keep negative values and finer precision than 9e5 would (nothing clamps
-or rounds them in the image; only a copy to a buffer or a readback rounds them); blend factors that read
+A pixel program's red, green and blue exports to an R9G9B9E5 target are held to [0, 65408], the
+console's range, and to [0, 65024] for an R11G11B10_FLOAT target (`io::hdr_max`): the half float would
+store a larger value as infinity, which the title's tonemap turns into black; a NaN is written as it is
+(held at a bound, it would bias the exposure average). Deviations: storage writes and blends keep negative
+values and values past the half range, and every write keeps finer precision than 9e5 would (only a copy
+to a buffer or a readback rounds them); blend factors that read
 destination alpha become ONE / ZERO, but a storage load returns the alpha last written. A
 shader that reads the resource's memory as a buffer or through another resource at the same
 address sees the title's bytes, not the GPU's, as for every written image. Copies between a
@@ -771,6 +775,17 @@ for that submission: compiling its misses one after the other can hold it for te
   `NATIV64_PIPELINE_TRACE`). Only the pipeline layouts are made under a lock. A variant for
   another target format is only known at its draw and is built there. The longest single
   pipeline of a batch still bounds the wait.
+- **Slow compiles** (`pipeline.rs` `Worker`): a compute module of more than 1 MiB of SPIR-V
+  (`ASYNC_WORDS`) is not compiled on the replay thread. The pipeline is `Outcome::Pending`; two
+  threads (`nativ64-slow-compile`, unpinned, lowest priority), one for the modules above 4 MiB
+  (`GIANT_WORDS`) and one for the others, make the queued ones one at a time, the smallest
+  module first, and `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
+  once and counted as `compiling`, not as a refusal; nothing waits. Such modules may be up to
+  12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the queue and waits only for the
+  compile in flight. Measured on NVIDIA (RTX 2070, no cache, title run of 2026-12-03): 26 of
+  27 deferred modules ready within the run, 3 to 56 s each up to 1M words, 35 to 96 s for
+  1.2M to 1.8M words; the 2.3M-word one was still compiling after 4 min. The title kept
+  presenting meanwhile.
 - **Kept** (`pipecache.rs`): one `VkPipelineCache` per device, in
   `$XDG_CACHE_HOME/nativ64/<NATIV64_APP_ID or exe stem>/pipelines.bin` (default `~/.cache`).
   A file whose header names another device or driver is removed. A thread saves it (beside,

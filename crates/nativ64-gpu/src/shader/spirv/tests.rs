@@ -5106,6 +5106,51 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn unsigned_hdr_targets_hold_colour_exports_and_keep_nan() {
+        // inf, a value past the half float range, NaN and a negative value.
+        let ps = ps_blob(
+            0,
+            &[
+                "v_mov_b32 v2, 0x7f800000",
+                "v_mov_b32 v3, 0x49742400",
+                "v_mov_b32 v4, 0x7fc00000",
+                "v_mov_b32 v5, -1.0",
+                "exp mrt0, v2, v3, v4, v5 done",
+            ],
+        );
+        let inf = f32::INFINITY.to_bits();
+        let big = 1.0e6f32.to_bits();
+        let minus = (-1.0f32).to_bits();
+        for (format, max) in [(67u32, 65408.0f32), (26, 65024.0), (10, 0.0), (28, 0.0)] {
+            let (_, p) = io::translate_pair(&vs_blob(), &ps, &[format], 64).unwrap();
+            validate(&p.words);
+            let out = execute_half_stage(&p.words, &BTreeMap::new());
+            let o = &out[&0];
+            assert!(
+                f32::from_bits(o[2]).is_nan(),
+                "format {format}: NaN kept {o:x?}"
+            );
+            if max > 0.0 {
+                // Red, green and blue are held to [0, max]; alpha (no channel) is untouched.
+                assert_eq!(o[0], max.to_bits(), "format {format}: {o:x?}");
+                assert_eq!(o[1], max.to_bits(), "format {format}: {o:x?}");
+                assert_eq!(o[3], minus, "format {format}: {o:x?}");
+            } else {
+                assert_eq!(
+                    [o[0], o[1], o[3]],
+                    [inf, big, minus],
+                    "format {format}: {o:x?}"
+                );
+            }
+        }
+        // A negative red is held at zero.
+        let ps = ps_blob(0, &["v_mov_b32 v2, -1.0", "exp mrt0, v2, v2, v2, v2 done"]);
+        let (_, p) = io::translate_pair(&vs_blob(), &ps, &[67], 64).unwrap();
+        let o = &execute_half_stage(&p.words, &BTreeMap::new())[&0];
+        assert_eq!(o[..3], [0; 3], "{o:x?}");
+    }
+
+    #[test]
     fn dual_source_exports_share_location_zero_with_distinct_indices() {
         use spirv::Decoration::{Index, Location};
         let mut lines = VREGS.to_vec();
@@ -5388,6 +5433,10 @@ pub(crate) mod stage {
                             let v = &values[&o[4]];
                             vec![f32_to_f16_rte(v[0]) | (f32_to_f16_rte(v[1]) << 16)]
                         }
+                        43 => {
+                            let f = |id: u32| f32::from_bits(scalar(id));
+                            vec![f(o[4]).max(f(o[5])).min(f(o[6])).to_bits()]
+                        }
                         _ => panic!("unhandled GLSL instruction {}", o[3]),
                     };
                     values.insert(o[1], v);
@@ -5404,6 +5453,9 @@ pub(crate) mod stage {
                 }
                 168 => {
                     values.insert(o[1], vec![u32::from(scalar(o[2]) == 0)]);
+                }
+                156 => {
+                    values.insert(o[1], vec![u32::from(f32::from_bits(scalar(o[2])).is_nan())]);
                 }
                 128 | 164 | 165 | 166 | 167 | 169 | 170 | 171 | 176 | 194 | 196 | 197 | 199 => {
                     let a = scalar(o[2]);
@@ -6795,6 +6847,21 @@ pub(crate) mod stage {
         assert!(error.contains("incoherent wave64 mask pair"), "{error}");
     }
 
+    /// Whether `value` is what the register variable named `name` holds: loaded from it, or
+    /// (once loads are forwarded within a block) stored to it.
+    pub(super) fn is_register_value(ops: &[(u32, Vec<u32>)], value: u32, name: &str) -> bool {
+        let words = super::super::builder::string_words(name);
+        let named = |var: u32| {
+            ops.iter()
+                .any(|(op, a)| *op == 5 && a[0] == var && a[1..] == words)
+        };
+        ops.iter().any(|(op, a)| match *op {
+            61 => a[1] == value && named(a[2]), // OpLoad
+            62 => a[1] == value && named(a[0]), // OpStore
+            _ => false,
+        })
+    }
+
     #[test]
     fn biased_samples_keep_the_f32_bias_before_the_coordinate_body() {
         for sample in [
@@ -6822,17 +6889,7 @@ pub(crate) mod stage {
                 .find(|(op, a)| *op == 124 && a[1] == args[5])
                 .unwrap()
                 .1[2];
-            let var = ops
-                .iter()
-                .find(|(op, a)| *op == 61 && a[1] == bias)
-                .unwrap()
-                .1[2];
-            assert!(
-                ops.iter().any(|(op, a)| *op == 5
-                    && a[0] == var
-                    && a[1..] == super::super::builder::string_words("v1")),
-                "{sample}"
-            );
+            assert!(is_register_value(&ops, bias, "v1"), "{sample}");
             assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 0);
             assert_eq!(
                 glsl_ops(&t.words, 62),
@@ -10132,6 +10189,107 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn typed_loads_share_one_decode_function_per_variant() {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UNORM] offset:256",
+            "buffer_load_format_d16_x v8, off, s[12:15], 0 offset:256",
+            "buffer_load_format_d16_x v0, off, s[12:15], 0",
+            "tbuffer_load_format_d16_x v0, off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT]",
+        ]);
+        let p = cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]));
+        let t = translate_full(&p, None);
+        // OpFunction 54, OpFunctionCall 57: main and the two decoders; one call per load
+        assert_eq!(count_op(&t.words, 54), 3);
+        assert_eq!(count_op(&t.words, 57), 4);
+    }
+
+    #[test]
+    fn registry_typed_loads_share_one_site_function_per_variant() {
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[4:7], s[8:9], 0x0",
+            "buffer_load_format_x v4, v0, s[4:7], 0 idxen",
+            "buffer_load_format_xy v[5:6], v0, s[4:7], 0 idxen offset:16",
+            "buffer_load_format_xyzw v[7:10], v[4:5], s[4:7], 0 idxen offen",
+            "buffer_load_format_d16_x v11, v0, s[4:7], 0 idxen",
+            "buffer_load_format_d16_xyzw v[12:13], v0, s[4:7], 0 idxen",
+            "exp pos0, v4, v4, v4, v4 done",
+        ]);
+        let t = translate_full(&vs_with(&lines, one_table), None);
+        // OpFunction 54: main, a site and a decoder per variant; OpFunctionCall 57: one call
+        // per load, and each site's call of its decoder
+        assert_eq!(count_op(&t.words, 54), 5);
+        assert_eq!(count_op(&t.words, 57), 5 + 2);
+    }
+
+    #[test]
+    fn register_traffic_in_a_block_is_forwarded() {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.push("v_mov_b32 v1, 3");
+        for _ in 0..16 {
+            lines.extend(["v_add_nc_u32 v2, v1, v1", "v_add_nc_u32 v1, v2, v1"]);
+        }
+        lines.push("buffer_store_dword v1, off, s[12:15], 0");
+        let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+        // 32 reads of a register written earlier in the same block need no OpLoad of it
+        assert!(count_op(&t.words, 61) < 16, "{}", count_op(&t.words, 61));
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 16).unwrap();
+        // v1 = 3; each round: v2 = 2 * v1, v1 = v2 + v1 = 3 * v1
+        assert_eq!(out[0], 3u32.pow(17));
+    }
+
+    #[test]
+    fn dead_pure_values_and_their_names_are_dropped() {
+        use super::super::builder::{inst, Module};
+        use spirv::{Op, StorageClass};
+        let mut m = Module::new();
+        let tv = m.global(Op::TypeVoid, None, &[]);
+        let tu = m.global(Op::TypeInt, None, &[32, 0]);
+        let pf = m.global(Op::TypePointer, None, &[StorageClass::Function as u32, tu]);
+        let fnty = m.global(Op::TypeFunction, None, &[tv]);
+        let (f, label, var) = (m.id(), m.id(), m.id());
+        let k = m.global(Op::Constant, Some(tu), &[7]);
+        let (dead_load, dead_add, live_load, volatile_load, kept_store) =
+            (m.id(), m.id(), m.id(), m.id(), m.id());
+        m.name(dead_load, "dead_load");
+        m.name(live_load, "live_load");
+        let mut w = inst(Op::Function, &[tv, f, 0, fnty]);
+        w.extend(inst(Op::Label, &[label]));
+        w.extend(inst(
+            Op::Variable,
+            &[pf, var, StorageClass::Function as u32],
+        ));
+        w.extend(inst(Op::Load, &[tu, dead_load, var]));
+        w.extend(inst(Op::IAdd, &[tu, dead_add, dead_load, k]));
+        w.extend(inst(Op::Load, &[tu, live_load, var]));
+        w.extend(inst(Op::Load, &[tu, volatile_load, var, 1]));
+        w.extend(inst(Op::IAdd, &[tu, kept_store, live_load, k]));
+        w.extend(inst(Op::Store, &[var, kept_store]));
+        w.extend(inst(Op::Return, &[]));
+        w.extend(inst(Op::FunctionEnd, &[]));
+        m.add_function(&w);
+        let out = m.finish();
+        let ids = |op: u32| -> Vec<u32> {
+            insts(&out)
+                .iter()
+                .filter(|i| i.0 == op)
+                .map(|i| i.1[1])
+                .collect()
+        };
+        assert_eq!(ids(61), vec![live_load, volatile_load]);
+        assert_eq!(ids(128), vec![kept_store]);
+        let named: Vec<u32> = insts(&out)
+            .iter()
+            .filter(|i| i.0 == Op::Name as u32)
+            .map(|i| i.1[0])
+            .collect();
+        assert_eq!(named, vec![live_load]);
+    }
+
+    #[test]
     fn typed_loads_convert_on_a_device() {
         let Some(g) = device() else { return };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -11006,6 +11164,35 @@ pub(crate) mod stage {
                 Some(Gpu::new().unwrap_or_else(|e| panic!("NATIV64_SPIRV_RUN is set: {e}")))
             })
             .as_ref()
+    }
+
+    /// Times the driver's compile of a module on the device, with no pipeline cache:
+    /// `NATIV64_SPIRV_RUN=1 NATIV64_COMPILE_SPV=<module.spv> [NATIV64_COMPILE_SUBGROUP=<32|64>]
+    /// cargo test --release -p nativ64-gpu compile_time_of_a_module -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn compile_time_of_a_module() {
+        let Some(g) = device() else { return };
+        let Some(path) = std::env::var_os("NATIV64_COMPILE_SPV") else {
+            return;
+        };
+        let required = std::env::var("NATIV64_COMPILE_SUBGROUP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let bytes = std::fs::read(&path).unwrap();
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let took = g.compile_time(&words, required).unwrap();
+        eprintln!(
+            "compile {:?}: {} words, subgroup {required}: {} ms",
+            path,
+            words.len(),
+            took.as_millis()
+        );
     }
 
     #[test]

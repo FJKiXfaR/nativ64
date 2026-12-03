@@ -2205,3 +2205,17 @@ c103ffbe	[w64] s_mov_b32 exec_hi, -1
 010065d704000102	[w64] v_mbcnt_lo_u32_b32 v1, s4, 0
 050066d7c10a0202	[w64] v_mbcnt_hi_u32_b32 v5, -1, v5
 1f20d4d803000001	ds_swizzle_b32 v1, v3 offset:8223
+ff02047e0000807f	v_mov_b32 v2, 0x7f800000
+ff02067e00247449	v_mov_b32 v3, 0x49742400
+ff02087e0000c07f	v_mov_b32 v4, 0x7fc00000
+f3020a7e	v_mov_b32 v5, -1.0
+f302047e	v_mov_b32 v2, -1.0
+# Register forwarding and registry typed-load sites (LLVM gfx1013; wave-size independent encodings).
+8302027e	v_mov_b32 v1, 3
+0103044a	v_add_nc_u32 v2, v1, v1
+0203024a	v_add_nc_u32 v1, v2, v1
+000070e000010380	buffer_store_dword v1, off, s[12:15], 0
+102004e000050180	buffer_load_format_xy v[5:6], v0, s[4:7], 0 idxen offset:16
+00300ce004070180	buffer_load_format_xyzw v[7:10], v[4:5], s[4:7], 0 idxen offen
+002000e2000b0180	buffer_load_format_d16_x v11, v0, s[4:7], 0 idxen
+00200ce2000c0180	buffer_load_format_d16_xyzw v[12:13], v0, s[4:7], 0 idxen

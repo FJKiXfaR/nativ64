@@ -199,7 +199,7 @@ fn bary_entry_register_can_be_overwritten_after_ordinary_interpolation() {
         ],
     );
     let w = ordinary(&ps);
-    assert_eq!(main_fingerprint(&w), 0x1de154f500aa0db2);
+    assert_eq!(main_fingerprint(&w), 0xc1c1d81f0feee19e);
     let out = execute_half_stage(&w, &[(0, vec![0.25f32.to_bits(); 4])].into_iter().collect());
     assert_eq!(out[&0], [0.25f32, 1.0, 1.0, 1.0].map(f32::to_bits));
 }

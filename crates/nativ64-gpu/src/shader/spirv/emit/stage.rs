@@ -201,6 +201,19 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// A colour channel for an unsigned HDR target (`io::hdr_max`): held to [0, `max`] as the
+    /// console's target holds it, so the host's half float never stores an infinity; a NaN is
+    /// written as it is (held at a bound it would bias the title's exposure average).
+    fn hdr_clamp(&mut self, bits: u32, max: f32) -> u32 {
+        let tf = self.g.t_f32();
+        let tb = self.g.t_bool();
+        let x = self.g.as_f32(bits);
+        let (lo, hi) = (self.g.fconst(0.0), self.g.fconst(max));
+        let held = self.g.ext(tf, GL::FClamp, &[x, lo, hi]);
+        let nan = self.g.op(Op::IsNan, tb, &[x]);
+        self.g.op(Op::Select, tf, &[nan, x, held])
+    }
+
     /// A register's bits as a `class` value.
     fn typed_from_bits(&mut self, c: Class, bits: u32) -> u32 {
         match c {
@@ -557,9 +570,27 @@ impl<'a> Tr<'a> {
     }
 
     /// A pointer to the root block, from the push constant that holds its address.
-    fn root_pointer(&mut self) -> u32 {
+    pub(super) fn root_pointer(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         let t64 = self.g.m.global(Op::TypeInt, None, &[64, 0]);
+        let (var, root) = match self.st().res.root_var {
+            Some(known) => known,
+            None => {
+                let made = self.root_variable(t64);
+                self.st().res.root_var = Some(made);
+                made
+            }
+        };
+        let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
+        let zero = self.g.k(0);
+        let a = self.g.op(Op::AccessChain, pp, &[var, zero]);
+        let addr = self.g.load(t64, a);
+        let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
+        self.g.op(Op::ConvertUToPtr, pr, &[addr])
+    }
+
+    /// The push constant variable that holds the root block's address, and the root block type.
+    fn root_variable(&mut self, t64: u32) -> (u32, u32) {
         let pc = self.g.m.global(Op::TypeStruct, None, &[t64]);
         self.g.m.decorate(pc, Decoration::Block, &[]);
         self.g.m.member_decorate(pc, 0, Decoration::Offset, &[0]);
@@ -594,12 +625,7 @@ impl<'a> Tr<'a> {
             .m
             .member_decorate(root, 4, Decoration::Offset, &[520]);
         self.g.m.name(root, "RootBlock");
-        let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
-        let zero = self.g.k(0);
-        let a = self.g.op(Op::AccessChain, pp, &[var, zero]);
-        let addr = self.g.load(t64, a);
-        let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
-        self.g.op(Op::ConvertUToPtr, pr, &[addr])
+        (var, root)
     }
 
     /// `user_data[n]` of the root block.
@@ -1291,10 +1317,21 @@ impl<'a> Tr<'a> {
                 let target = if ps.dual_source { 0 } else { e.target as usize };
                 let class = ps.targets.get(target).copied().unwrap_or(Class::Float);
                 let a8 = ps.a8.get(target).copied().unwrap_or(false);
+                // The second source of a dual-source blend is a blend factor, not a colour.
+                let hdr = (!(ps.dual_source && e.target == 1))
+                    .then(|| ps.hdr.get(target).copied().flatten())
+                    .flatten()
+                    .map(f32::from_bits);
                 let var = self.out_var(u32::from(e.target), class);
                 self.guarded(c.active, |t| {
                     let ty = t.scalar(class);
                     for &(ch, bits) in &chans {
+                        if let (Some(max), Class::Float, 0..=2) = (hdr, class, ch) {
+                            let p = t.out_chan(var, ty, ch);
+                            let x = t.hdr_clamp(bits, max);
+                            t.g.store(p, x);
+                            continue;
+                        }
                         // A8 is stored as R8: the exported alpha is the stored value, in red
                         // (and stays in alpha for the blend factors that read it).
                         let ch = if a8 && ch == 3 {

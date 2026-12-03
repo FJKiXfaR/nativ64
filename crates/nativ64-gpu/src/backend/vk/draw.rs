@@ -47,6 +47,8 @@ pub(super) enum Skip {
     Target(String),
     /// Anything else in the state (topology, vertex buffer, index format, arena).
     State(String),
+    /// The pipeline is being made by the slow compiler thread (not a refusal).
+    Compiling(String),
 }
 
 /// Draws skipped, by reason.
@@ -56,11 +58,12 @@ pub struct DrawSkips {
     pub memory: u64,
     pub target: u64,
     pub state: u64,
+    pub compiling: u64,
 }
 
 impl DrawSkips {
     pub fn total(&self) -> u64 {
-        self.pipeline + self.memory + self.target + self.state
+        self.pipeline + self.memory + self.target + self.state + self.compiling
     }
 }
 
@@ -726,6 +729,7 @@ impl<'g> VkBackend<'g> {
                     Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
                     Skip::Target(w) => (&mut self.stats.draw_skips.target, w),
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
+                    Skip::Compiling(w) => (&mut self.stats.draw_skips.compiling, w),
                 };
                 *n += 1;
                 self.pm.note_skip(&why);
@@ -771,6 +775,9 @@ impl<'g> VkBackend<'g> {
                     Skip::Memory(w) => (&mut self.stats.mesh_skips.memory, w, Count::MeshMemory),
                     Skip::Target(w) => (&mut self.stats.mesh_skips.target, w, Count::MeshTarget),
                     Skip::State(w) => (&mut self.stats.mesh_skips.state, w, Count::MeshState),
+                    Skip::Compiling(w) => {
+                        (&mut self.stats.mesh_skips.compiling, w, Count::MeshState)
+                    }
                 };
                 *n += 1;
                 self.pm.note_skip(&why);
@@ -855,6 +862,11 @@ impl<'g> VkBackend<'g> {
         let set = bl.set;
         let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, rects, over) {
             Outcome::Built(b) => b.clone(),
+            Outcome::Pending(_) => {
+                return skip(Skip::Compiling(
+                    "the pipeline is still being compiled".into(),
+                ))
+            }
             Outcome::Failed(w) => return skip(Skip::Pipeline(w.clone())),
         };
         let layout = built.layouts.layout;
