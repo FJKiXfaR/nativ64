@@ -2364,6 +2364,26 @@ mod tests {
     }
 
     #[test]
+    fn a_one_dimensional_texture_taller_than_one_row_gets_no_image() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut d = desc(16, 4, 1, 28, 0, 0);
+        d.dimension = TEXTURE1D;
+        let bytes = vec![0u8; 16 * 4 * 4];
+        let tex = resource_at(title_memory(&bytes), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let t1 = table();
+        srv(tex, Some([28, 2, 0x1688, 0, 0, 1, 0, 0, 0, 0]), t1 + 0x20);
+        let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        l.extend(textured_draw(pipe, handle, t1));
+        b.execute(&[l]);
+        assert!(b.images.get(&tex).is_none_or(Option::is_none));
+    }
+
+    #[test]
     fn a_texture_view_is_sampled_with_its_mapping_and_a_hole_reads_grey() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };

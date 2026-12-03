@@ -951,6 +951,28 @@ impl<'g> VkBackend<'g> {
         }
         let volume = desc.dimension == TEXTURE3D;
         let line = desc.dimension == TEXTURE1D;
+        if line && desc.height != 1 {
+            log_once(format!(
+                "no image for a 1D texture taller than one row: {desc:?}"
+            ));
+            return None;
+        }
+        if line {
+            // SAFETY: a query on a physical device of this instance.
+            let max = unsafe {
+                self.gpu
+                    .instance
+                    .get_physical_device_properties(self.gpu.phys)
+            }
+            .limits
+            .max_image_dimension1_d;
+            if w > max {
+                log_once(format!(
+                    "no image for a 1D texture wider than {max}: {desc:?}"
+                ));
+                return None;
+            }
+        }
         let image_type = if volume {
             vk::ImageType::TYPE_3D
         } else if line {
