@@ -473,3 +473,24 @@ fn an_old_value_a_lane_branch_keeps_still_reads_a_descriptor_word() {
     assert_eq!(chunk, 9);
     assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
 }
+
+#[test]
+fn an_old_value_read_only_in_the_lanes_of_its_write_is_not_numeric() {
+    // v10 holds a descriptor word, a guarded write replaces it in its lanes, and the one reader
+    // runs under the same EXEC: the word is never read, in any lane.
+    let mut lines = TEX_CONST_SAMPLER.to_vec();
+    lines.extend(VREGS);
+    lines.extend([
+        "v_mov_b32 v11, 0",
+        "v_mov_b32 v10, s0",
+        "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+        "[w64] s_and_saveexec_b64 s[40:41], vcc",
+        "v_add_f32 v10, v2, v3",
+        "v_mul_f32 v11, v10, v10",
+        "[w64] s_mov_b64 exec, s[40:41]",
+        SAMPLE_2D,
+        "exp mrt0, v4, v5, v6, v11 done",
+    ]);
+    let t = translate_full(&ps_tables(&lines), None);
+    assert!(!t.words.is_empty());
+}

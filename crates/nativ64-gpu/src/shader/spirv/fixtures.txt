@@ -1873,3 +1873,5 @@ fbff89bf	s_cbranch_execnz -5
 0200847d	[w64] v_cmp_eq_u32 vcc, s2, v0
 6a008087	[w64] s_and_b64 s[0:1], vcc, s[0:1]
 001084be	[w64] s_bcnt1_i32_b64 s4, s[0:1]
+0a151610	v_mul_f32 v11, v10, v10
+0f0800f80405060b	exp mrt0, v4, v5, v6, v11 done

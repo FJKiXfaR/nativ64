@@ -685,6 +685,50 @@ fn self_compared(
 /// A backwards bit-demand fixed point. Only shader-local analysis data is retained, and
 /// every value's mask grows monotonically (at most 32 bits). Copies, agreeing or mixed
 /// phis, and spills all transfer demand, including cycles; unused joins need no bytes.
+/// A vector write whose only use of the old value of its destination is the select of the
+/// lanes a guard turns off.
+fn plain_write(i: &Inst, lanes: &HashMap<usize, LaneUse>) -> bool {
+    (matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Ds)
+        || (i.instr.enc == Enc::Mimg && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)))
+        && i.instr.sdwa.is_none()
+        && i.instr.dpp.is_none()
+        && i.instr.mods == Default::default()
+        && match lanes.get(&i.instr.at) {
+            None => true,
+            Some(LaneUse::Quad { .. }) => i.instr.name() == "ds_swizzle_b32",
+            _ => false,
+        }
+        && !["16", "pk"].iter().any(|t| i.instr.name().contains(t))
+}
+
+fn exec_words(i: &Inst) -> Vec<(Reg, Src)> {
+    i.imps
+        .iter()
+        .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+        .copied()
+        .collect()
+}
+
+/// `i` reads `s` only in the lanes the write that defined it ran in: both run under the same
+/// EXEC value (every word of it), and `i` reads no other lane than its own.
+fn same_lanes(
+    i: &Inst,
+    s: &Src,
+    defs: &HashMap<Val, (&Inst, usize)>,
+    lanes: &HashMap<usize, LaneUse>,
+) -> bool {
+    let Src::Val(v) = s else { return false };
+    let Some(&(d, _)) = defs.get(v) else {
+        return false;
+    };
+    let e = exec_words(i);
+    !e.is_empty()
+        && matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc)
+        && i.instr.dpp.is_none()
+        && !lanes.contains_key(&i.instr.at)
+        && exec_words(d) == e
+}
+
 #[allow(clippy::too_many_arguments)]
 fn numeric_demand(
     f: &Func,
@@ -698,6 +742,8 @@ fn numeric_demand(
     constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
+    // the bits read in lanes the defining write did not run in (`demand` has them all)
+    let mut outer: HashMap<Val, u32> = HashMap::default();
     let defs: HashMap<Val, (&Inst, usize)> = f
         .blocks
         .iter()
@@ -729,10 +775,12 @@ fn numeric_demand(
                         && !constants.contains(v))
                     });
                 next.extend(p.args.iter().map(|(_, s)| match s {
-                    Src::Val(v) if mixed => {
-                        (*s, mask & image_words.get(v).copied().unwrap_or(u32::MAX))
-                    }
-                    _ => (*s, mask),
+                    Src::Val(v) if mixed => (
+                        *s,
+                        mask & image_words.get(v).copied().unwrap_or(u32::MAX),
+                        false,
+                    ),
+                    _ => (*s, mask, false),
                 }));
             }
             for (k, i) in blk.insts.iter().enumerate() {
@@ -774,13 +822,14 @@ fn numeric_demand(
                                 .and_then(|d| demand.get(&d.1))
                                 .copied()
                                 .unwrap_or(0);
-                            next.push((*s, mask));
+                            next.push((*s, mask, false));
                         }
                     } else {
                         let mask = masks.as_ref().map_or(u32::MAX, |m| m[j]);
                         next.extend(srcs.iter().enumerate().filter_map(|(k, s)| {
                             let same = masks.is_none() && self_compared(i, k, &defs, lanes);
-                            (!same).then_some((*s, mask))
+                            let local = same_lanes(i, s, &defs, lanes);
+                            (!same).then_some((*s, mask, local))
                         }));
                     }
                 }
@@ -788,48 +837,51 @@ fn numeric_demand(
                 // operands (EXEC, carry, condition) conservatively consume all bits.
                 // The emitter selects the old value of a plain vector write only in the lanes
                 // an `Active` guard (or a cooperative program) turns off.
-                let old_unused = guards[b][k] != Guard::Active
-                    && !cooperative
-                    && (matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Ds)
-                        || (i.instr.enc == Enc::Mimg
-                            && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)))
-                    && i.instr.sdwa.is_none()
-                    && i.instr.dpp.is_none()
-                    && i.instr.mods == Default::default()
-                    && match lanes.get(&i.instr.at) {
-                        None => true,
-                        Some(LaneUse::Quad { .. }) => i.instr.name() == "ds_swizzle_b32",
-                        _ => false,
-                    }
-                    && !["16", "pk"].iter().any(|t| i.instr.name().contains(t));
+                let old_unused =
+                    guards[b][k] != Guard::Active && !cooperative && plain_write(i, lanes);
+                // An `Active` write replaces the old value in its own lanes: the old value is
+                // read only where the result is read outside them.
+                let replaced =
+                    guards[b][k] == Guard::Active && !cooperative && plain_write(i, lanes);
                 for (reg, s) in &i.imps {
-                    if old_unused && i.dsts.iter().any(|d| d.0 == *reg) {
+                    let is_dst = i.dsts.iter().any(|d| d.0 == *reg);
+                    if old_unused && is_dst {
                         continue;
                     }
                     let mask = i
                         .dsts
                         .iter()
                         .find(|d| d.0 == *reg)
-                        .map(|d| demand.get(&d.1).copied().unwrap_or(0))
+                        .map(|d| {
+                            let m = if replaced { &outer } else { &demand };
+                            m.get(&d.1).copied().unwrap_or(0)
+                        })
                         .unwrap_or(u32::MAX);
-                    next.push((*s, mask));
+                    next.push((*s, mask, false));
                 }
             }
             if let Term::Branch { cond, .. } = &blk.term {
-                next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX)));
+                next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX, false)));
             }
         }
         for (dst, slot) in slot_reads {
             let mask = demand.get(dst).copied().unwrap_or(0);
             if let Some(writes) = slot_writes.get(slot) {
-                next.extend(writes.iter().map(|s| (*s, mask)));
+                next.extend(writes.iter().map(|s| (*s, mask, false)));
             }
         }
-        for (s, mask) in next {
+        for (s, mask, local) in next {
             if mask == 0 {
                 continue;
             }
             if let Src::Val(v) = s {
+                if !local {
+                    let o = outer.entry(v).or_default();
+                    if mask & !*o != 0 {
+                        *o |= mask;
+                        changed = true;
+                    }
+                }
                 let bits = demand.entry(v).or_default();
                 if mask & !*bits != 0 {
                     *bits |= mask;
