@@ -313,6 +313,17 @@ pub enum PoolSpan {
     },
 }
 
+/// The device ranges `(start, end)` of the pool's chunks, sorted: valid addresses whatever views them.
+pub fn chunk_ranges() -> Vec<(u64, u64)> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let chunks = p.chunks.iter().flatten();
+    let mut out: Vec<(u64, u64)> = chunks
+        .map(|c| (c.address, c.address + c.size as u64))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// Spans are cut at multiples of this (host addresses), unless the range itself crosses.
 const SPAN_BAND: usize = 64 << 20;
 

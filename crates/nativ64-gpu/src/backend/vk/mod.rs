@@ -118,6 +118,17 @@ fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
 /// every device-addressable allocation we make or free, to `/tmp/nativ64-va.log` (a path
 /// given as the value is used instead): maps a faulting GPU address back to its object.
 pub(crate) fn va_log(add: bool, kind: &str, addr: u64, len: usize, detail: &str) {
+    va_line(if add { '+' } else { '-' }, kind, addr, len, detail);
+}
+
+/// Whether `NATIV64_VA_LOG` is set.
+pub(crate) fn va_logging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_VA_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// A line of the address log; `op` is `+`, `-`, or `?` for what a lost submission used.
+pub(crate) fn va_line(op: char, kind: &str, addr: u64, len: usize, detail: &str) {
     use std::io::Write;
     static F: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
@@ -139,8 +150,7 @@ pub(crate) fn va_log(add: bool, kind: &str, addr: u64, len: usize, detail: &str)
         .as_millis();
     let _ = writeln!(
         f.lock().unwrap(),
-        "{ms} {} {kind} {addr:#x} {len:#x} {detail}",
-        if add { '+' } else { '-' }
+        "{ms} {op} {kind} {addr:#x} {len:#x} {detail}"
     );
 }
 

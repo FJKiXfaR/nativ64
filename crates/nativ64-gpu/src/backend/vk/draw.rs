@@ -187,9 +187,44 @@ pub(super) struct DrawState<'g> {
     quad_indices: HashMap<u32, HostBuf<'g>>,
     /// Index buffers made for one submission (indexed quads), dropped by `end`.
     scratch: Vec<HostBuf<'g>>,
+    /// With `NATIV64_VA_LOG`, the root descriptors of the submission: pipeline, title address,
+    /// device address, bytes imported from there on.
+    pub(super) roots: Vec<(u64, u64, u64, u64)>,
 }
 
 impl<'g> DrawState<'g> {
+    /// After a lost submission, or one the GPU hung on, with `NATIV64_VA_LOG`: the root descriptors it used and the view
+    /// records that name freed memory, for the address the driver reports.
+    pub(super) fn log_lost(&self) {
+        if !super::va_logging() {
+            return;
+        }
+        for &(serial, title, address, reach) in &self.roots {
+            let detail = format!("pipeline={serial} title={title:#x}");
+            super::va_line('?', "root", address, reach as usize, &detail);
+        }
+        let stale = match &self.views {
+            Some(v) => v.stale(&self.mem.device_ranges()),
+            None => Vec::new(),
+        };
+        eprintln!(
+            "nativ64-gpu: lost submission: {} root descriptors, {} stale view records",
+            self.roots.len(),
+            stale.len()
+        );
+        let outside = match &self.views {
+            Some(v) => v.stale(&crate::xmem::chunk_ranges()),
+            None => Vec::new(),
+        };
+        // the records outside the pool's chunks: what a fault past a sparse buffer is near to
+        for (kind, records) in [("stale-view", stale), ("view", outside)] {
+            for (index, address, len, title) in records {
+                let detail = format!("index={index} title={title:#x}");
+                super::va_line('?', kind, address, len as usize, &detail);
+            }
+        }
+    }
+
     pub(super) fn new(gpu: &'g Gpu) -> Self {
         DrawState {
             gpu,
@@ -206,6 +241,7 @@ impl<'g> DrawState<'g> {
             samplers: SamplerCache::new(gpu),
             quad_indices: HashMap::default(),
             scratch: Vec::new(),
+            roots: Vec::new(),
         }
     }
 
@@ -232,6 +268,7 @@ impl<'g> DrawState<'g> {
         }
         super::profile::stop(super::profile::Phase::Begin, t);
         self.views_ready = false;
+        self.roots.clear();
         self.arena_size = draws * rootblock::STRIDE;
         if let Some((_, used)) = &mut self.arena {
             *used = 0;
@@ -938,9 +975,14 @@ impl<'g> VkBackend<'g> {
         };
         let mem = &mut self.draw.mem;
         let list = &self.draw.list;
+        let roots = &mut self.draw.roots;
         let block = rootblock::fill(&built.rows, &list.root, view_table, &mut |a, span| {
             let m = mem.translate_span(a, span)?;
-            Some((m.address, mem.reach(a)))
+            let reach = mem.reach(a);
+            if super::va_logging() {
+                roots.push((pd.serial, a, m.address, reach));
+            }
+            Some((m.address, reach))
         })
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),

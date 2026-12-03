@@ -335,6 +335,20 @@ impl<'g> GpuMemory<'g> {
         &self.changed
     }
 
+    /// The device ranges `(start, end)` a submission in progress may use, sorted: the imports
+    /// those replaced during it, and the pool's chunks (a span replaced by a bigger one leaves
+    /// records into its chunk).
+    pub fn device_ranges(&self) -> Vec<(u64, u64)> {
+        let live = self.imports.iter().map(|(&s, i)| (s, i));
+        let mut out: Vec<(u64, u64)> = live
+            .chain(self.retired.iter().map(|(s, i)| (*s, i)))
+            .map(|(s, i)| (i.buffer.address(), i.buffer.address() + (i.end - s) as u64))
+            .chain(crate::xmem::chunk_ranges())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Bytes imported.
     pub fn imported_bytes(&self) -> usize {
         self.imports.values().map(|i| i.buffer.pinned()).sum()

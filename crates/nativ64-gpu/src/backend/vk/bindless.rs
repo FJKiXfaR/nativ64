@@ -741,6 +741,23 @@ impl<'g> ViewTable<'g> {
         }
     }
 
+    /// The buffer records `(index, device address, bytes, title address)` whose memory no range
+    /// of `ranges` (device `(start, end)`, sorted) holds: with all a submission may use, those
+    /// that name freed memory.
+    pub fn stale(&self, ranges: &[(u64, u64)]) -> Vec<(usize, u64, u64, u64)> {
+        let mut out = Vec::new();
+        for (index, &(a, b)) in self.spans.iter().enumerate().filter(|(_, s)| s.0 < s.1) {
+            let r = self.buf.read(index * RECORD + 8, 8);
+            let at = u64::from_le_bytes(r[..8].try_into().expect("8 bytes"));
+            // pool spans overlap on the device, so any range before `at` may hold it
+            let n = ranges.partition_point(|&(s, _)| s <= at);
+            if !ranges[..n].iter().rev().any(|&(_, e)| at + (b - a) <= e) {
+                out.push((index, at, b - a, a));
+            }
+        }
+        out
+    }
+
     /// Per title range `(start, end)` (in address order, not overlapping), whether a record
     /// points into it.
     pub fn points_into(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
@@ -1276,7 +1293,10 @@ mod tests {
             );
         }
         table.update(&mut mem);
+        assert_eq!(table.stale(&mem.device_ranges()), []);
         mem.forget(&[(a as usize, 1)]);
+        let stale = table.stale(&mem.device_ranges());
+        assert_eq!((stale.len(), stale[0].0), (1, index_of(sa)));
         table.invalidate(mem.dropped());
         assert!(table.retry.contains(&index_of(sa)));
         assert!(!table.retry.contains(&index_of(sb)));

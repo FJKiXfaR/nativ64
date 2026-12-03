@@ -684,6 +684,8 @@ impl<'g> VkBackend<'g> {
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
         self.draw.prefetch_pipelines(lists);
+        let patience = &super::device::PATIENCE_RAN_OUT;
+        let waited = patience.load(std::sync::atomic::Ordering::Relaxed);
         let r = gpu.submit_once(|d, cb| {
             // Recording that goes on for seconds is host work the title waits for, as a compile
             // is (`nativ64::stall`); the wait for the GPU after it is not marked.
@@ -734,6 +736,13 @@ impl<'g> VkBackend<'g> {
             }
         });
         let done = r.is_ok();
+        // RADV ends the wait of the submission that faulted as a success, after its reset of
+        // the GPU (about 10 s): only the next one fails
+        let waited = patience.load(std::sync::atomic::Ordering::Relaxed) - waited;
+        if !done || waited >= 3 {
+            static LOST: std::sync::Once = std::sync::Once::new();
+            LOST.call_once(|| self.draw.log_lost());
+        }
         match r {
             Err(e) => log_once(format!("replay submission failed: {e}")),
             Ok(()) => {

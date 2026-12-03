@@ -921,6 +921,9 @@ in the title run (pool peak, frame time).
   marker set and their pipelines (a later lost device still prints its own report).
 - `NATIV64_VA_LOG=1` (or a path) appends every host import, host buffer, pool chunk and sparse buffer with its GPU address and
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
+  RADV reports bits 47:0 of the address (`0x8002..` is `0xffff8002..` in the log). When a
+  submission is lost or the GPU hangs on it for 6 s, `?` lines give the root descriptors it
+  used, the view records that name freed memory and those outside the pool's chunks.
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048; all imports,
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
