@@ -488,6 +488,16 @@ fn descriptor_roles(
     roles
 }
 
+/// The words of one descriptor in a table load: a sixteen-dword load holds two image
+/// descriptors of eight words, every other width is one descriptor.
+fn descriptor_width(n: usize) -> usize {
+    if n == 16 {
+        8
+    } else {
+        n
+    }
+}
+
 /// Bits backed by the view record, not by the opaque heap tag/index. Layout facts:
 /// VIctory-mirror `emit/mod.rs` documents the console's 16-bit image dimensions;
 /// xcl-mirror `gpu/desc.rs` describes the V# stride and generic GFX10 T# fields.
@@ -779,6 +789,10 @@ pub(in crate::shader::spirv) fn analyze(
             }
             a.table_loads.insert((b, k), n);
             a.loaded.insert(i.dsts[0].1);
+            if i.dsts.len() == 16 {
+                // two consecutive image descriptors: the second head is its own table slot
+                a.loaded.insert(i.dsts[8].1);
+            }
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset
             let soff = match i.srcs.get(1).and_then(|s| s.first()) {
@@ -792,7 +806,13 @@ pub(in crate::shader::spirv) fn analyze(
                 let at = add
                     .wrapping_add(soff)
                     .wrapping_add(i.instr.mem.offset as u32);
-                a.origin.extend(i.dsts.iter().map(|d| (d.1, (t, at))));
+                let width = descriptor_width(i.dsts.len());
+                a.origin.extend(
+                    i.dsts
+                        .iter()
+                        .enumerate()
+                        .map(|(w, d)| (d.1, (t, at.wrapping_add(32 * (w / width) as u32)))),
+                );
             }
         }
     }
@@ -847,10 +867,14 @@ pub(in crate::shader::spirv) fn analyze(
     let mut image_words: HashMap<Val, u32> = HashMap::default();
     for &(b, k) in a.table_loads.keys() {
         let i = &f.blocks[b].insts[k];
-        let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
-        if role == 2 || role == 4 {
-            for (word, (_, v)) in i.dsts.iter().enumerate() {
-                image_words.insert(*v, numeric_fields(i.dsts.len(), word, role));
+        let width = descriptor_width(i.dsts.len());
+        for (word, (_, v)) in i.dsts.iter().enumerate() {
+            let role = roles
+                .get(&i.dsts[word / width * width].1)
+                .copied()
+                .unwrap_or(0);
+            if role == 2 || role == 4 {
+                image_words.insert(*v, numeric_fields(width, word % width, role));
             }
         }
     }
@@ -987,10 +1011,14 @@ pub(in crate::shader::spirv) fn analyze(
             if !a.table_loads.contains_key(&(b, k)) || a.numeric_buffers.contains(&(b, k)) {
                 continue;
             }
-            let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
+            let width = descriptor_width(i.dsts.len());
             for (word, (_, v)) in i.dsts.iter().enumerate() {
+                let role = roles
+                    .get(&i.dsts[word / width * width].1)
+                    .copied()
+                    .unwrap_or(0);
                 let mask = demand.get(v).copied().unwrap_or(0);
-                let missing = mask & !numeric_fields(i.dsts.len(), word, role);
+                let missing = mask & !numeric_fields(width, word % width, role);
                 if missing != 0 {
                     let slot = match a.origin.get(v) {
                         Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
@@ -1008,7 +1036,7 @@ pub(in crate::shader::spirv) fn analyze(
                         "the words of a loaded descriptor used as numbers: word {word} \
                          ({}) bits {missing:#010x}, s_load_dwordx{} at +{:#x}, {slot}; \
                          the requested field is not reconstructed; {kind}",
-                        numeric_field_name(i.dsts.len(), word, missing, role),
+                        numeric_field_name(width, word % width, missing, role),
                         i.dsts.len(),
                         i.instr.at
                     ));
@@ -1182,6 +1210,25 @@ impl<'a> Tr<'a> {
         let (one, k) = (self.g.k(1), self.g.k(u32::from(n)));
         let a = self.g.op(Op::AccessChain, p, &[root, one, k]);
         self.g.op(Op::Load, t, &[a, 2, 8])
+    }
+
+    /// The registry index a table slot names. A slot past what is imported from the table base
+    /// was never written (the import holds every page the title touched there): it reads as
+    /// zeros, and its device address may not be mapped. Our slots hold `"nVEW"` and the
+    /// registry index; any other slot (never written, a null descriptor, bytes the title wrote
+    /// itself) names the null view, index 0: its index would be any number, and the view
+    /// table and descriptor arrays are only as long as the registry.
+    fn table_slot_index(&mut self, slot: u32, from: u32, reach: u32) -> R<u32> {
+        let end = self.add_k64(from, 8);
+        let tb = self.g.t_bool();
+        let inside = self.g.op(Op::ULessThanEqual, tb, &[end, reach]);
+        let tag = self.guarded_load(slot, inside)?;
+        let at = self.add_k64(slot, 4);
+        let raw = self.guarded_load(at, inside)?;
+        let ours = self.g.k(crate::d3d12::descriptor::VIEW_TAG);
+        let tagged = self.g.op(Op::IEqual, tb, &[tag, ours]);
+        let null = self.g.k(crate::d3d12::descriptor::NULL_VIEW);
+        Ok(self.g.select(tagged, raw, null))
     }
 
     /// `table_reach[n]` (member 3 of the root block): the bytes imported from `table_base[n]`.
@@ -2025,38 +2072,32 @@ impl<'a> Tr<'a> {
             let delta = self.zext(delta);
             let base = self.table_base(index);
             let from = self.add64(delta, off);
-            let slot = self.add64(base, from);
-            // a slot past what is imported from the table base was never written (the import
-            // holds every page the title touched there): it reads as zeros, and its device
-            // address may not be mapped
             let reach = self.table_reach(index);
             let reach = self.zext(reach);
-            let end = self.add_k64(from, 8);
-            let tb = self.g.t_bool();
-            let inside = self.g.op(Op::ULessThanEqual, tb, &[end, reach]);
-            // our slots hold `"nVEW"` and the registry index; any other slot (never written,
-            // a null descriptor, bytes the title wrote itself) names the null view, index 0:
-            // its index would be any number, and the view table and descriptor arrays are only
-            // as long as the registry
-            let tag = self.guarded_load(slot, inside)?;
-            let at = self.add_k64(slot, 4);
-            let raw = self.guarded_load(at, inside)?;
-            let ours = self.g.k(crate::d3d12::descriptor::VIEW_TAG);
-            let tagged = self.g.op(Op::IEqual, tb, &[tag, ours]);
-            let null = self.g.k(crate::d3d12::descriptor::NULL_VIEW);
-            let index = self.g.select(tagged, raw, null);
-            if self.res().analysis.numeric_buffers.contains(&(b, k)) {
-                return Ok(Some(self.numeric_v_sharp(index).map(Opd::V).to_vec()));
-            }
-            out.push(Opd::V(index));
-            if self.res().analysis.numeric_loads.contains(&(b, k)) {
-                if n == 8 {
-                    out.extend(self.texture_words(index).map(Opd::V));
-                } else {
-                    let stride = self.buffer_field(index, 20, 0x3fff, 16);
-                    let records = self.num_records(index);
-                    let selectors = self.buffer_field(index, 28, 0xfff, 0);
-                    out.extend([Opd::V(stride), Opd::V(records), Opd::V(selectors)]);
+            let numeric = self.res().analysis.numeric_loads.contains(&(b, k));
+            let halves = if n == 16 { 2 } else { 1 };
+            for half in 0..halves {
+                let from = self.add_k64(from, 32 * half);
+                let slot = self.add64(base, from);
+                let width = descriptor_width(n);
+                let start = out.len();
+                let index = self.table_slot_index(slot, from, reach)?;
+                if self.res().analysis.numeric_buffers.contains(&(b, k)) {
+                    return Ok(Some(self.numeric_v_sharp(index).map(Opd::V).to_vec()));
+                }
+                out.push(Opd::V(index));
+                if numeric {
+                    if width == 8 {
+                        out.extend(self.texture_words(index).map(Opd::V));
+                    } else {
+                        let stride = self.buffer_field(index, 20, 0x3fff, 16);
+                        let records = self.num_records(index);
+                        let selectors = self.buffer_field(index, 28, 0xfff, 0);
+                        out.extend([Opd::V(stride), Opd::V(records), Opd::V(selectors)]);
+                    }
+                }
+                while out.len() < start + width {
+                    out.push(Opd::V(self.g.k(0)));
                 }
             }
             while out.len() < n {

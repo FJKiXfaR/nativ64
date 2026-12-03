@@ -1778,3 +1778,9 @@ fbff86bf	s_cbranch_vccz -5
 810100f4000000fa	s_load_dword s6, s[2:3], 0x0
 0602027e	v_mov_b32 v1, s6
 6a0afebe	[w64] s_wqm_b64 exec, vcc
+# Sixteen-dword table load tests (LLVM gfx1013).
+010610f4000000fa	s_load_dwordx16 s[24:39], s[2:3], null
+121f20f00008080001060000	image_store v[8:11], [v0, v1, v6], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+219e0b90	s_lshr_b32 s11, s33, 30
+20810a80	s_add_u32 s10, s32, 1
+18810a80	s_add_u32 s10, s24, 1

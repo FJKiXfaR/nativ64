@@ -7695,6 +7695,43 @@ pub(crate) mod stage {
         assert!(caps.contains(&55) && caps.contains(&56));
     }
 
+    /// One sixteen-dword table load holds two image descriptors: the SRV at table dword 0 and
+    /// the UAV at dword 8. `extra` follows the load and the copy.
+    fn cs_image_pair(extra: &[&'static str]) -> ParsedShader {
+        let mut lines = vec![
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx16 s[24:39], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            "s_waitcnt vmcnt(0)",
+            "v_mov_b32 v6, 0",
+            "image_store v[8:11], [v0, v1, v6], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+        ];
+        lines.extend(extra);
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn a_sixteen_dword_table_load_holds_two_image_descriptors() {
+        let t = translate_full(&cs_image_pair(&[]), None);
+        validate(&t.words);
+        assert!(t.images && t.storage_images);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1); // the SRV at +0
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1); // the UAV at +0x20
+                                                           // the sizes of both descriptors may be read as numbers, the opaque words may not
+        let sizes = ["s_lshr_b32 s10, s25, 30", "s_lshr_b32 s11, s33, 30"];
+        validate(&translate_full(&cs_image_pair(&sizes), None).words);
+        let (_, why) = refused_cs(&cs_image_pair(&["s_add_u32 s10, s32, 1"]));
+        assert!(why.contains("word 8"), "{why}");
+        let (_, why) = refused_cs(&cs_image_pair(&["s_add_u32 s10, s24, 1"]));
+        assert!(why.contains("word 0"), "{why}");
+    }
+
     #[test]
     fn a_uav_is_read_and_a_srv_fetched_at_a_mip() {
         let t = translate_full(
