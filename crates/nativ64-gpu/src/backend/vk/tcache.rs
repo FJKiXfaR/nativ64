@@ -28,8 +28,10 @@ use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSende
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The most the directory holds.
-const MAX_BYTES: u64 = 512 << 20;
+/// The most the directory holds (disk only: nothing is held in memory). One run of a title into
+/// its 3D scene writes ~280 MiB; the room for a few translator versions keeps a version's entries
+/// when runs of other versions come between two of its runs.
+const MAX_BYTES: u64 = 2 << 30;
 /// The bytes of entries waiting for the writer; a full queue drops the entry (translated again
 /// next run).
 const QUEUE_BYTES: u64 = 32 << 20;
