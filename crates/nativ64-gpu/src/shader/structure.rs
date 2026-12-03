@@ -926,9 +926,12 @@ fn writes_memory(i: &Inst) -> bool {
 /// or a first-set-bit lane sees exactly the console's lanes (`Guard::Active` instructions and
 /// `FirstLane` read the console's EXEC bit, not the host's active set). `waterfall_ok`: a
 /// waterfall `v_readfirstlane` reads the invocation's own value and never another lane's.
+/// A lane count (`BallotCount`) of a mask every word of which is defined outside `region`
+/// counts, under `cross_ok`, the bits each invocation fixed before the region.
 /// `whole`: the blocks of `region` every invocation of the group reaches (an entered region
 /// outside the per-lane branches it nests), where a quad read that fetches inactive lanes is
 /// exact (`fetches_inactive_quad`).
+#[allow(clippy::too_many_arguments)]
 fn wide_blocker(
     f: &Func,
     s: &Structured,
@@ -937,6 +940,7 @@ fn wide_blocker(
     cross_ok: bool,
     waterfall_ok: bool,
     whole: &HashSet<BlockId>,
+    swizzle_whole: &HashSet<BlockId>,
 ) -> Option<String> {
     for &b in region {
         for i in &f.blocks[b].insts {
@@ -965,10 +969,23 @@ fn wide_blocker(
                                 u,
                                 LaneUse::FirstLane | LaneUse::FirstSet | LaneUse::ReadHostLane
                             ))
+                            || (cross_ok
+                                && *u == LaneUse::BallotCount
+                                && i.srcs[0].iter().all(|w| match w {
+                                    Src::Val(v) => own_bit(f, s, region, *v, &mut Vec::new()),
+                                    _ => true,
+                                }))
                             || (waterfall_ok && *u == LaneUse::Waterfall)
                             || (matches!(u, LaneUse::Quad { .. })
                                 && whole.contains(&b)
-                                && fetches_inactive_quad(&i.instr));
+                                && fetches_inactive_quad(&i.instr))
+                            // `ds_swizzle_b32` zeroes every source the console's EXEC leaves
+                            // out (`ds_swizzle`: the value is selected by `active` before the
+                            // shuffle), so the extra invocations of a region all of them reach
+                            // give the console's result.
+                            || (matches!(u, LaneUse::Quad { .. })
+                                && swizzle_whole.contains(&b)
+                                && n == "ds_swizzle_b32");
                         (!ok).then(|| format!("{u:?}"))
                     }
                 }
@@ -979,6 +996,169 @@ fn wide_blocker(
         }
     }
     None
+}
+
+/// Whether `v` holds, in every invocation, that invocation's own bit as the console had it
+/// before the region: a value defined outside `region`, or one a scalar instruction (run by
+/// every invocation, never selected by a guard) or a join computes from such values. A vector
+/// write in the region keeps the old value in the lanes the guard turns off, so it is not,
+/// unless a scalar `and` with a mask bounded by EXEC clears those lanes (`active_exact`).
+fn own_bit(f: &Func, s: &Structured, region: &[BlockId], v: Val, seen: &mut Vec<Val>) -> bool {
+    if seen.contains(&v) {
+        return true;
+    }
+    seen.push(v);
+    match f.vals[v.0 as usize].def {
+        ValDef::Arg => true,
+        ValDef::Phi { block, index } => {
+            !region.contains(&block)
+                || f.blocks[block].phis[index]
+                    .args
+                    .iter()
+                    .all(|(_, a)| match a {
+                        Src::Val(a) => own_bit(f, s, region, *a, seen),
+                        _ => true,
+                    })
+        }
+        ValDef::Inst { block, index } => {
+            if !region.contains(&block) {
+                return true;
+            }
+            let i = &f.blocks[block].insts[index];
+            if is_vector(&i.instr) {
+                return false;
+            }
+            let all = i
+                .srcs
+                .iter()
+                .flatten()
+                .chain(i.imps.iter().map(|(_, a)| a))
+                .all(|a| match a {
+                    Src::Val(a) => own_bit(f, s, region, *a, seen),
+                    _ => true,
+                });
+            all || and_bounded(f, s, region, i, v, seen)
+        }
+    }
+}
+
+fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
+    match f.vals[v.0 as usize].def {
+        ValDef::Inst { block, index } => Some(&f.blocks[block].insts[index]),
+        _ => None,
+    }
+}
+
+fn is_exec_val(f: &Func, a: &Src) -> bool {
+    matches!(a, Src::Val(v) if matches!(f.vals[v.0 as usize].reg, Reg::ExecLo | Reg::ExecHi))
+}
+
+/// `d = x & m` (a word of `s_and_b32/b64`) with `m` bounded by EXEC: the bits of every
+/// invocation EXEC leaves out are zero, so `x` only has to be exact where EXEC is set.
+fn and_bounded(
+    f: &Func,
+    s: &Structured,
+    region: &[BlockId],
+    i: &Inst,
+    v: Val,
+    seen: &mut Vec<Val>,
+) -> bool {
+    let n = i.instr.name();
+    let Some(k) = i.dsts.iter().position(|d| d.1 == v) else {
+        return false;
+    };
+    if !(n == "s_and_b64" || n == "s_and_b32") || i.srcs.len() != 2 {
+        return false;
+    }
+    let (Some(&a), Some(&b)) = (i.srcs[0].get(k), i.srcs[1].get(k)) else {
+        return false;
+    };
+    [(a, b), (b, a)].into_iter().any(|(x, m)| {
+        let Src::Val(mv) = m else { return false };
+        let Some(bound) = def_inst(f, mv) else {
+            return false;
+        };
+        exec_bounded(f, s, region, bound, mv, seen) && active_exact(f, s, region, x, bound, seen)
+    })
+}
+
+/// A word of `s_and` of EXEC with a value of its own bit: set only in invocations EXEC has.
+fn exec_bounded(
+    f: &Func,
+    s: &Structured,
+    region: &[BlockId],
+    d: &Inst,
+    v: Val,
+    seen: &mut Vec<Val>,
+) -> bool {
+    let n = d.instr.name();
+    let Some(k) = d.dsts.iter().position(|x| x.1 == v) else {
+        return false;
+    };
+    if !(n == "s_and_b64" || n == "s_and_b32") || d.srcs.len() != 2 {
+        return false;
+    }
+    let (Some(a), Some(b)) = (d.srcs[0].get(k), d.srcs[1].get(k)) else {
+        return false;
+    };
+    let own = |x: &Src, seen: &mut Vec<Val>| match x {
+        Src::Val(y) => own_bit(f, s, region, *y, seen),
+        _ => false,
+    };
+    (is_exec_val(f, a) && own(b, seen)) || (is_exec_val(f, b) && own(a, seen))
+}
+
+/// `x` is exact in every invocation EXEC has (what `bound`, a mask bounded by EXEC, keeps):
+/// its own bit, or a `v_cmp` of per-lane values, constants, own bits and a `v_readlane` of the
+/// first set lane of that same mask (an empty mask clears every bit of the result anyway).
+fn active_exact(
+    f: &Func,
+    s: &Structured,
+    region: &[BlockId],
+    x: Src,
+    bound: &Inst,
+    seen: &mut Vec<Val>,
+) -> bool {
+    let Src::Val(xv) = x else { return true };
+    if own_bit(f, s, region, xv, seen) {
+        return true;
+    }
+    let Some(c) = def_inst(f, xv) else {
+        return false;
+    };
+    let n = c.instr.name();
+    if !(n.starts_with("v_cmp_") && !n.starts_with("v_cmpx_")) || c.instr.sdwa.is_some() {
+        return false;
+    }
+    c.srcs.iter().flatten().all(|a| match a {
+        Src::Const(_) => true,
+        Src::Val(y) => {
+            matches!(f.vals[y.0 as usize].reg, Reg::V(_))
+                || own_bit(f, s, region, *y, seen)
+                || host_lane_of(f, s, *y, bound)
+        }
+        _ => false,
+    })
+}
+
+/// `y` is a `v_readlane` of the lane `s_ff1` picks in the mask `bound` computes.
+fn host_lane_of(f: &Func, s: &Structured, y: Val, bound: &Inst) -> bool {
+    let Some(r) = def_inst(f, y) else {
+        return false;
+    };
+    if s.masks.lanes.get(&r.instr.at) != Some(&LaneUse::ReadHostLane) {
+        return false;
+    }
+    let Some(Src::Val(l)) = r.srcs.get(1).and_then(|x| x.first()) else {
+        return false;
+    };
+    let Some(ff1) = def_inst(f, *l).filter(|d| d.instr.name().starts_with("s_ff1_i32_b")) else {
+        return false;
+    };
+    let Some(Src::Val(m)) = ff1.srcs.first().and_then(|x| x.first()) else {
+        return false;
+    };
+    def_inst(f, *m).is_some_and(|d| d.instr.name() == bound.instr.name() && d.srcs == bound.srcs)
 }
 
 /// A DPP quad read with `fi:1`: the console reads the partner's register whatever its EXEC
@@ -1223,40 +1403,60 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
     let none = HashSet::default();
     let pdom = post_idoms(f);
     let mut any = false;
-    for d in 0..s.branches.len() {
-        let Some(BranchKind::Lane(t)) = &s.branches[d] else {
-            continue;
-        };
-        let t = t.clone();
-        let j = pdom[d].filter(|&j| j < f.blocks.len());
-        let region = region_blocks(f, d, j);
-        let barrier = region.iter().any(|b| unproved.contains(b));
-        if !l.derivatives && !barrier {
-            continue;
-        }
-        // Only a test of EXEC itself leaves out of the region invocations the console's EXEC
-        // leaves out too (they run nothing there). A VCC or SCC test reads `any(bit)` of the
-        // console wave: a host subgroup smaller than the wave would decide on part of it.
-        let op = match &f.blocks[d].term {
-            Term::Branch { op, .. } => *op,
-            _ => "",
-        };
-        let exec_test = matches!(op, "s_cbranch_execz" | "s_cbranch_execnz");
-        let mut why = if exec_test || exact {
-            wide_blocker(f, s, &region, single, exact, barrier, &none)
-        } else {
-            Some(format!(
-                "{op} on a host subgroup that is not the console wave"
-            ))
-        };
-        let mut kind = why.is_none().then(|| BranchKind::Quad(t.clone()));
-        // every invocation enters: only those the console's EXEC leaves out may run a region
-        // the console wave skipped, which an EXEC test alone guarantees
-        if kind.is_none() && barrier && l.compute && exact && !exec_test {
-            why = why.map(|w| format!("{w}; cannot enter everywhere: the test is not of EXEC"));
-        } else if kind.is_none() && barrier && l.compute && exec_test && whole_waves {
-            let whole = whole_blocks(f, s, &pdom, &region);
-            why = wide_blocker(f, s, &region, true, exact, true, &whole)
+    // A widened inner branch is reached by every invocation, which lets an outer one widen
+    // in turn: repeat until no branch changes.
+    loop {
+        let mut progress = false;
+        s.quad_blockers.clear();
+        s.quad_blocker = None;
+        for d in 0..s.branches.len() {
+            let Some(BranchKind::Lane(t)) = &s.branches[d] else {
+                continue;
+            };
+            let t = t.clone();
+            let j = pdom[d].filter(|&j| j < f.blocks.len());
+            let region = region_blocks(f, d, j);
+            let barrier = region.iter().any(|b| unproved.contains(b));
+            if !l.derivatives && !barrier {
+                continue;
+            }
+            // Only a test of EXEC itself leaves out of the region invocations the console's EXEC
+            // leaves out too (they run nothing there). A VCC or SCC test reads `any(bit)` of the
+            // console wave: a host subgroup smaller than the wave would decide on part of it.
+            let op = match &f.blocks[d].term {
+                Term::Branch { op, .. } => *op,
+                _ => "",
+            };
+            let exec_test = matches!(op, "s_cbranch_execz" | "s_cbranch_execnz");
+            let swizzle_whole = if exact {
+                whole_blocks(f, s, &pdom, &region)
+            } else {
+                none.clone()
+            };
+            let mut why = if exec_test || exact {
+                wide_blocker(
+                    f,
+                    s,
+                    &region,
+                    single,
+                    exact,
+                    barrier || l.derivatives,
+                    &none,
+                    &swizzle_whole,
+                )
+            } else {
+                Some(format!(
+                    "{op} on a host subgroup that is not the console wave"
+                ))
+            };
+            let mut kind = why.is_none().then(|| BranchKind::Quad(t.clone()));
+            // every invocation enters: only those the console's EXEC leaves out may run a region
+            // the console wave skipped, which an EXEC test alone guarantees
+            if kind.is_none() && barrier && l.compute && exact && !exec_test {
+                why = why.map(|w| format!("{w}; cannot enter everywhere: the test is not of EXEC"));
+            } else if kind.is_none() && barrier && l.compute && exec_test && whole_waves {
+                let whole = whole_blocks(f, s, &pdom, &region);
+                why = wide_blocker(f, s, &region, true, exact, true, &whole, &whole)
                 .or_else(|| enter_blocker(f, d, j))
                 .or_else(|| {
                     exec_reset(f, s, &region, &t.vals).map(|w| {
@@ -1268,23 +1468,28 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
                         format!("{w} reads an address from a cross-lane read a skipped wave would leave stale")
                     })
                 });
-            if why.is_none() {
-                kind = Some(BranchKind::Enter(t));
-            }
-        }
-        match kind {
-            Some(k) => {
-                s.branches[d] = Some(k);
-                s.wide_region.extend(region);
-                any = true;
-            }
-            None => {
-                let why = why.unwrap_or_default();
-                s.quad_blockers.insert(d, why.clone());
-                if s.quad_blocker.is_none() {
-                    s.quad_blocker = Some(why);
+                if why.is_none() {
+                    kind = Some(BranchKind::Enter(t));
                 }
             }
+            match kind {
+                Some(k) => {
+                    s.branches[d] = Some(k);
+                    s.wide_region.extend(region);
+                    any = true;
+                    progress = true;
+                }
+                None => {
+                    let why = why.unwrap_or_default();
+                    s.quad_blockers.insert(d, why.clone());
+                    if s.quad_blocker.is_none() {
+                        s.quad_blocker = Some(why);
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
         }
     }
     s.single_group = single;

@@ -376,3 +376,121 @@ fn a_raw_scalar_load_sign_extends_its_48_bit_base() {
         assert_eq!(vm.run(&words)[0], 0xbeef_0001, "{s8:#x}: {addr:#x}");
     }
 }
+
+/// A waterfall over a whole loaded 8-dword image descriptor: the descriptor is copied to
+/// VGPRs, read back by `v_readfirstlane`, and compared with `v_cmp_eq_u64` to pick the lanes
+/// that share it. `other` names the VGPR the first pair is compared against.
+fn waterfall_image(other: &str) -> ParsedShader {
+    let mut lines: Vec<String> = [
+        "s_mov_b32 s9, 0",
+        "s_load_dwordx8 s[16:23], s[8:9], 0x20",
+        "s_movk_i32 s24, 0x400",
+        "s_mov_b32 s25, 0xc00000",
+        "s_mov_b32 s26, 0x18f00000",
+        "s_mov_b32 s27, 0",
+        "s_waitcnt lgkmcnt(0)",
+    ]
+    .iter()
+    .chain(&VREGS)
+    .map(|l| l.to_string())
+    .collect();
+    lines.extend(["v_mov_b32 v18, 0", "v_mov_b32 v19, 0"].map(String::from));
+    for k in 0..8 {
+        lines.push(format!("v_mov_b32 v{}, s{}", 10 + k, 16 + k));
+    }
+    lines.push("[w64] s_mov_b64 s[44:45], exec".into());
+    let start = lines.len();
+    for k in 0..8 {
+        lines.push(format!("v_readfirstlane_b32 s{}, v{}", 32 + k, 10 + k));
+    }
+    lines.push(format!("[w64] v_cmp_eq_u64 s[42:43], s[32:33], {other}"));
+    for k in 1..4 {
+        lines.push(format!(
+            "[w64] v_cmp_eq_u64 vcc, s[{}:{}], v[{}:{}]",
+            32 + 2 * k,
+            33 + 2 * k,
+            10 + 2 * k,
+            11 + 2 * k
+        ));
+        lines.push("[w64] s_and_b64 s[42:43], s[42:43], vcc".into());
+    }
+    lines.push("[w64] s_and_saveexec_b64 s[40:41], s[42:43]".into());
+    lines.push(
+        "image_sample v[4:7], v[2:3], s[32:39], s[24:27] dmask:0xf dim:SQ_RSRC_IMG_2D".into(),
+    );
+    lines.push("[w64] s_xor_b64 exec, exec, s[40:41]".into());
+    let words: usize = lines[start..].iter().map(|l| encoding(l).len() / 4).sum();
+    lines.push(format!("s_cbranch_execnz {}", -(words as i32 + 1)));
+    lines.push("[w64] s_mov_b64 exec, s[44:45]".into());
+    lines.push("exp mrt0, v4, v5, v6, v7 done".into());
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    ps_tables(&refs)
+}
+
+#[test]
+fn a_waterfall_over_a_loaded_image_descriptor_reads_none_of_its_bits() {
+    let t = translate_full(&waterfall_image("v[10:11]"), None);
+    assert!(!t.words.is_empty());
+}
+
+#[test]
+fn a_compare_with_another_value_still_reads_the_descriptor_bits() {
+    let (chunk, op) = refused(&waterfall_image("v[18:19]"));
+    assert_eq!(chunk, 9);
+    assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
+    assert!(op.contains("image operand"), "{op}");
+}
+
+/// A vector write whose old value is the copy of a loaded descriptor word. `lane_branch`
+/// runs the write under a lane-dependent EXEC (the old value survives in the off lanes).
+fn old_descriptor_word(lane_branch: bool) -> ParsedShader {
+    let mut lines = TEX_CONST_SAMPLER.to_vec();
+    lines.extend(VREGS);
+    lines.push("v_mov_b32 v10, s0");
+    if lane_branch {
+        lines.extend([
+            "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+            "[w64] s_and_saveexec_b64 s[40:41], vcc",
+        ]);
+    }
+    lines.push("v_add_f32 v10, v2, v3");
+    if lane_branch {
+        lines.push("[w64] s_mov_b64 exec, s[40:41]");
+    }
+    lines.extend([SAMPLE_2D, "exp mrt0, v4, v5, v6, v10 done"]);
+    ps_tables(&lines)
+}
+
+#[test]
+fn an_old_value_no_lane_keeps_does_not_read_a_descriptor_word() {
+    let t = translate_full(&old_descriptor_word(false), None);
+    assert!(!t.words.is_empty());
+}
+
+#[test]
+fn an_old_value_a_lane_branch_keeps_still_reads_a_descriptor_word() {
+    let (chunk, op) = refused(&old_descriptor_word(true));
+    assert_eq!(chunk, 9);
+    assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
+}
+
+#[test]
+fn an_old_value_read_only_in_the_lanes_of_its_write_is_not_numeric() {
+    // v10 holds a descriptor word, a guarded write replaces it in its lanes, and the one reader
+    // runs under the same EXEC: the word is never read, in any lane.
+    let mut lines = TEX_CONST_SAMPLER.to_vec();
+    lines.extend(VREGS);
+    lines.extend([
+        "v_mov_b32 v11, 0",
+        "v_mov_b32 v10, s0",
+        "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+        "[w64] s_and_saveexec_b64 s[40:41], vcc",
+        "v_add_f32 v10, v2, v3",
+        "v_mul_f32 v11, v10, v10",
+        "[w64] s_mov_b64 exec, s[40:41]",
+        SAMPLE_2D,
+        "exp mrt0, v4, v5, v6, v11 done",
+    ]);
+    let t = translate_full(&ps_tables(&lines), None);
+    assert!(!t.words.is_empty());
+}

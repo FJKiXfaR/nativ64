@@ -714,7 +714,45 @@ pub fn stage_code(p: &ParsedShader, rec: &Record) -> Vec<u8> {
             }
         }
     }
+    if let Some(spec) = std::env::var_os("NATIV64_CODE_POKE") {
+        poke_code(&mut code, &spec.to_string_lossy());
+    }
     code
+}
+
+/// Debug probe (`NATIV64_CODE_POKE=<byte offset>:<old word>=<new word>,...`, hex): replaces code
+/// words before translation, only in a program whose words at every listed offset all equal the
+/// old ones (so other shaders stay intact). Run with `NATIV64_TRANSLATE_CACHE=0`.
+fn poke_code(code: &mut [u8], spec: &str) {
+    let parse = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let mut pokes = Vec::new();
+    for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
+        let Some((at, words)) = item.split_once(':') else {
+            return;
+        };
+        let Some((old, new)) = words.split_once('=') else {
+            return;
+        };
+        let (Some(at), Some(old), Some(new)) = (parse(at), parse(old), parse(new)) else {
+            return;
+        };
+        pokes.push((at as usize, old, new));
+    }
+    let word = |code: &[u8], at: usize| {
+        code.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if pokes.is_empty()
+        || !pokes
+            .iter()
+            .all(|&(at, old, _)| word(code, at) == Some(old))
+    {
+        return;
+    }
+    for &(at, _, new) in &pokes {
+        code[at..at + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    eprintln!("nativ64: NATIV64_CODE_POKE applied {} words", pokes.len());
 }
 
 /// Why a stage does not translate.
@@ -810,12 +848,14 @@ pub fn refuse_wave(
         .lanes
         .values()
         .any(|u| *u == structure::LaneUse::Rank)
-        && (host_composed || subgroup_size != 32)
+        && (host_composed || subgroup_size != if func.wave32 { 32 } else { 64 })
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
-            op: "a wave32 program with a rank in a mask requires full compute subgroups of 32"
-                .into(),
+            op: format!(
+                "a wave{} program with a rank in a mask requires full compute subgroups of {0}",
+                if func.wave32 { 32 } else { 64 }
+            ),
         }));
     }
     let console = if host_composed {
@@ -869,11 +909,11 @@ pub fn refuse_stage_wave(
         .lanes
         .values()
         .any(|u| *u == structure::LaneUse::Rank)
-        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % 32 == 0)
+        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % if func.wave32 { 32 } else { 64 } == 0)
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
-            op: "a wave32 rank needs full compute subgroups with local size X divisible by 32"
+            op: "a rank needs full compute subgroups with local size X divisible by the wave"
                 .into(),
         }));
     }

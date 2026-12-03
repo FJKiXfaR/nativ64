@@ -46,8 +46,8 @@ impl Tr<'_> {
                 }
             };
             let wave = self.g.load(tu, var);
-            let five = self.g.k(5);
-            let base = self.g.ibin(IBin::Shl, wave, five);
+            let shift = self.g.k(if self.f.wave32 { 5 } else { 6 });
+            let base = self.g.ibin(IBin::Shl, wave, shift);
             let lane = self.subgroup_id();
             return self.g.ibin(IBin::Add, base, lane);
         }

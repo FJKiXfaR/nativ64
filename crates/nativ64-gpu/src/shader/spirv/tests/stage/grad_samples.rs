@@ -119,8 +119,17 @@ fn address_component(ops: &[(u32, Vec<u32>)], id: u32, reg: u8, half: Option<u32
         .any(|(op, a)| *op == 5 && a[0] == var && a[1..] == name));
 }
 
-fn address_vector(ops: &[(u32, Vec<u32>)], id: u32, regs: &[u8], count: usize, packed: bool) {
-    let components = if count == 1 {
+/// `count` components from `regs`; a 1D access (`pad`) reads a 2D image of one row, so its
+/// vector ends with a constant 0 as y.
+fn address_vector(
+    ops: &[(u32, Vec<u32>)],
+    id: u32,
+    regs: &[u8],
+    count: usize,
+    packed: bool,
+    pad: bool,
+) {
+    let components = if count == 1 && !pad {
         vec![id]
     } else {
         let construct = &ops
@@ -128,8 +137,14 @@ fn address_vector(ops: &[(u32, Vec<u32>)], id: u32, regs: &[u8], count: usize, p
             .find(|(op, a)| *op == 80 && a[1] == id)
             .unwrap()
             .1;
-        assert_eq!(construct.len(), 2 + count);
-        construct[2..].to_vec()
+        assert_eq!(construct.len(), 2 + count + usize::from(pad));
+        if pad {
+            let y = construct[2 + count];
+            assert!(ops
+                .iter()
+                .any(|(op, a)| *op == 43 && a[1] == y && a[2] == 0));
+        }
+        construct[2..2 + count].to_vec()
     };
     for (k, component) in components.into_iter().enumerate() {
         address_component(
@@ -182,16 +197,18 @@ fn fine_gradient_sample_family_preserves_all_address_operands() {
                     );
                     let prefix = usize::from(offset) + usize::from(cmp);
                     let grad_words = if g16 { grads.div_ceil(2) } else { grads };
-                    address_vector(&ops, args[mask_at + 1], &regs[prefix..], grads, g16);
+                    let pad = dimension == "1D";
+                    address_vector(&ops, args[mask_at + 1], &regs[prefix..], grads, g16, pad);
                     address_vector(
                         &ops,
                         args[mask_at + 2],
                         &regs[prefix + grad_words..],
                         grads,
                         g16,
+                        pad,
                     );
                     let body = &regs[prefix + 2 * grad_words..];
-                    address_vector(&ops, args[3], body, coords, packed);
+                    address_vector(&ops, args[3], body, coords, packed, pad);
                     if cmp {
                         address_component(&ops, args[4], regs[usize::from(offset)], None);
                     }
@@ -205,7 +222,9 @@ fn fine_gradient_sample_family_preserves_all_address_operands() {
                     }
                     if offset {
                         let id = args[mask_at + 3];
-                        let ids = if grads == 1 {
+                        // a 1D offset is a 2D one with y = 0
+                        let n = grads + usize::from(pad);
+                        let ids = if n == 1 {
                             vec![id]
                         } else {
                             ops.iter()
@@ -214,8 +233,12 @@ fn fine_gradient_sample_family_preserves_all_address_operands() {
                                 .1[2..]
                                 .to_vec()
                         };
-                        assert_eq!(ids.len(), grads); // array layer is never an offset component
-                        for (id, value) in ids.into_iter().zip([1, -2i32, 7]) {
+                        assert_eq!(ids.len(), n); // array layer is never an offset component
+                        let mut values = [1, -2i32, 7][..grads].to_vec();
+                        if pad {
+                            values.push(0);
+                        }
+                        for (id, value) in ids.into_iter().zip(values) {
                             assert!(ops
                                 .iter()
                                 .any(|(op, a)| *op == 43 && a[1] == id && a[2] == value as u32));

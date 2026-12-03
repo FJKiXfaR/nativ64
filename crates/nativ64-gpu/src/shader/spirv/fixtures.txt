@@ -57,6 +57,8 @@
 034017cc00030a1c	v_dot4_u32_u8 v3, v0, v1, v2
 034020cc00030a0c	v_fma_mix_f32 v3, v0, v1, v2 op_sel_hi:[1,0,1]
 030820cc00030a0c	v_fma_mix_f32 v3, v0, v1, v2 op_sel:[1,0,0] op_sel_hi:[1,0,0]
+030020cc00e90914	v_fma_mix_f32 v3, v0, 2.0, v2 op_sel_hi:[0,1,0]
+031020cc00e90914	v_fma_mix_f32 v3, v0, 2.0, v2 op_sel:[0,1,0] op_sel_hi:[0,1,0]
 030021cc00030a04	v_fma_mixlo_f16 v3, v0, v1, v2
 030022cc00030a04	v_fma_mixhi_f16 v3, v0, v1, v2
 030044d500030a04	v_cubeid_f32 v3, v0, v1, v2
@@ -385,6 +387,7 @@ ff038fbeac4f0111	s_mov_b32 s15, 0x11014fac
 ff020a7e01000100	v_mov_b32 v5, 0x10001
 7fc08cbf	s_waitcnt lgkmcnt(0)
 081f00f005080640	image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16
+001f00f005080600	image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_1D unorm
 703f8cbf	s_waitcnt vmcnt(0)
 121f20f00008040001060000	image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
 121f00f00008040001060000	image_load v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
@@ -1815,6 +1818,68 @@ ff02147e00800000	v_mov_b32 v10, 0x8000
 8502147e	v_mov_b32 v10, 5
 ff02147eff7f0000	v_mov_b32 v10, 0x7fff
 
+# Waterfall over a loaded image descriptor (LLVM gfx1013).
+1002147e	v_mov_b32 v10, s16
+0a05407e	v_readfirstlane_b32 s32, v10
+1102167e	v_mov_b32 v11, s17
+0b05427e	v_readfirstlane_b32 s33, v11
+1202187e	v_mov_b32 v12, s18
+0c05447e	v_readfirstlane_b32 s34, v12
+13021a7e	v_mov_b32 v13, s19
+0d05467e	v_readfirstlane_b32 s35, v13
+14021c7e	v_mov_b32 v14, s20
+0e05487e	v_readfirstlane_b32 s36, v14
+15021e7e	v_mov_b32 v15, s21
+0f054a7e	v_readfirstlane_b32 s37, v15
+1602207e	v_mov_b32 v16, s22
+10054c7e	v_readfirstlane_b32 s38, v16
+1702227e	v_mov_b32 v17, s23
+11054e7e	v_readfirstlane_b32 s39, v17
+04040cf4200000fa	s_load_dwordx8 s[16:23], s[8:9], 0x20
+000418b0	s_movk_i32 s24, 0x400
+ff0399be0000c000	s_mov_b32 s25, 0xc00000
+ff039abe0000f018	s_mov_b32 s26, 0x18f00000
+80039bbe	s_mov_b32 s27, 0
+7e04acbe	[w64] s_mov_b64 s[44:45], exec
+2a6aaa87	[w64] s_and_b64 s[42:43], s[42:43], vcc
+2a24a8be	[w64] s_and_saveexec_b64 s[40:41], s[42:43]
+080f80f00204c800	image_sample v[4:7], v[2:3], s[32:39], s[24:27] dmask:0xf dim:SQ_RSRC_IMG_2D
+7e28fe89	[w64] s_xor_b64 exec, exec, s[40:41]
+2c04febe	[w64] s_mov_b64 exec, s[44:45]
+2a00e2d420140202	[w64] v_cmp_eq_u64 s[42:43], s[32:33], v[10:11]
+2a00e2d420240202	[w64] v_cmp_eq_u64 s[42:43], s[32:33], v[18:19]
+2218c47d	[w64] v_cmp_eq_u64 vcc, s[34:35], v[12:13]
+241cc47d	[w64] v_cmp_eq_u64 vcc, s[36:37], v[14:15]
+2620c47d	[w64] v_cmp_eq_u64 vcc, s[38:39], v[16:17]
+ebff89bf	s_cbranch_execnz -21
+8002247e	v_mov_b32 v18, 0
+8002267e	v_mov_b32 v19, 0
+0002147e	v_mov_b32 v10, s0
+f004027c	[w64] v_cmp_lt_f32 vcc, 0.5, v2
+6a24a8be	[w64] s_and_saveexec_b64 s[40:41], vcc
+02071406	v_add_f32 v10, v2, v3
+2804febe	[w64] s_mov_b64 exec, s[40:41]
+0f0800f80405060a	exp mrt0, v4, v5, v6, v10 done
+8000847d	[w64] v_cmp_eq_u32 vcc, 0, v0
+6a1094be	[w64] s_bcnt1_i32_b64 s20, vcc
+7e048cbe	[w64] s_mov_b64 s[12:13], exec
+1205287e	v_readfirstlane_b32 s20, v18
+1424a47d	[w64] v_cmpx_eq_u32 s20, v18
+1402127e	v_mov_b32 v9, s20
+0c3a8cbe	[w64] s_andn2_wrexec_b64 s[12:13], s[12:13]
+fbff89bf	s_cbranch_execnz -5
+7e1094be	[w64] s_bcnt1_i32_b64 s20, exec
+0005287e	v_readfirstlane_b32 s20, v0
+1400a47d	[w64] v_cmpx_eq_u32 s20, v0
+0a7e8087	[w64] s_and_b64 s[0:1], s[10:11], exec
+020060d700050002	v_readlane_b32 s2, v0, s2
+020060d7000b0102	v_readlane_b32 s2, v0, 5
+0200847d	[w64] v_cmp_eq_u32 vcc, s2, v0
+6a008087	[w64] s_and_b64 s[0:1], vcc, s[0:1]
+001084be	[w64] s_bcnt1_i32_b64 s4, s[0:1]
+0a151610	v_mul_f32 v11, v10, v10
+0f0800f80405060b	exp mrt0, v4, v5, v6, v11 done
+
 # MBCNT word and abstract-mask consumers: LLVM gfx1013, wavefrontsize64.
 010065d7000e0102	[w64] v_mbcnt_lo_u32_b32 v1, s0, 7
 020066d701060202	[w64] v_mbcnt_hi_u32_b32 v2, s1, v3
@@ -2133,3 +2198,10 @@ f904063482108600	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:BYTE_0 dst_unused:UN
 ff04febeffffffff	[w64] s_mov_b64 exec, 0xffffffff
 8003ffbe	[w64] s_mov_b32 exec_hi, 0
 c103ffbe	[w64] s_mov_b32 exec_hi, -1
+# MBCNT of a copied wave64 EXEC (rank fallback): LLVM gfx1013, wavefrontsize64.
+010065d712000002	[w64] v_mbcnt_lo_u32_b32 v1, s18, s0
+010066d713020202	[w64] v_mbcnt_hi_u32_b32 v1, s19, v1
+010066d712000102	[w64] v_mbcnt_hi_u32_b32 v1, s18, 0
+010065d704000102	[w64] v_mbcnt_lo_u32_b32 v1, s4, 0
+050066d7c10a0202	[w64] v_mbcnt_hi_u32_b32 v5, -1, v5
+1f20d4d803000001	ds_swizzle_b32 v1, v3 offset:8223

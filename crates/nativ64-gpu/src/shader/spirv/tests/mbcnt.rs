@@ -287,7 +287,11 @@ fn mbcnt_numeric_words_need_no_cross_lane_proof_in_divergent_flow() {
     let mut masked = lines;
     masked[4] = "[w64] v_mbcnt_lo_u32_b32 v1, exec_lo, 0";
     let (f, s) = wave_ok(&masked);
-    assert!(crate::shader::io::refuse_wave(&f, &s, 64, false).is_err());
+    // the current EXEC counts through the full-subgroup64 rank, never through an exchange
+    assert!(s.masks.lanes.values().any(|u| *u == LaneUse::Rank));
+    assert!(crate::shader::io::refuse_wave(&f, &s, 32, false).is_err());
+    assert!(crate::shader::io::refuse_wave(&f, &s, 64, true).is_err());
+    assert!(crate::shader::io::refuse_wave(&f, &s, 64, false).is_ok());
 }
 
 #[test]
@@ -623,6 +627,92 @@ fn mbcnt_wave64_bitwise_compaction_pair_structures_but_does_not_fake_a_rank() {
     }
 }
 
+/// A wave64 count of the current EXEC (copied to SGPRs first, as a waterfall loop does) is exact
+/// only with the compute launch contract: logical IDs follow full subgroup64 order.
+fn rank64_ok(lines: &[&str]) -> (Func, Structured) {
+    let (f, mut s) = wave_ok(lines);
+    let ranks = s
+        .masks
+        .lanes
+        .values()
+        .filter(|u| **u == LaneUse::Rank)
+        .count();
+    assert_eq!(ranks, 2, "{:?}", s.masks.lanes);
+    for host in [8, 16, 32] {
+        let e = crate::shader::io::refuse_wave(&f, &s, host, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("rank in a mask"), "{e}");
+        assert!(e.contains("a wave64 program"), "{e}");
+    }
+    assert!(crate::shader::io::refuse_wave(&f, &s, 64, true).is_err());
+    s.exchange = crate::shader::io::refuse_wave(&f, &s, 64, false).unwrap();
+    validate(&translate_wave(&f, &s, 64).unwrap().words);
+    assert!(translate_wave(&f, &s, 63).is_err());
+    assert!(translate(&f, &s).is_err());
+    (f, s)
+}
+
+#[test]
+fn mbcnt_wave64_exec_rank_counts_both_halves_in_subgroup_order() {
+    let lines = [
+        "v_mov_b32_e32 v1, 0",
+        "s_mov_b32 s0, 0",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "s_cbranch_execz 8",
+        "[w64] s_mov_b64 s[18:19], exec",
+        "[w64] v_mbcnt_lo_u32_b32 v1, s18, s0",
+        "[w64] v_mbcnt_hi_u32_b32 v1, s19, v1",
+        "s_add_u32 s0, s0, 1",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -8",
+        "[w64] s_mov_b64 exec, s[2:3]",
+    ];
+    let (f, s) = rank64_ok(&lines);
+    // Physical local indices are permuted: the stage assigns logical IDs in subgroup order.
+    let physical: Vec<_> = (0..128).map(|n| n * 37 % 128).collect();
+    let ins: Vec<_> = (0..128)
+        .map(|logical| vec![(Reg::V(0), logical % 7)])
+        .collect();
+    let out = interp_wave(&f, &s, &ins, &physical, 64).unwrap();
+    for (logical, o) in out.iter().enumerate() {
+        let logical = logical as u32;
+        let before = (logical / 64 * 64..logical).filter(|n| n % 7 > 3).count() as u32;
+        // the last of four iterations leaves the accumulator 3
+        let want = if logical % 7 > 3 { 3 + before } else { 0 };
+        assert_eq!(get(o, Reg::V(1)), want, "logical lane {logical}");
+    }
+}
+
+#[test]
+fn mbcnt_wave64_exec_rank_stays_refused_for_other_masks_and_modifiers() {
+    for line in [
+        // a mask that is not the current EXEC (its bits may belong to absent lanes)
+        "[w64] v_mbcnt_lo_u32_b32 v1, s4, 0",
+        // a high count of the low dword
+        "[w64] v_mbcnt_hi_u32_b32 v1, s18, 0",
+    ] {
+        let lines = [
+            "[w64] v_cmp_lt_u32 vcc, 3, v0",
+            "[w64] s_and_b64 s[4:5], vcc, exec",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "s_cbranch_execz 4",
+            "[w64] s_mov_b64 s[18:19], exec",
+            line,
+            "[w64] s_mov_b64 exec, s[2:3]",
+        ];
+        let (f, s) = wave_ok(&lines);
+        assert!(
+            s.masks.lanes.values().all(|u| *u != LaneUse::Rank),
+            "{line}"
+        );
+        for host in [32, 64] {
+            assert!(crate::shader::io::refuse_wave(&f, &s, host, false).is_err());
+        }
+    }
+}
+
 #[test]
 fn mbcnt_exec_rank_and_numeric_count_share_logical_console_indices() {
     let lines = [
@@ -652,7 +742,7 @@ fn mbcnt_emitted_exec_rank_matches_console_order_on_full_subgroup32() {
     }
     let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = Gpu::new().unwrap();
-    if let Err(e) = gpu.subgroups.full_wave32_size() {
+    if let Err(e) = gpu.subgroups.full_size(32) {
         eprintln!("full subgroup32 execution unavailable: {e}");
         return;
     }
@@ -710,6 +800,80 @@ fn mbcnt_emitted_exec_rank_matches_console_order_on_full_subgroup32() {
                 .count() as u32;
             let want = if physical as u32 >= first {
                 (u32::MAX - 3).wrapping_add(before)
+            } else {
+                0
+            };
+            assert_eq!(
+                row[rank], want,
+                "physical {physical}, console {}, first {first}",
+                row[lane]
+            );
+        }
+    }
+}
+
+#[test]
+fn mbcnt_emitted_wave64_exec_rank_matches_console_order_on_full_subgroup64() {
+    if !gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new().unwrap();
+    if let Err(e) = gpu.subgroups.full_size(64) {
+        eprintln!("full subgroup64 execution unavailable: {e}");
+        return;
+    }
+    let lines = [
+        "v_mov_b32_e32 v1, 0",
+        "v_mbcnt_lo_u32_b32 v5, -1, 0",
+        "[w64] v_mbcnt_hi_u32_b32 v5, -1, v5",
+        "s_mov_b32 s0, 0",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "s_cbranch_execz 8",
+        "[w64] s_mov_b64 s[18:19], exec",
+        "[w64] v_mbcnt_lo_u32_b32 v1, s18, s0",
+        "[w64] v_mbcnt_hi_u32_b32 v1, s19, v1",
+        "s_add_u32 s0, s0, 1",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -8",
+        "[w64] s_mov_b64 exec, s[2:3]",
+    ];
+    let (f, s) = rank64_ok(&lines);
+    let p = translate_wave(&f, &s, 64).unwrap();
+    let rank = p
+        .outputs
+        .iter()
+        .position(|o| *o == (Reg::V(1), false))
+        .unwrap();
+    let lane = p
+        .outputs
+        .iter()
+        .position(|o| *o == (Reg::V(5), false))
+        .unwrap();
+    let run = gpu
+        .load_full_wave64(&p.words, 64 * p.inputs.len(), 64 * p.outputs.len())
+        .unwrap();
+    for first in [4u32, 17, 33, 63, 64] {
+        let mut inputs = Vec::new();
+        for physical in 0..64 {
+            for reg in &p.inputs {
+                inputs.push(u32::from(*reg == Reg::V(0) && physical >= first) * 10);
+            }
+        }
+        let out = run.go(&inputs).unwrap();
+        let rows: Vec<_> = out.chunks(p.outputs.len()).collect();
+        let mut ids: Vec<_> = rows.iter().map(|r| r[lane]).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..64).collect::<Vec<_>>());
+        for (physical, row) in rows.iter().enumerate() {
+            let before = rows
+                .iter()
+                .enumerate()
+                .filter(|(k, other)| *k as u32 >= first && other[lane] < row[lane])
+                .count() as u32;
+            let want = if physical as u32 >= first {
+                3 + before
             } else {
                 0
             };

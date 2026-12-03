@@ -696,7 +696,12 @@ fn interp_wave(
                                 .position(|b| *b)
                                 .map_or(u32::MAX, |p| p as u32),
                             LaneUse::Rank => {
-                                vals[n].wrapping_add((g0..n).filter(|&k| bits[k]).count() as u32)
+                                // wave64: the low count sees lanes 0..32, the high one 32..64
+                                let hi = i.instr.name() == "v_mbcnt_hi_u32_b32";
+                                let half = |k: usize| f.wave32 || (k - g0 >= 32) == hi;
+                                vals[n].wrapping_add(
+                                    (g0..n).filter(|&k| bits[k] && half(k)).count() as u32,
+                                )
                             }
                             _ => {
                                 // the lane operand is a host lane of the group
@@ -2435,6 +2440,14 @@ fn half_precision_conversions() {
         &["v_fma_mix_f32 v3, v0, v1, v2 op_sel:[1,0,0] op_sel_hi:[1,0,0]"],
         &[(three(0x4000_3c00, f(3.0), f(4.0)), one(f(10.0)))],
     );
+    // an inline float constant read as f16 is the f16 value (0x4000), not the low half of the
+    // f32 bits (0), in either half: 3.0 * 2.0 + 1.0
+    for text in [
+        "v_fma_mix_f32 v3, v0, 2.0, v2 op_sel_hi:[0,1,0]",
+        "v_fma_mix_f32 v3, v0, 2.0, v2 op_sel:[0,1,0] op_sel_hi:[0,1,0]",
+    ] {
+        check(&[text], &[(three(f(3.0), 0, f(1.0)), one(f(7.0)))]);
+    }
     // the low or high half of the destination takes the f16 result; the other half stays
     let old = |v: u32| -> Io {
         Box::leak(Box::new([
@@ -6458,11 +6471,12 @@ pub(crate) mod stage {
         const OP_SIZE_LOD: u32 = 103;
         const OP_SIZE: u32 = 104;
         const OP_LEVELS: u32 = 106;
-        // (form, components the size query returns): the extents past the dimension's own read 1
+        // (form, components the size query returns): the extents past the dimension's own read
+        // 1; a 1D texture is a 2D image of one row, whose height is not read
         for (line, comps) in [
             (
                 "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_1D",
-                1,
+                2,
             ),
             (
                 "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -7969,6 +7983,128 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_lane_count_of_an_entry_mask_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        let region = |inner: &[&'static str]| {
+            let mut lines = vec![
+                "[w64] v_cmp_eq_u32 vcc, 0, v0",
+                "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            ];
+            lines.push(if inner.is_empty() {
+                "s_cbranch_execz 3"
+            } else {
+                "s_cbranch_execz 4"
+            });
+            lines.push(SAMPLE_2D);
+            lines.extend(inner);
+            lines.push("[w64] s_bcnt1_i32_b64 s20, vcc");
+            lines.push("[w64] s_mov_b64 exec, s[10:11]");
+            cs_implicit_sample([4, 4, 1], &lines)
+        };
+        // the mask was fixed before the region: every invocation counts its own bit
+        let t = io::translate_stage_on(&region(&[]), &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        // a mask rebuilt inside the region would read the region's EXEC
+        let p = region(&["[w64] v_cmp_eq_u32 vcc, 0, v0"]);
+        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op);
+                assert!(u.op.contains("BallotCount"), "{}", u.op);
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+    }
+
+    #[test]
+    fn a_waterfall_or_an_exec_count_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        let wide = |inner: &[&'static str], skip: &'static str| {
+            let mut lines = vec![
+                "v_mov_b32 v18, 0",
+                "[w64] v_cmp_eq_u32 vcc, 0, v0",
+                "[w64] s_and_saveexec_b64 s[10:11], vcc",
+                skip,
+                SAMPLE_2D,
+            ];
+            lines.extend(inner);
+            lines.push("[w64] s_mov_b64 exec, s[10:11]");
+            let p = cs_implicit_sample([4, 4, 1], &lines);
+            let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+            validate(&t.words);
+        };
+        // each invocation runs the loop body once: its own value is the lane it reads
+        wide(
+            &[
+                "[w64] s_mov_b64 s[12:13], exec",
+                "v_readfirstlane_b32 s20, v0",
+                "[w64] v_cmpx_eq_u32 s20, v0",
+                "v_mov_b32 v9, s20",
+                "[w64] s_andn2_wrexec_b64 s[12:13], s[12:13]",
+                "s_cbranch_execnz -5",
+            ],
+            "s_cbranch_execz 8",
+        );
+        // in a wide region EXEC is the invocation's console bit: the count is exact
+        wide(&["[w64] s_bcnt1_i32_b64 s20, exec"], "s_cbranch_execz 3");
+    }
+
+    #[test]
+    fn a_vote_over_the_first_active_lane_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        let vote = |lane: &'static str| {
+            let lines = vec![
+                "[w64] v_cmp_eq_u32 vcc, 0, v0",
+                "[w64] s_and_saveexec_b64 s[10:11], vcc",
+                "s_cbranch_execz 10",
+                SAMPLE_2D,
+                "[w64] s_and_b64 s[0:1], s[10:11], exec",
+                "[w64] s_ff1_i32_b64 s2, s[0:1]",
+                lane,
+                "[w64] v_cmp_eq_u32 vcc, s2, v0",
+                "[w64] s_and_b64 s[0:1], s[10:11], exec",
+                "[w64] s_and_b64 s[0:1], vcc, s[0:1]",
+                "[w64] s_bcnt1_i32_b64 s4, s[0:1]",
+                "[w64] s_mov_b64 exec, s[10:11]",
+            ];
+            io::translate_stage_on(
+                &cs_implicit_sample([4, 4, 1], &lines),
+                &[],
+                None,
+                64,
+                Host::default(),
+            )
+        };
+        // the lane is the first one the mask sets: an invocation EXEC has, and an empty mask
+        // clears every bit of the count
+        validate(&vote("v_readlane_b32 s2, v0, s2").unwrap().words);
+        // a constant lane may be one EXEC leaves out
+        match vote("v_readlane_b32 s2, v0, 5") {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op)
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+    }
+
+    #[test]
+    fn a_quad_swizzle_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        // the swizzle selects every source the console's EXEC leaves out as 0 before it
+        // shuffles, so the invocations of the wide region give the console's result
+        let lines = [
+            "[w64] v_cmp_eq_u32 vcc, 0, v0",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 4",
+            SAMPLE_2D,
+            "ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,0,3,2)",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ];
+        let p = cs_implicit_sample([4, 4, 1], &lines);
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+    }
+
+    #[test]
     fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
         use crate::shader::spirv::Host;
         let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {
@@ -8194,7 +8330,7 @@ pub(crate) mod stage {
             let p = cs_blob(&lines, &spec);
             let t = io::translate_stage(&p, &[], None, 32).unwrap();
             validate(&t.words);
-            assert!(t.full_subgroups);
+            assert_eq!(t.full_subgroups, 32);
             assert_eq!(
                 count(&t.words, BUILT_IN, &[spirv::BuiltIn::SubgroupId as u32]),
                 1
@@ -8225,10 +8361,11 @@ pub(crate) mod stage {
             spec.flags |= 0x20;
             assert!(io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).is_err());
         }
-        assert!(
-            !io::translate_stage(&cs_wave32_ids(), &[], None, 32)
+        assert_eq!(
+            io::translate_stage(&cs_wave32_ids(), &[], None, 32)
                 .unwrap()
-                .full_subgroups
+                .full_subgroups,
+            0
         );
     }
 
@@ -8378,6 +8515,42 @@ pub(crate) mod stage {
             .map(|i| i.1[0])
             .collect();
         assert!(caps.contains(&55) && caps.contains(&56));
+    }
+
+    #[test]
+    fn a_one_dimensional_image_load_fetches_row_0_of_a_2d_image() {
+        // the host makes a 1D texture a 2D image of one row: a 1D-typed access to it would read
+        // a view of another type (zeros on RADV), so the fetch is 2D at (x, 0)
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_1D unorm",
+            "s_waitcnt vmcnt(0)",
+            "v_mov_b32 v6, 0",
+            "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        validate(&t.words);
+        let all = insts(&t.words);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        // OpTypeImage: result, sampled type, Dim (0 is 1D), ...; no Image1D / Sampled1D
+        assert!(all.iter().filter(|i| i.0 == 25).all(|i| i.1[2] != 0));
+        assert!(!all.iter().any(|i| i.0 == 17 && matches!(i.1[0], 43 | 44)));
+        // the fetch's coordinate is a vector of two
+        let fetch = all.iter().find(|i| i.0 == OP_IMAGE_FETCH).unwrap();
+        let coord = fetch.1[3];
+        let built = all
+            .iter()
+            .find(|i| i.0 == 80 && i.1[1] == coord)
+            .expect("the coordinate is built");
+        assert_eq!(built.1.len(), 4);
     }
 
     /// One sixteen-dword table load holds two image descriptors: the SRV at table dword 0 and
@@ -13048,6 +13221,43 @@ fn ds_swizzles_after_the_join_with_the_entry_exec_restored_are_supported() {
             }
         }
     }
+}
+
+#[test]
+fn ds_swizzles_after_a_long_chain_of_restored_regions_are_supported() {
+    // A packing sequence opens and closes many lane-wise regions in a row; each restore reads
+    // the EXEC its saveexec saved, so the chain back to the entry EXEC is long but acyclic.
+    let mut lines = vec![
+        "v_add_nc_u32 v3, 100, v0",
+        "v_mov_b32 v2, 1",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    ];
+    for _ in 0..6 {
+        lines.extend([
+            "[w64] s_and_saveexec_b64 s[8:9], vcc",
+            "s_cbranch_execz 2",
+            "v_mov_b32 v2, 0",
+            "s_add_u32 s0, s0, 1",
+            "[w64] s_mov_b64 exec, s[8:9]",
+        ]);
+    }
+    lines.push("ds_swizzle_b32 v1, v3 offset:8223");
+    let (fun, st) = wave_ok(&lines);
+    assert!(matches!(
+        lane_uses(&lines).last(),
+        Some(LaneUse::Swizzle { .. })
+    ));
+    let mut exchanged = st.clone();
+    exchanged.exchange = crate::shader::io::refuse_wave(&fun, &st, 32, false).unwrap();
+    validate(&translate_wave(&fun, &exchanged, 128).unwrap().words);
+    // a chain broken by an unrelated write is still refused
+    let mut broken = lines.clone();
+    broken.insert(broken.len() - 1, "[w64] s_mov_b64 s[8:9], 0");
+    broken.insert(broken.len() - 1, "[w64] s_mov_b64 exec, s[8:9]");
+    assert_eq!(
+        first_cross_lane(&broken),
+        "ds_swizzle_b32 (source lanes under per-lane control flow are not proved)"
+    );
 }
 
 #[test]

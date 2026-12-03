@@ -357,6 +357,20 @@ fn high_is_zero(f: &Func, s: Src, depth: u32) -> bool {
     }
 }
 
+/// `v_readfirstlane` the lane analysis proves a copy, or the lane's own value in a waterfall.
+fn lane_copy(i: &Inst, lanes: &HashMap<usize, LaneUse>) -> bool {
+    is_copy(i)
+        || (i.instr.name() == "v_readfirstlane_b32"
+            && matches!(
+                lanes.get(&i.instr.at),
+                Some(LaneUse::Copy | LaneUse::Waterfall)
+            ))
+        || (i.instr.name() == "v_mov_b32"
+            && i.instr.sdwa.is_none()
+            && i.instr.dpp.is_none()
+            && i.instr.mods == Default::default())
+}
+
 fn is_copy(i: &Inst) -> bool {
     matches!(i.instr.name(), "s_mov_b32" | "s_mov_b64")
 }
@@ -472,7 +486,7 @@ fn descriptor_roles(
                 .for_each(|(_, s)| push(*s)),
             ValDef::Inst { block, index } => {
                 let i = &f.blocks[block].insts[index];
-                if is_copy(i) || matches!(lanes.get(&i.instr.at), Some(LaneUse::Copy)) {
+                if lane_copy(i, lanes) || matches!(lanes.get(&i.instr.at), Some(LaneUse::Copy)) {
                     if let Some(k) = i.dsts.iter().position(|d| d.1 == v) {
                         if let Some(s) = i.srcs.first().and_then(|srcs| srcs.get(k)) {
                             push(*s);
@@ -672,22 +686,143 @@ fn bit_inputs(i: &Inst, result: u32) -> Option<Vec<u32>> {
     Some(pair.to_vec())
 }
 
+/// Follow plain copies (`v_mov_b32`, `s_mov_b32`, `s_mov_b64`) back to the value they hold.
+fn copy_root(mut v: Val, defs: &HashMap<Val, (&Inst, usize)>) -> Val {
+    for _ in 0..64 {
+        let Some(&(d, k)) = defs.get(&v) else {
+            break;
+        };
+        let simple =
+            d.instr.sdwa.is_none() && d.instr.dpp.is_none() && d.instr.mods == Default::default();
+        let name = d.instr.name();
+        let step = match (simple, name, d.srcs.as_slice()) {
+            (true, "v_mov_b32" | "s_mov_b32", [s]) => s.first(),
+            (true, "s_mov_b64", [s]) => s.get(k),
+            _ => None,
+        };
+        match step {
+            Some(Src::Val(n)) => v = *n,
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Dword `k` of an integer equality compare whose two operands are a value and a
+/// `v_readfirstlane` of that same value, in a waterfall or of a value every lane holds. Both
+/// sides are then equal in every lane whatever the bits are: the compare reads none of them.
+fn self_compared(
+    i: &Inst,
+    k: usize,
+    defs: &HashMap<Val, (&Inst, usize)>,
+    lanes: &HashMap<usize, LaneUse>,
+) -> bool {
+    let name = i.instr.name();
+    let eq = ["v_cmp_eq_", "v_cmp_ne_", "v_cmpx_eq_", "v_cmpx_ne_"]
+        .iter()
+        .any(|p| {
+            name.strip_prefix(p)
+                .is_some_and(|t| matches!(t, "u32" | "i32" | "u64" | "i64"))
+        });
+    if !eq
+        || i.instr.sdwa.is_some()
+        || i.instr.dpp.is_some()
+        || i.instr.mods != Default::default()
+        || i.srcs.len() != 2
+    {
+        return false;
+    }
+    let (Some(Src::Val(a)), Some(Src::Val(b))) = (i.srcs[0].get(k), i.srcs[1].get(k)) else {
+        return false;
+    };
+    let fed_by = |r: Val, x: Val| {
+        let Some(&(d, _)) = defs.get(&r) else {
+            return false;
+        };
+        d.instr.name() == "v_readfirstlane_b32"
+            && matches!(
+                lanes.get(&d.instr.at),
+                Some(LaneUse::Copy | LaneUse::Waterfall)
+            )
+            && matches!(d.srcs.first().and_then(|s| s.first()),
+                Some(Src::Val(y)) if copy_root(*y, defs) == copy_root(x, defs))
+    };
+    // The lane value may itself reach the compare through copies.
+    let (ra, rb) = (copy_root(*a, defs), copy_root(*b, defs));
+    fed_by(ra, rb) || fed_by(rb, ra)
+}
+
 /// A backwards bit-demand fixed point. Only shader-local analysis data is retained, and
 /// every value's mask grows monotonically (at most 32 bits). Copies, agreeing or mixed
 /// phis, and spills all transfer demand, including cycles; unused joins need no bytes.
+/// A vector write whose only use of the old value of its destination is the select of the
+/// lanes a guard turns off.
+fn plain_write(i: &Inst, lanes: &HashMap<usize, LaneUse>) -> bool {
+    (matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Ds)
+        || (i.instr.enc == Enc::Mimg && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)))
+        && i.instr.sdwa.is_none()
+        && i.instr.dpp.is_none()
+        && i.instr.mods == Default::default()
+        && match lanes.get(&i.instr.at) {
+            None => true,
+            Some(LaneUse::Quad { .. }) => i.instr.name() == "ds_swizzle_b32",
+            _ => false,
+        }
+        && !["16", "pk"].iter().any(|t| i.instr.name().contains(t))
+}
+
+fn exec_words(i: &Inst) -> Vec<(Reg, Src)> {
+    i.imps
+        .iter()
+        .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+        .copied()
+        .collect()
+}
+
+/// `i` reads `s` only in the lanes the write that defined it ran in: both run under the same
+/// EXEC value (every word of it), and `i` reads no other lane than its own.
+fn same_lanes(
+    i: &Inst,
+    s: &Src,
+    defs: &HashMap<Val, (&Inst, usize)>,
+    lanes: &HashMap<usize, LaneUse>,
+) -> bool {
+    let Src::Val(v) = s else { return false };
+    let Some(&(d, _)) = defs.get(v) else {
+        return false;
+    };
+    let e = exec_words(i);
+    !e.is_empty()
+        && matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc)
+        && i.instr.dpp.is_none()
+        && !lanes.contains_key(&i.instr.at)
+        && exec_words(d) == e
+}
+
+#[allow(clippy::too_many_arguments)]
 fn numeric_demand(
     f: &Func,
     loaded: &HashSet<Val>,
     lanes: &HashMap<usize, LaneUse>,
+    guards: &[Vec<Guard>],
+    cooperative: bool,
     slot_flow: &HashMap<Val, Vec<Src>>,
     image_words: &HashMap<Val, u32>,
     constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
+    // the bits read in lanes the defining write did not run in (`demand` has them all)
+    let mut outer: HashMap<Val, u32> = HashMap::default();
+    let defs: HashMap<Val, (&Inst, usize)> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .flat_map(|i| i.dsts.iter().enumerate().map(move |(k, d)| (d.1, (i, k))))
+        .collect();
     loop {
         let mut changed = false;
         let mut next = Vec::new();
-        for blk in &f.blocks {
+        for (b, blk) in f.blocks.iter().enumerate() {
             for p in &blk.phis {
                 let mask = demand.get(&p.dst).copied().unwrap_or(0);
                 // A word of a loaded image or sampler descriptor that joins a value the code
@@ -709,13 +844,15 @@ fn numeric_demand(
                         && !constants.contains(v))
                     });
                 next.extend(p.args.iter().map(|(_, s)| match s {
-                    Src::Val(v) if mixed => {
-                        (*s, mask & image_words.get(v).copied().unwrap_or(u32::MAX))
-                    }
-                    _ => (*s, mask),
+                    Src::Val(v) if mixed => (
+                        *s,
+                        mask & image_words.get(v).copied().unwrap_or(u32::MAX),
+                        false,
+                    ),
+                    _ => (*s, mask, false),
                 }));
             }
-            for i in &blk.insts {
+            for (k, i) in blk.insts.iter().enumerate() {
                 if matches!(
                     lanes.get(&i.instr.at),
                     Some(LaneUse::SlotWrite { .. } | LaneUse::SlotRead { .. })
@@ -754,38 +891,64 @@ fn numeric_demand(
                                 .and_then(|d| demand.get(&d.1))
                                 .copied()
                                 .unwrap_or(0);
-                            next.push((*s, mask));
+                            next.push((*s, mask, false));
                         }
                     } else {
                         let mask = masks.as_ref().map_or(u32::MAX, |m| m[j]);
-                        next.extend(srcs.iter().map(|s| (*s, mask)));
+                        next.extend(srcs.iter().enumerate().filter_map(|(k, s)| {
+                            let same = masks.is_none() && self_compared(i, k, &defs, lanes);
+                            let local = same_lanes(i, s, &defs, lanes);
+                            (!same).then_some((*s, mask, local))
+                        }));
                     }
                 }
                 // A masked vector write may preserve its old value. Other implicit
                 // operands (EXEC, carry, condition) conservatively consume all bits.
+                // The emitter selects the old value of a plain vector write only in the lanes
+                // an `Active` guard (or a cooperative program) turns off.
+                let old_unused =
+                    guards[b][k] != Guard::Active && !cooperative && plain_write(i, lanes);
+                // An `Active` write replaces the old value in its own lanes: the old value is
+                // read only where the result is read outside them.
+                let replaced =
+                    guards[b][k] == Guard::Active && !cooperative && plain_write(i, lanes);
                 for (reg, s) in &i.imps {
+                    let is_dst = i.dsts.iter().any(|d| d.0 == *reg);
+                    if old_unused && is_dst {
+                        continue;
+                    }
                     let mask = i
                         .dsts
                         .iter()
                         .find(|d| d.0 == *reg)
-                        .map(|d| demand.get(&d.1).copied().unwrap_or(0))
+                        .map(|d| {
+                            let m = if replaced { &outer } else { &demand };
+                            m.get(&d.1).copied().unwrap_or(0)
+                        })
                         .unwrap_or(u32::MAX);
-                    next.push((*s, mask));
+                    next.push((*s, mask, false));
                 }
             }
             if let Term::Branch { cond, .. } = &blk.term {
-                next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX)));
+                next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX, false)));
             }
         }
         for (dst, writes) in slot_flow {
             let mask = demand.get(dst).copied().unwrap_or(0);
-            next.extend(writes.iter().map(|s| (*s, mask)));
+            next.extend(writes.iter().map(|s| (*s, mask, false)));
         }
-        for (s, mask) in next {
+        for (s, mask, local) in next {
             if mask == 0 {
                 continue;
             }
             if let Src::Val(v) = s {
+                if !local {
+                    let o = outer.entry(v).or_default();
+                    if mask & !*o != 0 {
+                        *o |= mask;
+                        changed = true;
+                    }
+                }
                 let bits = demand.entry(v).or_default();
                 if mask & !*bits != 0 {
                     *bits |= mask;
@@ -803,6 +966,8 @@ pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     io: &StageIo,
     lanes: &HashMap<usize, LaneUse>,
+    guards: &[Vec<Guard>],
+    cooperative: bool,
     code: &super::code_data::CodeValues,
 ) -> Result<Analysis, SpirvError> {
     let (tables, spill) = (io.tables(), io.spill());
@@ -897,7 +1062,7 @@ pub(in crate::shader::spirv) fn analyze(
                 flow.insert(p.dst, p.args.iter().map(|(_, s)| *s).collect());
             }
         }
-        for i in blk.insts.iter().filter(|i| is_copy(i)) {
+        for i in blk.insts.iter().filter(|i| lane_copy(i, lanes)) {
             for (j, (reg, val)) in i.dsts.iter().enumerate() {
                 if *reg != Reg::Scc {
                     if let Some(s) = i.srcs.first().and_then(|s| s.get(j)) {
@@ -987,7 +1152,16 @@ pub(in crate::shader::spirv) fn analyze(
     let mut seeds = a.loaded.clone();
     let demand = loop {
         a.loaded = index_closure(&seeds, &flow);
-        let demand = numeric_demand(f, &a.loaded, lanes, &slot_flow, &image_words, &constants);
+        let demand = numeric_demand(
+            f,
+            &a.loaded,
+            lanes,
+            guards,
+            cooperative,
+            &slot_flow,
+            &image_words,
+            &constants,
+        );
         let mut grew = false;
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {
@@ -2538,14 +2712,24 @@ impl<'a> Tr<'a> {
 
     /// The `Dim` and arrayed flag of a MIMG dimension, and its coordinate count.
     fn image_dim(dim: u8) -> Option<(u32, u32, u32)> {
-        // (SPIR-V Dim, arrayed, coordinates the address holds)
+        // (SPIR-V Dim, arrayed, coordinates the address holds). The host makes every
+        // non-volume texture a 2D Vulkan image, so a 1D view is never a 1D Vulkan view: a 1D
+        // access reads row 0 of a 2D image (`pad_1d` gives it y = 0).
         match dim {
-            0 => Some((0, 0, 1)),
+            0 => Some((1, 0, 1)),
             1 => Some((1, 0, 2)),
             2 => Some((2, 0, 3)),
             3 => Some((3, 0, 3)),
             5 => Some((1, 1, 3)),
             _ => None,
+        }
+    }
+
+    /// The components of a 1D access to a texture the host holds as a 2D image of one row:
+    /// `zero` added as y, so the coordinate, gradient or offset has the 2D image's two.
+    fn pad_1d(dim: u8, comps: &mut Vec<u32>, zero: u32) {
+        if dim == 0 {
+            comps.push(zero);
         }
     }
 
@@ -2560,9 +2744,6 @@ impl<'a> Tr<'a> {
             .m
             .capability(Capability::SampledImageArrayNonUniformIndexing);
         self.g.m.capability(Capability::ShaderNonUniform);
-        if d == 0 {
-            self.g.m.capability(Capability::Sampled1D);
-        }
         let tf = self.g.t_f32();
         let img = self
             .g
@@ -2859,9 +3040,9 @@ impl<'a> Tr<'a> {
         };
         let image = self.array_element(var, img, index);
         // the extents the query returns: width, then height or layers, then depth or layers
+        // (a 1D texture is a 2D image of one row)
         let n = match dim {
-            0 => 1,
-            1 | 3 => 2,
+            0 | 1 | 3 => 2,
             _ => 3,
         };
         let tiv = if n == 1 {
@@ -3012,14 +3193,19 @@ impl<'a> Tr<'a> {
                 return refuse(&format!("{name} with a texel offset outside -8..7"));
             }
             let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-            let ks: Vec<u32> = components
+            let mut ks: Vec<u32> = components
                 .into_iter()
                 .map(|x| self.g.m.global(Op::Constant, Some(ti), &[x as u32]))
                 .collect();
-            Some(if n == 1 {
+            let izero = self.g.m.global(Op::Constant, Some(ti), &[0]);
+            Self::pad_1d(m.dim, &mut ks, izero);
+            Some(if ks.len() == 1 {
                 ks[0]
             } else {
-                let tv = self.g.m.global(Op::TypeVector, None, &[ti, n as u32]);
+                let tv = self
+                    .g
+                    .m
+                    .global(Op::TypeVector, None, &[ti, ks.len() as u32]);
                 self.g.m.global(Op::ConstantComposite, Some(tv), &ks)
             })
         } else {
@@ -3126,6 +3312,8 @@ impl<'a> Tr<'a> {
         for k in 0..ncoord {
             cs.push(self.address_f32(addr, m.a16, at_coord, k));
         }
+        let fzero = self.g.fconst(0.0);
+        Self::pad_1d(m.dim, &mut cs, fzero);
         // the level of an array's image takes no layer
         if query && m.dim == 5 {
             cs.pop();
@@ -3189,10 +3377,15 @@ impl<'a> Tr<'a> {
                 for k in 0..ngrad {
                     comps.push(self.address_f32(addr, g16, at_grad + j * grad_words, k));
                 }
-                *v = if ngrad == 1 {
+                let fzero = self.g.fconst(0.0);
+                Self::pad_1d(m.dim, &mut comps, fzero);
+                *v = if comps.len() == 1 {
                     comps[0]
                 } else {
-                    let tv = self.g.m.global(Op::TypeVector, None, &[tf, ngrad as u32]);
+                    let tv = self
+                        .g
+                        .m
+                        .global(Op::TypeVector, None, &[tf, comps.len() as u32]);
                     self.g.op(Op::CompositeConstruct, tv, &comps)
                 };
             }
@@ -3404,9 +3597,6 @@ impl<'a> Tr<'a> {
         ] {
             self.g.m.capability(cap);
         }
-        if d == 0 {
-            self.g.m.capability(Capability::Image1D);
-        }
         let tf = self.g.t_f32();
         // sampled 2 (storage), format Unknown
         let img = self
@@ -3544,12 +3734,17 @@ impl<'a> Tr<'a> {
                 w
             });
         }
-        let coord = if ncoord == 1 {
-            comps[0]
+        let mut cs = comps[..ncoord as usize].to_vec();
+        let zero = self.g.k(0);
+        Self::pad_1d(dim, &mut cs, zero);
+        let coord = if cs.len() == 1 {
+            cs[0]
         } else {
-            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
-            self.g
-                .op(Op::CompositeConstruct, tv, &comps[..ncoord as usize])
+            let tv = self
+                .g
+                .m
+                .global(Op::TypeVector, None, &[tu, cs.len() as u32]);
+            self.g.op(Op::CompositeConstruct, tv, &cs)
         };
         let index = self.bits_of(c.srcs[ns - 1][0]);
         self.non_uniform(index);
@@ -3767,9 +3962,6 @@ impl<'a> Tr<'a> {
         ] {
             self.g.m.capability(cap);
         }
-        if d == 0 {
-            self.g.m.capability(Capability::Image1D);
-        }
         let tu = self.g.t_u32();
         // sampled 2 (storage), format R32ui (33)
         let img = self
@@ -3804,9 +3996,6 @@ impl<'a> Tr<'a> {
             self.g.m.capability(cap);
         }
         self.g.m.extension("SPV_EXT_shader_image_int64");
-        if d == 0 {
-            self.g.m.capability(Capability::Image1D);
-        }
         let t = self.t64();
         // sampled 2 (storage), format R64ui (40)
         let img = self
@@ -3908,10 +4097,15 @@ impl<'a> Tr<'a> {
                 w
             });
         }
-        let coord = if ncoord == 1 {
+        let zero = self.g.k(0);
+        Self::pad_1d(dim, &mut comps, zero);
+        let coord = if comps.len() == 1 {
             comps[0]
         } else {
-            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
+            let tv = self
+                .g
+                .m
+                .global(Op::TypeVector, None, &[tu, comps.len() as u32]);
             self.g.op(Op::CompositeConstruct, tv, &comps)
         };
         let data: Vec<u32> = c.srcs[0].iter().map(|&d| self.bits_of(d)).collect();

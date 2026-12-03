@@ -3166,21 +3166,28 @@ Divergent wave64 counts retain their exact structuring classification, while the
 stage convergence gate refuses an unproved exchange. A high count is never
 silently dropped. Modifiers and missing console lane indices also stay refused.
 
-The wave32 current-EXEC fallback, `LaneUse::Rank`, uses an exclusive subgroup
+The current-EXEC fallback, `LaneUse::Rank`, uses an exclusive subgroup
 ballot count plus the numeric accumulator. Such compute stages assign logical
-invocation index `SubgroupId * 32 + SubgroupLocalInvocationId`, deriving all
-thread x/y/z inputs and console indices from it. This permutes physical
-invocations without changing any logical thread's work, and makes console waves
+invocation index `SubgroupId * W + SubgroupLocalInvocationId` (W is the console wave,
+32 or 64), deriving all thread x/y/z inputs and console indices from it. This permutes
+physical invocations without changing any logical thread's work, and makes console waves
 exactly the host subgroups in console order. Scalar mask branches retain wave-wide
 votes, so the ballot sees every EXEC bit. Arbitrary predicate masks, saved EXEC
 values and mask accumulators cannot use this fallback: their bits may belong to
 invocations absent from the branch. Numeric accumulators wrap as usual.
+The mask operand is EXEC itself or a plain copy of it taken under the same EXEC value
+(`s_mov_b64 s[18:19], exec`, as a waterfall loop does).
+A wave32 count is `v_mbcnt_lo`. A wave64 count is the pair: `v_mbcnt_lo` ranks the lane among
+the active lanes below it in the low 32 lanes (all of them for a high lane) and
+`v_mbcnt_hi` among those in the high 32 (none for a low lane), each by a ballot masked to
+its half, so a lone `lo` or `hi` stays exact. A high count of the low dword stays refused.
 
-The launch gate requires a compute local size X divisible by 32 and a host subgroup
-of 32. The translated stage carries a `full_subgroups` contract through the
-persistent translation cache (format 2). The Vulkan backend enables
-`computeFullSubgroups`, requests `REQUIRE_FULL_SUBGROUPS`, and requests size 32
-where size control is available. `shaderMaximalReconvergence` must also be enabled
+The launch gate requires a compute local size X divisible by W and a host subgroup
+of W. The translated stage carries a `full_subgroups` width (0, 32 or 64) through the
+persistent translation cache (format 3). The Vulkan backend enables
+`computeFullSubgroups`, requests `REQUIRE_FULL_SUBGROUPS`, and requests size W
+where size control is available (a wave64 stage retries on 64 when the host default
+is narrower). `shaderMaximalReconvergence` must also be enabled
 so every subgroup lane rejoins after predicated vector writes. Missing features
 or an unavailable size are explicit pipeline refusals. Vertex/pixel and mesh stages cannot use the fallback.
 The layout adds no workgroup array or per-invocation stored copy. This follows the

@@ -158,7 +158,7 @@ impl Gpu {
     }
 
     pub fn load(&self, words: &[u32], n_in: usize, n_out: usize) -> Result<Run<'_>, String> {
-        self.load_subgroups(words, n_in, n_out, false)
+        self.load_subgroups(words, n_in, n_out, 0)
     }
 
     pub fn load_full_wave32(
@@ -167,7 +167,16 @@ impl Gpu {
         n_in: usize,
         n_out: usize,
     ) -> Result<Run<'_>, String> {
-        self.load_subgroups(words, n_in, n_out, true)
+        self.load_subgroups(words, n_in, n_out, 32)
+    }
+
+    pub fn load_full_wave64(
+        &self,
+        words: &[u32],
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<Run<'_>, String> {
+        self.load_subgroups(words, n_in, n_out, 64)
     }
 
     fn load_subgroups(
@@ -175,10 +184,11 @@ impl Gpu {
         words: &[u32],
         n_in: usize,
         n_out: usize,
-        full: bool,
+        width: u32,
     ) -> Result<Run<'_>, String> {
+        let full = width != 0;
         let required = if full {
-            self.subgroups.full_wave32_size()?
+            self.subgroups.full_size(width)?
         } else {
             0
         };
