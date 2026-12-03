@@ -357,6 +357,20 @@ fn high_is_zero(f: &Func, s: Src, depth: u32) -> bool {
     }
 }
 
+/// `v_readfirstlane` the lane analysis proves a copy, or the lane's own value in a waterfall.
+fn lane_copy(i: &Inst, lanes: &HashMap<usize, LaneUse>) -> bool {
+    is_copy(i)
+        || (i.instr.name() == "v_readfirstlane_b32"
+            && matches!(
+                lanes.get(&i.instr.at),
+                Some(LaneUse::Copy | LaneUse::Waterfall)
+            ))
+        || (i.instr.name() == "v_mov_b32"
+            && i.instr.sdwa.is_none()
+            && i.instr.dpp.is_none()
+            && i.instr.mods == Default::default())
+}
+
 fn is_copy(i: &Inst) -> bool {
     matches!(i.instr.name(), "s_mov_b32" | "s_mov_b64")
 }
@@ -474,7 +488,7 @@ fn descriptor_roles(
                 .for_each(|(_, s)| push(*s)),
             ValDef::Inst { block, index } => {
                 let i = &f.blocks[block].insts[index];
-                if is_copy(i) || matches!(lanes.get(&i.instr.at), Some(LaneUse::Copy)) {
+                if lane_copy(i, lanes) || matches!(lanes.get(&i.instr.at), Some(LaneUse::Copy)) {
                     if let Some(k) = i.dsts.iter().position(|d| d.1 == v) {
                         if let Some(s) = i.srcs.first().and_then(|srcs| srcs.get(k)) {
                             push(*s);
@@ -602,6 +616,72 @@ fn bit_inputs(i: &Inst, result: u32) -> Option<Vec<u32>> {
     Some(pair.to_vec())
 }
 
+/// Follow plain copies (`v_mov_b32`, `s_mov_b32`, `s_mov_b64`) back to the value they hold.
+fn copy_root(mut v: Val, defs: &HashMap<Val, (&Inst, usize)>) -> Val {
+    for _ in 0..64 {
+        let Some(&(d, k)) = defs.get(&v) else {
+            break;
+        };
+        let simple =
+            d.instr.sdwa.is_none() && d.instr.dpp.is_none() && d.instr.mods == Default::default();
+        let name = d.instr.name();
+        let step = match (simple, name, d.srcs.as_slice()) {
+            (true, "v_mov_b32" | "s_mov_b32", [s]) => s.first(),
+            (true, "s_mov_b64", [s]) => s.get(k),
+            _ => None,
+        };
+        match step {
+            Some(Src::Val(n)) => v = *n,
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Dword `k` of an integer equality compare whose two operands are a value and a
+/// `v_readfirstlane` of that same value, in a waterfall or of a value every lane holds. Both
+/// sides are then equal in every lane whatever the bits are: the compare reads none of them.
+fn self_compared(
+    i: &Inst,
+    k: usize,
+    defs: &HashMap<Val, (&Inst, usize)>,
+    lanes: &HashMap<usize, LaneUse>,
+) -> bool {
+    let name = i.instr.name();
+    let eq = ["v_cmp_eq_", "v_cmp_ne_", "v_cmpx_eq_", "v_cmpx_ne_"]
+        .iter()
+        .any(|p| {
+            name.strip_prefix(p)
+                .is_some_and(|t| matches!(t, "u32" | "i32" | "u64" | "i64"))
+        });
+    if !eq
+        || i.instr.sdwa.is_some()
+        || i.instr.dpp.is_some()
+        || i.instr.mods != Default::default()
+        || i.srcs.len() != 2
+    {
+        return false;
+    }
+    let (Some(Src::Val(a)), Some(Src::Val(b))) = (i.srcs[0].get(k), i.srcs[1].get(k)) else {
+        return false;
+    };
+    let fed_by = |r: Val, x: Val| {
+        let Some(&(d, _)) = defs.get(&r) else {
+            return false;
+        };
+        d.instr.name() == "v_readfirstlane_b32"
+            && matches!(
+                lanes.get(&d.instr.at),
+                Some(LaneUse::Copy | LaneUse::Waterfall)
+            )
+            && matches!(d.srcs.first().and_then(|s| s.first()),
+                Some(Src::Val(y)) if copy_root(*y, defs) == copy_root(x, defs))
+    };
+    // The lane value may itself reach the compare through copies.
+    let (ra, rb) = (copy_root(*a, defs), copy_root(*b, defs));
+    fed_by(ra, rb) || fed_by(rb, ra)
+}
+
 /// A backwards bit-demand fixed point. Only shader-local analysis data is retained, and
 /// every value's mask grows monotonically (at most 32 bits). Copies, agreeing or mixed
 /// phis, and spills all transfer demand, including cycles; unused joins need no bytes.
@@ -615,6 +695,12 @@ fn numeric_demand(
     constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
+    let defs: HashMap<Val, (&Inst, usize)> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .flat_map(|i| i.dsts.iter().enumerate().map(move |(k, d)| (d.1, (i, k))))
+        .collect();
     loop {
         let mut changed = false;
         let mut next = Vec::new();
@@ -689,7 +775,10 @@ fn numeric_demand(
                         }
                     } else {
                         let mask = masks.as_ref().map_or(u32::MAX, |m| m[j]);
-                        next.extend(srcs.iter().map(|s| (*s, mask)));
+                        next.extend(srcs.iter().enumerate().filter_map(|(k, s)| {
+                            let same = masks.is_none() && self_compared(i, k, &defs, lanes);
+                            (!same).then_some((*s, mask))
+                        }));
                     }
                 }
                 // A masked vector write may preserve its old value. Other implicit
@@ -846,7 +935,7 @@ pub(in crate::shader::spirv) fn analyze(
                 flow.insert(p.dst, p.args.iter().map(|(_, s)| *s).collect());
             }
         }
-        for i in blk.insts.iter().filter(|i| is_copy(i)) {
+        for i in blk.insts.iter().filter(|i| lane_copy(i, lanes)) {
             for (j, (reg, val)) in i.dsts.iter().enumerate() {
                 if *reg != Reg::Scc {
                     if let Some(s) = i.srcs.first().and_then(|s| s.get(j)) {

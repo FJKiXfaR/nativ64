@@ -1813,3 +1813,40 @@ ff02147e00800000	v_mov_b32 v10, 0x8000
 08313cf005070640	image_atomic_swap v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
 8502147e	v_mov_b32 v10, 5
 ff02147eff7f0000	v_mov_b32 v10, 0x7fff
+
+# Waterfall over a loaded image descriptor (LLVM gfx1013).
+1002147e	v_mov_b32 v10, s16
+0a05407e	v_readfirstlane_b32 s32, v10
+1102167e	v_mov_b32 v11, s17
+0b05427e	v_readfirstlane_b32 s33, v11
+1202187e	v_mov_b32 v12, s18
+0c05447e	v_readfirstlane_b32 s34, v12
+13021a7e	v_mov_b32 v13, s19
+0d05467e	v_readfirstlane_b32 s35, v13
+14021c7e	v_mov_b32 v14, s20
+0e05487e	v_readfirstlane_b32 s36, v14
+15021e7e	v_mov_b32 v15, s21
+0f054a7e	v_readfirstlane_b32 s37, v15
+1602207e	v_mov_b32 v16, s22
+10054c7e	v_readfirstlane_b32 s38, v16
+1702227e	v_mov_b32 v17, s23
+11054e7e	v_readfirstlane_b32 s39, v17
+04040cf4200000fa	s_load_dwordx8 s[16:23], s[8:9], 0x20
+000418b0	s_movk_i32 s24, 0x400
+ff0399be0000c000	s_mov_b32 s25, 0xc00000
+ff039abe0000f018	s_mov_b32 s26, 0x18f00000
+80039bbe	s_mov_b32 s27, 0
+7e04acbe	[w64] s_mov_b64 s[44:45], exec
+2a6aaa87	[w64] s_and_b64 s[42:43], s[42:43], vcc
+2a24a8be	[w64] s_and_saveexec_b64 s[40:41], s[42:43]
+080f80f00204c800	image_sample v[4:7], v[2:3], s[32:39], s[24:27] dmask:0xf dim:SQ_RSRC_IMG_2D
+7e28fe89	[w64] s_xor_b64 exec, exec, s[40:41]
+2c04febe	[w64] s_mov_b64 exec, s[44:45]
+2a00e2d420140202	[w64] v_cmp_eq_u64 s[42:43], s[32:33], v[10:11]
+2a00e2d420240202	[w64] v_cmp_eq_u64 s[42:43], s[32:33], v[18:19]
+2218c47d	[w64] v_cmp_eq_u64 vcc, s[34:35], v[12:13]
+241cc47d	[w64] v_cmp_eq_u64 vcc, s[36:37], v[14:15]
+2620c47d	[w64] v_cmp_eq_u64 vcc, s[38:39], v[16:17]
+ebff89bf	s_cbranch_execnz -21
+8002247e	v_mov_b32 v18, 0
+8002267e	v_mov_b32 v19, 0
