@@ -972,7 +972,10 @@ impl<'g> VkBackend<'g> {
             if self.budget.is_none() {
                 (self.alloc_budget, self.hard_budget) = (u64::MAX, u64::MAX);
             }
-            let limit = if self.extra {
+            let limit = if self.extra && super::restore::replay_mode() {
+                // a replay has all its textures in its first round: the device is the limit
+                self.hard_budget
+            } else if self.extra {
                 extra_budget(self.alloc_budget)
             } else {
                 self.alloc_budget

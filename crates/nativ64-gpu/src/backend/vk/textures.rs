@@ -50,7 +50,7 @@
 
 use super::format::FormatInfo;
 use super::profile::{self, Count, Exec, Phase};
-use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, GPU_WRITABLE, NEVER};
+use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, NEVER};
 use super::sampler::Spec;
 use super::{log_once, Gpu};
 use crate::d3d12::descriptor::{view_at, Consumer, View};
@@ -1350,7 +1350,7 @@ impl<'g> VkBackend<'g> {
     /// textures are uploaded again when the host changed them, and the others get an image
     /// while there is room under `extra_budget`, until `EXTRA_UPLOAD` bytes are staged.
     /// Nothing is evicted for them, none is marked used (they are the first to go when a
-    /// table names something else) and nothing the GPU can write is made: an unordered or
+    /// table names something else) and what the GPU can write is made too: an unordered or
     /// target view in a heap says nothing about a write. True when a copy was recorded.
     pub(super) fn fill_extras(
         &mut self,
@@ -1375,9 +1375,6 @@ impl<'g> VkBackend<'g> {
                     let Some((desc, address)) = info_of_checked(res as *mut _) else {
                         continue;
                     };
-                    if desc.flags & GPU_WRITABLE != 0 {
-                        continue;
-                    }
                     let mut t = match self.images.remove(&res) {
                         Some(Some(t)) if t.desc == desc => t,
                         // a stale image is left to `image`, which replaces it
@@ -1412,9 +1409,7 @@ impl<'g> VkBackend<'g> {
                         }
                         None => {
                             let desc = placed_desc(&key.1);
-                            let made = (room && desc.flags & GPU_WRITABLE == 0)
-                                .then(|| self.make_image(d, cb, desc, key.0))
-                                .flatten();
+                            let made = room.then(|| self.make_image(d, cb, desc, key.0)).flatten();
                             let Some(t) = made else {
                                 continue;
                             };
@@ -2689,10 +2684,6 @@ mod tests {
         b.tex.ring.end_submission(&g);
         assert!(b.image_live > one && b.image_live <= extra_budget(b.budget.unwrap()));
         assert_eq!(b.stats.evictions, 0);
-        assert!(
-            !b.images.contains_key(&written),
-            "nothing the GPU can write"
-        );
         let extras = |b: &VkBackend| {
             b.images
                 .values()
@@ -2723,6 +2714,31 @@ mod tests {
         assert_eq!(b.stats.evictions, 1);
         assert_eq!(extras(&b), made - 1);
         assert!(b.images[&missing].is_some() && b.images[&all[0]].is_some());
+    }
+
+    #[test]
+    fn a_whole_heap_shader_can_sample_a_texture_the_gpu_can_write() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // a view in a heap says nothing about a write: such a texture is sampled like any
+        let written = texture(8, 8, 28, TARGET);
+        let t = table();
+        srv(written, None, t);
+        // SAFETY: the slot of the table above.
+        let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[textured_draw(pipe, rtv(target), table())]);
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            b.frames += 1;
+            b.tex.wanted.clear();
+            b.fill_extras(d, cb, &[index]);
+        })
+        .unwrap();
+        b.tex.ring.end_submission(&g);
+        assert!(b.images.get(&written).is_some_and(|t| t.is_some()));
     }
 
     #[test]
