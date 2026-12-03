@@ -8,7 +8,9 @@
 //! when no compute pipeline is bound, the pipeline did not build (the translator refuses
 //! most compute programs until chunk 10c part 1 covers them; the reason is its error), an
 //! address of the root block is not GPU memory, or the state is otherwise unusable (no
-//! bindless set or arena room, a group count above 65535). Mesh dispatches use the
+//! bindless set or arena room, a group count above 65535). A big module is compiled by a
+//! worker thread (`pipeline.rs`): its dispatches are skipped, counted apart as compiling, until
+//! it is done. Mesh dispatches use the
 //! graphics replay path. `ExecuteIndirect` dispatches (`indirect.rs`) take the same path, one
 //! `vkCmdDispatchIndirect` per record.
 //!
@@ -35,11 +37,13 @@ pub struct DispatchSkips {
     pub memory: u64,
     /// Anything else (bindless set, arena, group counts).
     pub state: u64,
+    /// The pipeline is being compiled by the slow compiler thread (not a refusal).
+    pub compiling: u64,
 }
 
 impl DispatchSkips {
     pub fn total(&self) -> u64 {
-        self.pipeline + self.memory + self.state
+        self.pipeline + self.memory + self.state + self.compiling
     }
 }
 
@@ -95,6 +99,7 @@ impl VkBackend<'_> {
                     Skip::Pipeline(w) => (&mut self.stats.dispatch_skips.pipeline, w),
                     Skip::Memory(w) => (&mut self.stats.dispatch_skips.memory, w),
                     Skip::Target(w) | Skip::State(w) => (&mut self.stats.dispatch_skips.state, w),
+                    Skip::Compiling(w) => (&mut self.stats.dispatch_skips.compiling, w),
                 };
                 *n += 1;
                 self.pm.note_skip(&why);
@@ -133,6 +138,11 @@ impl VkBackend<'_> {
         let set = bl.set;
         let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, false, &[]) {
             Outcome::Built(b) => b.clone(),
+            Outcome::Pending(_) => {
+                return Err(Skip::Compiling(
+                    "the pipeline is still being compiled".into(),
+                ))
+            }
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
         };
         if matches!(groups, Groups::Direct(g) if g.iter().any(|&g| g > MAX_GROUPS)) {
@@ -221,7 +231,7 @@ impl VkBackend<'_> {
 mod tests {
     use super::super::draw::tests::title_memory;
     use super::super::indirect::tests::{arguments, signature};
-    use super::super::pipeline::COMPUTE_MODULES;
+    use super::super::pipeline::{COMPUTE_MODULES, TEST_ASYNC_WORDS};
     use super::super::replay::tests::texture;
     use super::super::tests::gpu_or_skip;
     use super::*;
@@ -584,6 +594,64 @@ mod tests {
         // a second submission keeps working (the descriptor and the views are reused)
         b.execute(&[dispatch(pipe, out, index, table)]);
         assert_eq!((b.stats.dispatched, b.stats.dispatch_skips.total()), (2, 0));
+    }
+
+    /// A module above the threshold is made by the slow compiler: its dispatches are skipped
+    /// (counted as compiling, not as a refusal) until it is built, then run.
+    #[test]
+    fn a_dispatch_is_skipped_while_its_big_module_compiles_then_runs() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipe = compute_pipeline(Some(WRITER));
+        b.execute(&[dispatch(pipe, out, index, table)]);
+        let s = b.stats.dispatch_skips;
+        let first = (b.stats.dispatched, s.compiling, s.total() - s.compiling);
+        // a fast driver may already have finished: the skip is then not counted
+        assert!(
+            first == (0, 1, 0) && b.draw.pipelines.len() == 1 || first == (1, 0, 0),
+            "{:?}",
+            b.stats
+        );
+        let start = std::time::Instant::now();
+        while b.stats.dispatched == 0 {
+            assert!(start.elapsed().as_secs() < 30, "never built: {:?}", b.stats);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            b.execute(&[dispatch(pipe, out, index, table)]);
+        }
+        assert_eq!(b.draw.pipelines.built(), 1);
+        assert_eq!(b.draw.pipelines.pending(), 0);
+        assert_eq!(b.stats.dispatch_skips.pipeline, 0, "{:?}", b.stats);
+        let want: Vec<u32> = (0..16).map(|i| 0xCAFE_0000 | i).collect();
+        assert_eq!(words_at(out, 16), want, "the root buffer");
+    }
+
+    /// Dropping the backend with a compile in flight and another queued neither crashes nor
+    /// leaves a pipeline behind (the validation layers, when on, report a leak at the device's
+    /// destruction).
+    #[test]
+    fn dropping_with_big_modules_in_flight_is_clean() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let (p1, p2) = (
+            compute_pipeline(Some(WRITER)),
+            compute_pipeline(Some(WRITER)),
+        );
+        b.execute(&[
+            dispatch(p1, out, index, table),
+            dispatch(p2, out, index, table),
+        ]);
+        assert_eq!(b.draw.pipelines.len(), 2);
+        drop(b);
     }
 
     #[test]

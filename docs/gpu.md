@@ -775,6 +775,13 @@ for that submission: compiling its misses one after the other can hold it for te
   `NATIV64_PIPELINE_TRACE`). Only the pipeline layouts are made under a lock. A variant for
   another target format is only known at its draw and is built there. The longest single
   pipeline of a batch still bounds the wait.
+- **Slow compiles** (`pipeline.rs` `Worker`): a compute module of more than 1 MiB of SPIR-V
+  (`ASYNC_WORDS`) is not compiled on the replay thread. The pipeline is `Outcome::Pending`; one
+  thread (`nativ64-slow-compile`, unpinned, lowest priority) makes the queued ones in order, and
+  `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
+  once and counted as `compiling`, not as a refusal; nothing waits. Such modules may be up to
+  12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the queue and waits only for the
+  compile in flight.
 - **Kept** (`pipecache.rs`): one `VkPipelineCache` per device, in
   `$XDG_CACHE_HOME/nativ64/<NATIV64_APP_ID or exe stem>/pipelines.bin` (default `~/.cache`).
   A file whose header names another device or driver is removed. A thread saves it (beside,

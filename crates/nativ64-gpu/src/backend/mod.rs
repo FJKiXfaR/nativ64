@@ -79,12 +79,13 @@ impl Backend for VulkanBackend {
         self.1 = now;
         let (a, b) = (now.draw_skips, before.draw_skips);
         trace::present(Some(format!(
-            "drawn={} skips=pipe:{},mem:{},target:{},state:{}",
+            "drawn={} skips=pipe:{},mem:{},target:{},state:{},compiling:{}",
             now.drawn - before.drawn,
             a.pipeline - b.pipeline,
             a.memory - b.memory,
             a.target - b.target,
-            a.state - b.state
+            a.state - b.state,
+            a.compiling - b.compiling
         )));
         vk::skiptally::present();
         self.0.present_planes(planes, window);
