@@ -1278,8 +1278,11 @@ a proof of which bits it consumes; the registry index is never a native address 
   a store executes `OpImageWrite` only for kind 3. Other tags return zero/drop the write.
   The descriptor load itself is inside the selected branch, and EXEC guards both the
   metadata read and the image access. Existing statically classified accesses keep
-  their binding; a store to a known SRV is still refused. Ambiguous `*_mip` accesses
-  remain refused: a storage view exposes one mip, not the sampled view's mip range.
+  their binding; a store to a known SRV is still refused. An ambiguous `image_load_mip`
+  follows the tag too: a sampled tag fetches at the level, a storage tag reads at level 0 only
+  (a storage view exposes one mip), so a level other than 0 on a UAV-tagged slot reads zero
+  **[shortcut]**; the level is a run-time value, so this cannot be refused or logged at
+  translation. Ambiguous `image_store_mip` stays refused (the run-time store has no level).
   Both tags carry the size metadata words, so numeric size reads stay valid under run-time selection.
   The SPIR-V image types and operations follow the
   [Khronos image instructions](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_image_instructions).
@@ -2559,7 +2562,7 @@ it says otherwise.
    DS: `ds_read` / `ds_write` b32..b128 and the `2` / `2st64` pairs on a `Workgroup` u32 array of
    the record's LDS size (out of range: read 0, write dropped); `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
-   store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
+   store with a dmask other than 0xf, `_mip` on a UAV, `image_store_mip` on a slot no used row names, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
    `s_barrier` outside compute or under a per-lane `If` not proved workgroup-uniform (`workgroup_flow`), LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** outside the proven compute cases described

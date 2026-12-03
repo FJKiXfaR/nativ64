@@ -1680,3 +1680,4 @@ fcff85bf	[w64] s_cbranch_scc1 -4
 b6010cb0	s_movk_i32 s12, 0x1b6
 ff038fbe00000080	s_mov_b32 s15, 0x80000000
 ff038fbe000000c0	s_mov_b32 s15, 0xc0000000
+0a1f24f00008060001060000	image_store_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm

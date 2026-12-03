@@ -3410,7 +3410,17 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         let (origin, kind) = self.image_slot_kind(&c.inst.srcs[ns - 1], store)?;
-        let _ = origin;
+        // A store of a mip on a slot of unknown kind would take the run-time store path, which
+        // has no level: it would write mip 0. Only a *_mip read is chosen by the record's tag.
+        if store && mip && kind.is_none() {
+            let slot = match origin {
+                Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
+                None => "a dynamic or merged table slot".into(),
+            };
+            return refuse(&format!(
+                "{name} on an image whose table slot no used-resource row names ({slot}): the level cannot be written through the run-time tag"
+            ));
+        }
         if let Some(kind) = kind {
             if (store && kind != 3) || !matches!(kind, 0 | 3) {
                 return refuse(&format!("{name} on a resource of kind {kind}"));

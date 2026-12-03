@@ -7802,6 +7802,14 @@ pub(crate) mod stage {
         let t = translate_full(&cs_blob(&lines, &c), None);
         assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        // a *_mip store to it would write level 0: refused
+        lines[9] =
+            "image_store_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
+        let (_, op) = refused_cs(&cs_blob(&lines, &c));
+        assert!(
+            op.contains("image_store_mip") && op.contains("no used-resource row"),
+            "{op}"
+        );
     }
 
     const OP_IMAGE_TEXEL_POINTER: u32 = 60;
