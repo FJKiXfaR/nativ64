@@ -922,6 +922,32 @@ retirement of readers. Storage is bounded at `8 * ceil(workgroup_lanes / wave_wi
 reused between mask exchanges; there is no CPU allocation or upload. This is a static
 storage bound, not a GPU memory measurement. Device execution remains to be checked.
 
+**LDS byte and short accesses.** `ds_write_b8`, `ds_write_b16`,
+`ds_read_{u8,i8,u16,i16}` and the RDNA2 D16/D16_HI variants use the full
+byte address and 16-bit immediate offset. Signed loads extend to 32 bits;
+D16 loads replace only the selected 16 bits of the destination VGPR (signed
+bytes extend within that half), while D16_HI stores select DATA[23:16] or
+DATA[31:16]. Disabled EXEC lanes retain their destination and do not write.
+The instruction semantics come from the public
+[AMD RDNA2 ISA, LDS/GDS instructions](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture).
+
+Stores merge with a relaxed Workgroup compare/exchange retry loop at the
+backing-word width; concurrent writes to disjoint bytes or halves cannot
+lose each other's updates. Subword reads use atomic backing-word loads as
+well, so reading a neighbouring byte does not race with that merge. A short
+crossing a dword boundary uses two masked updates, with no atomicity promised
+across the boundary. An access must fit completely within the declared byte
+size: invalid reads return zero (only in the selected half for D16), and
+invalid stores are dropped. GDS and programs without LDS remain refused.
+
+The existing single LDS allocation is reused: `ceil(bytes / 4)` u32 words,
+or `ceil(bytes / 8)` u64 words when 64-bit LDS atomics require that backing.
+Ordinary byte/short accesses do not require `shaderSharedInt64Atomics` and
+add no shared allocation. Tests use synthetic instruction lists and numeric
+byte streams, including same-word contention, both backing widths, offsets,
+EXEC, signed limits, D16 preservation, boundary crossings and invalid bounds.
+These are static storage bounds; no memory or performance measurement is claimed.
+
 **DS swizzles.** Offsets below `0x8000` apply the encoded five-bit AND, OR and XOR
 masks inside each group of 32. `0x8000..0xbfff` permutes quads. `0xc000..0xdfff`
 rotates inside each group of 32, preserving the bits selected by offset[4:0]; direction

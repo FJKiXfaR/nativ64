@@ -223,7 +223,12 @@ fn subword_bounds_use_bytes_and_keep_the_other_destination_half() {
             ("ds_read_i8_d16_hi", 0x0000c33c),
             ("ds_read_u16_d16_hi", 0x0000c33c),
         ] {
-            for addr in [7u32, 0xffff_ffff] {
+            let addresses: &[u32] = if name.starts_with("ds_read_u16") || name == "ds_read_i16" {
+                &[6, 7, 0xffff_ffff]
+            } else {
+                &[7, 0xffff_ffff]
+            };
+            for &addr in addresses {
                 let lines = [
                     format!("v_mov_b32 v1, {addr:#x}"),
                     "v_mov_b32 v6, 0xa55ac33c".into(),
