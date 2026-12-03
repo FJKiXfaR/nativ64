@@ -6,6 +6,7 @@ mod error;
 mod exports;
 pub mod fault;
 mod image;
+mod patch;
 mod pe;
 mod stubs;
 pub mod teb;

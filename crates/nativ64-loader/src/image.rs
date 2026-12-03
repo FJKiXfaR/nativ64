@@ -115,6 +115,11 @@ impl Image {
         // an EXE may export too (the title's `__XMemAllocationHooks__`)
         img.resolve_exports(&pe, ctx)?;
         img.setup_tls(&pe, ctx, is_dll)?;
+        let patches = crate::patch::from_env();
+        if !patches.is_empty() {
+            let module = is_dll.then(|| img.name.clone());
+            crate::patch::apply(img.mem(), module.as_deref(), patches);
+        }
         img.protect(&pe)?;
         Ok(img)
     }

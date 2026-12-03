@@ -109,6 +109,18 @@ instead of aborting; lists the imports a run reaches (the title then runs on wro
 whose `module!name` contains one of the substrings. Off by default. Imports by ordinal
 resolve through `nativ64::lookup_ordinal` (only `ws2_32` has a table).
 
+## Code patches
+
+`NATIV64_CODE_PATCH` replaces bytes in a mapped image after relocation and before its final
+`mprotect` (`patch.rs`): comma-separated `[module!]rva:old=new`, hex RVA, hex byte strings of the same
+length (spaces allowed). No `module!` = the main image; `module!` = the package DLL of that file name
+(case-insensitive). An entry is written only where the image holds exactly `old`; otherwise it is
+left out with a `nativ64: code patch ... left out` line, so another build of the title is never
+changed blindly. Unset, nothing changes. The loader carries no title knowledge: the entries live in
+the run's environment. The use it was made for: a title that picks its upscaler from the console
+model alone takes, on Series S, a console upscaler library whose passes the host does not serve
+yet; a `mov eax, <kind>; ret` over the picker's first bytes makes it keep its own upscaler.
+
 ## CPU instructions the host may lack
 
 The console CPU is an AMD Zen 2; the host may not be. `clzero` (zero the 64-byte line at `rax`) traps
