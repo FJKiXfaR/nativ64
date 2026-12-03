@@ -7487,6 +7487,24 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_quad_swizzle_keeps_a_derivative_branch_subgroup_wide() {
+        use crate::shader::spirv::Host;
+        // the swizzle selects every source the console's EXEC leaves out as 0 before it
+        // shuffles, so the invocations of the wide region give the console's result
+        let lines = [
+            "[w64] v_cmp_eq_u32 vcc, 0, v0",
+            "[w64] s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 4",
+            SAMPLE_2D,
+            "ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,0,3,2)",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ];
+        let p = cs_implicit_sample([4, 4, 1], &lines);
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+    }
+
+    #[test]
     fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
         use crate::shader::spirv::Host;
         let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {
