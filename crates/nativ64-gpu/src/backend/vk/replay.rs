@@ -31,6 +31,38 @@ use crate::texture::Layout;
 use ash::{vk, Device};
 use std::mem::Discriminant;
 
+/// `NATIV64_WAIT_TRACE` probe: a `Wait{32,64}BitValueX` met at record time (the GPU thread),
+/// with the value its address holds then (first 60, then every 2000th).
+fn trace_wait_value(address: u64, comparison: u32, reference: u64, mask: u64, wide: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("NATIV64_WAIT_TRACE").is_some()) {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 60 && !n.is_multiple_of(2000) {
+        return;
+    }
+    let len = if wide { 8 } else { 4 };
+    let now = if address != 0 && committed(address as usize, len) {
+        // SAFETY: committed title memory, read once as plain bytes
+        let v = unsafe {
+            if wide {
+                (address as *const u64).read_volatile()
+            } else {
+                u64::from((address as *const u32).read_volatile())
+            }
+        };
+        format!("{v:#x}")
+    } else {
+        "not committed".into()
+    };
+    eprintln!(
+        "nativ64-gpu: wait value #{n}: address {address:#x} comparison {comparison} reference \
+         {reference:#x} mask {mask:#x} wide {wide} now {now}"
+    );
+}
+
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
 pub(super) fn committed(at: usize, size: usize) -> bool {
     let ok = size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size);
@@ -1500,8 +1532,17 @@ impl<'g> VkBackend<'g> {
                 flags,
                 ..
             } => self.write_bottom(d, cb, c, *address, *value, *wide, *flags),
+            C::WaitValue {
+                address,
+                comparison,
+                reference,
+                mask,
+                wide,
+            } => {
+                // the GPU thread held the list until it was reached (`backend::worker`)
+                trace_wait_value(*address, *comparison, *reference, *mask, *wide);
+            }
             C::ResolveSubresource { .. }
-            | C::WaitValue { .. }
             | C::BeginQuery { .. }
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),

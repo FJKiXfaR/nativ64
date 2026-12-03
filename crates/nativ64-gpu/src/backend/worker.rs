@@ -1,59 +1,105 @@
 //! The GPU thread (docs/gpu.md, "Asynchronous queue"): the title's threads hand submissions,
-//! presents and queue signals over and return; one thread replays them in order on the
-//! backend, each completed on the GPU before the next, so a fence moves only once the work
-//! before it is done. `NATIV64_GPU_SYNC=1` (and unit tests) run them on the calling thread.
+//! presents and queue signals over and return; one thread replays them on the backend, each
+//! completed on the GPU before the next, so a fence moves only once the work before it is
+//! done. Items of one queue run in submission order; a queue whose oldest item is a fence `Wait`
+//! or a list at a `Wait{32,64}BitValueX` not reached yet is passed over for the other queues. `NATIV64_GPU_SYNC=1` (and unit tests) run them on the calling thread.
 
 use crate::d3d12::command::{Command, Rect};
 use crate::d3d12::fence;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
 
-/// What the GPU thread runs.
+/// What the GPU thread runs. The `usize` after each variant's tag is the queue object that
+/// submitted it (0 when unknown).
 pub enum Work {
     /// A submission's recorded lists, and the upload memory their commands point into (the
     /// lists may be reset at once, so the submission owns it until replayed).
-    Execute(Vec<Vec<Command>>, Vec<Arc<[u8]>>),
+    Execute(usize, Vec<Vec<Command>>, Vec<Arc<[u8]>>),
     /// `PresentX` planes.
-    Present(Vec<(usize, Option<Rect>)>),
+    Present(usize, Vec<(usize, Option<Rect>)>),
     /// A queue `Signal`: the fence object (referenced while queued) and its new value.
-    Signal(usize, u64),
+    Signal(usize, usize, u64),
+    /// A queue `Wait`: the fence object (referenced while queued) and the value it must reach
+    /// before the queue's later items run.
+    Wait(usize, usize, u64),
 }
 
 /// The most items queued at once: a submitting thread waits past it.
 const MAX_QUEUED: usize = 256;
 
+/// How long the oldest item may stay blocked, with nothing else runnable, before it runs anyway.
+const VALVE: Duration = Duration::from_secs(2);
+
+/// How often a blocked queue re-reads the memory its waits watch: the title's CPU writes do
+/// not wake the GPU thread.
+const POLL: Duration = Duration::from_millis(1);
+
+struct Item<W> {
+    w: W,
+    seq: u64,
+    /// When `ready` first said no.
+    held_since: Option<Instant>,
+}
+
 struct State<W> {
-    items: VecDeque<W>,
+    items: VecDeque<Item<W>>,
+    /// Sequence numbers of the items being run.
+    running: Vec<u64>,
     /// Presents queued or running.
     presents: usize,
-    /// Items pushed and items run so far: `drain` waits for a count, not for an empty queue,
-    /// which other threads may keep filling.
+    /// The next sequence number: `drain` waits for the items below the value it saw, not for
+    /// an empty queue, which other threads may keep filling. Items do not run in push order.
     pushed: u64,
-    done: u64,
+    /// Since when nothing was runnable though items are queued.
+    blocked_since: Option<Instant>,
+    /// Held items that ran once ready, and forced ones (for the logs).
+    resolved: u64,
+    forced: u64,
 }
 
 /// A FIFO of work served by one thread, with back-pressure on presents (`frames` at most in
-/// flight) and on its length.
+/// flight) and on its length. Per queue the order is the push order; across queues an item
+/// that is not `ready` is passed over.
 pub(crate) struct Fifo<W> {
     state: Mutex<State<W>>,
     cv: Condvar,
     frames: fn() -> usize,
     is_present: fn(&W) -> bool,
+    queue: fn(&W) -> usize,
+    ready: fn(&W) -> bool,
+    /// What the item waits for, for the log of a forced one.
+    describe: fn(&W) -> String,
+    /// The valve's delay (a field so tests can shorten it).
+    pub(crate) limit: Duration,
 }
 
 impl<W> Fifo<W> {
-    pub(crate) const fn new(frames: fn() -> usize, is_present: fn(&W) -> bool) -> Self {
+    pub(crate) const fn new(
+        frames: fn() -> usize,
+        is_present: fn(&W) -> bool,
+        queue: fn(&W) -> usize,
+        ready: fn(&W) -> bool,
+        describe: fn(&W) -> String,
+    ) -> Self {
         Fifo {
             state: Mutex::new(State {
                 items: VecDeque::new(),
+                running: Vec::new(),
                 presents: 0,
                 pushed: 0,
-                done: 0,
+                blocked_since: None,
+                resolved: 0,
+                forced: 0,
             }),
             cv: Condvar::new(),
             frames,
             is_present,
+            queue,
+            ready,
+            describe,
+            limit: VALVE,
         }
     }
 
@@ -81,7 +127,12 @@ impl<W> Fifo<W> {
         if present {
             s.presents += 1;
         }
-        s.items.push_back(w);
+        let seq = s.pushed;
+        s.items.push_back(Item {
+            w,
+            seq,
+            held_since: None,
+        });
         s.pushed += 1;
         self.cv.notify_all();
     }
@@ -91,28 +142,84 @@ impl<W> Fifo<W> {
         let mut s = self.lock();
         let target = s.pushed;
         let mut held = None;
-        while s.done < target {
+        while s.items.iter().any(|i| i.seq < target) || s.running.iter().any(|&q| q < target) {
             held.get_or_insert_with(nativ64::stall::waiting);
             s = self.wait(s);
         }
     }
 
+    /// The index of the oldest item that is the oldest of its queue and ready.
+    fn runnable(&self, s: &mut State<W>) -> Option<usize> {
+        let mut seen: Vec<usize> = Vec::new();
+        for (i, it) in s.items.iter_mut().enumerate() {
+            let q = (self.queue)(&it.w);
+            if seen.contains(&q) {
+                continue;
+            }
+            seen.push(q);
+            if (self.ready)(&it.w) {
+                return Some(i);
+            }
+            it.held_since.get_or_insert_with(Instant::now);
+        }
+        None
+    }
+
     /// Runs the next item (waiting for one) with `run`: false when it panicked (the item is
     /// counted as done; the caller decides, the GPU thread aborts).
     pub(crate) fn serve_one(&self, run: &mut impl FnMut(W)) -> bool {
-        let w = {
+        let (w, seq) = {
             let mut s = self.lock();
             loop {
-                if let Some(w) = s.items.pop_front() {
-                    break w;
+                if s.items.is_empty() {
+                    s.blocked_since = None;
+                    s = self.wait(s);
+                    continue;
                 }
-                s = self.wait(s);
+                if let Some(i) = self.runnable(&mut s) {
+                    s.blocked_since = None;
+                    let it = s.items.remove(i).expect("index from runnable");
+                    if let Some(t) = it.held_since {
+                        s.resolved += 1;
+                        let n = s.resolved;
+                        if n <= 20 || n.is_multiple_of(1000) {
+                            eprintln!(
+                                "nativ64-gpu: held list ran after {} ms",
+                                t.elapsed().as_millis()
+                            );
+                        }
+                    }
+                    s.running.push(it.seq);
+                    break (it.w, it.seq);
+                }
+                let since = *s.blocked_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= self.limit {
+                    // Never satisfied (a wait on memory nothing writes, a lost write): going
+                    // on is a wrong picture for a while, stopping is a frozen title.
+                    s.blocked_since = None;
+                    s.forced += 1;
+                    if s.forced % 100 == 1 {
+                        eprintln!(
+                            "nativ64-gpu: held work forced after {} s: {}",
+                            self.limit.as_secs(),
+                            (self.describe)(&s.items[0].w)
+                        );
+                    }
+                    let it = s.items.pop_front().expect("items is not empty");
+                    s.running.push(it.seq);
+                    break (it.w, it.seq);
+                }
+                s = self
+                    .cv
+                    .wait_timeout(s, POLL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
         };
         let present = (self.is_present)(&w);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w)));
         let mut s = self.lock();
-        s.done += 1;
+        s.running.retain(|&q| q != seq);
         if present {
             s.presents -= 1;
         }
@@ -131,7 +238,176 @@ fn frames() -> usize {
     })
 }
 
-static FIFO: Fifo<Work> = Fifo::new(frames, |w| matches!(w, Work::Present(_)));
+static FIFO: Fifo<Work> = Fifo::new(
+    frames,
+    |w| matches!(w, Work::Present(..)),
+    queue_of,
+    ready,
+    describe,
+);
+
+fn queue_of(w: &Work) -> usize {
+    match w {
+        Work::Execute(q, ..) | Work::Present(q, _) | Work::Signal(q, ..) | Work::Wait(q, ..) => *q,
+    }
+}
+
+/// Whether `c` only sets list state: no work of its own, lost at the end of the list.
+fn sets_state(c: &Command) -> bool {
+    matches!(
+        c,
+        Command::SetPipeline { .. }
+            | Command::ClearState { .. }
+            | Command::Topology(_)
+            | Command::Viewports(_)
+            | Command::Scissors(_)
+            | Command::BlendFactor(_)
+            | Command::StencilRef(_)
+            | Command::DepthBounds { .. }
+            | Command::IndexBuffer(_)
+            | Command::VertexBuffers { .. }
+            | Command::StreamOutput { .. }
+            | Command::RenderTargets { .. }
+            | Command::Predication { .. }
+            | Command::Heaps(_)
+            | Command::RootSignature { .. }
+            | Command::RootTable { .. }
+            | Command::RootConstants { .. }
+            | Command::RootView { .. }
+    )
+}
+
+/// The `WaitValue` commands before an item's first work (`split_at_waits` leaves none after).
+fn leading_waits(w: &Work) -> impl Iterator<Item = &Command> {
+    let lists: &[Vec<Command>] = match w {
+        Work::Execute(_, lists, _) => lists,
+        _ => &[],
+    };
+    lists
+        .iter()
+        .flatten()
+        .take_while(|c| matches!(c, Command::WaitValue { .. }) || sets_state(c))
+        .filter(|c| matches!(c, Command::WaitValue { .. }))
+}
+
+/// The word a wait watches, None while its memory is not committed.
+fn watched(address: u64, wide: bool) -> Option<u64> {
+    let len = if wide { 8 } else { 4 };
+    if address == 0 || !nativ64::api_ms_win_core_memory::is_committed(address as usize, len) {
+        return None;
+    }
+    // SAFETY: committed title memory, read once as plain bytes (the title or the GPU may be
+    // writing it: a stale value only delays the wait by one poll).
+    Some(unsafe {
+        if wide {
+            (address as *const u64).read_unaligned()
+        } else {
+            u64::from((address as *const u32).read_unaligned())
+        }
+    })
+}
+
+/// Whether `D3D12_COMPARISON_FUNC` `comparison` holds between `value` and `reference`; an
+/// unknown function holds.
+fn compare(comparison: u32, value: u64, reference: u64) -> bool {
+    match comparison {
+        1 => false,
+        2 => value < reference,
+        3 => value == reference,
+        4 => value <= reference,
+        5 => value > reference,
+        6 => value != reference,
+        7 => value >= reference,
+        _ => true,
+    }
+}
+
+/// Whether an item may run: an `Execute` whose leading waits all hold (memory that is not
+/// committed does not hold), a `Wait` whose fence got there; a `Signal` or `Present` always.
+fn ready(w: &Work) -> bool {
+    if let Work::Wait(_, f, value) = *w {
+        // SAFETY: a fence object, referenced by `wait` until the item runs.
+        return unsafe { fence::completed(f as *mut c_void) } >= value;
+    }
+    leading_waits(w).all(|c| match *c {
+        Command::WaitValue {
+            address,
+            comparison,
+            reference,
+            mask,
+            wide,
+        } => watched(address, wide).is_some_and(|v| compare(comparison, v & mask, reference)),
+        _ => true,
+    })
+}
+
+/// The waits of an item and what they read now, for the log of a forced one.
+fn describe(w: &Work) -> String {
+    if let Work::Wait(q, f, value) = *w {
+        // SAFETY: as in `ready`.
+        let now = unsafe { fence::completed(f as *mut c_void) };
+        return format!("queue {q:#x} waits for fence {f:#x} value {value}, now {now}");
+    }
+    let waits: Vec<String> = leading_waits(w)
+        .filter_map(|c| match *c {
+            Command::WaitValue {
+                address,
+                comparison,
+                reference,
+                wide,
+                ..
+            } => {
+                let now =
+                    watched(address, wide).map_or("not committed".into(), |v| format!("{v:#x}"));
+                Some(format!(
+                    "({address:#x}, {comparison}, {reference:#x}, {now})"
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    format!("queue {:#x} waits [{}]", queue_of(w), waits.join(", "))
+}
+
+/// Cuts a submission so that no `WaitValue` follows work in its segment: one that does starts
+/// a new segment. List boundaries are kept. The second part of a list cut in the middle is
+/// replayed as a list of its own, so the state the first part set is set again in it.
+pub fn split_at_waits(lists: Vec<Vec<Command>>) -> Vec<Vec<Vec<Command>>> {
+    let mut out: Vec<Vec<Vec<Command>>> = vec![Vec::new()];
+    // whether the segment being built holds work
+    let mut work = false;
+    for list in lists {
+        // most lists wait for nothing: their state is not copied
+        let last = list
+            .iter()
+            .rposition(|c| matches!(c, Command::WaitValue { .. }));
+        let mut state: Vec<Command> = Vec::new();
+        let mut cur: Vec<Command> = Vec::new();
+        for (i, c) in list.into_iter().enumerate() {
+            let wait = matches!(c, Command::WaitValue { .. });
+            if wait && work {
+                if !cur.is_empty() {
+                    out.last_mut()
+                        .expect("a segment")
+                        .push(std::mem::replace(&mut cur, state.clone()));
+                }
+                out.push(Vec::new());
+                work = false;
+            }
+            let sets = sets_state(&c);
+            if sets && last.is_some_and(|l| i < l) {
+                if matches!(c, Command::ClearState { .. }) {
+                    state.clear();
+                }
+                state.push(c.clone());
+            }
+            work |= !wait && !sets;
+            cur.push(c);
+        }
+        out.last_mut().expect("a segment").push(cur);
+    }
+    out
+}
 
 /// The queue, its thread started at first use; None when items run on the caller.
 fn fifo() -> Option<&'static Fifo<Work>> {
@@ -164,14 +440,14 @@ fn fifo() -> Option<&'static Fifo<Work>> {
 
 fn run(w: Work) {
     match w {
-        Work::Execute(lists, _keep) => super::with(|b| {
+        Work::Execute(_, lists, _keep) => super::with(|b| {
             // under the backend's lock, before it replays (its queue idle), on any backend:
             // the null one too, or the registry grows unbounded on headless runs
             crate::d3d12::descriptor::sweep();
             b.execute(&lists)
         }),
-        Work::Present(planes) => super::with(|b| b.present(&planes)),
-        Work::Signal(f, value) => {
+        Work::Present(_, planes) => super::with(|b| b.present(&planes)),
+        Work::Signal(_, f, value) => {
             let f = f as *mut c_void;
             // SAFETY: a fence object, referenced by `signal` until now.
             unsafe {
@@ -179,6 +455,8 @@ fn run(w: Work) {
                 fence::unhold(f);
             }
         }
+        // SAFETY: a fence object, referenced by `wait` until now.
+        Work::Wait(_, f, _) => unsafe { fence::unhold(f as *mut c_void) },
     }
 }
 
@@ -192,22 +470,37 @@ fn submit(w: Work) {
 /// Replays `lists` after the earlier work.
 ///
 /// `keep` is the upload memory the commands point into: it is freed once they are replayed.
-pub fn execute(lists: Vec<Vec<Command>>, keep: Vec<Arc<[u8]>>) {
-    submit(Work::Execute(lists, keep));
+/// `queue` is the submitting queue object (0 when unknown): its items keep their order, those
+/// of other queues may pass one that waits.
+pub fn execute(queue: usize, lists: Vec<Vec<Command>>, keep: Vec<Arc<[u8]>>) {
+    for segment in split_at_waits(lists) {
+        // an empty submission stays one (empty) item, as before
+        submit(Work::Execute(queue, segment, keep.clone()));
+    }
 }
 
 /// Shows `planes` after the earlier work.
-pub fn present(planes: Vec<(usize, Option<Rect>)>) {
-    submit(Work::Present(planes));
+pub fn present(queue: usize, planes: Vec<(usize, Option<Rect>)>) {
+    submit(Work::Present(queue, planes));
 }
 
 /// Moves `fence` to `value` once the earlier work is complete.
 ///
 /// # Safety
 /// `fence` is a live fence object of ours.
-pub unsafe fn signal(fence: *mut c_void, value: u64) {
+pub unsafe fn signal(queue: usize, fence: *mut c_void, value: u64) {
     fence::hold(fence);
-    submit(Work::Signal(fence as usize, value));
+    submit(Work::Signal(queue, fence as usize, value));
+}
+
+/// Holds the later items of `queue` until `fence` reaches `value` (by a signal of another queue
+/// or of the CPU). Without the GPU thread it does nothing: the earlier work has run.
+///
+/// # Safety
+/// `fence` is a live fence object of ours.
+pub unsafe fn wait(queue: usize, fence: *mut c_void, value: u64) {
+    fence::hold(fence);
+    submit(Work::Wait(queue, fence as usize, value));
 }
 
 /// Waits until every item submitted before the call has completed.
@@ -224,9 +517,24 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// Items are `(id, present)`.
-    fn fifo(frames: fn() -> usize) -> Arc<Fifo<(u32, bool)>> {
-        Arc::new(Fifo::new(frames, |w: &(u32, bool)| w.1))
+    use std::sync::atomic::AtomicBool;
+
+    /// Items are `(id, present, queue, gate)`: ready once `GATES[gate]` is set (255: always).
+    type T = (u32, bool, usize, usize);
+    static GATES: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+
+    fn t(id: u32, present: bool) -> T {
+        (id, present, 0, 255)
+    }
+
+    fn fifo(frames: fn() -> usize) -> Arc<Fifo<T>> {
+        Arc::new(Fifo::new(
+            frames,
+            |w: &T| w.1,
+            |w: &T| w.2,
+            |w: &T| w.3 == 255 || GATES[w.3].load(Ordering::SeqCst),
+            |w: &T| format!("item {}", w.0),
+        ))
     }
 
     #[test]
@@ -237,7 +545,7 @@ mod tests {
             let (q, done) = (q.clone(), done.clone());
             std::thread::spawn(move || {
                 for _ in 0..5 {
-                    q.serve_one(&mut |(id, _)| {
+                    q.serve_one(&mut |(id, ..)| {
                         std::thread::sleep(Duration::from_millis(5));
                         done.lock().unwrap().push(id);
                     });
@@ -245,7 +553,7 @@ mod tests {
             })
         };
         for id in 0..5 {
-            q.push((id, false));
+            q.push(t(id, false));
         }
         q.drain();
         assert_eq!(*done.lock().unwrap(), vec![0, 1, 2, 3, 4]);
@@ -255,7 +563,7 @@ mod tests {
     #[test]
     fn drain_does_not_wait_for_items_pushed_after_it() {
         let q = fifo(|| 2);
-        q.push((0, false));
+        q.push(t(0, false));
         let drained = Arc::new(AtomicUsize::new(0));
         let drainer = {
             let (q, drained) = (q.clone(), drained.clone());
@@ -267,7 +575,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         // the queue never empties: one more item comes in before each one runs
         for id in 1..4 {
-            q.push((id, false));
+            q.push(t(id, false));
             q.serve_one(&mut |_| {});
         }
         drainer.join().unwrap();
@@ -277,26 +585,26 @@ mod tests {
     #[test]
     fn a_present_waits_while_the_frames_in_flight_are_queued() {
         let q = fifo(|| 1);
-        q.push((0, true));
+        q.push(t(0, true));
         let pushed = Arc::new(AtomicUsize::new(0));
         let pusher = {
             let (q, pushed) = (q.clone(), pushed.clone());
             std::thread::spawn(move || {
                 // not a present: queued at once
-                q.push((1, false));
+                q.push(t(1, false));
                 pushed.fetch_add(1, Ordering::SeqCst);
-                q.push((2, true));
+                q.push(t(2, true));
                 pushed.fetch_add(1, Ordering::SeqCst);
             })
         };
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(pushed.load(Ordering::SeqCst), 1, "the second present waits");
         let mut seen = Vec::new();
-        q.serve_one(&mut |(id, _)| seen.push(id));
+        q.serve_one(&mut |(id, ..)| seen.push(id));
         pusher.join().unwrap();
         assert_eq!(pushed.load(Ordering::SeqCst), 2);
         for _ in 0..2 {
-            q.serve_one(&mut |(id, _)| seen.push(id));
+            q.serve_one(&mut |(id, ..)| seen.push(id));
         }
         assert_eq!(seen, vec![0, 1, 2]);
     }
@@ -304,19 +612,189 @@ mod tests {
     #[test]
     fn a_panicking_item_is_reported_to_the_caller_that_aborts() {
         let q = fifo(|| 1);
-        q.push((0, true));
-        q.push((1, false));
+        q.push(t(0, true));
+        q.push(t(1, false));
         let mut seen = Vec::new();
         assert!(
             !q.serve_one(&mut |_| panic!("item")),
             "the panic is reported"
         );
-        assert!(q.serve_one(&mut |(id, _)| seen.push(id)));
+        assert!(q.serve_one(&mut |(id, ..)| seen.push(id)));
         q.drain();
         assert_eq!(seen, vec![1]);
         // the panicked present no longer counts as in flight: another one is queued at once
-        q.push((2, true));
-        q.serve_one(&mut |(id, _)| seen.push(id));
+        q.push(t(2, true));
+        q.serve_one(&mut |(id, ..)| seen.push(id));
         assert_eq!(seen, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_blocked_item_is_passed_over_by_another_queue_then_runs_once_ready() {
+        let q = fifo(|| 2);
+        q.push((1, false, 2, 0)); // queue B, waits for gate 0
+        q.push((2, false, 1, 255)); // queue A, sets gate 0
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            q.serve_one(&mut |(id, ..)| {
+                seen.push(id);
+                if id == 2 {
+                    GATES[0].store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert_eq!(seen, vec![2, 1]);
+    }
+
+    #[test]
+    fn items_of_one_queue_keep_their_order_even_if_the_second_is_ready_first() {
+        let q = fifo(|| 2);
+        q.push((1, false, 7, 3)); // gate 3 is never set here
+        q.push((2, false, 7, 255));
+        q.push((3, false, 8, 255));
+        let mut seen = Vec::new();
+        q.serve_one(&mut |(id, ..)| seen.push(id));
+        assert_eq!(
+            seen,
+            vec![3],
+            "queue 7's second item does not pass its first"
+        );
+        GATES[3].store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            q.serve_one(&mut |(id, ..)| seen.push(id));
+        }
+        assert_eq!(seen, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn the_valve_runs_a_never_ready_item_after_its_limit() {
+        let mut f = Fifo::new(
+            || 2,
+            |w: &T| w.1,
+            |w: &T| w.2,
+            |w: &T| w.3 == 255 || GATES[w.3].load(Ordering::SeqCst),
+            |w: &T| format!("item {}", w.0),
+        );
+        f.limit = Duration::from_millis(20);
+        let q = Arc::new(f);
+        q.push((1, false, 1, 1)); // gate 1 is never set
+        let start = std::time::Instant::now();
+        let mut seen = Vec::new();
+        q.serve_one(&mut |(id, ..)| seen.push(id));
+        assert_eq!(seen, vec![1]);
+        assert!(start.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn drain_waits_for_an_earlier_held_item_even_when_later_ones_ran() {
+        let q = fifo(|| 2);
+        q.push((1, false, 1, 2)); // held until gate 2
+        q.push((2, false, 2, 255));
+        let mut seen = Vec::new();
+        q.serve_one(&mut |(id, ..)| seen.push(id));
+        assert_eq!(seen, vec![2]);
+        let drained = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let (q, drained) = (q.clone(), drained.clone());
+            std::thread::spawn(move || {
+                q.drain();
+                drained.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!drained.load(Ordering::SeqCst), "item 1 has not run");
+        GATES[2].store(true, Ordering::SeqCst);
+        q.serve_one(&mut |(id, ..)| seen.push(id));
+        drainer.join().unwrap();
+        assert_eq!(seen, vec![2, 1]);
+    }
+
+    fn wait(address: u64) -> Command {
+        Command::WaitValue {
+            address,
+            comparison: 7,
+            reference: 1,
+            mask: u64::MAX,
+            wide: false,
+        }
+    }
+
+    #[test]
+    fn a_wait_after_a_command_starts_a_segment() {
+        let other = || Command::Barriers(Vec::new());
+        // no waits: one segment
+        assert_eq!(split_at_waits(vec![vec![other()], vec![other()]]).len(), 1);
+        // leading and consecutive waits stay with their list
+        let s = split_at_waits(vec![vec![wait(8), wait(16), other()]]);
+        assert_eq!(s.len(), 1);
+        // a wait after a command, in the same list: cut, the wait leads the second
+        let s = split_at_waits(vec![vec![other(), wait(8), other()]]);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0], vec![vec![other()]]);
+        assert!(matches!(s[1][0][0], Command::WaitValue { .. }));
+        assert_eq!(s[1][0].len(), 2);
+        // a wait leading a later list after commands of an earlier one: cut at the boundary
+        let s = split_at_waits(vec![vec![other()], vec![wait(8), wait(16)]]);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0], vec![vec![other()]]);
+        assert_eq!(s[1][0].len(), 2);
+    }
+
+    #[test]
+    fn a_list_cut_in_the_middle_keeps_its_state() {
+        let work = || Command::Barriers(Vec::new());
+        let s = split_at_waits(vec![vec![
+            Command::Topology(1),
+            Command::ClearState { pipeline: 5 },
+            Command::StencilRef(3),
+            work(),
+            wait(8),
+            Command::SetPipeline { pipeline: 6 },
+            work(),
+            wait(16),
+            work(),
+        ]]);
+        assert_eq!(s.len(), 3);
+        // what ClearState dropped is not set again
+        let clear = || Command::ClearState { pipeline: 5 };
+        assert_eq!(s[1][0][..2], [clear(), Command::StencilRef(3)]);
+        assert_eq!(s[1][0][2], wait(8));
+        assert_eq!(
+            s[2][0],
+            vec![
+                clear(),
+                Command::StencilRef(3),
+                Command::SetPipeline { pipeline: 6 },
+                wait(16),
+                work()
+            ]
+        );
+    }
+
+    #[test]
+    fn waits_after_state_or_in_a_later_list_are_leading() {
+        let s = split_at_waits(vec![
+            vec![Command::Topology(4), wait(8)],
+            vec![wait(16), Command::Barriers(Vec::new())],
+        ]);
+        assert_eq!(s.len(), 1, "state is not work");
+        let w = Work::Execute(0, s.into_iter().next().unwrap(), Vec::new());
+        assert_eq!(leading_waits(&w).count(), 2);
+    }
+
+    #[test]
+    fn a_fence_wait_is_ready_once_the_fence_got_there() {
+        let mut f: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a fence made here, released once at the end.
+        unsafe {
+            let iid = &fence::FENCE_IIDS[0];
+            let r = fence::create_fence(std::ptr::null_mut(), 1, 0, iid, &mut f);
+            assert_eq!(r, 0);
+            let w = Work::Wait(7, f as usize, 2);
+            assert_eq!(queue_of(&w), 7);
+            assert!(!ready(&w));
+            fence::set(f, 2);
+            assert!(ready(&w));
+            fence::unhold(f);
+        }
     }
 }

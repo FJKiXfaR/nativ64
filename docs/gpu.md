@@ -829,8 +829,22 @@ the recorder reads them then and stores the records in the command (`views`, `de
 `view`). What the title cannot observe through a fence is ordered by draining the queue first:
 `CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
 have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
-empty queue starved the title in its first run), then maps. Queue
-`Wait` keeps its shortcut (one FIFO serves every queue).
+empty queue starved the title in its first run), then maps.
+
+Holds: items carry their queue, and the GPU thread serves the oldest item that is the oldest of
+its queue (per-queue order never changes) and ready. The title's lists contain
+`Wait{32,64}BitValueX` (a compute list that starts by waiting for a frame counter that a graphics
+list on another queue writes at its end), which the recorder keeps as `WaitValue`. A submission
+is cut at submission so that every wait comes before a segment's first work (a wait after work
+starts a new `Execute` item; state commands are not work; no waits, one item). The second part of
+a list cut in the middle starts with the state commands of the first, as the replay starts every
+list from the default state. A queue `Wait` is an item too, ready once its fence got there. An `Execute` is ready
+when its leading waits hold on the title's memory (uncommitted memory does not hold; an unknown
+comparison does). With nothing runnable the thread re-reads every 1 ms (the title's CPU writes
+do not wake it). Safety valve: an item blocked 2 s with nothing else runnable runs anyway
+(`held work forced after 2 s: queue .. waits [(address, comparison, reference, value)]`, once per
+100 forcings); `held list ran after N ms` logs the first 20 holds that resolved, then every
+1000th. `drain` waits by sequence number, since items no longer run in push order.
 
 Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are
 already queued, and any item blocks while 256 are queued, so the CPU never runs unboundedly
