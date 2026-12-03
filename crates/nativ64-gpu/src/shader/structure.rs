@@ -925,6 +925,9 @@ fn writes_memory(i: &Inst) -> bool {
 /// or a first-set-bit lane sees exactly the console's lanes (`Guard::Active` instructions and
 /// `FirstLane` read the console's EXEC bit, not the host's active set). `waterfall_ok`: a
 /// waterfall `v_readfirstlane` reads the invocation's own value and never another lane's.
+/// `whole`: the blocks of `region` every invocation of the group reaches (an entered region
+/// outside the per-lane branches it nests), where a quad read that fetches inactive lanes is
+/// exact (`fetches_inactive_quad`).
 fn wide_blocker(
     f: &Func,
     s: &Structured,
@@ -932,6 +935,7 @@ fn wide_blocker(
     allow_barrier: bool,
     cross_ok: bool,
     waterfall_ok: bool,
+    whole: &HashSet<BlockId>,
 ) -> Option<String> {
     for &b in region {
         for i in &f.blocks[b].insts {
@@ -960,7 +964,10 @@ fn wide_blocker(
                                 u,
                                 LaneUse::FirstLane | LaneUse::FirstSet | LaneUse::ReadHostLane
                             ))
-                            || (waterfall_ok && *u == LaneUse::Waterfall);
+                            || (waterfall_ok && *u == LaneUse::Waterfall)
+                            || (matches!(u, LaneUse::Quad { .. })
+                                && whole.contains(&b)
+                                && fetches_inactive_quad(&i.instr));
                         (!ok).then(|| format!("{u:?}"))
                     }
                 }
@@ -971,6 +978,40 @@ fn wide_blocker(
         }
     }
     None
+}
+
+/// A DPP quad read with `fi:1`: the console reads the partner's register whatever its EXEC
+/// bit. In a region every invocation reaches, the host's quad exchange runs in all four
+/// members, whose registers hold what the console's do (vector writes stay guarded by
+/// `active`), so the exchange is exact. Without `fi` the console reads an inactive partner
+/// as 0 (or keeps the old value) and the host would read its register: not exact.
+fn fetches_inactive_quad(i: &crate::shader::gfx10::Instr) -> bool {
+    use crate::shader::gfx10::DppKind;
+    i.dpp.as_ref().is_some_and(|d| match d.kind {
+        DppKind::Dpp16 => d.fi,
+        DppKind::Dpp8Fi => true,
+        DppKind::Dpp8 => false,
+    })
+}
+
+/// The blocks of `region` (the region of an entered branch) that every invocation reaches:
+/// those outside the region of a per-lane branch it nests.
+fn whole_blocks(
+    f: &Func,
+    s: &Structured,
+    pdom: &[Option<BlockId>],
+    region: &[BlockId],
+) -> HashSet<BlockId> {
+    let mut out: HashSet<BlockId> = region.iter().copied().collect();
+    for &b in region {
+        if let Some(BranchKind::Lane(_)) = s.branches.get(b).and_then(|k| k.as_ref()) {
+            let j = pdom[b].filter(|&j| j < f.blocks.len());
+            for x in region_blocks(f, b, j) {
+                out.remove(&x);
+            }
+        }
+    }
+    out
 }
 
 /// Why the branch of block `d` cannot enter its region in every invocation (`BranchKind::Enter`),
@@ -1010,20 +1051,75 @@ fn enter_blocker(f: &Func, d: BlockId, j: Option<BlockId>) -> Option<String> {
     None
 }
 
+/// `v` holds no lane outside the EXEC dwords `tested`: it is one of them, narrows one
+/// (`Masks::within`), or is built from them by `s_mov`, `s_and`, `s_andn2` (its first operand)
+/// or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the region
+/// does.
+fn within_tested(f: &Func, s: &Structured, v: Val, tested: &[Val], depth: u8) -> bool {
+    if tested.iter().any(|&t| narrows(&s.masks, v, t)) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let under = |u: Option<&Src>| matches!(u, Some(Src::Val(u)) if within_tested(f, s, *u, tested, depth - 1));
+    if let Some(&p) = s.masks.within.get(&v) {
+        if under(Some(&Src::Val(p))) {
+            return true;
+        }
+    }
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let inst = &f.blocks[block].insts[index];
+    let n = inst.instr.name();
+    let Some(k) = inst.dsts.iter().position(|&(_, d)| d == v) else {
+        return false;
+    };
+    let word = |o: usize, k: usize| inst.srcs.get(o).and_then(|w| w.get(k));
+    match n {
+        "s_mov_b32" | "s_mov_b64" | "s_andn2_b32" | "s_andn2_b64" => under(word(0, k)),
+        "s_and_b32" | "s_and_b64" => under(word(0, k)) || under(word(1, k)),
+        "s_and_saveexec_b32" | "s_and_saveexec_b64" => {
+            let old: Vec<&Src> = inst
+                .imps
+                .iter()
+                .filter(|(r, _)| is_exec(*r))
+                .map(|(_, s)| s)
+                .collect();
+            let w = if is_exec(inst.dsts[k].0) {
+                k.checked_sub(old.len())
+            } else {
+                Some(k)
+            };
+            let Some(w) = w else {
+                return false;
+            };
+            // the saved EXEC is the old one; the new one is its AND with the source
+            under(old.get(w).copied()) || (is_exec(inst.dsts[k].0) && under(word(0, w)))
+        }
+        _ => false,
+    }
+}
+
 /// The first EXEC write of `region` that is not a narrowing of an earlier EXEC (`s_mov exec, -1`,
-/// `s_or exec, ...`), as `name at +offset`.
+/// `s_or exec, ...`), as `name at +offset`. `tested`: the EXEC dwords the branch tests, which
+/// the region starts with whatever they were built from.
 ///
 /// A `BranchKind::Enter` region also runs in the console waves that skipped it, whose EXEC is
 /// empty: only a write derived from the EXEC they hold keeps them idle, a reset from a
-/// constant would make them do the work.
-fn exec_reset(f: &Func, s: &Structured, region: &[BlockId]) -> Option<String> {
+/// constant would make them do the work. The tested EXEC is the one they hold (empty), and so
+/// is any narrowing of it.
+fn exec_reset(f: &Func, s: &Structured, region: &[BlockId], tested: &[Val]) -> Option<String> {
     let entry: HashSet<Val> = f
         .args
         .iter()
         .filter(|(r, _)| is_exec(*r))
         .map(|&(_, v)| v)
         .collect();
-    let derived = |v: &Val| entry.contains(v) || s.masks.within.contains_key(v);
+    let derived = |v: &Val| {
+        entry.contains(v) || s.masks.within.contains_key(v) || within_tested(f, s, *v, tested, 16)
+    };
     region
         .iter()
         .flat_map(|&b| &f.blocks[b].insts)
@@ -1120,6 +1216,10 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
     }
     let single = l.group_lanes.is_some_and(|n| n <= l.wave.min(l.subgroup));
     let exact = l.subgroup == l.wave;
+    // a host subgroup of whole console waves: an entered region needs no console wave to
+    // decide anything, only its cross-lane reads beyond the quad see the wider subgroup
+    let whole_waves = l.subgroup >= l.wave && l.subgroup.is_multiple_of(l.wave);
+    let none = HashSet::default();
     let pdom = post_idoms(f);
     let mut any = false;
     for d in 0..s.branches.len() {
@@ -1142,7 +1242,7 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
         };
         let exec_test = matches!(op, "s_cbranch_execz" | "s_cbranch_execnz");
         let mut why = if exec_test || exact {
-            wide_blocker(f, s, &region, single, exact, barrier)
+            wide_blocker(f, s, &region, single, exact, barrier, &none)
         } else {
             Some(format!(
                 "{op} on a host subgroup that is not the console wave"
@@ -1153,11 +1253,12 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
         // the console wave skipped, which an EXEC test alone guarantees
         if kind.is_none() && barrier && l.compute && exact && !exec_test {
             why = why.map(|w| format!("{w}; cannot enter everywhere: the test is not of EXEC"));
-        } else if kind.is_none() && barrier && l.compute && exact {
-            why = wide_blocker(f, s, &region, true, true, true)
+        } else if kind.is_none() && barrier && l.compute && exec_test && whole_waves {
+            let whole = whole_blocks(f, s, &pdom, &region);
+            why = wide_blocker(f, s, &region, true, exact, true, &whole)
                 .or_else(|| enter_blocker(f, d, j))
                 .or_else(|| {
-                    exec_reset(f, s, &region).map(|w| {
+                    exec_reset(f, s, &region, &t.vals).map(|w| {
                         format!("{w} sets EXEC from something other than the entry EXEC")
                     })
                 })

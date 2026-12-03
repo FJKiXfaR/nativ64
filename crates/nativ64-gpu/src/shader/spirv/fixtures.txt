@@ -185,6 +185,7 @@
 00010288	s_or_b32 s2, s0, s1
 00010289	s_xor_b32 s2, s0, s1
 0001028a	s_andn2_b32 s2, s0, s1
+0a7e7e8a	s_andn2_b32 exec_lo, s10, exec_lo
 0001028b	s_orn2_b32 s2, s0, s1
 0001028c	s_nand_b32 s2, s0, s1
 0001028d	s_nor_b32 s2, s0, s1
@@ -489,6 +490,7 @@ fa02047e011809ff	v_mov_b32_dpp v2, v1 row_shr:8 row_mask:0xf bank_mask:0xf bound
 020078d701830503	v_permlanex16_b32 v2, v1, -1, -1
 ff03febe0000ffff	s_mov_b32 exec_lo, 0xffff0000
 c103febe	s_mov_b32 exec_lo, -1
+6a03febe	s_mov_b32 exec_lo, vcc_lo
 060060d7013f0102	v_readlane_b32 s6, v1, 31
 0403febe	s_mov_b32 exec_lo, s4
 0103067e	v_mov_b32_e32 v3, v1
@@ -1027,6 +1029,7 @@ f202167e	v_mov_b32 v11, 1.0
 034008cc0003021a	v_pk_min_i16 v3, v0, v1
 03400ccc0003021a	v_pk_max_u16 v3, v0, v1
 fa02023801b104ff	v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa02023801b100ff	v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
 fa020238014e04ff	v_or_b32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
 fa020238014105ff	v_or_b32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
 fa020238014005ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1

@@ -8962,6 +8962,7 @@ pub(crate) mod stage {
         if ["buffer_", "image_", "v_readlane", "s_load"]
             .iter()
             .any(|p| line.starts_with(p))
+            || line.contains("_dpp ")
         {
             2
         } else {
@@ -9079,6 +9080,39 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn an_entered_region_starts_with_the_exec_its_branch_tests() {
+        // EXEC rebuilt from a constant before the branch: a wave that skips holds it empty
+        // and an if/else inside the region only narrows it
+        let if_else = [
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "v_mov_b32 v1, 1",
+            "s_andn2_b32 exec_lo, s10, exec_lo",
+            "v_mov_b32 v1, 1",
+            "s_mov_b32 exec_lo, s10",
+        ];
+        for body in [&if_else[4..5], &if_else[..]] {
+            let mut lines = CS_BUFFER.to_vec();
+            lines.extend([
+                "s_mov_b32 exec_lo, -1",
+                "v_cmp_gt_u32 vcc_lo, 8, v0",
+                "s_mov_b32 exec_lo, vcc_lo",
+            ]);
+            let skip = format!("s_cbranch_execz {}", body.len() + 3);
+            lines.push(&skip);
+            lines.extend(body);
+            lines.extend(["s_barrier", STORE_V1]);
+            let mut c = CsSpec::new(4 << 1, [256, 1, 1]);
+            c.flags |= 0x20;
+            let p = cs_blob(&lines, &c);
+            for subgroup in [32, 64] {
+                let t = translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{subgroup}: {e}"));
+                assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+            }
+        }
+    }
+
+    #[test]
     fn first_lane_reads_and_first_set_bits_run_in_subgroup_wide_regions() {
         let body32 = [
             "v_readfirstlane_b32 s5, v1",
@@ -9126,6 +9160,50 @@ pub(crate) mod stage {
         // reads through workgroup memory, so every invocation still reaches the sample
         let t = translate_on(&p, 32).unwrap();
         assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    const QUAD_FI: &str =
+        "v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1";
+
+    #[test]
+    fn an_entered_region_takes_quad_reads_that_fetch_inactive_lanes() {
+        // every invocation runs the exchange; inactive partners keep the console's register
+        let p = cs_checked_barrier(true, 256, &[QUAD_FI], &[STORE_V1]);
+        for subgroup in [32, 64] {
+            translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{subgroup}: {e}"));
+        }
+        // without fi the console reads an inactive partner as 0
+        let no_fi = QUAD_FI.trim_end_matches(" fi:1");
+        let p = cs_checked_barrier(true, 256, &[no_fi], &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(e.contains("v_or_b32 at +") && e.contains("Quad"), "{e}");
+        // under a per-lane branch the region nests, the quad's members do not all run it
+        let nested = [
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "s_cbranch_execz 2",
+            QUAD_FI,
+            "s_mov_b32 exec_lo, s10",
+        ];
+        let p = cs_checked_barrier(true, 256, &nested, &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(e.contains("v_or_b32 at +") && e.contains("Quad"), "{e}");
+    }
+
+    #[test]
+    fn a_wave32_region_is_entered_on_a_subgroup_of_whole_waves() {
+        // a 64-wide subgroup holds two whole console waves: entering decides nothing per wave
+        let p = cs_checked_barrier(true, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+        let t = translate_on(&p, 64).unwrap();
+        assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+        assert_eq!(count_op(&t.words, 335), 0);
+        // a first-lane read there would see the other console wave
+        let first = ["v_readfirstlane_b32 s5, v1", "v_mov_b32 v1, s5"];
+        let p = cs_checked_barrier(true, 256, &first, &[STORE_V1]);
+        assert!(translate_on(&p, 64).is_err());
+        // a wave64 on subgroups of 32 is split across them
+        let p = cs_checked_barrier(false, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+        assert!(translate_on(&p, 32).is_err());
     }
 
     // ---- Typed buffers (chunk 9b) ----

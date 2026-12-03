@@ -2728,7 +2728,8 @@ no longer holds the barrier back. `subgroup_branches` takes, in order:
   whole group's decision, so the barrier is in uniform flow (`workgroup_flow`
   counts such a branch as uniform).
 - `BranchKind::Enter` for a compute program in a group of several subgroups,
-  host subgroup = console wave, when the branch tests EXEC (a wave that skips a
+  host subgroup of whole console waves (the wave or a multiple of it: a wave32
+  program on a 64-wide subgroup too), when the branch tests EXEC (a wave that skips a
   VCC or SCC test may have EXEC lanes, which would run the region's stores) and
   is a forward skip to its join
   and nothing from the join to the end writes memory, exports or meets a
@@ -2745,7 +2746,14 @@ the first invocation whose console EXEC bit is set (`subgroupBallot` +
 `findLSB` over the tracked EXEC predicate, even where the instruction itself
 needs no guard), `s_ff1` of a lane mask takes the first set bit of the mask
 (VOPC results are written 0 for EXEC-off lanes as on the console), and
-`v_readlane` with a uniform lane reads that lane. Mask words rebuilt from every
+`v_readlane` with a uniform lane reads that lane; on a wider subgroup these
+reads would see the other console wave and stay refused. In an entered region,
+a DPP quad read with `fi:1` (fetch inactive) is exact outside the per-lane
+branches the region nests: the console reads the partner's register whatever
+its EXEC bit, and on the host all four members run the exchange while their
+vector writes stay under `active`, so each register holds the console's value
+(`structure::fetches_inactive_quad`). Without `fi` an inactive partner reads as
+0 on the console, so the read stays refused. Mask words rebuilt from every
 lane (`MaskFirst`, `MaskWord`) stay refused. Otherwise the barrier refusal names
 the branch and its blocker: `s_barrier under a per-lane branch (at +0x..) that
 could not be made group-wide: <instruction> at +0x.. (<why>)`. Bounded
