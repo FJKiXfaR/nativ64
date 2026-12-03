@@ -259,6 +259,8 @@ pub struct Translated {
     /// address read from memory): it reaches the GPU untranslated, so the backend skips the
     /// pipeline.
     pub memory_addresses: bool,
+    /// Compute logical IDs use subgroup order; the pipeline must require full subgroup32.
+    pub full_subgroups: bool,
 }
 
 #[cfg(test)]

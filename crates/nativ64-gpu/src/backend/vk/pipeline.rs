@@ -1311,6 +1311,7 @@ fn build_compute(
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
     let mut required = 0u32;
+    let mut full_subgroups = false;
     let (mut words, static_samplers, rows) = match injected {
         Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
         None => {
@@ -1330,6 +1331,10 @@ fn build_compute(
                 }
                 t => t?,
             };
+            if t.full_subgroups {
+                required = gpu.subgroups.full_wave32_size()?;
+                full_subgroups = true;
+            }
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());
             }
@@ -1355,6 +1360,10 @@ fn build_compute(
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main");
+        if full_subgroups {
+            stage_info =
+                stage_info.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        }
         if required != 0 {
             stage_info = stage_info.push_next(&mut size);
         }

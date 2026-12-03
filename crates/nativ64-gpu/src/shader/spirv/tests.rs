@@ -265,7 +265,13 @@ fn interp_wave(
     host: usize,
 ) -> Result<Vec<Out>, SpirvError> {
     let mut sts: Vec<LaneSt> = Vec::new();
-    for (n, &lane) in lanes.iter().enumerate() {
+    for (n, &physical_lane) in lanes.iter().enumerate() {
+        // Rank stages permute invocations into full subgroup32 logical waves.
+        let lane = if s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+            n as u32
+        } else {
+            physical_lane
+        };
         let mut st = LaneSt {
             env: HashMap::new(),
             slots: HashMap::new(),
@@ -652,7 +658,12 @@ fn interp_wave(
                         lane_inst(f, s, at, &mut sts[n], Some(Swap::Result(u32::from(flag))))?;
                     }
                 }
-                Some(u @ (LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::ReadHostLane)) => {
+                Some(
+                    u @ (LaneUse::BallotCount
+                    | LaneUse::FirstSet
+                    | LaneUse::Rank
+                    | LaneUse::ReadHostLane),
+                ) => {
                     // the lane's bit of the mask operand, and its lane operand / count source
                     let bits: Vec<bool> = sts
                         .iter()
@@ -666,7 +677,9 @@ fn interp_wave(
                     let vals: Vec<u32> = sts
                         .iter()
                         .map(|st| match u {
-                            LaneUse::ReadHostLane => src(st, 0),
+                            LaneUse::ReadHostLane | LaneUse::Rank => {
+                                src(st, if u == LaneUse::ReadHostLane { 0 } else { 1 })
+                            }
                             _ => Ok(0),
                         })
                         .collect::<Result<_, _>>()?;
@@ -682,6 +695,9 @@ fn interp_wave(
                                 .iter()
                                 .position(|b| *b)
                                 .map_or(u32::MAX, |p| p as u32),
+                            LaneUse::Rank => {
+                                vals[n].wrapping_add((g0..n).filter(|&k| bits[k]).count() as u32)
+                            }
                             _ => {
                                 // the lane operand is a host lane of the group
                                 let lane =
@@ -7532,6 +7548,60 @@ pub(crate) mod stage {
                 assert_eq!(count(&t.words, BUILT_IN, &[builtin]), 1);
             }
         }
+    }
+
+    #[test]
+    fn mbcnt_rank_stage_requires_full_subgroups_and_rebuilds_logical_3d_ids() {
+        let lines = [
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s2, vcc_lo",
+            "s_cbranch_execz 2",
+            "v_mbcnt_lo_u32_b32 v1, exec_lo, 0",
+            "s_mov_b32 exec_lo, s2",
+            "v_add_nc_u32_e32 v2, v1, v2",
+        ];
+        for group in [[32, 1, 1], [64, 2, 2], [256, 1, 1]] {
+            let mut spec = CsSpec::new(2 << 11, group);
+            spec.flags |= 0x20;
+            let p = cs_blob(&lines, &spec);
+            let t = io::translate_stage(&p, &[], None, 32).unwrap();
+            validate(&t.words);
+            assert!(t.full_subgroups);
+            assert_eq!(
+                count(&t.words, BUILT_IN, &[spirv::BuiltIn::SubgroupId as u32]),
+                1
+            );
+            assert_eq!(
+                count(
+                    &t.words,
+                    BUILT_IN,
+                    &[spirv::BuiltIn::SubgroupLocalInvocationId as u32]
+                ),
+                1
+            );
+            for id in [
+                spirv::BuiltIn::LocalInvocationId,
+                spirv::BuiltIn::LocalInvocationIndex,
+            ] {
+                assert_eq!(count(&t.words, BUILT_IN, &[id as u32]), 0);
+            }
+            // Every live thread component is derived from the same logical index.
+            assert!(count_op(&t.words, spirv::Op::UDiv as u32) > 0);
+            assert!(count_op(&t.words, spirv::Op::UMod as u32) > 0);
+            for host in [16, 64] {
+                assert!(io::translate_stage(&p, &[], None, host).is_err());
+            }
+        }
+        for group in [[16, 1, 1], [16, 2, 1], [36, 1, 1]] {
+            let mut spec = CsSpec::new(2 << 11, group);
+            spec.flags |= 0x20;
+            assert!(io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).is_err());
+        }
+        assert!(
+            !io::translate_stage(&cs_wave32_ids(), &[], None, 32)
+                .unwrap()
+                .full_subgroups
+        );
     }
 
     #[test]

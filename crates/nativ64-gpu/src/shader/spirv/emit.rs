@@ -236,6 +236,15 @@ impl Gen {
         self.op(Op::GroupNonUniformBallotBitCount, t, &[scope, 0, b])
     }
 
+    /// The number of invocations before this one (in host lane order) whose `pred` is set.
+    pub(super) fn ballot_rank(&mut self, pred: u32) -> u32 {
+        let b = self.ballot(pred);
+        let t = self.t_u32();
+        let scope = self.k(3);
+        // 2 exclusive scan
+        self.op(Op::GroupNonUniformBallotBitCount, t, &[scope, 2, b])
+    }
+
     /// The host lane of the first invocation whose `pred` is set.
     pub(super) fn ballot_first(&mut self, pred: u32) -> u32 {
         let b = self.ballot(pred);
@@ -667,6 +676,7 @@ struct Tr<'a> {
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
     sg_id: Option<u32>,
+    subgroup_number: Option<u32>,
     /// `LocalInvocationIndex` of a wave probe, created on first use.
     local_id: Option<u32>,
     /// The invocations of a wave probe (`translate_wave`); `None` for one lane or a stage.
@@ -775,6 +785,7 @@ pub fn translate_io(
         images: flags.0,
         storage_images: flags.2,
         memory_addresses: flags.1,
+        full_subgroups: s.masks.lanes.values().any(|u| *u == LaneUse::Rank),
     })
 }
 
@@ -793,6 +804,16 @@ fn build<'a>(
     lanes: Option<u32>,
     host: Host,
 ) -> Result<Built, SpirvError> {
+    if s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+        let full = match io {
+            Some(StageIo::Compute(c)) => c.group[0] % 32 == 0,
+            None => lanes.is_some_and(|n| n % 32 == 0),
+            _ => false,
+        };
+        if !full {
+            return bad("a wave32 rank without full compute subgroups");
+        }
+    }
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.initial_mode = f.mode;
@@ -905,6 +926,7 @@ fn build<'a>(
         mask_exchange: None,
         swizzle_exchange: None,
         sg_id: None,
+        subgroup_number: None,
         local_id: None,
         wave_lanes: lanes,
         cooperative_wave,
@@ -1434,7 +1456,7 @@ impl Tr<'_> {
                     let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
                     wave = Wave::Result(Opd::V(self.g.select(bit, ones, zero)));
                 }
-                Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
+                Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let bit = self.without_helpers(bit, &i.srcs[0]);
                     let r = if self.s.cooperative {
@@ -1452,7 +1474,13 @@ impl Tr<'_> {
                         match lane_use {
                             Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
                             Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
-                            _ => unreachable!(),
+                            _ => {
+                                let (Some(x), rank) = (dword(&srcs, 1), self.g.ballot_rank(bit))
+                                else {
+                                    return bad("a mask count that does not start from a dword");
+                                };
+                                self.g.ibin(IBin::Add, rank, x)
+                            }
                         }
                     };
                     wave = Wave::Result(Opd::V(r));
@@ -1814,10 +1842,7 @@ impl Tr<'_> {
                 v
             }
         };
-        let index = match self.stage {
-            Some(_) => self.load_builtin(spirv::BuiltIn::LocalInvocationIndex, tu),
-            None => self.local_index(),
-        };
+        let index = self.console_index();
         let (zero, one, five, six, mask) = (
             self.g.k(0),
             self.g.k(1),
@@ -1916,10 +1941,7 @@ impl Tr<'_> {
                 v
             }
         };
-        let index = match self.stage {
-            Some(_) => self.load_builtin(spirv::BuiltIn::LocalInvocationIndex, tu),
-            None => self.local_index(),
-        };
+        let index = self.console_index();
         let (zero, six, low) = (self.g.k(0), self.g.k(6), self.g.k(63));
         let lane = self.g.op(Op::BitwiseAnd, tu, &[index, low]);
         let wave = self.g.op(Op::ShiftRightLogical, tu, &[index, six]);
