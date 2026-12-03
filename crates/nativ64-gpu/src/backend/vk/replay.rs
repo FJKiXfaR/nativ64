@@ -1299,12 +1299,15 @@ impl<'g> VkBackend<'g> {
         };
         self.line_prev = Some((now, self.frames, s.draw_submits, s.draw_submit_ns));
         let feedback = format!(
-            "feedback reported {} (last {}), recent {}, lazily made {}; \
-             {fps:.1} fps, draw submission {avg_ms:.2} ms since the last line",
+            "feedback reported {} (last {}), recent {}, lazily made {}, pixel modules with \
+             marks early {} late {}; {fps:.1} fps, draw submission {avg_ms:.2} ms since the \
+             last line",
             s.feedback_reported,
             s.feedback_last,
             self.tex.sampled.len(),
             s.lazy_made,
+            super::pipeline::FEEDBACK_EARLY.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE.load(std::sync::atomic::Ordering::Relaxed),
         );
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
