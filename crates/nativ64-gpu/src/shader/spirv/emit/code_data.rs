@@ -448,6 +448,41 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
         let (a, b) = sub(src(1, 0)?)?;
         return Some((a, b.checked_add(31)?));
     }
+    match name {
+        // the median is monotone in each operand; an unbounded unsigned one spans 0..=MAX, and a
+        // signed one only matters through two constant limits that are non-negative
+        "v_med3_u32" | "v_med3_i32" if dst == 0 => {
+            let med = |x: u32, y: u32, z: u32| x.min(y).max(x.max(y).min(z));
+            let signed = name == "v_med3_i32";
+            let ops = [src(0, 0)?, src(1, 0)?, src(2, 0)?]
+                .map(|s| sub(s).filter(|b| !signed || b.1 < 1 << 31));
+            if let [Some(a), Some(b), Some(c)] = ops {
+                return Some((med(a.0, b.0, c.0), med(a.1, b.1, c.1)));
+            }
+            return match ops {
+                [None, Some(b), Some(c)] if b.0 == b.1 && c.0 == c.1 => {
+                    Some((b.0.min(c.0), b.0.max(c.0)))
+                }
+                _ => None,
+            };
+        }
+        "v_lshl_add_u32" if dst == 0 => {
+            let Src::Const(k) = src(1, 0)? else { return None };
+            let (a, b) = sub(src(0, 0)?)?;
+            let (c, d) = sub(src(2, 0)?)?;
+            let k = k & 31;
+            if b.checked_shl(k)? >> k != b {
+                return None;
+            }
+            return Some(((a << k).checked_add(c)?, (b << k).checked_add(d)?));
+        }
+        "v_cndmask_b32" if dst == 0 => {
+            let (a, b) = sub(src(0, 0)?)?;
+            let (c, d) = sub(src(1, 0)?)?;
+            return Some((a.min(c), b.max(d)));
+        }
+        _ => {}
+    }
     // v_<op>rev: the shift count is the first operand
     let Src::Const(k) = src(0, 0)? else {
         return match name {

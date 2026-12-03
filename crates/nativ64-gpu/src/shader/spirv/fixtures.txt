@@ -2106,3 +2106,13 @@ f904063482068600	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNU
 f904063482068604	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_0
 f904063482108600	[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:BYTE_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD src1_sel:BYTE_0
 82040634	[w64] v_lshlrev_b32 v3, 2, v2
+
+# Median, shift-add and select on a table index (LLVM gfx1013, wavefrontsize64).
+020058d583002102	[w64] v_med3_i32 v2, 3, 0, 8
+020046d702050904	[w64] v_lshl_add_u32 v2, v2, 2, v2
+020058d501012102	[w64] v_med3_i32 v2, v1, 0, 8
+020058d501832102	[w64] v_med3_i32 v2, v1, -1, 8
+020001d58206a901	[w64] v_cndmask_b32_e64 v2, 2, 3, vcc
+020059d501012102	[w64] v_med3_u32 v2, v1, 0, 8
+0802027e	[w64] v_mov_b32 v1, s8
+8402887d	[w64] v_cmp_gt_u32 vcc, 4, v1

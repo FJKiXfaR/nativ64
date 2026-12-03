@@ -1449,6 +1449,40 @@ fn pc_relative_global_loads_bound_an_sdwa_selected_index() {
 }
 
 #[test]
+fn pc_relative_global_loads_bound_median_shift_add_and_select_indices() {
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    let tail = [
+        "[w64] v_lshlrev_b32 v3, 2, v2",
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+    ];
+    let build = |head: &[&'static str]| [&["[w64] v_mov_b32 v1, s8"][..], head, &tail[..]].concat();
+    // 3 clamped to 0..=8, then times 5: index 15
+    let exact = build(&["[w64] v_med3_i32 v2, 3, 0, 8", "[w64] v_lshl_add_u32 v2, v2, 2, v2"]);
+    let f = pc_func(&exact, &[load], 16);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(&runner(&p), &p, &[], &[], &[((Reg::V(7), false), 0x8000000f)].into());
+    assert!(module_of(&pc_func(&exact, &[load], 15)).is_err());
+    // an unknown value clamped between constant limits, and a select of two constants
+    for (head, words) in [
+        (&["[w64] v_med3_i32 v2, v1, 0, 8"][..], 9),
+        (&["[w64] v_med3_u32 v2, v1, 0, 8"][..], 9),
+        (&["[w64] v_cmp_gt_u32 vcc, 4, v1", "[w64] v_cndmask_b32_e64 v2, 2, 3, vcc"][..], 4),
+    ] {
+        let lines = build(head);
+        let f = pc_func(&lines, &[load], words);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap_or_else(|e| panic!("{head:?}: {e:?}"));
+        validate(&p.words);
+        assert!(module_of(&pc_func(&lines, &[load], words - 1)).is_err(), "{head:?}");
+    }
+    // a signed clamp with a negative limit keeps negative indices
+    let f = pc_func(&build(&["[w64] v_med3_i32 v2, v1, -1, 8"]), &[load], 9);
+    assert!(module_of(&f).is_err());
+}
+
+#[test]
 fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     // the counted loop of the scalar reads, its load moved through a VGPR pair
     let mut lines = PC_COUNTED_LOOP[..12].to_vec();
