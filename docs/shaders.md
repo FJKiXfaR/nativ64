@@ -924,12 +924,35 @@ storage bound, not a GPU memory measurement. Device execution remains to be chec
 
 **LDS byte and short accesses.** `ds_write_b8`, `ds_write_b16`,
 `ds_read_{u8,i8,u16,i16}` and the RDNA2 D16/D16_HI variants use the full
-byte address and 16-bit immediate offset. Signed loads extend to 32 bits;
+byte address and 16-bit immediate offset, subject to the constant-address
+alignment refusal below. Signed loads extend to 32 bits;
 D16 loads replace only the selected 16 bits of the destination VGPR (signed
 bytes extend within that half), while D16_HI stores select DATA[23:16] or
 DATA[31:16]. Disabled EXEC lanes retain their destination and do not write.
 The instruction semantics come from the public
 [AMD RDNA2 ISA, LDS/GDS instructions](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture).
+
+**LDS alignment is not established for the console.** RDNA2 ISA (30 November
+2020), §10.4.3, pp. 95–96, defines DS addresses in bytes, including the scaled
+offsets of paired accesses. It does not specify the console driver's alignment
+mode. §8.1.7 describes `SH_MEM_CONFIG.alignment_mode` for vector buffers; its
+dword truncation rule is not evidence that LDS always truncates. The public
+[LLVM DS alignment change D100008](https://reviews.llvm.org/D100008) documents
+that LDS alignment enforcement depends on that register, and uses
+16-byte alignment for b96/b128 in aligned mode (the b128 restriction in
+unaligned-access mode is a compiler performance choice).
+No public source establishing the console driver's setting was found.
+
+Both read/write paths therefore refuse known constant effective addresses
+that are not aligned to 2 bytes for shorts, 4 for b32, 8 for b64, or 16 for
+b96/b128. Bytes have no alignment restriction. The check follows constant
+VGPR copies only when their EXEC covers the consuming lanes, adds the full
+16-bit immediate with u32 wrapping, and checks both scaled offsets for paired
+accesses. This is a conservative translation policy, not a claimed hardware
+alignment rule. Addresses not proved constant retain the existing lowering: subwords
+keep all byte bits, while wider accesses select dwords with `byte >> 2`.
+Their unaligned console behavior remains unverified; the refusal is limited
+to constants until the console mode is established.
 
 Stores merge with a relaxed Workgroup compare/exchange retry loop at the
 backing-word width; concurrent writes to disjoint bytes or halves cannot
@@ -946,6 +969,9 @@ Ordinary byte/short accesses do not require `shaderSharedInt64Atomics` and
 add no shared allocation. Tests use synthetic instruction lists and numeric
 byte streams, including same-word contention, both backing widths, offsets,
 EXEC, signed limits, D16 preservation, boundary crossings and invalid bounds.
+The lane-varying crossing cases test this backend's byte handling, not the
+console's alignment mode. Separate translation tests cover aligned constants,
+misaligned refusals, offset carry/wrap, all read/write widths and paired forms.
 These are static storage bounds; no memory or performance measurement is claimed.
 
 **DS swizzles.** Offsets below `0x8000` apply the encoded five-bit AND, OR and XOR

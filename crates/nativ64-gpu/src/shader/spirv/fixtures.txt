@@ -1993,3 +1993,80 @@ ff040438aa550000	v_or_b32 v2, 0x55aa, v2
 90000c34	v_lshlrev_b32 v6, 16, v0
 ff02047e7f000000	v_mov_b32 v2, 0x7f
 00030c7e	v_mov_b32 v6, v0
+# gfx1030, +wavefrontsize64: LDS constant alignment policy
+0102dcd801000006	ds_read2_b32 v[6:7], v1 offset0:1 offset1:2
+0102dcd901000006	ds_read2_b64 v[6:9], v1 offset0:1 offset1:2
+0102e0d801000006	ds_read2st64_b32 v[6:7], v1 offset0:1 offset1:2
+0102e0d901000006	ds_read2st64_b64 v[6:9], v1 offset0:1 offset1:2
+0000fcdb01000006	ds_read_b128 v[6:9], v1 offset:0
+0301fcdb01000006	ds_read_b128 v[6:9], v1 offset:259
+0401fcdb01000006	ds_read_b128 v[6:9], v1 offset:260
+0000d8d801000006	ds_read_b32 v6, v1 offset:0
+0301d8d801000006	ds_read_b32 v6, v1 offset:259
+0000d8d803000006	ds_read_b32 v6, v3
+0000d8d901000006	ds_read_b64 v[6:7], v1 offset:0
+0301d8d901000006	ds_read_b64 v[6:7], v1 offset:259
+0401d8d901000006	ds_read_b64 v[6:7], v1 offset:260
+0000f8db01000006	ds_read_b96 v[6:8], v1 offset:0
+0301f8db01000006	ds_read_b96 v[6:8], v1 offset:259
+0401f8db01000006	ds_read_b96 v[6:8], v1 offset:260
+0000ecd801000006	ds_read_i16 v6, v1 offset:0
+0301ecd801000006	ds_read_i16 v6, v1 offset:259
+0000e4d801000006	ds_read_i8 v6, v1 offset:0
+0301e4d801000006	ds_read_i8 v6, v1 offset:259
+000090da01000006	ds_read_i8_d16 v6, v1 offset:0
+030190da01000006	ds_read_i8_d16 v6, v1 offset:259
+000094da01000006	ds_read_i8_d16_hi v6, v1 offset:0
+030194da01000006	ds_read_i8_d16_hi v6, v1 offset:259
+0000f0d801000006	ds_read_u16 v6, v1 offset:0
+0301f0d801000006	ds_read_u16 v6, v1 offset:259
+0000f0d803000006	ds_read_u16 v6, v3
+000098da01000006	ds_read_u16_d16 v6, v1 offset:0
+030198da01000006	ds_read_u16_d16 v6, v1 offset:259
+00009cda01000006	ds_read_u16_d16_hi v6, v1 offset:0
+03019cda01000006	ds_read_u16_d16_hi v6, v1 offset:259
+0000e8d801000006	ds_read_u8 v6, v1 offset:0
+0301e8d801000006	ds_read_u8 v6, v1 offset:259
+000088da01000006	ds_read_u8_d16 v6, v1 offset:0
+030188da01000006	ds_read_u8_d16 v6, v1 offset:259
+00008cda01000006	ds_read_u8_d16_hi v6, v1 offset:0
+03018cda01000006	ds_read_u8_d16_hi v6, v1 offset:259
+010238d901020400	ds_write2_b64 v1, v[2:3], v[4:5] offset0:1 offset1:2
+01023cd801020300	ds_write2st64_b32 v1, v2, v3 offset0:1 offset1:2
+01023cd901020400	ds_write2st64_b64 v1, v[2:3], v[4:5] offset0:1 offset1:2
+00007cdb01020000	ds_write_b128 v1, v[2:5] offset:0
+03017cdb01020000	ds_write_b128 v1, v[2:5] offset:259
+04017cdb01020000	ds_write_b128 v1, v[2:5] offset:260
+00007cd801020000	ds_write_b16 v1, v2 offset:0
+03017cd801020000	ds_write_b16 v1, v2 offset:259
+04017cd801020000	ds_write_b16 v1, v2 offset:260
+04007cd801020000	ds_write_b16 v1, v2 offset:4
+000084da01020000	ds_write_b16_d16_hi v1, v2 offset:0
+030184da01020000	ds_write_b16_d16_hi v1, v2 offset:259
+040184da01020000	ds_write_b16_d16_hi v1, v2 offset:260
+040084da01020000	ds_write_b16_d16_hi v1, v2 offset:4
+000034d801020000	ds_write_b32 v1, v2 offset:0
+030134d801020000	ds_write_b32 v1, v2 offset:259
+030134d901020000	ds_write_b64 v1, v[2:3] offset:259
+000078d801020000	ds_write_b8 v1, v2 offset:0
+030178d801020000	ds_write_b8 v1, v2 offset:259
+040178d801020000	ds_write_b8 v1, v2 offset:260
+000080da01020000	ds_write_b8_d16_hi v1, v2 offset:0
+030180da01020000	ds_write_b8_d16_hi v1, v2 offset:259
+040180da01020000	ds_write_b8_d16_hi v1, v2 offset:260
+000078db01020000	ds_write_b96 v1, v[2:4] offset:0
+030178db01020000	ds_write_b96 v1, v[2:4] offset:259
+040178db01020000	ds_write_b96 v1, v[2:4] offset:260
+8002027e	v_mov_b32 v1, 0x0
+8102027e	v_mov_b32 v1, 0x1
+8202027e	v_mov_b32 v1, 0x2
+8302027e	v_mov_b32 v1, 0x3
+8402027e	v_mov_b32 v1, 0x4
+8802027e	v_mov_b32 v1, 0x8
+8f02027e	v_mov_b32 v1, 0xf
+c302027e	v_mov_b32 v1, 0xfffffffd
+c202027e	v_mov_b32 v1, 0xfffffffe
+8202067e	v_mov_b32 v3, 2
+0103067e	v_mov_b32 v3, v1
+8302087e	v_mov_b32 v4, 3
+84020a7e	v_mov_b32 v5, 4

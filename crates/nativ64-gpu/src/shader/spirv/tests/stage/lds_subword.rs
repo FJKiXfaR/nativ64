@@ -226,7 +226,7 @@ fn subword_bounds_use_bytes_and_keep_the_other_destination_half() {
             ("ds_read_u16_d16_hi", 0x0000c33c),
         ] {
             let addresses: &[u32] = if name.starts_with("ds_read_u16") || name == "ds_read_i16" {
-                &[6, 7, 0xffff_ffff]
+                &[6, 0xffff_fffe]
             } else {
                 &[7, 0xffff_ffff]
             };
@@ -246,8 +246,8 @@ fn subword_bounds_use_bytes_and_keep_the_other_destination_half() {
         for (name, hi, size, expected) in [
             ("ds_write_b8", false, 1, 0x44cd2211),
             ("ds_write_b8_d16_hi", true, 1, 0x44cd2211),
-            ("ds_write_b16", false, 2, 0x44abcd11),
-            ("ds_write_b16_d16_hi", true, 2, 0x44abcd11),
+            ("ds_write_b16", false, 2, 0x4433abcd),
+            ("ds_write_b16_d16_hi", true, 2, 0x4433abcd),
         ] {
             let lines = [
                 "v_lshlrev_b32 v4, 2, v0".into(),
@@ -260,7 +260,7 @@ fn subword_bounds_use_bytes_and_keep_the_other_destination_half() {
                     "v_mov_b32 v2, {}",
                     if hi { "0xabcd1234" } else { "0x1234abcd" }
                 ),
-                format!("{name} v1, v2 offset:{}", 7 - size),
+                format!("{name} v1, v2 offset:{}", if size == 2 { 4 } else { 6 }),
                 "v_mov_b32 v2, 0".into(),
                 // A partially fitting short, or the first invalid byte, is dropped.
                 format!("{name} v1, v2 offset:{}", 8 - size),
@@ -342,5 +342,123 @@ fn d16_preserved_lane_data_is_not_mistaken_for_a_uniform_load() {
         if let Some(out) = output(&p, false) {
             assert_eq!(out, vec![expected; 64], "{name}");
         }
+    }
+}
+
+// No console alignment mode has been established. These are translation-policy
+// tests, not measurements of unaligned DS instructions on console hardware.
+const SINGLE_FORMS: &[(&str, &str, u32)] = &[
+    ("ds_read_u8", "v6, v1", 1),
+    ("ds_read_i8", "v6, v1", 1),
+    ("ds_read_u8_d16", "v6, v1", 1),
+    ("ds_read_i8_d16", "v6, v1", 1),
+    ("ds_read_u8_d16_hi", "v6, v1", 1),
+    ("ds_read_i8_d16_hi", "v6, v1", 1),
+    ("ds_write_b8", "v1, v2", 1),
+    ("ds_write_b8_d16_hi", "v1, v2", 1),
+    ("ds_read_u16", "v6, v1", 2),
+    ("ds_read_i16", "v6, v1", 2),
+    ("ds_read_u16_d16", "v6, v1", 2),
+    ("ds_read_u16_d16_hi", "v6, v1", 2),
+    ("ds_write_b16", "v1, v2", 2),
+    ("ds_write_b16_d16_hi", "v1, v2", 2),
+    ("ds_read_b32", "v6, v1", 4),
+    ("ds_write_b32", "v1, v2", 4),
+    ("ds_read_b64", "v[6:7], v1", 8),
+    ("ds_write_b64", "v1, v[2:3]", 8),
+    ("ds_read_b96", "v[6:8], v1", 16),
+    ("ds_write_b96", "v1, v[2:4]", 16),
+    ("ds_read_b128", "v[6:9], v1", 16),
+    ("ds_write_b128", "v1, v[2:5]", 16),
+];
+
+fn alignment_program(addr: u32, op: String, wide: bool) -> ParsedShader {
+    program(
+        &[
+            format!("v_mov_b32 v1, {addr:#x}"),
+            "v_mov_b32 v2, 1".into(),
+            "v_mov_b32 v3, 2".into(),
+            "v_mov_b32 v4, 3".into(),
+            "v_mov_b32 v5, 4".into(),
+            "v_mov_b32 v6, 0xa55ac33c".into(),
+            op,
+        ],
+        wide,
+        1024,
+    )
+}
+
+fn check_alignment(p: &ParsedShader, name: &str, byte: u32, alignment: u32) {
+    if byte & (alignment - 1) == 0 {
+        translate_full(p, None);
+    } else {
+        let (_, why) = refused_cs(p);
+        assert!(why.contains(name), "{why}");
+        assert!(
+            why.contains(&format!("unaligned constant LDS address {byte:#x}")),
+            "{why}"
+        );
+        assert!(
+            why.contains("console SH_MEM_CONFIG alignment mode is unknown"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn constant_lds_alignment_checks_the_full_effective_byte_address() {
+    for wide in [false, true] {
+        for &(name, operands, alignment) in SINGLE_FORMS {
+            // Low-bit residues, dword-aligned wider accesses, and wrapping sums.
+            for addr in [0u32, 1, 2, 3, 4, 8, 15, 0xffff_fffd] {
+                for offset in [0, 259, 260] {
+                    let p =
+                        alignment_program(addr, format!("{name} {operands} offset:{offset}"), wide);
+                    check_alignment(&p, name, addr.wrapping_add(offset), alignment);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_paired_lds_alignment_uses_scaled_offsets() {
+    for wide in [false, true] {
+        for (name, operands, alignment) in [
+            ("ds_read2_b32", "v[6:7], v1", 4),
+            ("ds_write2_b32", "v1, v2, v3", 4),
+            ("ds_read2_b64", "v[6:9], v1", 8),
+            ("ds_write2_b64", "v1, v[2:3], v[4:5]", 8),
+            ("ds_read2st64_b32", "v[6:7], v1", 4),
+            ("ds_write2st64_b32", "v1, v2, v3", 4),
+            ("ds_read2st64_b64", "v[6:9], v1", 8),
+            ("ds_write2st64_b64", "v1, v[2:3], v[4:5]", 8),
+        ] {
+            for addr in [0, 1, 2, 3, 4, 8] {
+                let p =
+                    alignment_program(addr, format!("{name} {operands} offset0:1 offset1:2"), wide);
+                // Both scaled offsets are multiples of element alignment.
+                let scale = alignment * if name.contains("st64") { 64 } else { 1 };
+                check_alignment(&p, name, addr + scale, alignment);
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_lds_alignment_follows_copies_under_partial_exec() {
+    for name in ["ds_read_u16", "ds_read_b32"] {
+        let p = program(
+            &[
+                "s_mov_b64 exec, 1".into(),
+                "v_mov_b32 v1, 1".into(),
+                "v_mov_b32 v3, v1".into(),
+                format!("{name} v6, v3"),
+            ],
+            false,
+            64,
+        );
+        let (_, why) = refused_cs(&p);
+        assert!(why.contains("unaligned constant LDS address 0x1"), "{why}");
     }
 }

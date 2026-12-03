@@ -2956,7 +2956,7 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         let texel_offset = if offset && !fetch4 {
-            let Some(word) = self.image_constant(c.inst.srcs[ns - 3][0], c.inst, 0) else {
+            let Some(word) = self.constant_vgpr(c.inst.srcs[ns - 3][0], c.inst, 0) else {
                 return refuse(&format!("{name} with a nonconstant texel offset"));
             };
             // RDNA packs signed six-bit offsets in successive bytes. ConstOffset needs
@@ -3311,10 +3311,10 @@ impl<'a> Tr<'a> {
         self.g.op(Op::CompositeConstruct, v4, &texels)
     }
 
-    /// A constant address word, including a VGPR copy that the sampling lanes all wrote.
-    /// A predicated move can keep an old value: only use it when its EXEC is the sample's,
+    /// A constant word, including a VGPR copy that the consuming lanes all wrote.
+    /// A predicated move can keep an old value: only use it when its EXEC is the consumer's,
     /// or the structurer proved its write active on every path through the definition.
-    fn image_constant(&self, s: Src, sample: &Inst, depth: u32) -> Option<u32> {
+    fn constant_vgpr(&self, s: Src, use_inst: &Inst, depth: u32) -> Option<u32> {
         if let Src::Const(k) = s {
             return Some(k);
         }
@@ -3336,10 +3336,10 @@ impl<'a> Tr<'a> {
                 .copied()
                 .collect::<Vec<_>>()
         };
-        if self.s.guards[block][index] != Guard::Proved && exec(i) != exec(sample) {
+        if self.s.guards[block][index] != Guard::Proved && exec(i) != exec(use_inst) {
             return None;
         }
-        self.image_constant(*i.srcs.first()?.first()?, sample, depth + 1)
+        self.constant_vgpr(*i.srcs.first()?.first()?, use_inst, depth + 1)
     }
 
     // -----------------------------------------------------------------------------------
@@ -4453,6 +4453,23 @@ impl<'a> Tr<'a> {
         });
     }
 
+    /// DS alignment depends on SH_MEM_CONFIG, whose console value is not established.
+    /// Refuse known misaligned addresses rather than choosing an alignment mode.
+    /// RDNA2 ISA 10.4.3 defines byte addressing; LLVM D100008 documents the mode
+    /// dependency and uses 16-byte alignment for b96/b128 in aligned mode.
+    fn lds_read_write_alignment(&self, c: &Ctx<Gen>, offset: u32, alignment: u32) -> R<()> {
+        if let Some(addr) = self.constant_vgpr(c.inst.srcs[0][0], c.inst, 0) {
+            let byte = addr.wrapping_add(offset);
+            if byte & (alignment - 1) != 0 {
+                return refuse(&format!(
+                    "{}: unaligned constant LDS address {byte:#x} ({alignment}-byte alignment); console SH_MEM_CONFIG alignment mode is unknown",
+                    c.inst.instr.name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// RDNA2 ISA, LDS/GDS instructions: byte/short reads extend to a dword;
     /// D16 reads replace only the selected VGPR half, and D16_HI stores take
     /// DATA[23:16] or DATA[31:16]. Keep the full byte address, even across dwords.
@@ -4478,6 +4495,7 @@ impl<'a> Tr<'a> {
         if i.mem.gds {
             return refuse(&format!("{name} on GDS"));
         }
+        self.lds_read_write_alignment(c, i.mem.offset as u32 & 0xffff, bits / 8)?;
         let (var, _) = self.lds()?;
         let bytes = match self.io() {
             StageIo::Compute(c) => c.lds_bytes,
@@ -4623,6 +4641,14 @@ impl<'a> Tr<'a> {
                 u32::from(i.mem.offset1) * scale,
             ]
         };
+        let alignment = match w {
+            1 => 4,
+            2 => 8,
+            _ => 16,
+        };
+        for &off in &offs {
+            self.lds_read_write_alignment(c, off, alignment)?;
+        }
         let two = self.g.k(2);
         let nn = self.g.k(n);
         let mut out = Vec::new();
