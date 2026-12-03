@@ -897,11 +897,7 @@ impl<'g> VkBackend<'g> {
     ) -> Option<TitleImage> {
         let _t = super::profile::exec_timer(super::profile::Exec::ImageNs);
         super::profile::exec_add(super::profile::Exec::Images, 1);
-        if desc.dimension == TEXTURE1D {
-            log_once(format!("no image for a 1D texture: {desc:?}"));
-            return None;
-        }
-        if desc.dimension != TEXTURE2D && desc.dimension != TEXTURE3D {
+        if !matches!(desc.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) {
             log_once(format!(
                 "no image for resource dimension {}: {desc:?}",
                 desc.dimension
@@ -954,14 +950,17 @@ impl<'g> VkBackend<'g> {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
         }
         let volume = desc.dimension == TEXTURE3D;
+        let line = desc.dimension == TEXTURE1D;
         let image_type = if volume {
             vk::ImageType::TYPE_3D
+        } else if line {
+            vk::ImageType::TYPE_1D
         } else {
             vk::ImageType::TYPE_2D
         };
         let n = u32::from(desc.depth_or_array_size).max(1);
         // Keep the query and creation flags identical, including cube compatibility.
-        if !volume && n % 6 == 0 && u64::from(h) == desc.width {
+        if !volume && !line && n % 6 == 0 && u64::from(h) == desc.width {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         // The device may not offer every usage the title asks for with this format: a usage

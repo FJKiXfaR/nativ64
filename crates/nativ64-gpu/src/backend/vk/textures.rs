@@ -51,7 +51,7 @@
 //! submission with draws that read them.
 //!
 //! shortcuts: a depth image is viewed as its depth aspect with its own format; planar and
-//! multisampled textures and 1D textures have no image; a view type that the shader's variable
+//! multisampled textures have no image; a view type that the shader's variable
 //! does not match (a cube read through the 2D variable) cannot be detected here; the address
 //! of a placed view is read from words 10 and 11 of its description **[unverified]**.
 
@@ -322,18 +322,24 @@ pub(super) fn srv_mips(w: &[u32; 10]) -> (u32, u32) {
 
 fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<vk::ImageView> {
     let volume = t.desc.dimension == TEXTURE3D;
+    let line = t.desc.dimension == TEXTURE1D;
     let all_mips = mip_count(&t.desc);
     let all_layers = if volume {
         1
     } else {
         u32::from(t.desc.depth_or_array_size).max(1)
     };
-    let cube_ok = !volume && all_layers % 6 == 0 && u64::from(t.desc.height) == t.desc.width;
+    let cube_ok =
+        !volume && !line && all_layers % 6 == 0 && u64::from(t.desc.height) == t.desc.width;
     // (type, dxgi format, mapping, first mip, mips, first layer, layers)
     let (ty, dxgi, mapping, mip, mips, first, layers) = match desc {
         None => (
             if volume {
                 vk::ImageViewType::TYPE_3D
+            } else if line && all_layers > 1 {
+                vk::ImageViewType::TYPE_1D_ARRAY
+            } else if line {
+                vk::ImageViewType::TYPE_1D
             } else if all_layers > 1 {
                 vk::ImageViewType::TYPE_2D_ARRAY
             } else {
@@ -348,6 +354,8 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         ),
         Some(w) => {
             let (ty, first, layers) = match w[1] {
+                1 => (vk::ImageViewType::TYPE_1D, 0, 1),
+                2 => (vk::ImageViewType::TYPE_1D_ARRAY, w[6], w[7]),
                 4 => (vk::ImageViewType::TYPE_2D, 0, 1),
                 5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 8 => (vk::ImageViewType::TYPE_3D, 0, 1),
@@ -358,7 +366,11 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
                     return None;
                 }
             };
-            if (ty == vk::ImageViewType::TYPE_3D) != volume {
+            let is_line = matches!(
+                ty,
+                vk::ImageViewType::TYPE_1D | vk::ImageViewType::TYPE_1D_ARRAY
+            );
+            if (ty == vk::ImageViewType::TYPE_3D) != volume || is_line != line {
                 log_once(format!("a view of dimension {} of {:?}", w[1], t.desc));
                 return None;
             }
@@ -1251,15 +1263,11 @@ impl<'g> VkBackend<'g> {
     fn classify(&self, v: &View) -> Entry {
         match v {
             View::Shader(res, desc) => match info_of_checked(*res as *mut _) {
-                Some((rd, _)) if rd.dimension == TEXTURE2D || rd.dimension == TEXTURE3D => {
+                Some((rd, _)) if matches!(rd.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) => {
                     Entry::Texture {
                         res: *res,
                         desc: *desc,
                     }
-                }
-                Some((rd, _)) if rd.dimension == TEXTURE1D => {
-                    log_once("a view of a 1D texture is left empty".into());
-                    Entry::Hole
                 }
                 _ => Entry::Hole,
             },
@@ -1275,7 +1283,7 @@ impl<'g> VkBackend<'g> {
             View::Placed(false, rd, vd) => {
                 let desc = placed_desc(rd);
                 let address = u64::from(vd[10]) | u64::from(vd[11]) << 32;
-                if address == 0 || (desc.dimension != TEXTURE2D && desc.dimension != TEXTURE3D) {
+                if address == 0 || !matches!(desc.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) {
                     return Entry::Hole;
                 }
                 let mut w = [0u32; 10];
@@ -2300,6 +2308,30 @@ mod tests {
         assert_eq!(uploads_of(&b, c), 1);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
         assert_eq!(b.tex.ring.made, made, "no new staging buffer");
+    }
+
+    #[test]
+    fn a_one_dimensional_texture_is_a_linear_image_with_one_dimensional_views() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut d = desc(16, 1, 1, 28, 0, 0);
+        d.dimension = TEXTURE1D;
+        // layout 0 of a 1D texture is linear: texel x holds x
+        let bytes: Vec<u8> = (0..16u8).flat_map(|x| [x, 0, 0, 255]).collect();
+        let tex = resource_at(title_memory(&bytes), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let t1 = table();
+        // a 1D view: dimension 1, mip 0, one mip
+        srv(tex, Some([28, 1, 0x1688, 0, 0, 1, 0, 0, 0, 0]), t1 + 0x20);
+        let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        l.extend(textured_draw(pipe, handle, t1));
+        b.execute(&[l]);
+        let img = b.images[&tex].as_ref().expect("a 1D texture has an image");
+        assert_eq!(img.uploads, 1);
+        assert!(img.views.keys().any(|k| k[0] == vk::ImageViewType::TYPE_1D.as_raw() as u32));
     }
 
     #[test]
