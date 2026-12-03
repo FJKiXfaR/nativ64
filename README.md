@@ -71,9 +71,10 @@ control.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**. Measured on an **RTX 2070**: a test title boots and
-reaches its first 3D frames, which do not render correctly yet; long runs are not stable,
-and speed is a blocker. See [the run status](docs/gpu.md#reported-run-status).
+Early, and **not playable yet**. The main test title reaches its in-world scene with the HUD drawn. **3D geometry
+reaches the G-buffer** (depth and normals are filled), but the final image is still black:
+colour/albedo and the final composite are being fixed. Runs are stopped around a memory
+blow-up that is being fixed. Continuing a save in a second test title plays in-game with 3D.
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and

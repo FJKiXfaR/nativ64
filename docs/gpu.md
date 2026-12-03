@@ -135,13 +135,15 @@ separate limits, not total process or device memory measurements.
   the current frame (or not for 256 submissions, when nothing is presented) are destroyed,
   least recently used first (placed images included); they are made and uploaded again at next
   use. A texture that still finds no room reads zero; an image the GPU writes may pass the
-  budget up to `device_budget`. What a shader that indexes the whole heap samples is
-  reported by the GPU (`feedback.rs`: the shader records the registry indices it samples, the
-  host reads them after the submission); those sampled in the last `KEEP` (4) frames are wanted
+  budget up to `device_budget`. With [lazy residency enabled](#texture-residency-opt-in), what
+  a shader that indexes the whole heap samples is reported by the GPU (`feedback.rs`: the
+  shader records the registry indices it samples, the host reads them after the submission);
+  those sampled in the last `KEEP` (4) frames are wanted
   like the textures of a root table, so they are made within the budget and evicted least
   recently used. A texture not resident when first sampled reads the grey hole for that frame.
-  A replay, which sees one frame, makes what such a shader could read once a frame in the room
-  left under 7/8 of the budget, 32 MiB of uploads a round (`fill_extras`); it
+  A replay, which sees one frame, or a live run without the opt-in makes what such a shader
+  could read once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round
+  (`fill_extras`); it
   evicts nothing and is the first to go. The root block arena is kept across submissions, made in `DrawState::begin`
   before any image, and doubled (or sized to the need if larger) when a submission has more draws.
   `ReplayStats` counts images and placed images alive with their bytes, released and evictions,
@@ -780,8 +782,10 @@ for that submission: compiling its misses one after the other can hold it for te
   `NATIV64_PIPELINE_TRACE`). Only the pipeline layouts are made under a lock. A variant for
   another target format is only known at its draw and is built there. The longest single
   pipeline of a batch still bounds the wait.
-- **Slow compiles** (`pipeline.rs` `Worker`): a compute module of more than 1 MiB of SPIR-V
-  (`ASYNC_WORDS`) is not compiled on the replay thread. The pipeline is `Outcome::Pending`; two
+- **Slow compiles** (`pipeline.rs` `Worker`): opt in with `NATIV64_ASYNC_COMPILE=1` to compile
+  compute modules of more than 1 MiB of SPIR-V (`ASYNC_WORDS`) off the replay thread.
+  Unset or `=0`, compilation stays on the replay thread with the 8 MiB cap. Any other value
+  enables the option. The pipeline is `Outcome::Pending`; two
   threads (`nativ64-slow-compile`, unpinned, lowest priority), one for the modules above 4 MiB
   (`GIANT_WORDS`) and one for the others, make the queued ones one at a time, the smallest
   module first, and `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
@@ -816,6 +820,15 @@ for that submission: compiling its misses one after the other can hold it for te
   main thread waits for its renderer's frame by polling between `Sleep(1)` calls, with no
   object to wait on), since the title otherwise runs on and keeps its sleeps. `NATIV64_STALL_TRACE=1` logs each one-second sleep (`watchdog sleep`: title
   held, GPU thread busy, title threads waiting on it, stretched or kept).
+
+### Texture residency opt-in
+
+`NATIV64_LAZY_TEX=1` enables lazy texture residency for shaders that index the whole resource
+heap (`backend/vk/feedback.rs`, `textures.rs`): shaders report the texture indices they sample,
+and later submissions make those textures resident. This feedback path is experimental;
+its pixel-shader writes have not been validated on screen. Unset or `=0`, live runs keep
+the once-per-frame fill of textures those shaders may read, with no shader feedback marks
+or buffer. Any other value enables the option. Frame replay keeps the eager fill.
 
 ### Asynchronous queue
 
