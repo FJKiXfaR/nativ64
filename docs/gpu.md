@@ -782,7 +782,10 @@ for that submission: compiling its misses one after the other can hold it for te
   module first, and `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
   once and counted as `compiling`, not as a refusal; nothing waits. Such modules may be up to
   12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the queue and waits only for the
-  compile in flight.
+  compile in flight. Measured on NVIDIA (RTX 2070, no cache, title run of 2026-12-03): 26 of
+  27 deferred modules ready within the run, 3 to 56 s each up to 1M words, 35 to 96 s for
+  1.2M to 1.8M words; the 2.3M-word one was still compiling after 4 min. The title kept
+  presenting meanwhile.
 - **Kept** (`pipecache.rs`): one `VkPipelineCache` per device, in
   `$XDG_CACHE_HOME/nativ64/<NATIV64_APP_ID or exe stem>/pipelines.bin` (default `~/.cache`).
   A file whose header names another device or driver is removed. A thread saves it (beside,
