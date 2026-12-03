@@ -469,9 +469,11 @@ fn section(
                 (c >> (4 * (l & 7)) & 15) as usize
             };
             // op_sel[0] is FI: the source lane is read even when EXEC leaves it out (a wave64
-            // prefix sum moves row 15's total across rows under EXEC 0xffff0000); op_sel[1]
-            // (BOUND_CTRL) never applies, as every selector names a lane of the wave
+            // prefix sum moves row 15's total across rows under EXEC 0xffff0000). With FI=0,
+            // op_sel[1] (BOUND_CTRL) selects zero instead of preserving the destination when
+            // the selected source lane is inactive, even though its index is in range.
             let fetch_inactive = i.instr.mods.opsel & 1 != 0;
+            let bound_ctrl = i.instr.mods.opsel & 2 != 0;
             for (k, o) in out.iter_mut().enumerate() {
                 let row = if name == "v_permlanex16_b32" {
                     (k >> 4) ^ 1
@@ -480,8 +482,14 @@ fn section(
                 };
                 let j = row * 16 + sel(k);
                 let old_k = old.map_or(Sym::Unknown, |s| at(&sim, s, k));
-                *o = if j >= n || exec >> k & 1 == 0 || (exec >> j & 1 == 0 && !fetch_inactive) {
+                *o = if exec >> k & 1 == 0 {
                     old_k
+                } else if j >= n || (exec >> j & 1 == 0 && !fetch_inactive) {
+                    if bound_ctrl {
+                        Sym::Const(0)
+                    } else {
+                        old_k
+                    }
                 } else {
                     at(&sim, *i.srcs.first()?.first()?, j)
                 };
@@ -558,7 +566,7 @@ fn section(
                             continue;
                         }
                         match dpp_source(&d, k).ok()? {
-                            Some(j) if j < n && exec >> j & 1 == 1 => at(&sim, s0, j),
+                            Some(j) if j < n && (d.fi || exec >> j & 1 == 1) => at(&sim, s0, j),
                             _ if d.bound_ctrl => Sym::Const(0),
                             _ => {
                                 *o = old_k;

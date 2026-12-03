@@ -11337,6 +11337,86 @@ const OR_SECTION: [&str; 13] = [
     "v_mov_b32_e32 v4, s6",
 ];
 
+/// Insert a raw cross-lane instruction after a complete reduction, then observe lane 31.
+/// The injected instruction runs under a constant EXEC; v1 already holds the reduction,
+/// whereas v2 has no known old value. This distinguishes a fetch, a zero and a skipped write.
+fn reduction_after_fetch(instruction: [u32; 2], exec: u32, read: u8) -> bool {
+    let mut bytes: Vec<u8> = OR_SECTION[..10].iter().flat_map(|l| encoding(l)).collect();
+    // s_mov_b32 exec_lo, literal
+    bytes.extend([0xbe_fe_03_ff, exec].iter().flat_map(|w| w.to_le_bytes()));
+    bytes.extend(instruction.iter().flat_map(|w| w.to_le_bytes()));
+    bytes.extend(encoding(OR_SECTION[10]));
+    let mut lane_read = encoding(OR_SECTION[11]);
+    lane_read[4] = read; // source VGPR of v_readlane_b32
+    bytes.extend(lane_read);
+    bytes.extend(code(&OR_SECTION[12..]));
+    let regs = EntryRegs::new().with_sgprs(0..16).with_vgprs(0..8);
+    let fun = build(&bytes, 0, true, &regs).unwrap();
+    let masks = crate::shader::structure::type_masks(&fun);
+    if masks.cross_lane.is_empty() {
+        assert!(masks.lanes.values().any(|u| matches!(
+            u,
+            LaneUse::WaveOut {
+                op: WaveOp::Or,
+                scan: Scan::Reduce,
+                ..
+            }
+        )));
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn permlane_fetch_inactive_and_bound_ctrl_preserve_only_real_reductions() {
+    for opcode in [0x377, 0x378] {
+        for fi in [0, 1] {
+            for bc in [0, 1] {
+                // v_permlane[x]16_b32 v1, v1, 0, 0; FI and BC occupy op_sel[0:1].
+                let inst = [
+                    0xd400_0001 | opcode << 16 | fi << 11 | bc << 12,
+                    0x0201_0101,
+                ];
+                // Lane 31 reads inactive lane 16 (permlane) or 0 (permlanex).
+                assert_eq!(
+                    reduction_after_fetch(inst, 1 << 31, 1),
+                    fi != 0 || bc == 0,
+                    "opcode {opcode:x}, FI={fi}, BC={bc}"
+                );
+                assert!(reduction_after_fetch(inst, u32::MAX, 1));
+                // FI/BC must never overwrite an inactive destination (lane 31).
+                assert!(reduction_after_fetch(inst, 1, 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn dpp_fetch_inactive_reads_the_source_even_with_bound_ctrl() {
+    for fi in [0, 1] {
+        for bc in [0, 1] {
+            // v_mov_b32_dpp v2, v1 row_share:0; lane 31 reads inactive lane 16.
+            let inst = [0x7e04_02fa, 0xff01_5001 | fi << 18 | bc << 19];
+            assert_eq!(
+                reduction_after_fetch(inst, 1 << 31, 2),
+                fi != 0,
+                "FI={fi}, BC={bc}"
+            );
+            assert!(reduction_after_fetch(inst, u32::MAX, 2));
+            let keep_old = [0x7e02_02fa, inst[1]]; // destination v1 already has the reduction
+            assert_eq!(
+                reduction_after_fetch(keep_old, 1 << 31, 1),
+                fi != 0 || bc == 0
+            );
+            assert!(reduction_after_fetch(keep_old, 1, 1));
+            // Out-of-range row shifts still obey BC when FI is set.
+            let shift = [keep_old[0], 0xff01_0101 | fi << 18 | bc << 19];
+            assert_eq!(reduction_after_fetch(shift, 1 << 31, 1), bc == 0);
+        }
+    }
+}
+
 #[test]
 fn a_lane_read_of_a_reduction_after_its_section_is_a_copy() {
     let (fun, s) = wave_ok(&OR_SECTION);
