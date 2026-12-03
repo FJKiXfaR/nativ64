@@ -375,7 +375,9 @@ fn structure_stats(files: &[String]) -> ExitCode {
                     for b in s.branches.iter().flatten() {
                         match b {
                             structure::BranchKind::Lane(_) => lane_br += 1,
-                            structure::BranchKind::Wave(_) => wave_br += 1,
+                            structure::BranchKind::Wave(_)
+                            | structure::BranchKind::Quad(_)
+                            | structure::BranchKind::Enter(_) => wave_br += 1,
                             structure::BranchKind::Uniform => uni_br += 1,
                         }
                     }

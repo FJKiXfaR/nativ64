@@ -1254,6 +1254,20 @@ fn fold(i: &Instr, srcs: &[Vec<Src>], scc_in: Option<Src>, code: &[u8]) -> Optio
             ],
             scc: None,
         }),
+        // a field mask: `width` ones shifted up by `offset`; SCC is left alone
+        ("s_bfm_b32", _) => Some(Folded {
+            vals: vec![Src::Const(
+                ((1u32 << (all[0] & 31)).wrapping_sub(1)) << (all[1] & 31),
+            )],
+            scc: None,
+        }),
+        ("s_bfm_b64", _) => {
+            let m = ((1u64 << (all[0] & 63)).wrapping_sub(1)) << (all[1] & 63);
+            Some(Folded {
+                vals: vec![Src::Const(m as u32), Src::Const((m >> 32) as u32)],
+                scc: None,
+            })
+        }
         ("s_mul_i32", _) => Some(Folded {
             vals: vec![Src::Const(all[0].wrapping_mul(all[1]))],
             scc: None,

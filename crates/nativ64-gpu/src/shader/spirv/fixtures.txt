@@ -185,6 +185,7 @@
 00010288	s_or_b32 s2, s0, s1
 00010289	s_xor_b32 s2, s0, s1
 0001028a	s_andn2_b32 s2, s0, s1
+0a7e7e8a	s_andn2_b32 exec_lo, s10, exec_lo
 0001028b	s_orn2_b32 s2, s0, s1
 0001028c	s_nand_b32 s2, s0, s1
 0001028d	s_nor_b32 s2, s0, s1
@@ -489,6 +490,7 @@ fa02047e011809ff	v_mov_b32_dpp v2, v1 row_shr:8 row_mask:0xf bank_mask:0xf bound
 020078d701830503	v_permlanex16_b32 v2, v1, -1, -1
 ff03febe0000ffff	s_mov_b32 exec_lo, 0xffff0000
 c103febe	s_mov_b32 exec_lo, -1
+6a03febe	s_mov_b32 exec_lo, vcc_lo
 060060d7013f0102	v_readlane_b32 s6, v1, 31
 0403febe	s_mov_b32 exec_lo, s4
 0103067e	v_mov_b32_e32 v3, v1
@@ -1027,6 +1029,7 @@ f202167e	v_mov_b32 v11, 1.0
 034008cc0003021a	v_pk_min_i16 v3, v0, v1
 03400ccc0003021a	v_pk_max_u16 v3, v0, v1
 fa02023801b104ff	v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa02023801b100ff	v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
 fa020238014e04ff	v_or_b32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
 fa020238014105ff	v_or_b32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
 fa020238014005ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
@@ -1746,3 +1749,67 @@ f5ff84bf	[w64] s_cbranch_scc0 -11
 f5ff85bf	[w64] s_cbranch_scc1 -11
 f4ff84bf	[w64] s_cbranch_scc0 -12
 0a0389be	[w64] s_mov_b32 s9, s10
+fbff86bf	s_cbranch_vccz -5
+81000234	v_lshlrev_b32 v1, 1, v0
+001070e000000380	buffer_store_dword v0, v0, s[12:15], 0 offen
+001070e000010380	buffer_store_dword v1, v0, s[12:15], 0 offen
+8800887d	v_cmp_gt_u32 vcc_lo, 8, v0
+8800887d	[w64] v_cmp_gt_u32 vcc, 8, v0
+6a3c8abe	s_and_saveexec_b32 s10, vcc_lo
+040088bf	s_cbranch_execz 4
+050088bf	s_cbranch_execz 5
+080088bf	s_cbranch_execz 8
+090088bf	s_cbranch_execz 9
+0a0088bf	s_cbranch_execz 10
+0b0088bf	s_cbranch_execz 11
+8102027e	v_mov_b32 v1, 1
+01050a7e	v_readfirstlane_b32 s5, v1
+6a1386be	s_ff1_i32_b32 s6, vcc_lo
+070060d7010d0002	v_readlane_b32 s7, v1, s6
+0502027e	v_mov_b32 v1, s5
+0702024a	v_add_nc_u32 v1, s7, v1
+6a1486be	[w64] s_ff1_i32_b64 s6, vcc
+070060d7010d0002	[w64] v_readlane_b32 s7, v1, s6
+6a1486be	s_ff1_i32_b64 s6, vcc
+05020c7e	v_mov_b32 v6, s5
+000084f400000000	s_dcache_wb
+0a03febe	s_mov_b32 exec_lo, s10
+070060d7000d0002	v_readlane_b32 s7, v0, s6
+030086bf	s_cbranch_vccz 3
+02050280	s_add_u32 s2, s2, s5
+03800382	s_addc_u32 s3, s3, 0
+810100f4000000fa	s_load_dword s6, s[2:3], 0x0
+0602027e	v_mov_b32 v1, s6
+6a0afebe	[w64] s_wqm_b64 exec, vcc
+# Sixteen-dword table load tests (LLVM gfx1013).
+010610f4000000fa	s_load_dwordx16 s[24:39], s[2:3], null
+121f20f00008080001060000	image_store v[8:11], [v0, v1, v6], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
+219e0b90	s_lshr_b32 s11, s33, 30
+20810a80	s_add_u32 s10, s32, 1
+18810a80	s_add_u32 s10, s24, 1
+# Workgroup-uniform first-lane tests (LLVM gfx1013).
+020488be	s_mov_b64 s[8:9], s[2:3]
+ff02047e4d000000	v_mov_b32 v2, 77
+6a248abe	s_and_saveexec_b64 s[10:11], vcc
+000034d807020000	ds_write_b32 v7, v2
+0a04febe	s_mov_b64 exec, s[10:11]
+8500827d	[w64] v_cmp_lt_u32 vcc, 5, v0
+82000c34	v_lshlrev_b32 v6, 2, v0
+070086bf	s_cbranch_vccz 7
+7e808a85	[w64] s_cselect_b64 s[10:11], exec, 0
+7e0aea87	[w64] s_and_b64 vcc, exec, s[10:11]
+# One-channel image store tests (LLVM gfx1013).
+083144f005070640	image_atomic_add v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
+ff02147e00800000	v_mov_b32 v10, 0x8000
+081120f0050a06c0	image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16 d16
+081120f0050a0640	image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16
+081320f0050a0640	image_store v[10:11], v5, s[24:31] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16
+0003147e	v_mov_b32 v10, v0
+81020e7e	v_mov_b32 v7, 1
+# A partial read's old register (LLVM gfx1013).
+8502067e	v_mov_b32 v3, 5
+# Integer-only and swap views for 16-bit stores (LLVM gfx1013).
+08315cf005070640	image_atomic_umax v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
+08313cf005070640	image_atomic_swap v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
+8502147e	v_mov_b32 v10, 5
+ff02147eff7f0000	v_mov_b32 v10, 0x7fff

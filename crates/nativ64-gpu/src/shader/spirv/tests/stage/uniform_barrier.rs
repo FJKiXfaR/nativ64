@@ -2,8 +2,9 @@ use super::*;
 
 /// A wave64 program of 128 lanes (two console waves, four host subgroups of 32): every lane
 /// writes `100 + lane` to its LDS slot, waits at a barrier, then reads slot 0 at an address all
-/// lanes share and stores `v_readfirstlane` of it. `dirty` writes LDS after the barrier, which
-/// the read can no longer be proved free of; `partial` runs the read for lanes 6.. only, in a branch that skips it when no lane is left.
+/// lanes share and stores `v_readfirstlane` of it. `dirty` writes LDS dword `lane` after the
+/// barrier (lane 0's write reaches the read), which the read can no longer be proved free of;
+/// `partial` runs the read for lanes 6.. only, in a branch that skips it when no lane is left.
 fn lds_first_lane(dirty: bool, partial: bool) -> ParsedShader {
     let mut lines = CS_BUFFER.to_vec();
     lines.extend([
@@ -14,7 +15,7 @@ fn lds_first_lane(dirty: bool, partial: bool) -> ParsedShader {
         "s_barrier",
     ]);
     if dirty {
-        lines.push("ds_write_b32 v1, v2 offset:512");
+        lines.push("ds_write_b32 v1, v2");
     }
     lines.push("v_mov_b32 v4, 0x11");
     if partial {
@@ -44,10 +45,12 @@ fn lds_first_lane(dirty: bool, partial: bool) -> ParsedShader {
 #[test]
 fn first_lane_of_a_barrier_ordered_lds_read_is_a_copy_in_every_wave_and_half() {
     // Without a write since the barrier, the read gives all 64 lanes one value, so the first
-    // active lane needs no exchange even where EXEC is partial (no exchange is possible there).
-    for partial in [false, true] {
+    // active lane needs no exchange even where EXEC is partial (no exchange is possible
+    // there): the lanes left out keep another value, but only the lanes that read do use
+    // the copy.
+    for (partial, sg) in [(false, 32), (false, 64), (true, 32), (true, 64)] {
         let p = lds_first_lane(false, partial);
-        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        let t = io::translate_stage(&p, &[], None, sg).unwrap();
         validate(&t.words);
         let Some(g) = device() else { continue };
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -56,7 +59,7 @@ fn first_lane_of_a_barrier_ordered_lds_read_is_a_copy_in_every_wave_and_half() {
             .unwrap();
         for (lane, v) in out.iter().enumerate() {
             let want = if partial && lane < 6 { 0x11 } else { 100 };
-            assert_eq!(*v, want, "partial {partial}, lane {lane}");
+            assert_eq!(*v, want, "partial {partial}, subgroup {sg}, lane {lane}");
         }
     }
 }
@@ -79,6 +82,132 @@ fn first_lane_after_an_lds_write_keeps_its_exchange_or_refusal() {
     let p = lds_first_lane(true, true);
     let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
     assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
+}
+
+/// Control barriers of a module: the program's own and those of the half exchanges.
+fn control_barriers(words: &[u32]) -> usize {
+    insts(words).iter().filter(|(op, _)| *op == 224).count()
+}
+
+#[test]
+fn first_lane_of_a_workgroup_uniform_lds_read_needs_no_exchange() {
+    // The clean read is a copy: the exchange of the halves, which the read after a write
+    // would need, adds its barriers to the program's own one.
+    let clean = io::translate_stage(&lds_first_lane(false, false), &[], None, 32).unwrap();
+    validate(&clean.words);
+    let dirty = io::translate_stage(&lds_first_lane(true, false), &[], None, 32).unwrap();
+    assert_eq!(control_barriers(&clean.words), 1);
+    assert!(control_barriers(&dirty.words) > 1);
+}
+
+/// One lane writes LDS dword 0, all meet at a barrier and read it at `addr` (a VGPR setup
+/// line), under partial EXEC for lanes 6.. where no exchange is possible; the first lane's
+/// value is stored. `after` sets the read's register to 5 beforehand and moves the first
+/// lane's value to every lane after EXEC is restored.
+fn lds_first_lane_partial(addr: &'static str, after: bool) -> ParsedShader {
+    let mut lines = CS_BUFFER.to_vec();
+    if after {
+        lines.push("v_mov_b32 v3, 5");
+    }
+    lines.extend([
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_mov_b32 v7, 0",
+        "v_cmp_eq_u32 vcc, 0, v0",
+        "s_and_saveexec_b64 s[10:11], vcc",
+        "v_mov_b32 v2, 77",
+        "ds_write_b32 v7, v2",
+        "s_mov_b64 exec, s[10:11]",
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "v_mov_b32 v4, 0x11",
+        "[w64] v_cmp_lt_u32 vcc, 5, v0",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+        if after {
+            "s_cbranch_execz 5"
+        } else {
+            "s_cbranch_execz 6"
+        },
+        addr,
+        "ds_read_b32 v3, v6",
+        "s_waitcnt lgkmcnt(0)",
+        "[w64] v_readfirstlane_b32 s5, v3",
+    ]);
+    let tail = ["v_mov_b32 v4, s5", "[w64] s_mov_b64 exec, s[10:11]"];
+    if after {
+        lines.extend(tail.iter().rev().copied());
+    } else {
+        lines.extend(tail);
+    }
+    lines.push("buffer_store_dword v4, v1, s[12:15], 0 offen");
+    let mut c = CsSpec::new(4 << 1, [128, 1, 1]);
+    c.lds = 1024;
+    cs_blob(&lines, &c)
+}
+
+#[test]
+fn first_lane_of_a_lane_dependent_lds_read_stays_refused_under_partial_exec() {
+    let e = io::translate_stage(
+        &lds_first_lane_partial("v_lshlrev_b32 v6, 2, v0", false),
+        &[],
+        None,
+        32,
+    )
+    .unwrap_err();
+    assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
+    // the same read at one address is a copy that needs no exchange
+    let p = lds_first_lane_partial("v_mov_b32 v6, 0", false);
+    let t = io::translate_stage(&p, &[], None, 32).unwrap();
+    validate(&t.words);
+}
+
+#[test]
+fn first_lane_of_a_uniform_read_under_partial_exec_is_not_a_copy() {
+    // Lanes 0..6 keep v3 = 5 while the others read 77; the console moves the first active
+    // lane's 77 to every lane after EXEC is restored, where a copy would give lanes 0..6 their
+    // own 5 (or nothing, past the branch's join). Refused on 32-lane subgroups, a first-lane
+    // read on 64.
+    let p = lds_first_lane_partial("v_mov_b32 v6, 0", true);
+    let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
+    assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
+    let t = io::translate_stage(&p, &[], None, 64).unwrap();
+    validate(&t.words);
+    let Some(g) = device() else { return };
+    let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, _) = g
+        .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 128)
+        .unwrap();
+    assert!(out.iter().all(|&v| v == 77), "{out:?}");
+}
+
+#[test]
+fn a_uniform_address_copied_by_a_64_bit_move_keeps_the_flow_uniform() {
+    // A branch on a dword of a pair copied by `s_mov_b64` is workgroup-uniform: the barrier
+    // under it is reached by every wave, and the first lane of the clean LDS read after it
+    // needs no exchange.
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "s_mov_b64 s[8:9], s[2:3]",
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_add_nc_u32 v2, 100, v0",
+        "ds_write_b32 v1, v2",
+        "s_waitcnt lgkmcnt(0)",
+        "v_mov_b32 v4, 0x11",
+        "s_cmp_eq_u32 s8, 0",
+        "[w64] s_cselect_b64 s[10:11], exec, 0",
+        "[w64] s_and_b64 vcc, exec, s[10:11]",
+        "s_cbranch_vccz 7",
+        "s_barrier",
+        "v_mov_b32 v6, 0",
+        "ds_read_b32 v3, v6",
+        "s_waitcnt lgkmcnt(0)",
+        "[w64] v_readfirstlane_b32 s5, v3",
+        "v_mov_b32 v4, s5",
+        "buffer_store_dword v4, v1, s[12:15], 0 offen",
+    ]);
+    let mut c = CsSpec::new(4 << 1, [128, 1, 1]);
+    c.lds = 1024;
+    let t = io::translate_stage(&cs_blob(&lines, &c), &[], None, 32).unwrap();
+    validate(&t.words);
 }
 
 /// A 128-lane program with a barrier inside a branch on `cond` (lines that set VCC); the

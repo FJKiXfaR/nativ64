@@ -864,6 +864,7 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    // `uniform_sgprs` first: `workgroup_flow` proves barriers from it.
     if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
         st.uniform_sgprs = io
             .user
@@ -873,6 +874,31 @@ pub fn prepare_stage_wave(
         st.thread_ids = (0..io.thread_ids.min(3))
             .map(|a| (a, io.group[a as usize].saturating_sub(1)))
             .collect();
+        structure::promote_uniform_first_lanes(func, st);
+    }
+    let group_lanes = match &rec.data {
+        StageData::Compute(c) => Some(c.group.iter().product()),
+        StageData::Mesh(m) => Some(u32::from(m.group_lanes)),
+        _ => None,
+    };
+    if group_lanes.is_some() {
+        let compute = matches!(rec.data, StageData::Compute(_));
+        structure::subgroup_branches(
+            func,
+            st,
+            &structure::WideLaunch {
+                wave: if func.wave32 { 32 } else { 64 },
+                subgroup: subgroup_size,
+                group_lanes,
+                compute,
+                derivatives: compute
+                    && func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .any(|i| structure::implicit_derivatives(i.instr.name())),
+            },
+        );
     }
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {

@@ -48,6 +48,13 @@ fn straight_line_folds_scalar_constants() {
 }
 
 #[test]
+fn a_bitfield_mask_of_constants_folds() {
+    // s_bfm_b32 s0, 12, 12 ; v_mov_b32 v2, s0 ; s_endpgm
+    let f = ir(&[0x92008c8c, 0x7e040200, 0xbf810000]);
+    assert!(f.to_string().contains("v_mov_b32 #0xfff000"), "{f}");
+}
+
+#[test]
 fn wrexec_writes_the_sgpr_then_exec() {
     let f = ir(&[
         0x7c020300, // v_cmp_lt_f32 vcc, v0, v1

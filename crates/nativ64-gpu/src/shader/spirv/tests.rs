@@ -7324,11 +7324,14 @@ pub(crate) mod stage {
                 vec![
                     "v_cmp_eq_u32 vcc, 0, v0",
                     "s_and_saveexec_b64 s[10:11], vcc",
+                    "s_cbranch_execz 4",
                     sample,
+                    "s_mov_b32 m0, s10",
+                    "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
                     "s_mov_b64 exec, s[10:11]",
                 ],
                 Host::default(),
-                "complete lane quads",
+                "could not be made subgroup-wide",
             ),
         ] {
             let mut lines = vec!["v_mov_b32 v1, 0"];
@@ -7401,16 +7404,14 @@ pub(crate) mod stage {
             &[
                 "v_cmp_eq_u32 vcc, 0, v0",
                 "s_and_saveexec_b64 s[10:11], vcc",
+                "s_cbranch_execz 4",
                 SAMPLE_2D,
+                "s_mov_b32 m0, s10",
+                "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
                 "s_mov_b64 exec, s[10:11]",
             ],
         );
-        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
-        let p = cs_implicit_sample(
-            [4, 4, 1],
-            &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
-        );
-        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
+        assert!(why(&p, Host::default()).contains("could not be made subgroup-wide"));
         // Explicit samples need neither the derivative feature nor complete quads.
         let p = cs_implicit_sample(
             [3, 1, 1],
@@ -7427,6 +7428,109 @@ pub(crate) mod stage {
             &["s_cmp_eq_u32 s8, 0", "s_cbranch_scc0 2", SAMPLE_2D],
         );
         translate_full(&p, None);
+    }
+
+    #[test]
+    fn exec_guarded_compute_sample_makes_its_branch_subgroup_wide() {
+        let body = [
+            "v_cmp_eq_u32 vcc, 0, v0",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 2",
+            SAMPLE_2D,
+            "s_mov_b64 exec, s[10:11]",
+        ];
+        for subgroup in [64, 32] {
+            let p = cs_implicit_sample([8, 8, 1], &body);
+            let t = io::translate_stage(&p, &[], None, subgroup).unwrap();
+            validate(&t.words);
+            // OpGroupNonUniformAny (335)
+            assert!(count_op(&t.words, 335) >= 1);
+            assert!(insts(&t.words)
+                .iter()
+                .any(|(op, a)| *op == 17 && a == &[5350]));
+            assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+        }
+    }
+
+    #[test]
+    fn lane_dependent_loop_around_a_compute_sample_is_accepted() {
+        let p = cs_implicit_sample(
+            [8, 8, 1],
+            &[
+                "v_add_nc_u32_e32 v1, v1, v2",
+                SAMPLE_2D,
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_cbranch_vccz -5",
+            ],
+        );
+        let t = io::translate_stage(&p, &[], None, 64).unwrap();
+        validate(&t.words);
+        assert!(count_op(&t.words, 335) >= 1);
+    }
+
+    #[test]
+    fn pixel_lane_branches_never_become_quad_branches() {
+        let lines = [
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "s_cbranch_execz 2",
+            SAMPLE_2D,
+            "s_mov_b32 exec_lo, s4",
+        ];
+        let f = func(&lines);
+        let mut s = crate::shader::structure::structure_with(&f, true).unwrap();
+        let p = ps_blob(0, &lines);
+        let _ = io::prepare_stage_wave(&f, &mut s, 32, p.record().unwrap());
+        assert!(s
+            .branches
+            .iter()
+            .flatten()
+            .all(|b| !matches!(b, BranchKind::Quad(_))));
+    }
+
+    #[test]
+    fn a_vcc_test_becomes_subgroup_wide_only_when_the_subgroup_is_the_wave() {
+        use crate::shader::spirv::Host;
+        let p = cs_implicit_sample(
+            [8, 8, 1],
+            &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
+        );
+        // any(vcc) over half of a wave64 is not the console wave's decision
+        match io::translate_stage_on(&p, &[], None, 32, Host::default()) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
+                u.op.contains("s_cbranch_vccz on a host subgroup that is not the console wave"),
+                "{}",
+                u.op
+            ),
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    #[test]
+    fn compute_samples_refuse_an_s_wqm_of_a_mask_that_is_not_the_entry_exec() {
+        use crate::shader::spirv::Host;
+        let p = cs_implicit_sample([8, 8, 1], &["[w64] s_wqm_b64 exec, exec", SAMPLE_2D]);
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        let p = cs_implicit_sample(
+            [8, 8, 1],
+            &[
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_and_saveexec_b64 s[10:11], vcc",
+                "[w64] s_wqm_b64 exec, vcc",
+                SAMPLE_2D,
+            ],
+        );
+        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("s_wqm_b64 at +"), "{}", u.op);
+                assert!(u.op.contains("not the entry EXEC"), "{}", u.op);
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
     }
 
     const OP_IMAGE_FETCH: u32 = 95;
@@ -7589,6 +7693,120 @@ pub(crate) mod stage {
             .map(|i| i.1[0])
             .collect();
         assert!(caps.contains(&55) && caps.contains(&56));
+    }
+
+    /// One sixteen-dword table load holds two image descriptors: the SRV at table dword 0 and
+    /// the UAV at dword 8. `extra` follows the load and the copy.
+    fn cs_image_pair(extra: &[&'static str]) -> ParsedShader {
+        let mut lines = vec![
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx16 s[24:39], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            "s_waitcnt vmcnt(0)",
+            "v_mov_b32 v6, 0",
+            "image_store v[8:11], [v0, v1, v6], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+        ];
+        lines.extend(extra);
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn a_sixteen_dword_table_load_holds_two_image_descriptors() {
+        let t = translate_full(&cs_image_pair(&[]), None);
+        validate(&t.words);
+        assert!(t.images && t.storage_images);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1); // the SRV at +0
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1); // the UAV at +0x20
+                                                           // the sizes of both descriptors may be read as numbers, the opaque words may not
+        let sizes = ["s_lshr_b32 s10, s25, 30", "s_lshr_b32 s11, s33, 30"];
+        validate(&translate_full(&cs_image_pair(&sizes), None).words);
+        let (_, why) = refused_cs(&cs_image_pair(&["s_add_u32 s10, s32, 1"]));
+        assert!(why.contains("word 8"), "{why}");
+        let (_, why) = refused_cs(&cs_image_pair(&["s_add_u32 s10, s24, 1"]));
+        assert!(why.contains("word 0"), "{why}");
+    }
+
+    /// An atomic and then `store` (one channel, `datum` the move that sets v10) on the UAV at
+    /// table dword 0: with the atomic (`image_atomic_<op>`) the view is one 32-bit channel.
+    fn cs_counter_store(
+        atomic: Option<&str>,
+        datum: &'static str,
+        store: &'static str,
+    ) -> ParsedShader {
+        let op = atomic.map(|n| {
+            format!("image_atomic_{n} v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16")
+        });
+        let mut lines = vec![
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "v_mov_b32 v11, 0",
+            "s_waitcnt lgkmcnt(0)",
+        ];
+        if let Some(op) = &op {
+            lines.extend(["v_mov_b32 v7, 1", op]);
+        }
+        lines.extend([datum, store]);
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(3, 0, 5)];
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn a_one_channel_store_to_a_view_the_program_takes_atomics_on_writes_its_bits() {
+        let d16 = "image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16 d16";
+        let plain = "image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16";
+        for (datum, store) in [
+            ("v_mov_b32 v10, 0", d16),
+            ("v_mov_b32 v10, 0", plain),
+            ("v_mov_b32 v10, 0x8000", plain),
+            ("v_mov_b32 v10, v0", plain),
+        ] {
+            let t = translate_full(&cs_counter_store(Some("add"), datum, store), None);
+            validate(&t.words);
+            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1, "{datum} {store}");
+        }
+        // a 16-bit datum that may be signed, the same image without the atomic that says
+        // it is one integer channel, and a store of two channels stay refused
+        let (_, why) = refused_cs(&cs_counter_store(Some("add"), "v_mov_b32 v10, 0x8000", d16));
+        assert!(why.contains("below 0x8000"), "{why}");
+        let (_, why) = refused_cs(&cs_counter_store(Some("add"), "v_mov_b32 v10, v0", d16));
+        assert!(why.contains("below 0x8000"), "{why}");
+        let (_, why) = refused_cs(&cs_counter_store(None, "v_mov_b32 v10, 0", plain));
+        assert!(why.contains("dmask 0x1"), "{why}");
+        let (_, why) = refused_cs(&cs_counter_store(
+            Some("add"),
+            "v_mov_b32 v10, 0",
+            "image_store v[10:11], v5, s[24:31] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16",
+        ));
+        assert!(why.contains("dmask 0x3"), "{why}");
+    }
+
+    #[test]
+    fn a_16_bit_store_next_to_a_swap_is_only_written_as_zero() {
+        // An integer atomic proves an integer view, which extends a small half's bits; a
+        // swap also runs on a float view, which would widen it to a float: only 0 is the
+        // same texel either way.
+        let d16 = "image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16 d16";
+        for (atomic, datum) in [
+            ("add", "v_mov_b32 v10, 5"),
+            ("umax", "v_mov_b32 v10, 0x7fff"),
+            ("swap", "v_mov_b32 v10, 0"),
+        ] {
+            let t = translate_full(&cs_counter_store(Some(atomic), datum, d16), None);
+            validate(&t.words);
+            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1, "{atomic} {datum}");
+        }
+        let (_, why) = refused_cs(&cs_counter_store(Some("swap"), "v_mov_b32 v10, 5", d16));
+        assert!(why.contains("as floats"), "{why}");
     }
 
     #[test]
@@ -8713,10 +8931,302 @@ pub(crate) mod stage {
         let vs = vs_with(&["s_barrier"], |_| {});
         let (_, op) = refused_cs(&vs);
         assert!(op.contains("outside a compute or mesh"), "{op}");
-        let c = CsSpec::new(4 << 1, [64, 1, 1]);
-        let lines = ["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 1", "s_barrier"];
+        // Several subgroups, and the code after the join writes: the waves that skip the
+        // barrier would write too, so the branch cannot be made to enter everywhere.
+        let c = CsSpec::new(4 << 1, [256, 1, 1]);
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_cmp_eq_u32 vcc, 0, v0",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 1",
+            "s_barrier",
+            "buffer_store_dword v0, v0, s[12:15], 0 offen",
+        ]);
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("per-lane branch"), "{op}");
+        assert!(op.contains("writes after the join"), "{op}");
+    }
+
+    /// A wave32 or wave64 compute program that skips to its end unless `v0 < 8`: `body`, a
+    /// barrier and `tail` are in the skipped region. `wave32` programs use the `_lo` forms.
+    fn cs_checked_barrier(wave32: bool, group: u32, body: &[&str], tail: &[&str]) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend(["v_lshlrev_b32 v1, 1, v0"]);
+        let (cmp, save, skip) = if wave32 {
+            (
+                "v_cmp_gt_u32 vcc_lo, 8, v0",
+                "s_and_saveexec_b32 s10, vcc_lo",
+                "s_cbranch_execz",
+            )
+        } else {
+            (
+                "[w64] v_cmp_gt_u32 vcc, 8, v0",
+                "s_and_saveexec_b64 s[10:11], vcc",
+                "s_cbranch_execz",
+            )
+        };
+        lines.extend([cmp, save]);
+        let dwords = body.iter().chain(tail).map(|l| dwords_of(l)).sum::<u32>() + 1;
+        let skip = format!("{skip} {dwords}");
+        lines.push(&skip);
+        lines.extend(body);
+        lines.push("s_barrier");
+        lines.extend(tail);
+        let mut c = CsSpec::new(4 << 1, [group, 1, 1]);
+        if wave32 {
+            c.flags |= 0x20;
+        }
+        cs_blob(&lines, &c)
+    }
+
+    /// The size in dwords of one instruction of these programs.
+    fn dwords_of(line: &str) -> u32 {
+        let line = line.trim_start_matches("[w64] ");
+        if ["buffer_", "image_", "v_readlane", "s_load"]
+            .iter()
+            .any(|p| line.starts_with(p))
+            || line.contains("_dpp ")
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn translate_on(p: &ParsedShader, subgroup: u32) -> Result<Translated, String> {
+        match io::translate_stage(p, &[], None, subgroup) {
+            Ok(t) => {
+                validate(&t.words);
+                Ok(t)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    const STORE_V1: &str = "buffer_store_dword v1, v0, s[12:15], 0 offen";
+
+    #[test]
+    fn a_barrier_under_a_bounds_check_in_a_single_wave_group_is_taken_by_the_group() {
+        for (wave32, group, subgroup) in [(true, 32, 32), (false, 64, 64), (true, 16, 64)] {
+            let p = cs_checked_barrier(wave32, group, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+            let t = translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{wave32} {group}: {e}"));
+            assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+            // the branch is taken on any(bit) over the subgroup, which is the whole group
+            assert!(count_op(&t.words, 335) >= 1, "{wave32} {group}");
+        }
+    }
+
+    #[test]
+    fn a_barrier_under_a_skip_to_end_bounds_check_enters_everywhere() {
+        // 256 invocations: several subgroups, nothing after the join
+        for (wave32, subgroup) in [(true, 32), (false, 64)] {
+            let p = cs_checked_barrier(wave32, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+            let t = translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{wave32}: {e}"));
+            assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+            // never taken: no subgroup vote
+            assert_eq!(count_op(&t.words, 335), 0);
+        }
+        // a store after the join is what the waves that skipped would run too
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v1, 1",
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "s_cbranch_execz 1",
+            "s_barrier",
+            "s_mov_b32 exec_lo, s10",
+            STORE_V1,
+        ]);
+        let mut c = CsSpec::new(4 << 1, [256, 1, 1]);
+        c.flags |= 0x20;
+        let e = translate_on(&cs_blob(&lines, &c), 32).unwrap_err();
+        assert!(
+            e.contains("per-lane branch") && e.contains("writes after the join"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_barrier_under_a_vcc_test_never_enters_everywhere() {
+        // A wave whose VCC is empty skips with its EXEC set: entering would run its store.
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v1, 1",
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_cbranch_vccz 3",
+            "s_barrier",
+            STORE_V1,
+        ]);
+        let mut c = CsSpec::new(4 << 1, [256, 1, 1]);
+        c.flags |= 0x20;
+        let e = translate_on(&cs_blob(&lines, &c), 32).unwrap_err();
+        assert!(
+            e.contains("per-lane branch") && e.contains("the test is not of EXEC"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_entered_region_refuses_a_scalar_load_at_a_first_lane_address() {
+        let body = [
+            "v_readfirstlane_b32 s5, v1",
+            "s_add_u32 s2, s2, s5",
+            "s_addc_u32 s3, s3, 0",
+            "s_load_dword s6, s[2:3], 0x0",
+            "v_mov_b32 v1, s6",
+        ];
+        // a skipped wave's first lane is stale there: the load would read anywhere
+        let p = cs_checked_barrier(true, 256, &body, &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(
+            e.contains("s_load_dword at +") && e.contains("cross-lane read"),
+            "{e}"
+        );
+        // without the load the region is entered everywhere
+        let p = cs_checked_barrier(true, 256, &body[..1], &[STORE_V1]);
+        translate_on(&p, 32).unwrap();
+    }
+
+    #[test]
+    fn an_entered_region_refuses_an_exec_reset_from_a_constant() {
+        let reset = ["s_mov_b32 exec_lo, -1", "v_mov_b32 v1, 1"];
+        // a skipped wave would get lanes back and run the region's work
+        let p = cs_checked_barrier(true, 256, &reset, &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(
+            e.contains("v_mov_b32 at +") && e.contains("entry EXEC"),
+            "{e}"
+        );
+        // without it the region is entered everywhere
+        let p = cs_checked_barrier(true, 256, &reset[1..], &[STORE_V1]);
+        translate_on(&p, 32).unwrap();
+    }
+
+    #[test]
+    fn an_entered_region_starts_with_the_exec_its_branch_tests() {
+        // EXEC rebuilt from a constant before the branch: a wave that skips holds it empty
+        // and an if/else inside the region only narrows it
+        let if_else = [
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "v_mov_b32 v1, 1",
+            "s_andn2_b32 exec_lo, s10, exec_lo",
+            "v_mov_b32 v1, 1",
+            "s_mov_b32 exec_lo, s10",
+        ];
+        for body in [&if_else[4..5], &if_else[..]] {
+            let mut lines = CS_BUFFER.to_vec();
+            lines.extend([
+                "s_mov_b32 exec_lo, -1",
+                "v_cmp_gt_u32 vcc_lo, 8, v0",
+                "s_mov_b32 exec_lo, vcc_lo",
+            ]);
+            let skip = format!("s_cbranch_execz {}", body.len() + 3);
+            lines.push(&skip);
+            lines.extend(body);
+            lines.extend(["s_barrier", STORE_V1]);
+            let mut c = CsSpec::new(4 << 1, [256, 1, 1]);
+            c.flags |= 0x20;
+            let p = cs_blob(&lines, &c);
+            for subgroup in [32, 64] {
+                let t = translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{subgroup}: {e}"));
+                assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn first_lane_reads_and_first_set_bits_run_in_subgroup_wide_regions() {
+        let body32 = [
+            "v_readfirstlane_b32 s5, v1",
+            "s_ff1_i32_b32 s6, vcc_lo",
+            "v_readlane_b32 s7, v1, s6",
+            "v_mov_b32 v1, s5",
+            "v_add_nc_u32 v1, s7, v1",
+        ];
+        let body64 = [
+            "[w64] v_readfirstlane_b32 s5, v1",
+            "[w64] s_ff1_i32_b64 s6, vcc",
+            "[w64] v_readlane_b32 s7, v1, s6",
+            "v_mov_b32 v1, s5",
+            "v_add_nc_u32 v1, s7, v1",
+        ];
+        let p = cs_checked_barrier(true, 32, &body32, &[STORE_V1]);
+        let t = translate_on(&p, 32).unwrap();
+        // Ballot (339), BallotFindLSB (343) and Shuffle (345): the console's EXEC bit gives
+        // the first lane, the mask bit the first set one
+        assert!(count_op(&t.words, 343) >= 2);
+        let p = cs_checked_barrier(false, 64, &body64, &[STORE_V1]);
+        translate_on(&p, 64).unwrap();
+        // several subgroups: the region is entered everywhere
+        let p = cs_checked_barrier(true, 256, &body32, &[STORE_V1]);
+        translate_on(&p, 32).unwrap();
+        // a wave64 on two subgroups of 32 does not see the whole wave in one of them
+        let p = cs_checked_barrier(false, 32, &body64, &[STORE_V1]);
+        assert!(translate_on(&p, 32).is_err());
+        // an implicit sample in a compute program: the same regions are subgroup-wide
+        let sample_region = [
+            "v_cmp_eq_u32 vcc, 0, v0",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "s_cbranch_execz 7",
+            SAMPLE_2D,
+            "v_readfirstlane_b32 s5, v0",
+            "s_ff1_i32_b64 s6, vcc",
+            "v_readlane_b32 s7, v0, s6",
+            "v_mov_b32 v6, s5",
+            "s_mov_b64 exec, s[10:11]",
+        ];
+        let p = cs_implicit_sample([8, 8, 1], &sample_region);
+        translate_on(&p, 64).unwrap();
+        // on subgroups of 32 the lane branch stays `Lane` (the subgroup is not the wave), but
+        // the cooperative fallback makes it a wave-wide branch and exchanges the first-lane
+        // reads through workgroup memory, so every invocation still reaches the sample
+        let t = translate_on(&p, 32).unwrap();
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    const QUAD_FI: &str =
+        "v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1";
+
+    #[test]
+    fn an_entered_region_takes_quad_reads_that_fetch_inactive_lanes() {
+        // every invocation runs the exchange; inactive partners keep the console's register
+        let p = cs_checked_barrier(true, 256, &[QUAD_FI], &[STORE_V1]);
+        for subgroup in [32, 64] {
+            translate_on(&p, subgroup).unwrap_or_else(|e| panic!("{subgroup}: {e}"));
+        }
+        // without fi the console reads an inactive partner as 0
+        let no_fi = QUAD_FI.trim_end_matches(" fi:1");
+        let p = cs_checked_barrier(true, 256, &[no_fi], &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(e.contains("v_or_b32 at +") && e.contains("Quad"), "{e}");
+        // under a per-lane branch the region nests, the quad's members do not all run it
+        let nested = [
+            "v_cmp_gt_u32 vcc_lo, 8, v0",
+            "s_and_saveexec_b32 s10, vcc_lo",
+            "s_cbranch_execz 2",
+            QUAD_FI,
+            "s_mov_b32 exec_lo, s10",
+        ];
+        let p = cs_checked_barrier(true, 256, &nested, &[STORE_V1]);
+        let e = translate_on(&p, 32).unwrap_err();
+        assert!(e.contains("v_or_b32 at +") && e.contains("Quad"), "{e}");
+    }
+
+    #[test]
+    fn a_wave32_region_is_entered_on_a_subgroup_of_whole_waves() {
+        // a 64-wide subgroup holds two whole console waves: entering decides nothing per wave
+        let p = cs_checked_barrier(true, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+        let t = translate_on(&p, 64).unwrap();
+        assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);
+        assert_eq!(count_op(&t.words, 335), 0);
+        // a first-lane read there would see the other console wave
+        let first = ["v_readfirstlane_b32 s5, v1", "v_mov_b32 v1, s5"];
+        let p = cs_checked_barrier(true, 256, &first, &[STORE_V1]);
+        assert!(translate_on(&p, 64).is_err());
+        // a wave64 on subgroups of 32 is split across them
+        let p = cs_checked_barrier(false, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+        assert!(translate_on(&p, 32).is_err());
     }
 
     // ---- Typed buffers (chunk 9b) ----

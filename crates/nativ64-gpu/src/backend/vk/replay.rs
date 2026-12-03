@@ -22,7 +22,7 @@ use super::imgheap::{ImageHeap, ImageMem};
 use super::readback::Written;
 use super::rgb9e5;
 use super::textures::TexState;
-use super::{log_once, vk_try, Gpu, Result, VkError};
+use super::{log_once, log_once_pattern, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
 use crate::d3d12::descriptor::{view, View};
 use crate::d3d12::resource::{info_of, ResourceDesc};
@@ -2108,8 +2108,18 @@ impl<'g> VkBackend<'g> {
     /// Mip 0, layer 0 of the colour image made for `resource`, read back to the CPU. None when
     /// the resource has no colour image yet.
     pub fn read_back(&mut self, resource: usize) -> Option<Readback> {
-        let t = self.images.get(&resource)?.as_ref()?;
+        let Some(t) = self.images.get(&resource).and_then(Option::as_ref) else {
+            log_once_pattern(format!(
+                "frame {}: no dump, resource {resource} has no image",
+                self.frames
+            ));
+            return None;
+        };
         if t.info.aspect != vk::ImageAspectFlags::COLOR {
+            log_once_pattern(format!(
+                "frame {}: no dump, resource {resource} is not a colour image ({:?})",
+                self.frames, t.info.aspect
+            ));
             return None;
         }
         let (w, h, bytes) = (t.desc.width as u32, t.desc.height, t.info.bytes);
@@ -2128,17 +2138,25 @@ impl<'g> VkBackend<'g> {
         let g = self.gpu;
         let size = u64::from(w) * u64::from(h) * u64::from(bytes);
         let d = &g.device;
+        let frame = self.frames;
+        let fail = |why: &str| {
+            log_once_pattern(format!("frame {frame}: no dump of a {w}x{h} image: {why}"));
+        };
         // SAFETY: the buffer and its memory are destroyed before returning; the copy has
         // completed when `submit_once` returns.
         unsafe {
-            let buffer = d
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(size)
-                        .usage(vk::BufferUsageFlags::TRANSFER_DST),
-                    None,
-                )
-                .ok()?;
+            let buffer = match d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    fail(&format!("the readback buffer: {e}"));
+                    return None;
+                }
+            };
             let req = d.get_buffer_memory_requirements(buffer);
             let flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -2152,6 +2170,7 @@ impl<'g> VkBackend<'g> {
                 .ok()
             });
             let Some(memory) = memory else {
+                fail("no host-visible memory for the readback buffer");
                 d.destroy_buffer(buffer, None);
                 return None;
             };
@@ -2174,19 +2193,25 @@ impl<'g> VkBackend<'g> {
                 let done = g.submit_once(|d, cb| {
                     d.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buffer, &region)
                 });
-                if done.is_ok() {
-                    if let Ok(p) = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
-                        let mut v = vec![0u8; size as usize];
-                        std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), v.len());
-                        d.unmap_memory(memory);
-                        out = Some(Readback {
-                            width: w,
-                            height: h,
-                            format,
-                            bytes: v,
-                        });
-                    }
+                match done {
+                    Ok(()) => match d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
+                        Ok(p) => {
+                            let mut v = vec![0u8; size as usize];
+                            std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), v.len());
+                            d.unmap_memory(memory);
+                            out = Some(Readback {
+                                width: w,
+                                height: h,
+                                format,
+                                bytes: v,
+                            });
+                        }
+                        Err(e) => fail(&format!("mapping the readback buffer: {e}")),
+                    },
+                    Err(e) => fail(&format!("the copy submission: {e}")),
                 }
+            } else {
+                fail("binding the readback buffer memory");
             }
             d.destroy_buffer(buffer, None);
             d.free_memory(memory, None);

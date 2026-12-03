@@ -658,6 +658,8 @@ struct Tr<'a> {
     /// The `If` arms being emitted whose branch is a per-lane test (a barrier must not be in
     /// one).
     lane_ifs: u32,
+    /// The block offsets of those `If`s, innermost last (for the barrier refusal).
+    lane_if_blocks: Vec<usize>,
     /// The block being emitted, and `structure::workgroup_flow` once a barrier needs it.
     cur_block: usize,
     barrier_flow: Option<Vec<bool>>,
@@ -906,6 +908,7 @@ fn build<'a>(
         host,
         stage,
         lane_ifs: 0,
+        lane_if_blocks: Vec::new(),
         cur_block: 0,
         barrier_flow: None,
         slots,
@@ -1279,7 +1282,10 @@ impl Tr<'_> {
                     else {
                         return bad("a readfirstlane of something that is not a dword");
                     };
-                    let mut pred = self.exec_pred(b, k, i)?;
+                    // Inside a subgroup-wide region the host runs invocations the console's
+                    // EXEC leaves out: the first lane is the first whose EXEC bit is set.
+                    let wide = self.s.wide_region.contains(&b);
+                    let mut pred = self.exec_pred_as(b, k, i, wide)?;
                     // Exact lanes exclude the host helpers; WQM ones keep them (the host
                     // declares MaximallyReconvergesKHR); unproved state is refused.
                     let exact = if self.is_pixel() {
@@ -1630,7 +1636,13 @@ impl Tr<'_> {
     /// The lanes EXEC lets run vector instruction `k` of block `b`, as a boolean, when the
     /// instruction needs its guard.
     fn exec_pred(&mut self, b: usize, k: usize, i: &Inst) -> R<Option<u32>> {
-        let original = self.original_exec_pred(b, k, i)?;
+        self.exec_pred_as(b, k, i, false)
+    }
+
+    /// `exec_pred`; `force` takes the console's EXEC bit of the invocation even where the
+    /// instruction needs no guard (the first-lane reads of a subgroup-wide region).
+    fn exec_pred_as(&mut self, b: usize, k: usize, i: &Inst, force: bool) -> R<Option<u32>> {
+        let original = self.original_exec_pred(b, k, i, force)?;
         if self.s.cooperative
             && crate::shader::structure::is_vector(&i.instr)
             && i.imps.iter().any(|(r, _)| *r == Reg::ExecLo)
@@ -1645,8 +1657,8 @@ impl Tr<'_> {
         }
     }
 
-    fn original_exec_pred(&mut self, b: usize, k: usize, i: &Inst) -> R<Option<u32>> {
-        if self.s.guards[b][k] != Guard::Active {
+    fn original_exec_pred(&mut self, b: usize, k: usize, i: &Inst, force: bool) -> R<Option<u32>> {
+        if self.s.guards[b][k] != Guard::Active && !force {
             return Ok(None);
         }
         let Some(&(_, s)) = i.imps.iter().find(|(r, _)| *r == Reg::ExecLo) else {
@@ -1958,7 +1970,12 @@ impl Tr<'_> {
     /// True when the branch of block `b` is taken.
     fn branch_cond(&mut self, b: usize, op: &str, cond: &[(Reg, Src)]) -> R<u32> {
         let tb = self.g.t_bool();
-        if let Some(Some(k @ (BranchKind::Lane(t) | BranchKind::Wave(t)))) = self.s.branches.get(b)
+        // every invocation enters: the branch skips to its join and is never taken
+        if let Some(Some(BranchKind::Enter(_))) = self.s.branches.get(b) {
+            return Ok(self.g.kb(false));
+        }
+        if let Some(Some(k @ (BranchKind::Lane(t) | BranchKind::Wave(t) | BranchKind::Quad(t)))) =
+            self.s.branches.get(b)
         {
             let o = self.read(Src::Val(t.vals[0]))?;
             let mut bit = match o {
@@ -1975,7 +1992,10 @@ impl Tr<'_> {
                     bit = self.g.bor(bit, next);
                 }
             }
-            if matches!(k, BranchKind::Wave(_)) {
+            if matches!(k, BranchKind::Quad(_)) {
+                // the host subgroup goes in when any invocation does
+                bit = self.g.any(bit);
+            } else if matches!(k, BranchKind::Wave(_)) {
                 // the wave goes in when any lane does
                 bit = if self.s.exchange.contains(&self.f.blocks[b].at) {
                     // Select the first set bit's 1, or lane zero's 0 for an empty mask.
@@ -2154,6 +2174,9 @@ impl Tr<'_> {
                 self.g.term(Op::BranchConditional, &[c, t, e]);
                 let lane = matches!(self.s.branches.get(*head), Some(Some(BranchKind::Lane(_))));
                 self.lane_ifs += u32::from(lane);
+                if lane {
+                    self.lane_if_blocks.push(*head);
+                }
                 for (l, arm) in [(t, taken), (e, fall)] {
                     self.g.label(l);
                     self.nodes(arm)?;
@@ -2162,6 +2185,9 @@ impl Tr<'_> {
                     }
                 }
                 self.lane_ifs -= u32::from(lane);
+                if lane {
+                    self.lane_if_blocks.pop();
+                }
                 self.g.label(merge);
                 Ok(())
             }

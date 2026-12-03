@@ -234,6 +234,11 @@ fn lane_equal_values(f: &Func, s: &Structured) -> Vec<bool> {
 /// Start optimistically so constant-initialized scalar loop counters can be proved by
 /// induction. Remove varying values and the regions their branches control to a fixpoint.
 pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
+    workgroup_uniform(f, s).0
+}
+
+/// `workgroup_flow`, with the values every invocation of the workgroup holds the same of.
+pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
     let pdom = post_idoms(f);
     let mut values = vec![true; f.vals.len()];
     let mut blocks = vec![true; f.blocks.len()];
@@ -341,26 +346,21 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                     let lds_read =
                         lds_clean.contains(&(block, index)) || super::uniform::is_sampled_load(i);
                     // A scalar operation writing a lane mask (VCC / EXEC, or a bitwise one on 64
-                    // bits) combines its operands' bit n; so does any operation whose result is a
+                    // bits, a plain copy excepted: a pair of uniform dwords, a 64-bit address,
+                    // stays uniform, and an operation that takes it as a mask checks it itself)
+                    // combines its operands' bit n; so does any operation whose result is a
                     // mask, except a compare, whose bit n is that of the lane's own operands.
                     let mask_scalar = scalar_alu
                         && (i.dsts.iter().any(|(r, v)| {
                             s.masks.is_mask(*v)
                                 || matches!(r, Reg::VccLo | Reg::VccHi | Reg::ExecLo | Reg::ExecHi)
                         }) || (name.ends_with("_b64")
+                            && !name.starts_with("s_mov_")
                             && (bitwise_mask_op(i) || name.starts_with("s_bfm_"))));
                     let mask = mask_scalar || i.dsts.iter().any(|(_, v)| s.masks.is_mask(*v));
                     // the old value of a written VGPR is only read by the lanes EXEC leaves out:
                     // every EXEC dword it is masked by must hold the whole wave
-                    let all_lanes = {
-                        let mut execs = i
-                            .imps
-                            .iter()
-                            .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
-                            .peekable();
-                        execs.peek().is_some()
-                            && execs.all(|(_, a)| matches!(a, Src::Val(v) if full[v.0 as usize]))
-                    };
+                    let all_lanes = covers_the_wave(i, &full);
                     let old_ok = |r: &Reg, a: &Src, values: &[bool]| {
                         matches!(r, Reg::V(_)) && (all_lanes || matches!(a, Src::Undef))
                             || uniform(a, values)
@@ -415,7 +415,11 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                 continue;
             }
             let same = match &s.branches[b] {
-                Some(BranchKind::Lane(t) | BranchKind::Wave(t)) => {
+                // every invocation of the workgroup enters, or the group is one subgroup that
+                // decides together
+                Some(BranchKind::Enter(_)) => true,
+                Some(BranchKind::Quad(_)) if s.single_group => true,
+                Some(BranchKind::Lane(t) | BranchKind::Wave(t) | BranchKind::Quad(t)) => {
                     t.vals.iter().all(|v| values[v.0 as usize])
                 }
                 _ => cond.iter().all(|(_, a)| uniform(a, &values)),
@@ -440,7 +444,98 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
             }
         }
         if !changed {
-            return blocks;
+            return (blocks, values);
+        }
+    }
+}
+
+/// Whether a vector instruction runs on every lane of the wave: every EXEC dword it is masked
+/// by holds the whole wave, so its destination's old value survives in no lane.
+fn covers_the_wave(i: &Inst, full: &[bool]) -> bool {
+    let mut execs = i
+        .imps
+        .iter()
+        .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+        .peekable();
+    execs.peek().is_some()
+        && execs.all(|(_, a)| match a {
+            Src::Val(v) => full[v.0 as usize],
+            Src::Const(c) => *c == u32::MAX,
+            _ => false,
+        })
+}
+
+/// The values every lane of a wave holds the same of: `values` (the same in every invocation
+/// of the workgroup for the lanes that wrote it) with no VGPR written, on the way, under an
+/// EXEC that leaves lanes their old value. A lane EXEC left out keeps that old value (or an
+/// undefined one), which a copy in that lane would read instead of the first lane's.
+fn same_in_every_lane(f: &Func, values: &[bool]) -> Vec<bool> {
+    let full = full_values(f);
+    let mut same = values.to_vec();
+    let ok = |same: &[bool], a: &Src| match a {
+        Src::Val(v) => same[v.0 as usize],
+        _ => true,
+    };
+    loop {
+        let mut changed = false;
+        for (n, info) in f.vals.iter().enumerate() {
+            if !same[n] {
+                continue;
+            }
+            let now = match info.def {
+                ValDef::Arg => true,
+                ValDef::Phi { block, index } => f.blocks[block].phis[index]
+                    .args
+                    .iter()
+                    .all(|(_, a)| ok(&same, a)),
+                ValDef::Inst { block, index } => {
+                    let i = &f.blocks[block].insts[index];
+                    let vector = matches!(info.reg, Reg::V(_));
+                    (!vector || covers_the_wave(i, &full))
+                        && i.srcs.iter().flatten().all(|a| ok(&same, a))
+                        // the old value of a wave-wide write is never read
+                        && i.imps.iter().all(|(r, a)| {
+                            matches!(r, Reg::ExecLo | Reg::ExecHi)
+                                || (vector && matches!(r, Reg::V(_)))
+                                || ok(&same, a)
+                        })
+                }
+            };
+            if !now {
+                same[n] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return same;
+        }
+    }
+}
+
+/// A `v_readfirstlane` whose source every invocation of the workgroup holds the same value
+/// of, in every lane, reads that value whichever lane is first: a copy, which needs no
+/// exchange between the halves of a wave. A source written under a partial EXEC is not one:
+/// the lanes left out keep their old value, which their copy would read. A copy's result is
+/// uniform in turn, so the promotion runs to a fixed point.
+pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
+    loop {
+        let (_, values) = workgroup_uniform(f, s);
+        let values = same_in_every_lane(f, &values);
+        let mut promote = Vec::new();
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if s.masks.lanes.get(&inst.instr.at) == Some(&LaneUse::FirstLane)
+                && inst.instr.name() == "v_readfirstlane_b32"
+                && matches!(inst.srcs.first().and_then(|a| a.first()),
+                    Some(Src::Val(v)) if values[v.0 as usize])
+            {
+                promote.push(inst.instr.at);
+            }
+        }
+        if promote.is_empty() {
+            return;
+        }
+        for at in promote {
+            s.masks.lanes.insert(at, LaneUse::Copy);
         }
     }
 }
