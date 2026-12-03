@@ -763,8 +763,113 @@ pub(super) fn exec_dom(f: &Func, inst: &Inst) -> Option<Dom> {
     }
 }
 
-/// Whether the scalar `res`, and every scalar computed from it, is only read by vector
-/// instructions running in lanes of `d`: a lane outside `d` never uses its own copy.
+/// The lane mask `a` is `b` or holds no lane `b` lacks: `Masks::within`, a copy, a phi of such
+/// masks, an `s_and` (or `s_and_saveexec` / `v_cmpx`, with the EXEC before) one of whose
+/// operands is such, an `s_andn2` whose first operand is, or a move back of the copy a
+/// saveexec kept of such an EXEC.
+fn exec_narrows(f: &Func, m: &Masks, a: Val, b: Val) -> bool {
+    narrows_in(f, m, a, b, &mut HashSet::default(), &mut 4096)
+}
+
+fn narrows_in(
+    f: &Func,
+    m: &Masks,
+    a: Val,
+    b: Val,
+    path: &mut HashSet<Val>,
+    budget: &mut u32,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    // a loop phi reaching itself on the way adds no lane
+    if path.contains(&a) {
+        return true;
+    }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    path.insert(a);
+    let ok = narrows_step(f, m, a, b, path, budget);
+    path.remove(&a);
+    ok
+}
+
+fn narrows_step(
+    f: &Func,
+    m: &Masks,
+    a: Val,
+    b: Val,
+    path: &mut HashSet<Val>,
+    budget: &mut u32,
+) -> bool {
+    let mut under = |s: Option<&Src>| match s {
+        Some(Src::Val(x)) => narrows_in(f, m, *x, b, path, budget),
+        _ => false,
+    };
+    if let Some(n) = m.within.get(&a) {
+        if under(Some(&Src::Val(*n))) {
+            return true;
+        }
+    }
+    let info = &f.vals[a.0 as usize];
+    let ValDef::Inst { block, index } = info.def else {
+        if let ValDef::Phi { block, index } = info.def {
+            let args = &f.blocks[block].phis[index].args;
+            return !args.is_empty() && args.iter().all(|(_, s)| under(Some(s)));
+        }
+        return false;
+    };
+    let i = &f.blocks[block].insts[index];
+    let n = i.instr.name();
+    let Some(k) = i.dsts.iter().position(|(_, v)| *v == a) else {
+        return false;
+    };
+    let r = i.dsts[k].0;
+    // the dword of a 64-bit operand this value is
+    let hi = usize::from(matches!(r, Reg::ExecHi | Reg::VccHi) || (!is_exec(r) && k % 2 == 1));
+    let operand = |o: usize| i.srcs.get(o).and_then(|d| d.get(hi).or(d.first()));
+    let old_exec = || {
+        let want = if hi == 1 { Reg::ExecHi } else { Reg::ExecLo };
+        i.imps.iter().find(|(x, _)| *x == want).map(|(_, s)| s)
+    };
+    if n.starts_with("s_mov_b") {
+        if let Some(Src::Val(x)) = operand(0) {
+            // a move back of a saveexec's kept copy is the EXEC before it
+            if let ValDef::Inst { block, index } = f.vals[x.0 as usize].def {
+                let s = &f.blocks[block].insts[index];
+                if s.instr.name().contains("saveexec") {
+                    let copy: Vec<Val> = s
+                        .dsts
+                        .iter()
+                        .filter(|(d, _)| !is_exec(*d) && *d != Reg::Scc)
+                        .map(|&(_, v)| v)
+                        .collect();
+                    if copy.iter().position(|v| v == x) == Some(hi) {
+                        let want = if hi == 1 { Reg::ExecHi } else { Reg::ExecLo };
+                        return under(s.imps.iter().find(|(r, _)| *r == want).map(|(_, s)| s));
+                    }
+                }
+            }
+        }
+        return under(operand(0));
+    }
+    if is_exec(r) && (n.starts_with("s_and_saveexec_b") || n.starts_with("v_cmpx_")) {
+        return under(old_exec());
+    }
+    if n.starts_with("s_and_b") {
+        return under(operand(0)) || under(operand(1));
+    }
+    if n.starts_with("s_andn2_b") {
+        return under(operand(0));
+    }
+    false
+}
+
+/// Whether the scalar `res`, and every scalar computed from it or merged with it by a phi, is
+/// only read by vector instructions running in lanes of `d`: a lane outside `d` never uses
+/// its own copy.
 fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
     let mut seen = HashSet::default();
     let mut todo = vec![res];
@@ -774,13 +879,13 @@ fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
             continue;
         }
         for blk in &f.blocks {
-            if blk
-                .phis
-                .iter()
-                .any(|p| p.args.iter().any(|(_, a)| *a == Src::Val(v)))
-            {
-                return false;
-            }
+            // a join or loop header passes the copy on: follow what reads it there
+            todo.extend(
+                blk.phis
+                    .iter()
+                    .filter(|p| p.args.iter().any(|(_, a)| *a == Src::Val(v)))
+                    .map(|p| p.dst),
+            );
             if let Term::Branch { cond, .. } = &blk.term {
                 if cond.iter().any(|(_, a)| *a == Src::Val(v)) {
                     return false;
@@ -793,6 +898,8 @@ fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
                     continue;
                 }
                 match i.instr.enc {
+                    // scalar code, a scalar load (an address or descriptor) included, gives
+                    // per-invocation values to follow in turn
                     Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk => {
                         if i.dsts
                             .iter()
@@ -800,6 +907,9 @@ fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
                         {
                             return false;
                         }
+                        todo.extend(i.dsts.iter().map(|&(_, x)| x));
+                    }
+                    Enc::Smem if !i.dsts.is_empty() && !is_store(i) => {
                         todo.extend(i.dsts.iter().map(|&(_, x)| x));
                     }
                     Enc::Vop1
@@ -812,8 +922,22 @@ fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
                     | Enc::Mimg
                     | Enc::Ds
                     | Enc::Flat
-                        if i.dsts.iter().all(|(r, _)| matches!(r, Reg::V(_)))
-                            && exec_dom(f, i).is_some_and(|e| covers(m, d, e)) => {}
+                        // a lane outside EXEC writes nothing (a compare's bit there is 0)
+                        if ![
+                            "v_readlane",
+                            "v_readfirstlane",
+                            "v_writelane",
+                            "v_permlane",
+                            "v_cmpx",
+                        ]
+                        .iter()
+                        .any(|p| i.instr.name().starts_with(p))
+                            && i.dsts.iter().all(|(r, _)| !is_exec(*r))
+                            && exec_dom(f, i).is_some_and(|e| match (d, e) {
+                                (Dom::Full, _) => true,
+                                (Dom::Exec(b), Dom::Exec(a)) => exec_narrows(f, m, a, b),
+                                (Dom::Exec(_), Dom::Full) => false,
+                            }) => {}
                     _ => return false,
                 }
             }
