@@ -160,8 +160,10 @@ fn write_form(name: &str, bits: u32, hi: bool) {
                     }
                 }
                 let expected: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
                     .collect();
                 assert_eq!(
                     out, expected,
