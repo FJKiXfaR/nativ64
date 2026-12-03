@@ -4535,11 +4535,9 @@ impl<'a> Tr<'a> {
             }
             value = self.g.select(inside, value, zero);
             if d16 {
-                let reg = c.inst.dsts[0].0;
-                let Some((_, old)) = c.imps.iter().find(|(r, _)| *r == reg) else {
+                let Some(&old) = c.srcs.get(1).and_then(|s| s.first()) else {
                     return bad("a D16 DS read without its old destination");
                 };
-                let old = *old;
                 let old = self.bits_of(old);
                 let sixteen = self.g.k(16);
                 let half_mask = self.g.k(0xffff);

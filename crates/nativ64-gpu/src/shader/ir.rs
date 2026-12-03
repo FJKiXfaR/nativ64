@@ -1082,6 +1082,12 @@ fn lower_ds(i: &Instr, lo: &mut Lowered) -> Result<(), IrError> {
             lo.srcs.push(src_dwords(o, reg_count(o).unwrap_or(1), i)?);
         }
     }
+    // A masked D16 return reads the preserved VGPR half even with full EXEC.
+    // Model it as data as well as an old destination, so uniformity and other
+    // analyses cannot discard that dependency when all lanes run the load.
+    if name.starts_with("ds_read_") && name.contains("_d16") {
+        lo.srcs.push(vec_rd(&lo.dsts));
+    }
     if i.mem.gds
         || matches!(name, "ds_ordered_count" | "ds_append" | "ds_consume")
         || name.ends_with("_addtid_b32")

@@ -1990,3 +1990,6 @@ ff02067e017fff80	v_mov_b32 v3, 0x80ff7f01
 ff020c7e3cc35aa5	v_mov_b32 v6, 0xa55ac33c
 82020c7e	v_mov_b32 v6, 2
 ff040438aa550000	v_or_b32 v2, 0x55aa, v2
+90000c34	v_lshlrev_b32 v6, 16, v0
+ff02047e7f000000	v_mov_b32 v2, 0x7f
+00030c7e	v_mov_b32 v6, v0

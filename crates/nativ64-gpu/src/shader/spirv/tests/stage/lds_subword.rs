@@ -319,3 +319,28 @@ fn subword_forms_refuse_gds_and_absent_lds() {
         );
     }
 }
+
+#[test]
+fn d16_preserved_lane_data_is_not_mistaken_for_a_uniform_load() {
+    for (name, old, expected) in [
+        ("ds_read_u8_d16", "v_lshlrev_b32 v6, 16, v0", 0x7f),
+        ("ds_read_u8_d16_hi", "v_mov_b32 v6, v0", 0x007f0000),
+    ] {
+        let lines = [
+            "v_lshlrev_b32 v4, 2, v0".into(),
+            "v_mov_b32 v2, 0x7f".into(),
+            "ds_write_b32 v4, v2".into(),
+            "s_barrier".into(),
+            old.into(),
+            "v_mov_b32 v1, 0".into(),
+            format!("{name} v6, v1"),
+            "v_readfirstlane_b32 s5, v6".into(),
+            "v_mov_b32 v6, s5".into(),
+            "buffer_store_dword v6, v4, s[12:15], 0 offen".into(),
+        ];
+        let p = program(&lines, false, 256);
+        if let Some(out) = output(&p, false) {
+            assert_eq!(out, vec![expected; 64], "{name}");
+        }
+    }
+}
