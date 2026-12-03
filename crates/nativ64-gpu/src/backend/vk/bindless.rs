@@ -624,15 +624,10 @@ pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                 return None;
             }
             match desc {
-                // `{format, dimension (1: buffer), mapping, first element (u64), count, stride,
-                // flags (1: raw)}`
+                // `{format, dimension (1: buffer), mapping, padding, first element (u64), count,
+                // stride, flags (1: raw)}`: the union starts 8-aligned, at word 4
                 Some(w) if w[1] == 1 => {
-                    let (first, count, stride, raw) = (
-                        u64::from(w[3]) | u64::from(w[4]) << 32,
-                        w[5],
-                        w[6],
-                        w[7] & 1 != 0,
-                    );
+                    let (first, count, stride, raw) = srv_buffer_words(w);
                     let (elem, stride) = element(w[0], stride, raw);
                     (w[0], base + first * elem, u64::from(count) * elem, stride)
                 }
@@ -670,11 +665,9 @@ pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                 return None;
             }
             let width = u64::from(rd[4]) | u64::from(rd[5]) << 32;
-            let (first, stride, raw) = (
-                u64::from(vd[3]) | u64::from(vd[4]) << 32,
-                vd[6],
-                vd[7] & 1 != 0,
-            );
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&vd[..10]);
+            let (first, _, stride, raw) = srv_buffer_words(&w);
             let (elem, stride) = element(vd[0], stride, raw);
             let skip = first.saturating_mul(elem).min(width);
             (vd[0], address + skip, width - skip, stride)
@@ -705,6 +698,19 @@ pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
         }
         _ => return None,
     })
+}
+
+/// `(first element, count, stride, raw)` of a buffer SRV description. Its union is 8-aligned
+/// (the first element is a u64), so the buffer fields start at word 4, after a padding word:
+/// the title's views have the count in word 6 and the stride in word 7 (count × stride, or
+/// count × 4 for raw views, is the resource's width).
+fn srv_buffer_words(w: &[u32; 10]) -> (u64, u32, u32, bool) {
+    (
+        u64::from(w[4]) | u64::from(w[5]) << 32,
+        w[6],
+        w[7],
+        w[8] & 1 != 0,
+    )
 }
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
@@ -928,7 +934,7 @@ mod tests {
 
     #[test]
     fn a_placed_buffer_view_is_a_buffer_record() {
-        // From the title's trace: a 128-byte buffer, stride 32, at 0x10b7de20.
+        // From the title's trace: a raw view of 32 dwords (128 bytes) at 0x10b7de20.
         let rd = [1, 0, 0, 0, 128, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
         let vd = [
             39,
@@ -950,14 +956,23 @@ mod tests {
         ];
         assert_eq!(
             buffer_view(&View::Placed(false, rd, vd)),
-            Some((39, 0x10b7_de20, 128, 32))
+            Some((39, 0x10b7_de20, 128, 0))
         );
-        // first element 1 of 32 bytes
+        // first element 8 (word 4) of 4 bytes
         let mut skip = vd;
-        skip[3] = 1;
+        skip[4] = 8;
         assert_eq!(
             buffer_view(&View::Placed(false, rd, skip)),
-            Some((39, 0x10b7_de40, 96, 32))
+            Some((39, 0x10b7_de40, 96, 0))
+        );
+        // a structured view: 6 elements (word 6) of 32 bytes (word 7)
+        let small = [1, 0, 0, 0, 192, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let mut structured = [0u32; 16];
+        (structured[1], structured[2], structured[6], structured[7]) = (1, 0x1688, 6, 32);
+        (structured[10], structured[11]) = (0xd71d_5ec0, 9);
+        assert_eq!(
+            buffer_view(&View::Placed(false, small, structured)),
+            Some((0, 0x9_d71d_5ec0, 192, 32))
         );
         // a texture and an address of 0 are not buffer records
         let mut tex = rd;
@@ -966,6 +981,23 @@ mod tests {
         let mut none = vd;
         (none[10], none[11]) = (0, 0);
         assert_eq!(buffer_view(&View::Placed(false, rd, none)), None);
+    }
+
+    #[test]
+    fn srv_buffer_fields_start_after_a_padding_word() {
+        // The title's descriptions, with the width of their buffer: structured 4092 × 48,
+        // raw 5261440 dwords, typed R16G16B16A16_FLOAT 496 × 8.
+        for (w, width) in [
+            ([0, 1, 0x1688, 0, 0, 0, 4092, 48, 0, 0], 196_416),
+            ([39, 1, 0x1688, 0, 0, 0, 5_261_440, 0, 1, 0], 21_045_760),
+            ([10, 1, 0x1688, 0, 0, 0, 496, 0, 0, 0], 3968),
+        ] {
+            let (first, count, stride, raw) = srv_buffer_words(&w);
+            let (elem, _) = element(w[0], stride, raw);
+            assert_eq!((first, u64::from(count) * elem), (0, width), "{w:?}");
+        }
+        let (first, ..) = srv_buffer_words(&[0, 1, 0x1688, 0, 5, 1, 0, 0, 0, 0]);
+        assert_eq!(first, 5 | 1 << 32);
     }
 
     #[test]
@@ -1261,7 +1293,7 @@ mod tests {
         // SAFETY: valid descriptions and 64-byte slots.
         unsafe {
             // structured: first element 2, 8 elements of 16 bytes
-            let desc = [0u32, 1, 0x1688, 2, 0, 8, 16, 0, 0, 0];
+            let desc = [0u32, 1, 0x1688, 0, 2, 0, 8, 16, 0, 0];
             create_shader_resource_view(
                 std::ptr::null_mut(),
                 res as *mut _,
