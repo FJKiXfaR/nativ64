@@ -529,7 +529,7 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
             };
             (rd.format, ty, 0, if unordered { 1 } else { mips })
         }
-        // `{format, view dimension, mapping, most detailed mip, mip levels, ...}`
+        // `{format, view dimension, mapping, padding, most detailed mip, mip levels, ...}`
         Some(w) => {
             let ty = match w[1] {
                 2 => 8,
@@ -544,7 +544,8 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
                 // UAV: format, dimension, mip slice, then any array/depth range.
                 (w[0], ty, w[2].min(mips - 1), 1)
             } else {
-                (w[0], ty, w[3].min(mips - 1), w[4])
+                let (base, levels) = super::textures::srv_mips(&w);
+                (w[0], ty, base.min(mips - 1), levels)
             }
         }
     };
@@ -560,9 +561,9 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
     let (first, count) = match desc {
         None if matches!(ty, 12 | 13) => (0, all_layers),
         Some(w) => match (w[1], unordered) {
-            (3 | 5, false) => (w[5], w[6]),
+            (3 | 5, false) => (w[6], w[7]),
             (3 | 5, true) => (w[3], w[4]),
-            (10, false) => (w[5], w[6].saturating_mul(6)),
+            (10, false) => (w[6], w[7].saturating_mul(6)),
             (9, false) => (0, 6),
             _ => (0, 1),
         },
@@ -1041,7 +1042,7 @@ mod tests {
     fn a_texture_view_gives_the_size_words_of_its_image_descriptor() {
         // a 1920x1080 2D texture of 11 mips, viewed from mip 2 on
         let res = texture_with(1920, 1080, 11);
-        let view = View::Shader(res, Some([28, 4, 0x1688, 2, u32::MAX, 0, 0, 0, 0, 0]));
+        let view = View::Shader(res, Some([28, 4, 0x1688, 0, 2, u32::MAX, 0, 0, 0, 0]));
         let (format, w) = texture_words(&view).unwrap();
         assert_eq!(format, 28);
         let width = (w[0] >> 30 | (w[1] & 0x3fff) << 2) + 1;
@@ -1050,6 +1051,25 @@ mod tests {
         assert_eq!((w[2] >> 12 & 0xf, w[2] >> 16 & 0xf, w[2] >> 28), (2, 10, 9));
         // a buffer is not a texture
         assert_eq!(texture_words(&View::Constant(0x1000, 16)), None);
+    }
+
+    #[test]
+    fn srv_texture_mips_start_after_a_padding_word() {
+        // The title's views of a 640x360 R16_FLOAT chain of 5 mips: one per mip 1 to 4
+        // (`{0, mip, 1}` in words 3-5) and the whole chain (`{0, 0, 5}`).
+        let res = texture_with(640, 360, 5);
+        let levels = |w: [u32; 10]| {
+            let (_, words) = texture_words(&View::Shader(res, Some(w))).unwrap();
+            (words[2] >> 12 & 0xf, words[2] >> 16 & 0xf)
+        };
+        for mip in 1..5 {
+            assert_eq!(levels([26, 4, 0x1688, 0, mip, 1, 0, 0, 0, 0]), (mip, mip));
+        }
+        assert_eq!(levels([26, 4, 0x1688, 0, 0, 5, 0, 0, 0, 0]), (0, 4));
+        assert_eq!(
+            super::super::textures::srv_mips(&[26, 4, 0x1688, 0, 3, 1, 0, 0, 0, 0]),
+            (3, 1)
+        );
     }
 
     #[test]
@@ -1084,8 +1104,8 @@ mod tests {
         let res = resource_at(0x1000, rd);
         for (desc, kind) in [
             (None, 12),
-            (Some([28, 2, 0x1688, 2, 3, 0, 0, 0, 0, 0]), 8),
-            (Some([28, 3, 0x1688, 2, 3, 1, 2, 0, 0, 0]), 12),
+            (Some([28, 2, 0x1688, 0, 2, 3, 0, 0, 0, 0]), 8),
+            (Some([28, 3, 0x1688, 0, 2, 3, 1, 2, 0, 0]), 12),
         ] {
             let (_, w) = texture_words(&View::Shader(res, desc)).unwrap();
             assert_eq!(((w[1] & 0x3fff) << 2 | w[0] >> 30) + 1, 513);
@@ -1206,7 +1226,7 @@ mod tests {
         assert_eq!(word4(View::Shader(layered(TEXTURE3D, 16, 5), None)), 15);
         // 2D array views: slices 3..3+4, an unbounded size clamped to the resource
         let view =
-            |dim: u32, first: u32, size: u32| Some([28, dim, 0x1688, 0, 4, first, size, 0, 0, 0]);
+            |dim: u32, first: u32, size: u32| Some([28, dim, 0x1688, 0, 0, 4, first, size, 0, 0]);
         assert_eq!(word4(View::Shader(arr, view(5, 3, 4))), d(3, 6));
         assert_eq!(word4(View::Shader(arr, view(5, 3, u32::MAX))), d(3, 9));
         assert_eq!(word4(View::Shader(arr, view(5, 40, 2))), d(9, 9));
@@ -1221,11 +1241,11 @@ mod tests {
         assert_eq!(
             word4(View::Shader(
                 vol,
-                Some([28, 8, 0x1688, 2, 3, 0, 0, 0, 0, 0])
+                Some([28, 8, 0x1688, 0, 2, 3, 0, 0, 0, 0])
             )),
             15
         );
-        // unordered views: the array range sits one word earlier in the description
+        // unordered views: the array range sits three words earlier in the description
         let uav = |dim: u32, mip: u32, first: u32, size: u32| {
             Some([28, dim, mip, first, size, 0, 0, 0, 0, 0])
         };
