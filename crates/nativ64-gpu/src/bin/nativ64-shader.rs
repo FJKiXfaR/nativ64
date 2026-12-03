@@ -47,11 +47,20 @@ fn main() -> ExitCode {
             Some("--pair") if args.len() == 5 && args[3] == "-o" => {
                 spirv_pair(&args[1], &args[2], &args[4])
             }
-            Some(_) if args.len() == 3 && args[1] == "-o" => spirv_write(&args[0], &args[2]),
+            Some("--subgroup") if args.len() == 5 && args[3] == "-o" => match args[1].parse() {
+                Ok(n) => spirv_write(&args[2], &args[4], n),
+                Err(_) => {
+                    eprintln!("--subgroup needs a number of invocations");
+                    ExitCode::from(2)
+                }
+            },
+            Some(_) if args.len() == 3 && args[1] == "-o" => {
+                spirv_write(&args[0], &args[2], WHOLE_WAVE)
+            }
             _ => {
                 eprintln!(
                     "usage: nativ64-shader --spirv (--stats [--subgroup <n>] | --alu-stats) <blob.dxbc>...\n       \
-                     nativ64-shader --spirv <blob.dxbc> -o <out.spv>\n       \
+                     nativ64-shader --spirv [--subgroup <n>] <blob.dxbc> -o <out.spv>\n       \
                      nativ64-shader --spirv --pair <vs.dxbc> <ps.dxbc> -o <out>\n       \
                      (a vertex or pixel blob is written as its stage's entry point; --pair \
                      writes <out>.vert.spv and <out>.frag.spv with shared locations)"
@@ -738,7 +747,7 @@ fn hex_lines(file: &str) -> ExitCode {
 }
 
 /// The probe module of a blob's program, written to `out`.
-fn spirv_write(blob: &str, out: &str) -> ExitCode {
+fn spirv_write(blob: &str, out: &str, subgroup: u32) -> ExitCode {
     use shader::{ir, spirv, structure};
     let Ok(bytes) = std::fs::read(blob) else {
         eprintln!("{blob}: unreadable");
@@ -756,7 +765,7 @@ fn spirv_write(blob: &str, out: &str) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if let Some(io) = shader::io::stage_io(&p, &[], None) {
-        return match shader::io::translate_stage(&p, &[], None, WHOLE_WAVE) {
+        return match shader::io::translate_stage(&p, &[], None, subgroup) {
             Ok(t) => write_words(&t.words, out, &io),
             Err(e) => {
                 eprintln!("{blob}: {e}");

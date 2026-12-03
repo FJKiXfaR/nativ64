@@ -199,7 +199,7 @@ fn bary_entry_register_can_be_overwritten_after_ordinary_interpolation() {
         ],
     );
     let w = ordinary(&ps);
-    assert_eq!(main_fingerprint(&w), 0x1de154f500aa0db2);
+    assert_eq!(main_fingerprint(&w), 0xc1c1d81f0feee19e);
     let out = execute_half_stage(&w, &[(0, vec![0.25f32.to_bits(); 4])].into_iter().collect());
     assert_eq!(out[&0], [0.25f32, 1.0, 1.0, 1.0].map(f32::to_bits));
 }
@@ -615,7 +615,7 @@ fn bary_entry_register_can_be_reused_in_a_loop_after_ordinary_interpolation() {
         |p| put32(p, PS_AT + 0x14, 0x20),
     );
     let w = ordinary(&ps);
-    assert_eq!(main_fingerprint(&w), 0xdf6df5f47a688875);
+    assert_eq!(main_fingerprint(&w), 0x67193eb7f9313457);
     assert_eq!(count(&w, Decoration::PerVertexKHR as u32, &[]), 0);
     for front in [false, true] {
         let inputs = [

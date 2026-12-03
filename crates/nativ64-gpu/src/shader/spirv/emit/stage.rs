@@ -573,9 +573,27 @@ impl<'a> Tr<'a> {
     }
 
     /// A pointer to the root block, from the push constant that holds its address.
-    fn root_pointer(&mut self) -> u32 {
+    pub(super) fn root_pointer(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         let t64 = self.g.m.global(Op::TypeInt, None, &[64, 0]);
+        let (var, root) = match self.st().res.root_var {
+            Some(known) => known,
+            None => {
+                let made = self.root_variable(t64);
+                self.st().res.root_var = Some(made);
+                made
+            }
+        };
+        let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
+        let zero = self.g.k(0);
+        let a = self.g.op(Op::AccessChain, pp, &[var, zero]);
+        let addr = self.g.load(t64, a);
+        let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
+        self.g.op(Op::ConvertUToPtr, pr, &[addr])
+    }
+
+    /// The push constant variable that holds the root block's address, and the root block type.
+    fn root_variable(&mut self, t64: u32) -> (u32, u32) {
         let pc = self.g.m.global(Op::TypeStruct, None, &[t64]);
         self.g.m.decorate(pc, Decoration::Block, &[]);
         self.g.m.member_decorate(pc, 0, Decoration::Offset, &[0]);
@@ -610,12 +628,7 @@ impl<'a> Tr<'a> {
             .m
             .member_decorate(root, 4, Decoration::Offset, &[520]);
         self.g.m.name(root, "RootBlock");
-        let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
-        let zero = self.g.k(0);
-        let a = self.g.op(Op::AccessChain, pp, &[var, zero]);
-        let addr = self.g.load(t64, a);
-        let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
-        self.g.op(Op::ConvertUToPtr, pr, &[addr])
+        (var, root)
     }
 
     /// `user_data[n]` of the root block.

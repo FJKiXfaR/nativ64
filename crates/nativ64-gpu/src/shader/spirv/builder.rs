@@ -1,7 +1,7 @@
 //! Our own SPIR-V module builder over the `spirv` crate's enums: the logical sections in
 //! order, types and constants deduplicated by key, ids, and `finish()` to words.
 
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 
 use spirv::{AddressingModel, Capability, MemoryModel, Op, StorageClass};
 
@@ -45,6 +45,8 @@ pub struct Module {
     globals: Vec<Vec<u32>>,
     functions: Vec<u32>,
     keys: HashMap<Vec<u32>, u32>,
+    /// Variables reached only by direct loads and stores (`Private` and `Function`).
+    plain: HashSet<u32>,
 }
 
 impl Default for Module {
@@ -69,6 +71,7 @@ impl Module {
             globals: Vec::new(),
             functions: Vec::new(),
             keys: HashMap::default(),
+            plain: HashSet::default(),
         }
     }
 
@@ -171,10 +174,22 @@ impl Module {
     /// A global `OpVariable` (never deduplicated).
     pub fn global_var(&mut self, ptr_ty: u32, class: StorageClass, init: Option<u32>) -> u32 {
         let id = self.id();
+        if class == StorageClass::Private {
+            self.mark_plain(id);
+        }
         let mut ops = vec![ptr_ty, id, class as u32];
         ops.extend(init);
         self.globals.push(inst(Op::Variable, &ops));
         id
+    }
+
+    /// Records `id` as a variable only direct loads and stores reach.
+    pub fn mark_plain(&mut self, id: u32) {
+        self.plain.insert(id);
+    }
+
+    pub fn is_plain(&self, id: u32) -> bool {
+        self.plain.contains(&id)
     }
 
     /// Appends a finished function (`OpFunction` .. `OpFunctionEnd`).
@@ -182,7 +197,105 @@ impl Module {
         self.functions.extend_from_slice(words);
     }
 
-    pub fn finish(self) -> Vec<u32> {
+    /// Removes the side-effect-free instructions of the function bodies whose result nothing
+    /// reads, until none is left, with the debug names and decorations that targeted them.
+    /// Every operand word counts as a possible id (literals too), which can only keep more.
+    fn eliminate_dead_values(&mut self) {
+        let glsl = self.imports.iter().find_map(|i| {
+            let name = string_words("GLSL.std.450");
+            (i[0] & 0xffff == Op::ExtInstImport as u32 && i[2..] == name[..]).then(|| i[1])
+        });
+        let pure = pure_table();
+        let w = &self.functions;
+        let bound = self.next_id as usize;
+        let mut starts = Vec::new();
+        let mut at = 0;
+        while at < w.len() {
+            starts.push(at as u32);
+            at += ((w[at] >> 16) as usize).max(1);
+        }
+        let removable = |s: usize| -> bool {
+            let (op, len) = ((w[s] & 0xffff) as usize, (w[s] >> 16) as usize);
+            if op >= pure.len() || !pure[op] || len < 3 {
+                return false;
+            }
+            if op == Op::Load as usize {
+                // MemoryAccess Volatile is bit 0 of the operand
+                return len < 5 || w[s + 4] & 1 == 0;
+            }
+            if op == Op::ExtInst as usize {
+                return len >= 5 && Some(w[s + 3]) == glsl;
+            }
+            true
+        };
+        let mut uses = vec![0u32; bound];
+        let mut def = vec![u32::MAX; bound];
+        let mut can = vec![false; starts.len()];
+        for (k, &s) in starts.iter().enumerate() {
+            let s = s as usize;
+            let len = ((w[s] >> 16) as usize).max(1);
+            can[k] = removable(s);
+            if can[k] {
+                def[w[s + 2] as usize] = k as u32;
+            }
+            for (j, &x) in w[s + 1..s + len].iter().enumerate() {
+                if !(can[k] && j == 1) && (x as usize) < bound {
+                    uses[x as usize] += 1;
+                }
+            }
+        }
+        let mut gone = vec![false; starts.len()];
+        let mut dead_ids = vec![false; bound];
+        let mut work: Vec<u32> = (0..starts.len() as u32)
+            .filter(|&k| can[k as usize] && uses[w[starts[k as usize] as usize + 2] as usize] == 0)
+            .collect();
+        let mut any = false;
+        while let Some(k) = work.pop() {
+            let s = starts[k as usize] as usize;
+            let len = (w[s] >> 16) as usize;
+            gone[k as usize] = true;
+            dead_ids[w[s + 2] as usize] = true;
+            any = true;
+            for (j, &x) in w[s + 1..s + len].iter().enumerate() {
+                if j == 1 || x as usize >= bound {
+                    continue;
+                }
+                uses[x as usize] -= 1;
+                let d = def[x as usize];
+                if uses[x as usize] == 0 && d != u32::MAX && !gone[d as usize] {
+                    work.push(d);
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut out = Vec::with_capacity(w.len());
+        for (k, &s) in starts.iter().enumerate() {
+            if !gone[k] {
+                let s = s as usize;
+                out.extend_from_slice(&w[s..s + ((w[s] >> 16) as usize).max(1)]);
+            }
+        }
+        self.functions = out;
+        let target_dead = |i: &Vec<u32>| {
+            let op = i[0] & 0xffff;
+            let debug_or_decoration = [
+                Op::Name as u32,
+                Op::MemberName as u32,
+                Op::Decorate as u32,
+                Op::MemberDecorate as u32,
+                Op::DecorateString as u32,
+                Op::MemberDecorateString as u32,
+            ];
+            debug_or_decoration.contains(&op) && dead_ids.get(i[1] as usize) == Some(&true)
+        };
+        self.names.retain(|i| !target_dead(i));
+        self.annotations.retain(|i| !target_dead(i));
+    }
+
+    pub fn finish(mut self) -> Vec<u32> {
+        self.eliminate_dead_values();
         let mut out = vec![spirv::MAGIC_NUMBER, VERSION_1_5, 0, self.next_id, 0];
         for c in &self.caps {
             out.extend(inst(Op::Capability, &[*c]));
@@ -211,4 +324,99 @@ impl Module {
         out.extend(self.functions);
         out
     }
+}
+
+/// The instructions without side effects, `[type, result, operands..]` each, that
+/// [`Module::eliminate_dead_values`] may drop when their result is unused.
+pub(crate) const PURE_OPS: &[Op] = &[
+    Op::Load,
+    Op::AccessChain,
+    Op::InBoundsAccessChain,
+    Op::ConvertUToPtr,
+    Op::Bitcast,
+    Op::UConvert,
+    Op::SConvert,
+    Op::FConvert,
+    Op::ConvertFToU,
+    Op::ConvertFToS,
+    Op::ConvertSToF,
+    Op::ConvertUToF,
+    Op::SNegate,
+    Op::FNegate,
+    Op::IAdd,
+    Op::FAdd,
+    Op::ISub,
+    Op::FSub,
+    Op::IMul,
+    Op::FMul,
+    Op::UDiv,
+    Op::SDiv,
+    Op::FDiv,
+    Op::UMod,
+    Op::SRem,
+    Op::SMod,
+    Op::FRem,
+    Op::FMod,
+    Op::VectorTimesScalar,
+    Op::Not,
+    Op::BitwiseOr,
+    Op::BitwiseXor,
+    Op::BitwiseAnd,
+    Op::ShiftRightLogical,
+    Op::ShiftRightArithmetic,
+    Op::ShiftLeftLogical,
+    Op::IEqual,
+    Op::INotEqual,
+    Op::UGreaterThan,
+    Op::SGreaterThan,
+    Op::UGreaterThanEqual,
+    Op::SGreaterThanEqual,
+    Op::ULessThan,
+    Op::SLessThan,
+    Op::ULessThanEqual,
+    Op::SLessThanEqual,
+    Op::FOrdEqual,
+    Op::FUnordEqual,
+    Op::FOrdNotEqual,
+    Op::FUnordNotEqual,
+    Op::FOrdLessThan,
+    Op::FUnordLessThan,
+    Op::FOrdGreaterThan,
+    Op::FUnordGreaterThan,
+    Op::FOrdLessThanEqual,
+    Op::FUnordLessThanEqual,
+    Op::FOrdGreaterThanEqual,
+    Op::FUnordGreaterThanEqual,
+    Op::IsNan,
+    Op::IsInf,
+    Op::LogicalEqual,
+    Op::LogicalNotEqual,
+    Op::LogicalOr,
+    Op::LogicalAnd,
+    Op::LogicalNot,
+    Op::Select,
+    Op::CompositeConstruct,
+    Op::CompositeExtract,
+    Op::CompositeInsert,
+    Op::VectorExtractDynamic,
+    Op::VectorInsertDynamic,
+    Op::VectorShuffle,
+    Op::CopyObject,
+    Op::Undef,
+    Op::Phi,
+    Op::BitFieldInsert,
+    Op::BitFieldSExtract,
+    Op::BitFieldUExtract,
+    Op::BitReverse,
+    Op::BitCount,
+    Op::ExtInst,
+];
+
+/// `table[op]` is true for the opcodes of [`PURE_OPS`].
+pub(crate) fn pure_table() -> Vec<bool> {
+    let mut pure = vec![false; 512];
+    for op in PURE_OPS {
+        pure[*op as usize] = true;
+    }
+    pure
 }

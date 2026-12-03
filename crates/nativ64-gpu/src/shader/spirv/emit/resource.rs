@@ -1031,6 +1031,8 @@ pub(in crate::shader::spirv) struct Res {
     analysis: Analysis,
     /// The root block pointer, computed in the entry block.
     pub(super) root: Option<u32>,
+    /// The push constant variable of the root block's address, and the root block type.
+    pub(super) root_var: Option<(u32, u32)>,
     /// Sampled-image arrays by image dimension: `(variable, image type)`.
     textures: BTreeMap<u8, (u32, u32)>,
     sampler_array: Option<u32>,
@@ -1057,6 +1059,10 @@ pub(in crate::shader::spirv) struct Res {
     tmp_hi: Option<u32>,
     /// One vec4 result shared by image loads with run-time binding selection.
     tmp_image: Option<u32>,
+    /// The shared typed-load decode functions, by `d16`.
+    decoders: [Option<u32>; 2],
+    /// The shared typed-load site functions, by `d16`.
+    sites: [Option<u32>; 2],
 }
 
 impl Res {
@@ -1082,6 +1088,7 @@ impl Res {
         Self {
             analysis,
             root: None,
+            root_var: None,
             textures: BTreeMap::new(),
             sampler_array: None,
             sampler_cmp_array: None,
@@ -1096,6 +1103,8 @@ impl Res {
             tmp: None,
             tmp_hi: None,
             tmp_image: None,
+            decoders: [None; 2],
+            sites: [None; 2],
         }
     }
 }
@@ -1212,9 +1221,7 @@ impl<'a> Tr<'a> {
         let tu = self.g.t_u32();
         let pf = self.g.t_ptr(StorageClass::Function, tu);
         let v = self.g.m.id();
-        self.g
-            .locals
-            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+        self.g.local(pf, v, None);
         self.res().tmp = Some(v);
         v
     }
@@ -1227,9 +1234,7 @@ impl<'a> Tr<'a> {
         let tu = self.g.t_u32();
         let pf = self.g.t_ptr(StorageClass::Function, tu);
         let v = self.g.m.id();
-        self.g
-            .locals
-            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+        self.g.local(pf, v, None);
         self.res().tmp_hi = Some(v);
         v
     }
@@ -1264,8 +1269,13 @@ impl<'a> Tr<'a> {
     /// A buffer a registry index names: the view table's record (`{kind, format, address,
     /// size, stride, 0, 0}`, 32 bytes). A record of another kind is an empty buffer.
     fn loaded_buf(&mut self, index: u32) -> Buf {
-        let (tb, t64) = (self.g.t_bool(), self.t64());
         let rec = self.record(index);
+        self.loaded_buf_at(rec)
+    }
+
+    /// [`Self::loaded_buf`] from the address of the record.
+    fn loaded_buf_at(&mut self, rec: u32) -> Buf {
+        let (tb, t64) = (self.g.t_bool(), self.t64());
         let at = |t: &mut Self, o: u64| {
             let a = t.add_k64(rec, o);
             t.bda_u32(a)
@@ -1613,6 +1623,198 @@ impl<'a> Tr<'a> {
             zero
         };
         Ok(self.g.select(present, value, missing))
+    }
+
+    /// The destination registers of a typed load from its swizzled components.
+    fn typed_results(&mut self, c: &Ctx<Gen>, values: Vec<u32>, d16: bool) -> Vec<Opd<Gen>> {
+        let tu = self.g.t_u32();
+        let zero = self.g.k(0);
+        let mut out = Vec::new();
+        if d16 {
+            let sixteen = self.g.k(16);
+            let high_mask = self.g.k(0xffff0000);
+            for (j, pair) in values.chunks(2).enumerate() {
+                let high = match pair.get(1) {
+                    Some(&v) => self.g.op(Op::ShiftLeftLogical, tu, &[v, sixteen]),
+                    None => {
+                        // Odd component counts leave the last VGPR's upper half intact.
+                        let reg = c.inst.dsts[j].0;
+                        let old = c
+                            .imps
+                            .iter()
+                            .find(|(r, _)| *r == reg)
+                            .map(|(_, v)| self.bits_of(*v))
+                            .unwrap_or(zero);
+                        self.g.op(Op::BitwiseAnd, tu, &[old, high_mask])
+                    }
+                };
+                let packed = self.g.op(Op::BitwiseOr, tu, &[pair[0], high]);
+                out.push(self.lane_result(c, j, packed));
+            }
+        } else {
+            for (j, value) in values.into_iter().enumerate() {
+                out.push(self.lane_result(c, j, value));
+            }
+        }
+        out
+    }
+
+    /// The `n` components of a decoded element `vector` after the DST_SEL `selectors`.
+    fn typed_swizzle(
+        &mut self,
+        vector: u32,
+        format: u32,
+        selectors: u32,
+        d16: bool,
+        n: usize,
+    ) -> Vec<u32> {
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let (zero, one, three, four, seven) = (
+            self.g.k(0),
+            self.g.k(1),
+            self.g.k(3),
+            self.g.k(4),
+            self.g.k(7),
+        );
+        let six = self.g.k(6);
+        let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
+        let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
+        let float_one = self.g.k(if d16 { 0x3c00 } else { 1.0f32.to_bits() });
+        let constant_one = self.g.select(integer, one, float_one);
+        let mut values = Vec::new();
+        for j in 0..n {
+            let shift = self.g.k(3 * j as u32);
+            let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
+            let sel = self.g.op(Op::BitwiseAnd, tu, &[sel, seven]);
+            let index = self.g.op(Op::BitwiseAnd, tu, &[sel, three]);
+            let channel = self.g.op(Op::VectorExtractDynamic, tu, &[vector, index]);
+            let is_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sel, four]);
+            let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
+            let constant = self.g.select(is_one, constant_one, zero);
+            let v = self.g.select(is_channel, channel, constant);
+            values.push(v);
+        }
+        values
+    }
+
+    /// The function that decodes the four components of a typed element, one per `d16`, built
+    /// on first use: `(off, at, size, format, active) -> uvec4`. Sharing it keeps the generic
+    /// run-time decode out of every load site.
+    fn typed_decoder(&mut self, d16: bool) -> R<u32> {
+        if let Some(f) = self.res().decoders[usize::from(d16)] {
+            return Ok(f);
+        }
+        let (tu, tb, t64) = (self.g.t_u32(), self.g.t_bool(), self.t64());
+        let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+        let f = self.shared_function(tv, &[t64, t64, t64, tu, tb], |t, ids| {
+            let buf = Buf {
+                base: 0,
+                size: ids[2],
+                stride: 0,
+            };
+            let mut parts = Vec::new();
+            for j in 0..4 {
+                parts.push(t.typed_load(&buf, (ids[0], ids[1]), ids[3], j, Some(ids[4]), d16)?);
+            }
+            Ok(t.g.op(Op::CompositeConstruct, tv, &parts))
+        })?;
+        self.res().decoders[usize::from(d16)] = Some(f);
+        Ok(f)
+    }
+
+    /// Builds a function `(params) -> ret` whose `build` returns the value, with its own body,
+    /// locals and scratch variables, and returns its id. The caller's block is left as it was.
+    fn shared_function(
+        &mut self,
+        ret: u32,
+        params: &[u32],
+        build: impl FnOnce(&mut Self, &[u32]) -> R<u32>,
+    ) -> R<u32> {
+        let mut sig = vec![ret];
+        sig.extend_from_slice(params);
+        let fnty = self.g.m.global(Op::TypeFunction, None, &sig);
+        let f = self.g.m.id();
+        let ids: Vec<u32> = params.iter().map(|_| self.g.m.id()).collect();
+        let body = std::mem::take(&mut self.g.body);
+        let locals = std::mem::take(&mut self.g.locals);
+        let terminated = self.g.terminated;
+        let tmp = self.res().tmp.take();
+        let tmp_hi = self.res().tmp_hi.take();
+        let label = self.g.m.id();
+        self.g.fwd.clear();
+        self.g.label(label);
+        let built: R<()> = (|| {
+            let v = build(self, &ids)?;
+            self.g.term(Op::ReturnValue, &[v]);
+            Ok(())
+        })();
+        let fbody = std::mem::replace(&mut self.g.body, body);
+        let flocals = std::mem::replace(&mut self.g.locals, locals);
+        self.g.terminated = terminated;
+        self.g.fwd.clear();
+        self.res().tmp = tmp;
+        self.res().tmp_hi = tmp_hi;
+        built?;
+        let mut words = inst(Op::Function, &[ret, f, 0, fnty]);
+        for (ty, id) in params.iter().zip(&ids) {
+            words.extend(inst(Op::FunctionParameter, &[*ty, *id]));
+        }
+        words.extend(fbody);
+        // the local variables go right after the entry label
+        let at = 5 + 3 * params.len() + 2;
+        words.splice(at..at, flocals);
+        words.extend(inst(Op::FunctionEnd, &[]));
+        self.g.m.add_function(&words);
+        Ok(f)
+    }
+
+    /// The function of a whole typed-load site on a run-time registry record, one per `d16`:
+    /// `(index, soffset, inst_offset, vindex, voffset, active) -> uvec4` of the swizzled
+    /// components (an operand the instruction lacks is passed as 0).
+    fn typed_site(&mut self, d16: bool) -> R<u32> {
+        if let Some(f) = self.res().sites[usize::from(d16)] {
+            return Ok(f);
+        }
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+        let f = self.shared_function(tv, &[tu, tu, tu, tu, tu, tb], |t, ids| {
+            // the entry block's root pointer does not dominate this function: read it again
+            let entry_root = t.st().res.root;
+            let root = t.root_pointer();
+            t.st().res.root = Some(root);
+            let built = t.typed_site_body(d16, ids, tv);
+            t.st().res.root = entry_root;
+            built
+        })?;
+        self.res().sites[usize::from(d16)] = Some(f);
+        Ok(f)
+    }
+
+    fn typed_site_body(&mut self, d16: bool, ids: &[u32], tv: u32) -> R<u32> {
+        let rec = self.record(ids[0]);
+        let buf = self.loaded_buf_at(rec);
+        let at = self.add_k64(rec, 24);
+        let format = self.bda_u32(at);
+        let at = self.add_k64(rec, 28);
+        let selectors = self.bda_u32(at);
+        let mut off = self.zext(ids[1]);
+        let inst_off = self.zext(ids[2]);
+        off = self.add64(off, inst_off);
+        let (ix, st) = (self.zext(ids[3]), self.zext(buf.stride));
+        let t64 = self.t64();
+        let scaled = self.g.op(Op::IMul, t64, &[ix, st]);
+        off = self.add64(off, scaled);
+        let vo = self.zext(ids[4]);
+        off = self.add64(off, vo);
+        let base = self.add64(buf.base, off);
+        let decoder = self.typed_decoder(d16)?;
+        let vector = self.g.op(
+            Op::FunctionCall,
+            tv,
+            &[decoder, off, base, buf.size, format, ids[5]],
+        );
+        let values = self.typed_swizzle(vector, format, selectors, d16, 4);
+        Ok(self.g.op(Op::CompositeConstruct, tv, &values))
     }
 
     /// Convert a decoded channel to the d16 register representation. Normalized integers
@@ -2146,6 +2348,49 @@ impl<'a> Tr<'a> {
         if ns < 2 || (load && c.inst.dsts.len() != ndst) {
             return bad("a buffer instruction whose operands do not match its width");
         }
+        let loaded = matches!(
+            c.inst.srcs[ns - 2].first(),
+            Some(Src::Val(v)) if self.res().analysis.loaded.contains(v)
+        );
+        if typed.is_some() && i.enc != Enc::Mtbuf && loaded {
+            // the whole site is one call of a function shared by the loads of a record
+            let tu = self.g.t_u32();
+            let mut at = c
+                .srcs
+                .first()
+                .filter(|_| m.offen || m.idxen)
+                .map(|v| v.iter());
+            let zero = self.g.k(0);
+            let mut operand = |t: &mut Self, wanted: bool, what: &str| -> R<u32> {
+                if !wanted {
+                    return Ok(zero);
+                }
+                let Some(&v) = at.as_mut().and_then(|a| a.next()) else {
+                    return bad(what);
+                };
+                Ok(t.bits_of(v))
+            };
+            let ix = operand(self, m.idxen, "a buffer index operand is missing")?;
+            let vo = operand(self, m.offen, "a buffer offset operand is missing")?;
+            let index = self.bits_of(c.srcs[ns - 2][0]);
+            let soff = self.bits_of(c.srcs[ns - 1][0]);
+            let inst_off = self.g.k(m.offset as u32);
+            let active = match c.active {
+                Some(a) => a,
+                None => self.g.kb(true),
+            };
+            let site = self.typed_site(d16)?;
+            let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+            let vector = self.g.op(
+                Op::FunctionCall,
+                tv,
+                &[site, index, soff, inst_off, ix, vo, active],
+            );
+            let values: Vec<u32> = (0..n as u32)
+                .map(|j| self.g.op(Op::CompositeExtract, tu, &[vector, j]))
+                .collect();
+            return Ok(Some(self.typed_results(c, values, d16)));
+        }
         let buf = self.buffer_of(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
         let t64 = self.t64();
         // offset = soffset + inst_offset + voffset (offen) + index * stride (idxen)
@@ -2312,64 +2557,20 @@ impl<'a> Tr<'a> {
             } else {
                 self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
             };
-            let mut decoded = Vec::new();
-            for j in 0..4 {
-                decoded.push(self.typed_load(&buf, (off, base), format, j, c.active, d16)?);
-            }
-            let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+            let tu = self.g.t_u32();
             let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
-            let vector = self.g.op(Op::CompositeConstruct, tv, &decoded);
-            let (zero, one, three, four, seven) = (
-                self.g.k(0),
-                self.g.k(1),
-                self.g.k(3),
-                self.g.k(4),
-                self.g.k(7),
+            let decoder = self.typed_decoder(d16)?;
+            let active = match c.active {
+                Some(a) => a,
+                None => self.g.kb(true),
+            };
+            let vector = self.g.op(
+                Op::FunctionCall,
+                tv,
+                &[decoder, off, base, buf.size, format, active],
             );
-            let six = self.g.k(6);
-            let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
-            let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
-            let float_one = self.g.k(if d16 { 0x3c00 } else { 1.0f32.to_bits() });
-            let constant_one = self.g.select(integer, one, float_one);
-            let mut values = Vec::new();
-            for j in 0..n {
-                let shift = self.g.k(3 * j as u32);
-                let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
-                let sel = self.g.op(Op::BitwiseAnd, tu, &[sel, seven]);
-                let index = self.g.op(Op::BitwiseAnd, tu, &[sel, three]);
-                let channel = self.g.op(Op::VectorExtractDynamic, tu, &[vector, index]);
-                let is_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sel, four]);
-                let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
-                let constant = self.g.select(is_one, constant_one, zero);
-                let v = self.g.select(is_channel, channel, constant);
-                values.push(v);
-            }
-            if d16 {
-                let sixteen = self.g.k(16);
-                let high_mask = self.g.k(0xffff0000);
-                for (j, pair) in values.chunks(2).enumerate() {
-                    let high = match pair.get(1) {
-                        Some(&v) => self.g.op(Op::ShiftLeftLogical, tu, &[v, sixteen]),
-                        None => {
-                            // Odd component counts leave the last VGPR's upper half intact.
-                            let reg = c.inst.dsts[j].0;
-                            let old = c
-                                .imps
-                                .iter()
-                                .find(|(r, _)| *r == reg)
-                                .map(|(_, v)| self.bits_of(*v))
-                                .unwrap_or(zero);
-                            self.g.op(Op::BitwiseAnd, tu, &[old, high_mask])
-                        }
-                    };
-                    let packed = self.g.op(Op::BitwiseOr, tu, &[pair[0], high]);
-                    out.push(self.lane_result(c, j, packed));
-                }
-            } else {
-                for (j, value) in values.into_iter().enumerate() {
-                    out.push(self.lane_result(c, j, value));
-                }
-            }
+            let values = self.typed_swizzle(vector, format, selectors, d16, n);
+            out = self.typed_results(c, values, d16);
             return Ok(Some(out));
         }
         if !load && matches!(n, 2 | 4) {
@@ -2732,10 +2933,7 @@ impl<'a> Tr<'a> {
             } else {
                 let ptr = self.g.t_ptr(StorageClass::Function, v4);
                 let tmp = self.g.m.id();
-                self.g.locals.extend(inst(
-                    Op::Variable,
-                    &[ptr, tmp, StorageClass::Function as u32],
-                ));
+                self.g.local(ptr, tmp, None);
                 self.res().tmp_image = Some(tmp);
                 tmp
             };
@@ -3502,10 +3700,7 @@ impl<'a> Tr<'a> {
             } else {
                 let ptr = self.g.t_ptr(StorageClass::Function, v4);
                 let tmp = self.g.m.id();
-                self.g.locals.extend(inst(
-                    Op::Variable,
-                    &[ptr, tmp, StorageClass::Function as u32],
-                ));
+                self.g.local(ptr, tmp, None);
                 self.res().tmp_image = Some(tmp);
                 tmp
             };
@@ -3902,10 +4097,7 @@ impl<'a> Tr<'a> {
         let ty = self.t64();
         let pf = self.g.t_ptr(StorageClass::Function, ty);
         let expected = self.g.m.id();
-        self.g.locals.extend(inst(
-            Op::Variable,
-            &[pf, expected, StorageClass::Function as u32],
-        ));
+        self.g.local(pf, expected, None);
         let (scope, sem) = (self.g.k(2), self.g.k(0)); // Workgroup, relaxed
         let initial = self.g.op(Op::AtomicLoad, ty, &[ptr, scope, sem]);
         self.g.store(expected, initial);

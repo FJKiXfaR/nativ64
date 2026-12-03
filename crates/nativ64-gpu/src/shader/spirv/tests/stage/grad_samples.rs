@@ -112,11 +112,7 @@ fn address_component(ops: &[(u32, Vec<u32>)], id: u32, reg: u8, half: Option<u32
     } else {
         def(id, 124)[2] // OpBitcast to float
     };
-    let var = def(bits, 61)[2]; // OpLoad
-    let name = super::super::super::builder::string_words(&format!("v{reg}"));
-    assert!(ops
-        .iter()
-        .any(|(op, a)| *op == 5 && a[0] == var && a[1..] == name));
+    assert!(super::is_register_value(ops, bits, &format!("v{reg}")));
 }
 
 fn address_vector(ops: &[(u32, Vec<u32>)], id: u32, regs: &[u8], count: usize, packed: bool) {

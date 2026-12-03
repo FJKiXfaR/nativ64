@@ -92,6 +92,11 @@ pub struct Gen {
     pub m: Module,
     body: Vec<u32>,
     locals: Vec<u32>,
+    /// Value last stored to or loaded from each plain (`Private`/`Function`) variable in the
+    /// current block; any instruction that may write memory or end the block clears it.
+    fwd: HashMap<u32, u32>,
+    /// Opcodes without side effects (they leave `fwd` valid).
+    pure: Vec<bool>,
     terminated: bool,
     glsl: u32,
     /// The program uses a subgroup operation: it needs maximal reconvergence.
@@ -117,6 +122,8 @@ impl Gen {
             m,
             body: Vec::new(),
             locals: Vec::new(),
+            fwd: HashMap::default(),
+            pure: super::builder::pure_table(),
             terminated: false,
             glsl,
             wave: false,
@@ -315,12 +322,16 @@ impl Gen {
     }
 
     fn label(&mut self, id: u32) {
+        self.fwd.clear();
         self.body.extend(inst(Op::Label, &[id]));
         self.terminated = false;
     }
 
     fn op(&mut self, op: Op, ty: u32, operands: &[u32]) -> u32 {
         self.open();
+        if !self.pure.get(op as usize).copied().unwrap_or(false) {
+            self.fwd.clear();
+        }
         let id = self.m.id();
         let mut ops = vec![ty, id];
         ops.extend_from_slice(operands);
@@ -330,11 +341,17 @@ impl Gen {
 
     fn op0(&mut self, op: Op, operands: &[u32]) {
         self.open();
+        if op == Op::Store && operands.len() == 2 && self.m.is_plain(operands[0]) {
+            self.fwd.insert(operands[0], operands[1]);
+        } else {
+            self.fwd.clear();
+        }
         self.body.extend(inst(op, operands));
     }
 
     fn term(&mut self, op: Op, operands: &[u32]) {
         self.open();
+        self.fwd.clear();
         self.body.extend(inst(op, operands));
         self.terminated = true;
     }
@@ -361,7 +378,24 @@ impl Gen {
     }
 
     fn load(&mut self, ty: u32, ptr: u32) -> u32 {
+        if self.m.is_plain(ptr) {
+            self.open();
+            if let Some(v) = self.fwd.get(&ptr) {
+                return *v;
+            }
+            let v = self.op(Op::Load, ty, &[ptr]);
+            self.fwd.insert(ptr, v);
+            return v;
+        }
         self.op(Op::Load, ty, &[ptr])
+    }
+
+    /// Declares a `Function` variable of pointer type `pty`, at the top of the function.
+    fn local(&mut self, pty: u32, v: u32, init: Option<u32>) {
+        let mut ops = vec![pty, v, StorageClass::Function as u32];
+        ops.extend(init);
+        self.locals.extend(inst(Op::Variable, &ops));
+        self.m.mark_plain(v);
     }
 
     fn store(&mut self, ptr: u32, v: u32) {
@@ -377,7 +411,7 @@ impl Backend for Gen {
     fn mode(&mut self) -> u32 {
         let var = self.mode_var();
         let u = self.t_u32();
-        self.op(Op::Load, u, &[var])
+        self.load(u, var)
     }
     fn set_mode(&mut self, mode: u32) {
         let var = self.mode_var();
@@ -852,10 +886,7 @@ fn build<'a>(
     }
     let pf = g.t_ptr(StorageClass::Function, tu);
     let target_var = g.m.id();
-    g.locals.extend(inst(
-        Op::Variable,
-        &[pf, target_var, StorageClass::Function as u32, zero],
-    ));
+    g.local(pf, target_var, Some(zero));
 
     let mut inputs: Vec<Reg> = f.args.iter().map(|(r, _)| *r).collect();
     inputs.sort();
@@ -2042,9 +2073,7 @@ impl Tr<'_> {
             let tu = self.g.t_u32();
             let pf = self.g.t_ptr(StorageClass::Function, tu);
             let v = self.g.m.id();
-            self.g
-                .locals
-                .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+            self.g.local(pf, v, None);
             let z = self.g.k(0);
             self.g.store(v, z);
             v

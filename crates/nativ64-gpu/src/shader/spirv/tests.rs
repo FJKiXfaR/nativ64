@@ -6247,6 +6247,21 @@ pub(crate) mod stage {
         assert!(error.contains("incoherent wave64 mask pair"), "{error}");
     }
 
+    /// Whether `value` is what the register variable named `name` holds: loaded from it, or
+    /// (once loads are forwarded within a block) stored to it.
+    pub(super) fn is_register_value(ops: &[(u32, Vec<u32>)], value: u32, name: &str) -> bool {
+        let words = super::super::builder::string_words(name);
+        let named = |var: u32| {
+            ops.iter()
+                .any(|(op, a)| *op == 5 && a[0] == var && a[1..] == words)
+        };
+        ops.iter().any(|(op, a)| match *op {
+            61 => a[1] == value && named(a[2]), // OpLoad
+            62 => a[1] == value && named(a[0]), // OpStore
+            _ => false,
+        })
+    }
+
     #[test]
     fn biased_samples_keep_the_f32_bias_before_the_coordinate_body() {
         for sample in [
@@ -6274,17 +6289,7 @@ pub(crate) mod stage {
                 .find(|(op, a)| *op == 124 && a[1] == args[5])
                 .unwrap()
                 .1[2];
-            let var = ops
-                .iter()
-                .find(|(op, a)| *op == 61 && a[1] == bias)
-                .unwrap()
-                .1[2];
-            assert!(
-                ops.iter().any(|(op, a)| *op == 5
-                    && a[0] == var
-                    && a[1..] == super::super::builder::string_words("v1")),
-                "{sample}"
-            );
+            assert!(is_register_value(&ops, bias, "v1"), "{sample}");
             assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 0);
             assert_eq!(
                 glsl_ops(&t.words, 62),
@@ -8813,6 +8818,107 @@ pub(crate) mod stage {
         let (chunk, op) = refused_cs(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])));
         assert_eq!(chunk, 9);
         assert!(op.contains("of format"), "{op}");
+    }
+
+    #[test]
+    fn typed_loads_share_one_decode_function_per_variant() {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UNORM] offset:256",
+            "buffer_load_format_d16_x v8, off, s[12:15], 0 offset:256",
+            "buffer_load_format_d16_x v0, off, s[12:15], 0",
+            "tbuffer_load_format_d16_x v0, off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT]",
+        ]);
+        let p = cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]));
+        let t = translate_full(&p, None);
+        // OpFunction 54, OpFunctionCall 57: main and the two decoders; one call per load
+        assert_eq!(count_op(&t.words, 54), 3);
+        assert_eq!(count_op(&t.words, 57), 4);
+    }
+
+    #[test]
+    fn registry_typed_loads_share_one_site_function_per_variant() {
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[4:7], s[8:9], 0x0",
+            "buffer_load_format_x v4, v0, s[4:7], 0 idxen",
+            "buffer_load_format_xy v[5:6], v0, s[4:7], 0 idxen offset:16",
+            "buffer_load_format_xyzw v[7:10], v[4:5], s[4:7], 0 idxen offen",
+            "buffer_load_format_d16_x v11, v0, s[4:7], 0 idxen",
+            "buffer_load_format_d16_xyzw v[12:13], v0, s[4:7], 0 idxen",
+            "exp pos0, v4, v4, v4, v4 done",
+        ]);
+        let t = translate_full(&vs_with(&lines, one_table), None);
+        // OpFunction 54: main, a site and a decoder per variant; OpFunctionCall 57: one call
+        // per load, and each site's call of its decoder
+        assert_eq!(count_op(&t.words, 54), 5);
+        assert_eq!(count_op(&t.words, 57), 5 + 2);
+    }
+
+    #[test]
+    fn register_traffic_in_a_block_is_forwarded() {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.push("v_mov_b32 v1, 3");
+        for _ in 0..16 {
+            lines.extend(["v_add_nc_u32 v2, v1, v1", "v_add_nc_u32 v1, v2, v1"]);
+        }
+        lines.push("buffer_store_dword v1, off, s[12:15], 0");
+        let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+        // 32 reads of a register written earlier in the same block need no OpLoad of it
+        assert!(count_op(&t.words, 61) < 16, "{}", count_op(&t.words, 61));
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 16).unwrap();
+        // v1 = 3; each round: v2 = 2 * v1, v1 = v2 + v1 = 3 * v1
+        assert_eq!(out[0], 3u32.pow(17));
+    }
+
+    #[test]
+    fn dead_pure_values_and_their_names_are_dropped() {
+        use super::super::builder::{inst, Module};
+        use spirv::{Op, StorageClass};
+        let mut m = Module::new();
+        let tv = m.global(Op::TypeVoid, None, &[]);
+        let tu = m.global(Op::TypeInt, None, &[32, 0]);
+        let pf = m.global(Op::TypePointer, None, &[StorageClass::Function as u32, tu]);
+        let fnty = m.global(Op::TypeFunction, None, &[tv]);
+        let (f, label, var) = (m.id(), m.id(), m.id());
+        let k = m.global(Op::Constant, Some(tu), &[7]);
+        let (dead_load, dead_add, live_load, volatile_load, kept_store) =
+            (m.id(), m.id(), m.id(), m.id(), m.id());
+        m.name(dead_load, "dead_load");
+        m.name(live_load, "live_load");
+        let mut w = inst(Op::Function, &[tv, f, 0, fnty]);
+        w.extend(inst(Op::Label, &[label]));
+        w.extend(inst(
+            Op::Variable,
+            &[pf, var, StorageClass::Function as u32],
+        ));
+        w.extend(inst(Op::Load, &[tu, dead_load, var]));
+        w.extend(inst(Op::IAdd, &[tu, dead_add, dead_load, k]));
+        w.extend(inst(Op::Load, &[tu, live_load, var]));
+        w.extend(inst(Op::Load, &[tu, volatile_load, var, 1]));
+        w.extend(inst(Op::IAdd, &[tu, kept_store, live_load, k]));
+        w.extend(inst(Op::Store, &[var, kept_store]));
+        w.extend(inst(Op::Return, &[]));
+        w.extend(inst(Op::FunctionEnd, &[]));
+        m.add_function(&w);
+        let out = m.finish();
+        let ids = |op: u32| -> Vec<u32> {
+            insts(&out)
+                .iter()
+                .filter(|i| i.0 == op)
+                .map(|i| i.1[1])
+                .collect()
+        };
+        assert_eq!(ids(61), vec![live_load, volatile_load]);
+        assert_eq!(ids(128), vec![kept_store]);
+        let named: Vec<u32> = insts(&out)
+            .iter()
+            .filter(|i| i.0 == Op::Name as u32)
+            .map(|i| i.1[0])
+            .collect();
+        assert_eq!(named, vec![live_load]);
     }
 
     #[test]
