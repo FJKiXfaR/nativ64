@@ -1957,6 +1957,14 @@ fn half_precision_conversions() {
         &["v_fma_mix_f32 v3, v0, v1, v2 op_sel:[1,0,0] op_sel_hi:[1,0,0]"],
         &[(three(0x4000_3c00, f(3.0), f(4.0)), one(f(10.0)))],
     );
+    // an inline float constant read as f16 is the f16 value (0x4000), not the low half of the
+    // f32 bits (0), in either half: 3.0 * 2.0 + 1.0
+    for text in [
+        "v_fma_mix_f32 v3, v0, 2.0, v2 op_sel_hi:[0,1,0]",
+        "v_fma_mix_f32 v3, v0, 2.0, v2 op_sel:[0,1,0] op_sel_hi:[0,1,0]",
+    ] {
+        check(&[text], &[(three(f(3.0), 0, f(1.0)), one(f(7.0)))]);
+    }
     // the low or high half of the destination takes the f16 result; the other half stays
     let old = |v: u32| -> Io {
         Box::leak(Box::new([

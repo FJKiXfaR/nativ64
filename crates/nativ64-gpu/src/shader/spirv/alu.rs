@@ -837,12 +837,10 @@ impl<K: Backend> X<'_, K> {
         Ok(a)
     }
 
-    fn half_src(&mut self, i: usize) -> R<K::V> {
-        let o = self.src(i, 0)?;
-        let mut a = self.as_v(o);
-        // IR stores inline float selectors as f32 bits. Register values and literals
-        // instead carry the raw half bits, even if SSA has folded them to a constant.
-        let inline = self
+    /// The f16 bits of source `i` when it is an inline float constant (codes 240..=248), which
+    /// the IR holds as f32 bits; `None` for registers, integer constants and literals.
+    fn inline_half(&self, i: usize) -> Option<u32> {
+        let code = self
             .i
             .info
             .slots
@@ -857,14 +855,25 @@ impl<K: Backend> X<'_, K> {
             .nth(i)
             .and_then(|(_, op)| match op {
                 Operand::Reg {
-                    code: 240..=248, ..
-                } => Some(*op),
+                    code: c @ 240..=248,
+                    ..
+                } => Some(*c),
                 _ => None,
-            });
-        if let Some(Operand::Reg { code, .. }) = inline {
-            a = self.k([
+            })?;
+        Some(
+            [
                 0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118,
-            ][usize::from(code - 240)]);
+            ][usize::from(code - 240)],
+        )
+    }
+
+    fn half_src(&mut self, i: usize) -> R<K::V> {
+        let o = self.src(i, 0)?;
+        let mut a = self.as_v(o);
+        // IR stores inline float selectors as f32 bits. Register values and literals
+        // instead carry the raw half bits, even if SSA has folded them to a constant.
+        if let Some(h) = self.inline_half(i) {
+            a = self.k(h);
         }
         Ok(match self.i.sdwa {
             Some(sd) if i < 2 => self.sdwa_src(a, sd, i),
@@ -1819,7 +1828,10 @@ impl<K: Backend> X<'_, K> {
         let m = self.mods;
         let raw = self.v(i)?;
         let mut a = if m.opsel_hi >> i & 1 != 0 {
-            let h = if m.opsel >> i & 1 != 0 {
+            // an inline float constant read as f16 is its f16 value, in either half
+            let h = if let Some(h) = self.inline_half(i) {
+                self.k(h)
+            } else if m.opsel >> i & 1 != 0 {
                 self.shr_k(raw, 16)
             } else {
                 raw
