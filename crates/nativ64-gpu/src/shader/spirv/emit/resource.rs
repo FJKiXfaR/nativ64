@@ -1461,7 +1461,8 @@ impl<'a> Tr<'a> {
     /// address, 0 when there is none; the first invocation to touch an index in a frame (its
     /// mark differs from the frame's stamp) appends it to the list.
     fn mark_sampled(&mut self, index: u32) {
-        if !self.io().whole_heap() {
+        // Feedback is opt-in (`NATIV64_LAZY_TEX`): without it the SPIR-V carries no marks.
+        if !self.io().whole_heap() || !crate::backend::vk::feedback::lazy_tex() {
             return;
         }
         self.st().marked = true;

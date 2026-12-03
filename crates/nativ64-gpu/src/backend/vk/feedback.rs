@@ -21,9 +21,14 @@
 /// indices they sample) are opt-in: `NATIV64_LAZY_TEX=1`. Without it a live run makes what the
 /// whole-heap shaders may read once a frame (`fill_extras`) and the shaders get no feedback
 /// buffer, as a replay. Unit tests exercise the feedback path.
-pub(super) fn lazy_tex() -> bool {
+pub(crate) fn lazy_tex() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test) || *ON.get_or_init(|| std::env::var_os("NATIV64_LAZY_TEX").is_some_and(|v| v != "0"))
+    cfg!(test) || *ON.get_or_init(|| lazy_from(std::env::var_os("NATIV64_LAZY_TEX")))
+}
+
+/// The opt-in rule: set and not `0`.
+fn lazy_from(v: Option<std::ffi::OsString>) -> bool {
+    v.is_some_and(|v| v != "0")
 }
 
 use super::bindless::HostBuf;
@@ -158,5 +163,17 @@ impl Drop for Feedback<'_> {
             self.gpu.device.destroy_buffer(self.buffer, None);
             self.gpu.device.free_memory(self.memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::lazy_from;
+
+    #[test]
+    fn lazy_textures_are_off_unless_the_variable_is_set_and_not_zero() {
+        assert!(!lazy_from(None));
+        assert!(!lazy_from(Some("0".into())));
+        assert!(lazy_from(Some("1".into())));
     }
 }

@@ -15,7 +15,7 @@ mod draw;
 pub mod dxrender;
 mod dxstatic;
 mod fault;
-mod feedback;
+pub(crate) mod feedback;
 mod format;
 mod gpumem;
 mod gputime;
