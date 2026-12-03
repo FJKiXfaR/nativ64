@@ -23,8 +23,7 @@
 /// buffer, as a replay. Unit tests exercise the feedback path.
 pub(super) fn lazy_tex() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test)
-        || *ON.get_or_init(|| std::env::var_os("NATIV64_LAZY_TEX").is_some_and(|v| v != "0"))
+    cfg!(test) || *ON.get_or_init(|| std::env::var_os("NATIV64_LAZY_TEX").is_some_and(|v| v != "0"))
 }
 
 use super::bindless::HostBuf;

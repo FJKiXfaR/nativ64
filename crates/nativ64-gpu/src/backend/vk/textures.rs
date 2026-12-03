@@ -2331,7 +2331,10 @@ mod tests {
         b.execute(&[l]);
         let img = b.images[&tex].as_ref().expect("a 1D texture has an image");
         assert_eq!(img.uploads, 1);
-        assert!(img.views.keys().any(|k| k[0] == vk::ImageViewType::TYPE_1D.as_raw() as u32));
+        assert!(img
+            .views
+            .keys()
+            .any(|k| k[0] == vk::ImageViewType::TYPE_1D.as_raw() as u32));
     }
 
     #[test]

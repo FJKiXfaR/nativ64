@@ -11286,8 +11286,10 @@ pub(crate) mod stage {
             .unwrap_or(0);
         let bytes = std::fs::read(&path).unwrap();
         let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let took = g.compile_time(&words, required).unwrap();

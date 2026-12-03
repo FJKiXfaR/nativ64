@@ -996,9 +996,7 @@ impl FeedbackEarly {
 
     fn get() -> Self {
         static MODE: std::sync::OnceLock<FeedbackEarly> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| {
-            Self::parse(std::env::var("NATIV64_FEEDBACK_EARLY").ok().as_deref())
-        })
+        *MODE.get_or_init(|| Self::parse(std::env::var("NATIV64_FEEDBACK_EARLY").ok().as_deref()))
     }
 }
 
@@ -1056,9 +1054,7 @@ fn scan_pixel(words: &[u32]) -> PixelScan {
                 _ => {}
             },
             OP_ATOMIC_EXCHANGE => s.marked = true,
-            OP_KILL | OP_TERMINATE_INVOCATION | OP_DEMOTE_TO_HELPER_INVOCATION => {
-                s.discards = true
-            }
+            OP_KILL | OP_TERMINATE_INVOCATION | OP_DEMOTE_TO_HELPER_INVOCATION => s.discards = true,
             _ => {}
         }
         at += n;
@@ -1070,7 +1066,11 @@ fn scan_pixel(words: &[u32]) -> PixelScan {
 fn with_early_tests(words: &[u32], entry: u32, at: usize) -> Vec<u32> {
     let mut out = Vec::with_capacity(words.len() + 3);
     out.extend_from_slice(&words[..at]);
-    out.extend_from_slice(&[(3 << 16) | OP_EXECUTION_MODE, entry, MODE_EARLY_FRAGMENT_TESTS]);
+    out.extend_from_slice(&[
+        (3 << 16) | OP_EXECUTION_MODE,
+        entry,
+        MODE_EARLY_FRAGMENT_TESTS,
+    ]);
     out.extend_from_slice(&words[at..]);
     out
 }
@@ -2163,10 +2163,7 @@ mod tests {
         for mode in [12, 14, 15, 16, 5027] {
             assert_eq!(reason(&[inst(16, &[7, mode])]), (false, true));
         }
-        assert_eq!(
-            reason(&[inst(16, &[7, 12]), inst(252, &[])]),
-            (true, true)
-        );
+        assert_eq!(reason(&[inst(16, &[7, 12]), inst(252, &[])]), (true, true));
     }
 
     #[test]
