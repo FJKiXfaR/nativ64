@@ -679,6 +679,30 @@ pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
             let skip = first.saturating_mul(elem).min(width);
             (vd[0], address + skip, width - skip, stride)
         }
+        // A buffer UAV of memory without a resource object (device slot 71): the view words
+        // follow the unordered description (first element 2-3, count 4, stride 5, flags 8),
+        // the address in words 10 and 11. Without a record, the console programs' stores
+        // through it were dropped and their loads read 0 (the culling's dispatch arguments).
+        View::Placed(true, rd, vd) if rd[0] == BUFFER_DIMENSION => {
+            let address = u64::from(vd[10]) | u64::from(vd[11]) << 32;
+            if address == 0 {
+                return None;
+            }
+            let width = u64::from(rd[4]) | u64::from(rd[5]) << 32;
+            let (first, count, stride, raw) = (
+                u64::from(vd[2]) | u64::from(vd[3]) << 32,
+                u64::from(vd[4]),
+                vd[5],
+                vd[8] & 1 != 0,
+            );
+            let (elem, stride) = element(vd[0], stride, raw);
+            let skip = first.saturating_mul(elem).min(width);
+            let size = match count.saturating_mul(elem) {
+                0 => width - skip,
+                n => n.min(width - skip),
+            };
+            (vd[0], address + skip, size, stride)
+        }
         _ => return None,
     })
 }
@@ -935,14 +959,50 @@ mod tests {
             buffer_view(&View::Placed(false, rd, skip)),
             Some((39, 0x10b7_de40, 96, 32))
         );
-        // a texture, an unordered view and an address of 0 are not buffer records
+        // a texture and an address of 0 are not buffer records
         let mut tex = rd;
         tex[0] = 3;
         assert_eq!(buffer_view(&View::Placed(false, tex, vd)), None);
-        assert_eq!(buffer_view(&View::Placed(true, rd, vd)), None);
         let mut none = vd;
         (none[10], none[11]) = (0, 0);
         assert_eq!(buffer_view(&View::Placed(false, rd, none)), None);
+    }
+
+    #[test]
+    fn a_placed_unordered_buffer_view_is_a_buffer_record() {
+        // From the title's trace: the culling's dispatch arguments, one 32-byte element at
+        // 0x134fdc80, and its list of 679 R32_UINT at 0x134fdd00.
+        let args_rd = [1, 0, 0, 0, 32, 0, 1, 0x10001, 0, 1, 0, 1, 0x20004, 0];
+        let mut args = [0u32; 16];
+        (args[1], args[4], args[5], args[10]) = (1, 1, 32, 0x134f_dc80);
+        assert_eq!(
+            buffer_view(&View::Placed(true, args_rd, args)),
+            Some((0, 0x134f_dc80, 32, 32))
+        );
+        let list_rd = [1, 0, 0, 0, 2716, 0, 1, 0x10001, 0, 1, 0, 1, 0x20004, 0];
+        let mut list = [0u32; 16];
+        (list[0], list[1], list[4], list[10], list[15]) = (42, 1, 679, 0x134f_dd00, 9);
+        assert_eq!(
+            buffer_view(&View::Placed(true, list_rd, list)),
+            Some((42, 0x134f_dd00, 2716, 4))
+        );
+        // first element 600 of the list: 79 left; a count past the resource is cut at its end
+        let mut tail = list;
+        (tail[2], tail[4]) = (600, 1000);
+        assert_eq!(
+            buffer_view(&View::Placed(true, list_rd, tail)),
+            Some((42, 0x134f_dd00 + 2400, 316, 4))
+        );
+        // a raw view counts 4-byte words
+        let mut raw = list;
+        (raw[0], raw[4], raw[8]) = (1, 10, 1);
+        assert_eq!(
+            buffer_view(&View::Placed(true, list_rd, raw)),
+            Some((1, 0x134f_dd00, 40, 0))
+        );
+        let mut none = args;
+        none[10] = 0;
+        assert_eq!(buffer_view(&View::Placed(true, args_rd, none)), None);
     }
 
     #[test]
