@@ -50,6 +50,8 @@ use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -652,6 +654,71 @@ fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
     parse(bytes).map_err(|e| format!("the {what} blob: {e}"))
 }
 
+/// Whole-heap pixel modules made with early depth tests, and those with the feedback marks but
+/// without (a discard, a write, a depth output or `NATIV64_FEEDBACK_EARLY=0`); for the frame line.
+pub(super) static FEEDBACK_EARLY: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE: AtomicU64 = AtomicU64::new(0);
+
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_ATOMIC_EXCHANGE: u32 = 229;
+const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
+
+/// `NATIV64_FEEDBACK_EARLY=0`: the pixel modules lose their `EarlyFragmentTests`, to time the
+/// late depth tests the feedback marks would otherwise force.
+fn feedback_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_FEEDBACK_EARLY").map_or(true, |v| v != "0"))
+}
+
+/// `words` without every `OpExecutionMode <id> EarlyFragmentTests` (a copy).
+fn without_early_tests(words: &[u32]) -> Vec<u32> {
+    let mut out = words[..words.len().min(5)].to_vec();
+    let mut at = 5;
+    while at < words.len() {
+        let n = ((words[at] >> 16) as usize).max(1).min(words.len() - at);
+        let early = words[at] & 0xffff == OP_EXECUTION_MODE
+            && n >= 3
+            && words[at + 2] == MODE_EARLY_FRAGMENT_TESTS;
+        if !early {
+            out.extend_from_slice(&words[at..at + n]);
+        }
+        at += n;
+    }
+    out
+}
+
+/// The words of the pixel module to create, counting the whole-heap ones (they have the
+/// feedback marks, whose `OpAtomicExchange` is the telltale) by whether they test depth early.
+fn pixel_words(words: &[u32]) -> Cow<'_, [u32]> {
+    let (mut early, mut marked) = (false, false);
+    let mut at = 5;
+    while at < words.len() {
+        let n = ((words[at] >> 16) as usize).max(1);
+        match words[at] & 0xffff {
+            OP_EXECUTION_MODE => {
+                early |= words.get(at + 2) == Some(&MODE_EARLY_FRAGMENT_TESTS);
+            }
+            OP_ATOMIC_EXCHANGE => marked = true,
+            _ => {}
+        }
+        at += n;
+    }
+    if !marked {
+        return Cow::Borrowed(words);
+    }
+    if early && !feedback_early() {
+        FEEDBACK_LATE.fetch_add(1, Ordering::Relaxed);
+        return Cow::Owned(without_early_tests(words));
+    }
+    let counter = if early {
+        &FEEDBACK_EARLY
+    } else {
+        &FEEDBACK_LATE
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    Cow::Borrowed(words)
+}
+
 /// `NATIV64_SHADER_VALIDATE`: runs the module through `spirv-val` and logs a failure.
 fn validate(words: &[u32], what: &str) {
     if std::env::var_os("NATIV64_SHADER_VALIDATE").is_none() {
@@ -1080,7 +1147,11 @@ fn build(
                 .map_err(|e| format!("vkCreateShaderModule: {e}"))
         };
         let vm = module(&tv.words)?;
-        let pm = match tp.as_ref().map(|t| module(&t.words)).transpose() {
+        let pm = match tp
+            .as_ref()
+            .map(|t| module(&pixel_words(&t.words)))
+            .transpose()
+        {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_shader_module(vm, None);
@@ -1591,5 +1662,27 @@ mod tests {
         assert_eq!(constant_bias(40, 100), 100.0);
         let step = constant_bias(118, 1) * 2f32.powi(-24);
         assert!((step - 1.0 / 65535.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stripping_the_early_tests_keeps_every_other_instruction() {
+        let inst = |op: u32, ops: &[u32]| {
+            let mut w = vec![((ops.len() as u32 + 1) << 16) | op];
+            w.extend_from_slice(ops);
+            w
+        };
+        let head = [0x0723_0203, 0x10600, 0, 9, 0];
+        let keep = [
+            inst(17, &[1]),
+            inst(16, &[4, 7]),
+            inst(229, &[1, 2, 3, 4, 5, 6]),
+        ];
+        let mut words = head.to_vec();
+        words.extend(keep[..2].concat());
+        words.extend(inst(16, &[4, 9])); // EarlyFragmentTests
+        words.extend(keep[2].clone());
+        let mut want = head.to_vec();
+        want.extend(keep.concat());
+        assert_eq!(super::without_early_tests(&words), want);
     }
 }

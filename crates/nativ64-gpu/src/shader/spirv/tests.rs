@@ -4361,6 +4361,95 @@ pub(crate) mod stage {
         draw_ps_rooted(&TABLE_12_TEX_CONST_SAMPLER, SAMPLE_2D_S16, 5)
     }
 
+    /// A pixel program sampling the T# at +0x20 of user SGPR 12's row (`root_type`), then
+    /// `extra` lines and an export; `tail` replaces the export with raw words (the program's
+    /// own `s_endpgm` is dropped for it).
+    fn rooted_ps(extra: &[&'static str], tail: &[u32], root_type: u32) -> ParsedShader {
+        let mut then = vec![SAMPLE_2D_S16];
+        then.extend(extra);
+        let lines = if tail.is_empty() {
+            ps_after(&TABLE_12_TEX_CONST_SAMPLER, &then)
+        } else {
+            let mut l = TABLE_12_TEX_CONST_SAMPLER.to_vec();
+            l.extend(VREGS);
+            l.extend(then);
+            l
+        };
+        let mut bytes = prog(&lines);
+        if !tail.is_empty() {
+            bytes.truncate(bytes.len() - 4);
+            bytes.extend(tail.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        blob(
+            false,
+            &bytes,
+            sigs(),
+            sig(&[("SV_Target", 0, 64, 0, 0xf)]),
+            |p, e| {
+                put32(p, 0x210, root_type);
+                put32(p, 0x218, 1);
+                p[0x220] = 12;
+                p[0x221] = 1;
+                put32(p, e + 0x124, 0);
+                put32(p, e + 0x134, 0);
+                put32(p, e + 0x14c, u32::MAX);
+            },
+        )
+    }
+
+    /// Whether the module has `OpExecutionMode ... EarlyFragmentTests`.
+    fn has_early_tests(w: &[u32]) -> bool {
+        insts(w).iter().any(|(op, o)| *op == 16 && o[1] == 9)
+    }
+
+    #[test]
+    fn a_whole_heap_pixel_program_without_writes_tests_depth_early() {
+        let w = translate(&rooted_ps(&[], &[], 5), None);
+        // the marks are there: the early tests are what keeps them cheap
+        assert!(count_op(&w, 229) > 0); // OpAtomicExchange
+        assert!(has_early_tests(&w));
+    }
+
+    #[test]
+    fn a_pixel_program_that_is_not_whole_heap_keeps_no_early_tests() {
+        let w = translate(&rooted_ps(&[], &[], 3), None);
+        assert_eq!(count_op(&w, 229), 0);
+        assert!(!has_early_tests(&w));
+    }
+
+    #[test]
+    fn a_whole_heap_pixel_program_with_a_discard_keeps_its_tests_late() {
+        // the discard of `pixel_discard_demotes_the_lane`
+        let discard = [
+            0xbe820a7eu32,
+            0x7c220300,
+            0x8a827e02,
+            0xbf840003,
+            0xbefe0a02,
+            0x7e0402f2,
+            0xbf810000,
+            0xf8000890,
+            0x00000000,
+            0xbf810000,
+        ];
+        let w = translate(&rooted_ps(&["v_mov_b32 v0, 0"], &discard, 5), None);
+        assert!(insts(&w).iter().any(|(op, _)| *op == 5380));
+        assert!(count_op(&w, 229) > 0);
+        assert!(!has_early_tests(&w));
+    }
+
+    #[test]
+    fn a_whole_heap_pixel_program_with_a_buffer_store_keeps_its_tests_late() {
+        let store = [
+            "s_mov_b32 s14, -1",
+            "s_mov_b32 s15, 0x11014fac",
+            "buffer_store_dword v6, v5, s[12:15], 0 offen",
+        ];
+        let w = translate(&rooted_ps(&store, &[], 5), None);
+        assert!(count_op(&w, 229) > 0);
+        assert!(!has_early_tests(&w));
+    }
+
     /// As [`draw_ps_sampling_a_texture`], the S# a heap sampler at table + 0x40.
     pub(crate) fn draw_ps_sampling_a_heap_sampler() -> Vec<u8> {
         draw_ps_sampling(&TABLE_12_TEX_LOADED_SAMPLER)

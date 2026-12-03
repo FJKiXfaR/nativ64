@@ -1210,6 +1210,7 @@ impl<'a> Tr<'a> {
         if !self.io().whole_heap() {
             return;
         }
+        self.st().marked = true;
         let vt = self.view_table();
         let at = self.add_k64(vt, FEEDBACK_SLOT);
         let t = self.t64();

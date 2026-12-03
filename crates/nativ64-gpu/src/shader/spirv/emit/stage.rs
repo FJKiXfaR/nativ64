@@ -43,6 +43,12 @@ pub(super) struct Stage<'a> {
     depth: Option<u32>,
     stencil: Option<u32>,
     mask_out: Option<u32>,
+    /// The program has a memory write of its own (`writes_memory`).
+    writes: bool,
+    /// A discard was emitted (`demote`).
+    discards: bool,
+    /// A feedback mark was emitted (`mark_sampled`).
+    pub(super) marked: bool,
     interps: BTreeMap<u32, (Mode, u32)>,
     bary: bary::Analysis,
     bary_inputs: BTreeMap<(bool, bool, bool), u32>,
@@ -66,6 +72,9 @@ impl<'a> Stage<'a> {
             depth: None,
             stencil: None,
             mask_out: None,
+            writes: false,
+            discards: false,
+            marked: false,
             interps: BTreeMap::new(),
             bary: bary::Analysis::default(),
             bary_inputs: BTreeMap::new(),
@@ -77,6 +86,11 @@ impl<'a> Stage<'a> {
 
     pub(super) fn io(&self) -> &'a StageIo {
         self.io
+    }
+
+    /// Notes an instruction of the program for the early-tests decision (`exec_modes`).
+    pub(super) fn note(&mut self, i: &crate::shader::gfx10::Instr) {
+        self.writes |= writes_memory(i);
     }
 
     pub(super) fn interface(&self) -> Vec<u32> {
@@ -110,7 +124,40 @@ impl<'a> Stage<'a> {
             if self.stencil.is_some() {
                 m.exec_mode(main, ExecutionMode::StencilRefReplacingEXT, &[]);
             }
+            // The feedback marks are memory writes: without this mode the driver runs the
+            // depth and stencil tests after the shader (late Z), which costs the G-buffer
+            // passes their early rejection. With early tests the result is unchanged when
+            // the program has no other side effect and keeps every fragment (no discard, no
+            // depth, stencil or coverage output): the marks then come only from fragments
+            // that pass. Any doubt leaves the tests late.
+            if self.marked
+                && !self.writes
+                && !self.discards
+                && self.depth.is_none()
+                && self.stencil.is_none()
+                && self.mask_out.is_none()
+            {
+                m.exec_mode(main, ExecutionMode::EarlyFragmentTests, &[]);
+            }
         }
+    }
+}
+
+/// Whether the instruction may write memory other than LDS and scratch. Everything that is
+/// not a known read counts, so that a new encoding errs on the side of no early tests.
+fn writes_memory(i: &crate::shader::gfx10::Instr) -> bool {
+    let name = i.name();
+    match i.enc {
+        Enc::Mubuf | Enc::Mtbuf => !name.contains("_load"),
+        Enc::Flat => {
+            !(name.starts_with("scratch_")
+                || name.starts_with("flat_load")
+                || name.starts_with("global_load"))
+        }
+        Enc::Mimg => !["image_load", "image_sample", "image_gather4", "image_get_"]
+            .iter()
+            .any(|p| name.starts_with(p)),
+        _ => false,
     }
 }
 
@@ -781,6 +828,7 @@ impl<'a> Tr<'a> {
                 self.g.op(Op::INotEqual, tb, &[v, z])
             }
         };
+        self.st().discards = true;
         self.g.m.capability(Capability::DemoteToHelperInvocation);
         self.g.m.extension("SPV_EXT_demote_to_helper_invocation");
         self.guarded(Some(kill), |t| {
