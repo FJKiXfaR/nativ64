@@ -777,8 +777,8 @@ for that submission: compiling its misses one after the other can hold it for te
   pipeline of a batch still bounds the wait.
 - **Slow compiles** (`pipeline.rs` `Worker`): a compute module of more than 1 MiB of SPIR-V
   (`ASYNC_WORDS`) is not compiled on the replay thread. The pipeline is `Outcome::Pending`; one
-  thread (`nativ64-slow-compile`, unpinned, lowest priority) makes the queued ones in order, and
-  `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
+  thread (`nativ64-slow-compile`, unpinned, lowest priority) makes the queued ones one at a time,
+  the smallest module first, and `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
   once and counted as `compiling`, not as a refusal; nothing waits. Such modules may be up to
   12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the queue and waits only for the
   compile in flight.

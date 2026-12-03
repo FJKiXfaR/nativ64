@@ -116,7 +116,7 @@ struct Done {
     ms: u128,
 }
 
-/// The thread that makes the pipelines of big compute modules, one at a time, in order.
+/// The thread that makes the pipelines of big compute modules, one at a time, the smallest module first.
 struct Worker {
     jobs: Option<Sender<Slow>>,
     done: Receiver<Done>,
@@ -140,11 +140,26 @@ impl Worker {
                     let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
                     libc::setpriority(libc::PRIO_PROCESS, tid, 19);
                 }
-                for job in queue {
+                let mut ready: Vec<Slow> = Vec::new();
+                loop {
+                    if ready.is_empty() {
+                        match queue.recv() {
+                            Ok(job) => ready.push(job),
+                            Err(_) => break,
+                        }
+                    }
+                    ready.extend(queue.try_iter());
                     // the owner is leaving: queued jobs are dropped, only the one in flight ends
                     if halt.load(Ordering::Acquire) {
-                        continue;
+                        break;
                     }
+                    // the smallest module first: a 2M-word one takes RADV over ten minutes,
+                    // and the many of a few hundred thousand words queued behind it would
+                    // have their dispatches skipped all that time
+                    let Some(at) = (0..ready.len()).min_by_key(|&i| ready[i].words.len()) else {
+                        continue;
+                    };
+                    let job = ready.swap_remove(at);
                     let t0 = Instant::now();
                     let made = compile_slow(&job);
                     let ms = t0.elapsed().as_millis();
