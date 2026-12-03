@@ -763,6 +763,65 @@ pub(super) fn exec_dom(f: &Func, inst: &Inst) -> Option<Dom> {
     }
 }
 
+/// Whether the scalar `res`, and every scalar computed from it, is only read by vector
+/// instructions running in lanes of `d`: a lane outside `d` never uses its own copy.
+fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
+    let mut seen = HashSet::default();
+    let mut todo = vec![res];
+    let reads = |a: &[Src], v: Val| a.contains(&Src::Val(v));
+    while let Some(v) = todo.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        for blk in &f.blocks {
+            if blk
+                .phis
+                .iter()
+                .any(|p| p.args.iter().any(|(_, a)| *a == Src::Val(v)))
+            {
+                return false;
+            }
+            if let Term::Branch { cond, .. } = &blk.term {
+                if cond.iter().any(|(_, a)| *a == Src::Val(v)) {
+                    return false;
+                }
+            }
+            for i in &blk.insts {
+                if !(i.srcs.iter().any(|a| reads(a, v))
+                    || i.imps.iter().any(|(_, a)| *a == Src::Val(v)))
+                {
+                    continue;
+                }
+                match i.instr.enc {
+                    Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk => {
+                        if i.dsts
+                            .iter()
+                            .any(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+                        {
+                            return false;
+                        }
+                        todo.extend(i.dsts.iter().map(|&(_, x)| x));
+                    }
+                    Enc::Vop1
+                    | Enc::Vop2
+                    | Enc::Vop3
+                    | Enc::Vop3p
+                    | Enc::Vopc
+                    | Enc::Mubuf
+                    | Enc::Mtbuf
+                    | Enc::Mimg
+                    | Enc::Ds
+                    | Enc::Flat
+                        if i.dsts.iter().all(|(r, _)| matches!(r, Reg::V(_)))
+                            && exec_dom(f, i).is_some_and(|e| covers(m, d, e)) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
 /// The mask `s` is the same in every lane of `e`.
 fn mask_uniform_over(f: &Func, m: &Masks, e: Dom, s: &Src) -> bool {
     match s {
@@ -1356,7 +1415,22 @@ pub(super) fn lane_use(
         return (!hi || after_lo).then_some(LaneUse::Rank { hi });
     }
     if n.starts_with("v_readfirstlane") {
-        if uniform(src(0)) {
+        // Each lane's copy is its own register: right in every lane when every lane holds
+        // the value, else only where the result is read by lanes of the domain that does.
+        let held = match src(0) {
+            Some(Src::Val(v)) => m.uniform_vals[v.0 as usize],
+            _ => Some(Dom::Full),
+        };
+        if uniform(src(0))
+            && match held {
+                Some(Dom::Full) => true,
+                Some(d) => inst
+                    .dsts
+                    .first()
+                    .is_some_and(|&(_, r)| read_within(f, m, r, d)),
+                None => false,
+            }
+        {
             return Some(LaneUse::Copy);
         }
         let (Some(Src::Val(v)), Some((_, res))) = (src(0), inst.dsts.first()) else {
@@ -1551,7 +1625,13 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                     if let Some(Some(Src::Val(v))) = inst.srcs.first().map(|s| s.first().copied()) {
                         let lu = loop_uniform
                             .get_or_insert_with(|| LoopUniform::compute(f, m, &HashMap::default()));
-                        if lu.holds(f, m, v, b, exec_dom(f, inst)) {
+                        // ... where only lanes that agree read the copy
+                        let e = exec_dom(f, inst);
+                        if lu.holds(f, m, v, b, e)
+                            && (m.uniform_vals[v.0 as usize] == Some(Dom::Full)
+                                || e.zip(inst.dsts.first())
+                                    .is_some_and(|(e, &(_, r))| read_within(f, m, r, e)))
+                        {
                             u = LaneUse::Copy;
                         }
                     }

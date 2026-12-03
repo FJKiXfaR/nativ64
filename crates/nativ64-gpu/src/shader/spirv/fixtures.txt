@@ -1806,3 +1806,5 @@ ff02147e00800000	v_mov_b32 v10, 0x8000
 081320f0050a0640	image_store v[10:11], v5, s[24:31] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16
 0003147e	v_mov_b32 v10, v0
 81020e7e	v_mov_b32 v7, 1
+# A partial read's old register (LLVM gfx1013).
+8502067e	v_mov_b32 v3, 5
