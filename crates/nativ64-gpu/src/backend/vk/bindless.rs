@@ -536,6 +536,7 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
                 3 => 12,
                 4 => 9,
                 5 => 13,
+                7 if !unordered => 15,
                 8 => 10,
                 9 | 10 if !unordered => 11,
                 _ => return None,
@@ -543,12 +544,19 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
             if unordered {
                 // UAV: format, dimension, mip slice, then any array/depth range.
                 (w[0], ty, w[2].min(mips - 1), 1)
+            } else if w[1] == 7 {
+                // TEXTURE2DMSARRAY has no mip range. LAST_LEVEL holds log2(samples).
+                (w[0], ty, 0, rd.sample_count.max(1).ilog2() + 1)
             } else {
                 (w[0], ty, w[3].min(mips - 1), w[4])
             }
         }
     };
-    let last = base.saturating_add(levels.max(1) - 1).min(mips - 1);
+    let last = if ty == 15 {
+        levels - 1
+    } else {
+        base.saturating_add(levels.max(1) - 1).min(mips - 1)
+    };
     // Word 4: DEPTH (bits 12:0) is the last array slice of an array or cube view, depth - 1 at
     // the base mip of a volume, else 0; BASE_ARRAY (bits 31:16) the first slice. The slice
     // range is clamped to the resource as `textures.rs` clamps the Vulkan view.
@@ -561,6 +569,7 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
         None if matches!(ty, 12 | 13) => (0, all_layers),
         Some(w) => match (w[1], unordered) {
             (3 | 5, false) => (w[5], w[6]),
+            (7, false) => (w[4], w[5]),
             (3 | 5, true) => (w[3], w[4]),
             (10, false) => (w[5], w[6].saturating_mul(6)),
             (9, false) => (0, 6),
@@ -578,7 +587,7 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
             0,
         ),
         10 => (u32::from(rd.depth_or_array_size).max(1) - 1, 0),
-        11..=13 => (first + count - 1, first),
+        11..=13 | 15 => (first + count - 1, first),
         _ => (0, 0),
     };
     let width = (rd.width.max(1) - 1) as u32;
@@ -1128,6 +1137,60 @@ mod tests {
         assert_eq!(u32_at(&rec, 20), d(3, 6));
         let rec = image_record(&View::Unordered(arr, 0, uav(5, 1, 2, 3))).unwrap();
         assert_eq!((u32_at(&rec, 0), u32_at(&rec, 20)), (3, d(2, 4)));
+    }
+
+    #[test]
+    fn multisampled_array_srv_words_keep_the_selected_slices() {
+        // Numeric descriptor metadata only: MSAA images are not created by this backend.
+        let rd = crate::d3d12::resource::ResourceDesc {
+            dimension: TEXTURE2D,
+            alignment: 0,
+            width: 256,
+            height: 128,
+            depth_or_array_size: 10,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 4,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let res = resource_at(0x1000, rd);
+        for (first, count, base, last) in [
+            (3, 4, 3, 6),
+            (3, u32::MAX, 3, 9),
+            (40, 2, 9, 9),
+            (2, 0, 2, 2),
+            (0, 1, 0, 0),
+        ] {
+            // MSAA array range is in words 4-5, unlike the ordinary array's words 5-6.
+            // Poison words 3 and 6 so neither can silently substitute for a range or mip.
+            let desc = [28, 7, 0x1688, 99, first, count, 88, 0, 0, 0];
+            let view = View::Shader(res, Some(desc));
+            let (format, words) = texture_words(&view).unwrap();
+            assert_eq!(format, 28);
+            assert_eq!(words[2], 15 << 28 | 2 << 16);
+            assert_eq!(words[3], last | base << 16);
+            let record = image_record(&view).unwrap();
+            assert_eq!(u32_at(&record, 20), last | base << 16);
+
+            // Placed SRVs take the same reader and description layout.
+            let mut placed_rd = [0; 14];
+            placed_rd[0] = TEXTURE2D;
+            placed_rd[4] = 256;
+            placed_rd[6] = 128;
+            placed_rd[7] = 10 | 1 << 16;
+            placed_rd[8] = 28;
+            placed_rd[9] = 4;
+            let mut placed_desc = [0; 16];
+            placed_desc[..10].copy_from_slice(&desc);
+            assert_eq!(
+                texture_words(&View::Placed(false, placed_rd, placed_desc)),
+                Some((format, words))
+            );
+            // Dimension 7 is not a UAV dimension.
+            assert_eq!(texture_words(&View::Unordered(res, 0, Some(desc))), None);
+        }
     }
 
     fn texture_with(width: u64, height: u32, mips: u16) -> usize {
