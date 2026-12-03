@@ -1875,3 +1875,63 @@ fbff89bf	s_cbranch_execnz -5
 001084be	[w64] s_bcnt1_i32_b64 s4, s[0:1]
 0a151610	v_mul_f32 v11, v10, v10
 0f0800f80405060b	exp mrt0, v4, v5, v6, v11 done
+
+# MBCNT word and abstract-mask consumers: LLVM gfx1013, wavefrontsize64.
+010065d7000e0102	[w64] v_mbcnt_lo_u32_b32 v1, s0, 7
+020066d701060202	[w64] v_mbcnt_hi_u32_b32 v2, s1, v3
+040065d700070202	[w64] v_mbcnt_lo_u32_b32 v4, v0, v3
+050066d700070202	[w64] v_mbcnt_hi_u32_b32 v5, v0, v3
+060065d7800a0102	[w64] v_mbcnt_lo_u32_b32 v6, 0, 5
+070066d781000102	[w64] v_mbcnt_hi_u32_b32 v7, 1, 0
+040065d77e0a0102	[w64] v_mbcnt_lo_u32_b32 v4, exec_lo, 5
+050066d77f0e0102	[w64] v_mbcnt_hi_u32_b32 v5, exec_hi, 7
+060065d77f000102	[w64] v_mbcnt_lo_u32_b32 v6, exec_hi, 0
+070066d77e000102	[w64] v_mbcnt_hi_u32_b32 v7, exec_lo, 0
+010065d76a0e0102	[w64] v_mbcnt_lo_u32_b32 v1, vcc_lo, 7
+020066d76b120102	[w64] v_mbcnt_hi_u32_b32 v2, vcc_hi, 9
+040065d706000102	[w64] v_mbcnt_lo_u32_b32 v4, s6, 0
+050066d704020102	[w64] v_mbcnt_hi_u32_b32 v5, s4, 1
+010065d704000102	[w64] v_mbcnt_lo_u32_b32 v1, s4, 0
+020066d704000102	[w64] v_mbcnt_hi_u32_b32 v2, s4, 0
+010065d702000102	[w64] v_mbcnt_lo_u32_b32 v1, s2, 0
+020066d703000102	[w64] v_mbcnt_hi_u32_b32 v2, s3, 0
+010065d700020002	[w64] v_mbcnt_lo_u32_b32 v1, s0, s1
+020066d700020002	[w64] v_mbcnt_hi_u32_b32 v2, s0, s1
+010065d76b000102	[w64] v_mbcnt_lo_u32_b32 v1, vcc_hi, 0
+010065d77fd60002	[w64] v_mbcnt_lo_u32_b32 v1, exec_hi, vcc_hi
+020066d76afc0002	[w64] v_mbcnt_hi_u32_b32 v2, vcc_lo, exec_lo
+6b0386be	[w64] s_mov_b32 s6, vcc_hi
+6a0384be	[w64] s_mov_b32 s4, vcc_lo
+020066d76b000102	[w64] v_mbcnt_hi_u32_b32 v2, vcc_hi, 0
+020084bf	[w64] s_cbranch_scc0 2
+000106bf	[w64] s_cmp_eq_u32 s0, s1
+6b0384be	[w64] s_mov_b32 s4, vcc_hi
+8002027e	[w64] v_mov_b32_e32 v1, 0
+8002047e	[w64] v_mov_b32_e32 v2, 0
+010065d77e000102	[w64] v_mbcnt_lo_u32_b32 v1, exec_lo, 0
+020066d77f000102	[w64] v_mbcnt_hi_u32_b32 v2, exec_hi, 0
+010065d700000102	[w64] v_mbcnt_lo_u32_b32 v1, s0, 0
+800386be	[w64] s_mov_b32 s6, 0
+010065d77e0a0102	v_mbcnt_lo_u32_b32 v1, exec_lo, 5
+010065d77e000102	v_mbcnt_lo_u32_b32 v1, exec_lo, 0
+010066d77e000102	v_mbcnt_hi_u32_b32 v1, exec_lo, 0
+010065d77ed40002	v_mbcnt_lo_u32_b32 v1, exec_lo, vcc_lo
+010065d704fe010264000000	v_mbcnt_lo_u32_b32 v1, s4, 100
+010065d704000102	v_mbcnt_lo_u32_b32 v1, s4, 0
+0400c4d494000202	v_cmp_gt_u32_e64 s4, 20, v0
+8502847d	v_cmp_eq_u32_e32 vcc_lo, 5, v1
+0203febe	s_mov_b32 exec_lo, s2
+010082bf	s_branch 1
+010065d704500102	v_mbcnt_lo_u32_b32 v1, s4, 40
+040088bf	s_cbranch_execz 4
+
+# Exact wave32 EXEC rank launch contract and wave64 compaction refusals (LLVM gfx1013).
+010065d77e000002	v_mbcnt_lo_u32_b32 v1, exec_lo, s0
+8002027e	v_mov_b32_e32 v1, 0
+7e6a8487	[w64] s_and_b64 s[4:5], exec, vcc
+6a7e8487	[w64] s_and_b64 s[4:5], vcc, exec
+0a0066d705140202	[w64] v_mbcnt_hi_u32_b32 v10, s5, v10
+0a0065d704000102	[w64] v_mbcnt_lo_u32_b32 v10, s4, 0
+010065d76a500102	v_mbcnt_lo_u32_b32 v1, vcc_lo, 40
+0105044a	v_add_nc_u32_e32 v2, v1, v2
+046a8487	[w64] s_and_b64 s[4:5], s[4:5], vcc

@@ -1,5 +1,6 @@
 mod cooperative;
 mod half;
+mod mbcnt;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
@@ -114,6 +115,8 @@ enum Swap {
     Result(u32),
     /// The source operand of a DPP instruction, already swapped.
     Source(u32),
+    /// The reconstructed numeric operands of MBCNT.
+    Mbcnt(u32, u32),
 }
 
 fn lane_inst(
@@ -161,11 +164,25 @@ fn lane_inst(
         let bit = as_u32(srcs[0][0]) != 0;
         wave = Wave::Result(Opd::V(if bit { u32::MAX } else { 0 }));
     }
+    if matches!(
+        s.masks.lanes.get(&i.instr.at),
+        Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. })
+    ) {
+        for src in &mut srcs {
+            if let Opd::B(bit) = src[0] {
+                src[0] = Opd::V(if bit { u32::MAX } else { 0 });
+            }
+        }
+    }
     match swap {
         Some(Swap::Result(x)) => wave = Wave::Result(Opd::V(x)),
         Some(Swap::Source(x)) => {
             srcs[0][0] = Opd::V(x);
             wave = Wave::Source;
+        }
+        Some(Swap::Mbcnt(mask, acc)) => {
+            srcs[0][0] = Opd::V(mask);
+            srcs[1][0] = Opd::V(acc);
         }
         None => {}
     }
@@ -194,7 +211,7 @@ fn lane_inst(
         imps,
         dst_mask: i.dsts.iter().map(|(_, v)| s.masks.is_mask(*v)).collect(),
         active,
-        lane: Some(st.lane),
+        lane: Some(st.lane % if f.wave32 { 32 } else { 64 }),
         wave,
     };
     let mut cpu = Cpu { mode: st.mode };
@@ -248,7 +265,13 @@ fn interp_wave(
     host: usize,
 ) -> Result<Vec<Out>, SpirvError> {
     let mut sts: Vec<LaneSt> = Vec::new();
-    for (n, &lane) in lanes.iter().enumerate() {
+    for (n, &physical_lane) in lanes.iter().enumerate() {
+        // Rank stages permute invocations into full subgroup32 logical waves.
+        let lane = if s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+            n as u32
+        } else {
+            physical_lane
+        };
         let mut st = LaneSt {
             env: HashMap::new(),
             slots: HashMap::new(),
@@ -402,6 +425,46 @@ fn interp_wave(
                         let (reg, val) = i.dsts[0];
                         sts[n].env.insert(val, Opd::V(x));
                         sts[n].out.insert((reg, false), x);
+                    }
+                }
+                Some(LaneUse::MbcntMask { halves }) => {
+                    // Reassemble by console index, independently of physical subgroups.
+                    // This is also the reference used for shuffled invocation layouts.
+                    let width = if f.wave32 { 32 } else { 64 };
+                    let mut operands = Vec::new();
+                    for st in &sts {
+                        let mut words = [0; 2];
+                        for (k, half) in halves.iter().enumerate() {
+                            let src = i.srcs[k][0];
+                            words[k] = match half {
+                                Some(half) => {
+                                    let mut word = 0;
+                                    for other in &sts {
+                                        if other.lane / width == st.lane / width
+                                            && other.lane % width / 32 == u32::from(*half)
+                                            && nonzero(rd(&other.env, src)?)
+                                        {
+                                            word |= 1 << (other.lane % 32);
+                                        }
+                                    }
+                                    word
+                                }
+                                None => match rd(&st.env, src)? {
+                                    Opd::V(x) => x,
+                                    Opd::B(bit) => {
+                                        if bit {
+                                            u32::MAX
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                },
+                            };
+                        }
+                        operands.push(words);
+                    }
+                    for (st, [mask, acc]) in sts.iter_mut().zip(operands) {
+                        lane_inst(f, s, at, st, Some(Swap::Mbcnt(mask, acc)))?;
                     }
                 }
                 Some(u @ (LaneUse::MaskWord { .. } | LaneUse::MaskFirst)) => {
@@ -598,7 +661,7 @@ fn interp_wave(
                 Some(
                     u @ (LaneUse::BallotCount
                     | LaneUse::FirstSet
-                    | LaneUse::Rank { .. }
+                    | LaneUse::Rank
                     | LaneUse::ReadHostLane),
                 ) => {
                     // the lane's bit of the mask operand, and its lane operand / count source
@@ -614,7 +677,7 @@ fn interp_wave(
                     let vals: Vec<u32> = sts
                         .iter()
                         .map(|st| match u {
-                            LaneUse::ReadHostLane | LaneUse::Rank { .. } => {
+                            LaneUse::ReadHostLane | LaneUse::Rank => {
                                 src(st, if u == LaneUse::ReadHostLane { 0 } else { 1 })
                             }
                             _ => Ok(0),
@@ -632,10 +695,9 @@ fn interp_wave(
                                 .iter()
                                 .position(|b| *b)
                                 .map_or(u32::MAX, |p| p as u32),
-                            LaneUse::Rank { hi: false } => {
-                                (g0..n).filter(|&k| bits[k]).count() as u32 + vals[n]
+                            LaneUse::Rank => {
+                                vals[n].wrapping_add((g0..n).filter(|&k| bits[k]).count() as u32)
                             }
-                            LaneUse::Rank { hi: true } => vals[n],
                             _ => {
                                 // the lane operand is a host lane of the group
                                 let lane =
@@ -3547,10 +3609,10 @@ fn the_console_lane_index_is_not_the_hosts() {
     assert_eq!(v[31], 31);
     assert_eq!(v[32], 32);
     assert_eq!(v[63], 32);
-    // the count of a real mask is a ballot (7c)
+    // A numeric mask word is local arithmetic too.
     assert_eq!(
         first_cross_lane(&["[w64] v_mbcnt_lo_u32_b32 v9, s0, 0"]),
-        "v_mbcnt_lo_u32_b32"
+        ""
     );
 }
 
@@ -7715,6 +7777,105 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn mbcnt_rank_stage_requires_full_subgroups_and_rebuilds_logical_3d_ids() {
+        let lines = [
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s2, vcc_lo",
+            "s_cbranch_execz 2",
+            "v_mbcnt_lo_u32_b32 v1, exec_lo, 0",
+            "s_mov_b32 exec_lo, s2",
+            "v_add_nc_u32_e32 v2, v1, v2",
+        ];
+        for group in [[32, 1, 1], [64, 2, 2], [256, 1, 1]] {
+            let mut spec = CsSpec::new(2 << 11, group);
+            spec.flags |= 0x20;
+            let p = cs_blob(&lines, &spec);
+            let t = io::translate_stage(&p, &[], None, 32).unwrap();
+            validate(&t.words);
+            assert!(t.full_subgroups);
+            assert_eq!(
+                count(&t.words, BUILT_IN, &[spirv::BuiltIn::SubgroupId as u32]),
+                1
+            );
+            assert_eq!(
+                count(
+                    &t.words,
+                    BUILT_IN,
+                    &[spirv::BuiltIn::SubgroupLocalInvocationId as u32]
+                ),
+                1
+            );
+            for id in [
+                spirv::BuiltIn::LocalInvocationId,
+                spirv::BuiltIn::LocalInvocationIndex,
+            ] {
+                assert_eq!(count(&t.words, BUILT_IN, &[id as u32]), 0);
+            }
+            // Every live thread component is derived from the same logical index.
+            assert!(count_op(&t.words, spirv::Op::UDiv as u32) > 0);
+            assert!(count_op(&t.words, spirv::Op::UMod as u32) > 0);
+            for host in [16, 64] {
+                assert!(io::translate_stage(&p, &[], None, host).is_err());
+            }
+        }
+        for group in [[16, 1, 1], [16, 2, 1], [36, 1, 1]] {
+            let mut spec = CsSpec::new(2 << 11, group);
+            spec.flags |= 0x20;
+            assert!(io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).is_err());
+        }
+        assert!(
+            !io::translate_stage(&cs_wave32_ids(), &[], None, 32)
+                .unwrap()
+                .full_subgroups
+        );
+    }
+
+    #[test]
+    fn mbcnt_graphics_stays_refused_without_a_console_lane_index() {
+        for lines in [
+            vec!["[w64] v_mbcnt_lo_u32_b32 v9, -1, 0"],
+            vec![
+                "[w64] v_cmp_lt_u32 vcc, 3, v0",
+                "[w64] v_mbcnt_hi_u32_b32 v2, vcc_hi, 0",
+            ],
+        ] {
+            let p = ps_blob(0x100, &lines);
+            for host in [32, 64] {
+                let error = io::translate_stage(&p, &[], None, host)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("lane index of a vertex or pixel program"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mbcnt_compute_masks_translate_on_both_host_widths() {
+        let lines = [
+            "[w64] v_cmp_lt_u32 vcc, 3, v0",
+            "[w64] v_mbcnt_lo_u32_b32 v1, vcc_lo, 7",
+            "[w64] v_mbcnt_hi_u32_b32 v2, vcc_hi, 9",
+            "[w64] v_mbcnt_lo_u32_b32 v6, exec_hi, 0",
+            "[w64] v_mbcnt_hi_u32_b32 v7, exec_lo, 0",
+        ];
+        for lanes in [36, 128] {
+            let p = cs_blob(&lines, &CsSpec::new(0, [lanes, 1, 1]));
+            for host in [32, 64] {
+                let t = io::translate_stage(&p, &[], None, host).unwrap();
+                validate(&t.words);
+                assert!(count_op(&t.words, spirv::Op::AtomicOr as u32) > 0);
+                assert_eq!(
+                    count_op(&t.words, spirv::Op::GroupNonUniformBallotBitCount as u32),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
     fn wave32_compute_masks_require_matching_subgroups() {
         let lines = [
             "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
@@ -11133,9 +11294,14 @@ fn ballots_count_find_and_rank_the_set_lanes_of_the_host_group() {
             // the compare is on v0 = the lane: the bits are lane > 3
             let want2 = ballot_expect(32, host, |k| k > 3);
             for (n, o) in out.iter().enumerate() {
-                let (count, first, rank) = want2[n];
+                let (count, first, _) = want2[n];
                 assert_eq!(get(o, Reg::S(4)), count, "w64 {w64} host {host} lane {n}");
-                assert_eq!(get(o, Reg::V(3)), rank, "w64 {w64} host {host} lane {n}");
+                // MBCNT counts the console mask, independently of host grouping.
+                assert_eq!(
+                    get(o, Reg::V(3)),
+                    (n as u32).saturating_sub(4),
+                    "w64 {w64} host {host} lane {n}"
+                );
                 let g0 = n as u32 / host * host;
                 if first != u32::MAX {
                     assert_eq!(
@@ -11392,14 +11558,14 @@ fn a_spill_lane_reused_for_a_mask_and_a_dword_is_typed_per_read() {
 }
 
 #[test]
-fn host_lane_numbers_are_refused_beside_a_console_lane_index() {
+fn mbcnt_masks_are_accepted_beside_a_console_lane_index() {
     assert_eq!(
         first_cross_lane(&[
             "v_mbcnt_lo_u32_b32 v5, -1, 0",
             "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
             "v_mbcnt_lo_u32_b32 v3, vcc_lo, 0",
         ]),
-        "v_mbcnt_lo_u32_b32"
+        ""
     );
 }
 
@@ -11436,14 +11602,6 @@ fn a_wave_dependent_program_needs_subgroups_as_wide_as_its_wave() {
                 "v_readlane_b32 s6, v0, s5",
             ],
             "first lane",
-        ),
-        (
-            [
-                "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
-                "v_mbcnt_lo_u32_b32 v3, vcc_lo, 0",
-                "v_mov_b32_e32 v4, s6",
-            ],
-            "rank",
         ),
         (
             [
@@ -11901,6 +12059,8 @@ fn subgroup_programs_on_a_device_match_the_wave_evaluator() {
         if lanes == 128 {
             s.exchange = crate::shader::structure::wave_exchanges(&fun, &s).unwrap();
         }
+        s.exchange
+            .extend(crate::shader::structure::console_exchanges(&fun, &s).unwrap());
         let p = translate_wave(&fun, &s, lanes).unwrap_or_else(|e| panic!("{what}: {e}"));
         validate(&p.words);
         let ins = |l: u32| vec![(V0, l)];

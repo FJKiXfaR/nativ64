@@ -678,6 +678,7 @@ struct Tr<'a> {
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
     sg_id: Option<u32>,
+    subgroup_number: Option<u32>,
     /// `LocalInvocationIndex` of a wave probe, created on first use.
     local_id: Option<u32>,
     /// The invocations of a wave probe (`translate_wave`); `None` for one lane or a stage.
@@ -786,6 +787,7 @@ pub fn translate_io(
         images: flags.0,
         storage_images: flags.2,
         memory_addresses: flags.1,
+        full_subgroups: s.masks.lanes.values().any(|u| *u == LaneUse::Rank),
     })
 }
 
@@ -804,6 +806,16 @@ fn build<'a>(
     lanes: Option<u32>,
     host: Host,
 ) -> Result<Built, SpirvError> {
+    if s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+        let full = match io {
+            Some(StageIo::Compute(c)) => c.group[0] % 32 == 0,
+            None => lanes.is_some_and(|n| n % 32 == 0),
+            _ => false,
+        };
+        if !full {
+            return bad("a wave32 rank without full compute subgroups");
+        }
+    }
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.initial_mode = f.mode;
@@ -924,6 +936,7 @@ fn build<'a>(
         mask_exchange: None,
         swizzle_exchange: None,
         sg_id: None,
+        subgroup_number: None,
         local_id: None,
         wave_lanes: lanes,
         cooperative_wave,
@@ -1357,7 +1370,9 @@ impl Tr<'_> {
                 _ => {}
             }
             let lane = match lane_use {
-                Some(LaneUse::LaneIndex { .. }) => self.lane_index(i.instr.wave32)?,
+                Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. }) => {
+                    self.lane_index(i.instr.wave32)?
+                }
                 _ => None,
             };
             let mut srcs = Vec::new();
@@ -1367,6 +1382,26 @@ impl Tr<'_> {
                     v.push(self.read(d)?);
                 }
                 srcs.push(v);
+            }
+            if matches!(
+                lane_use,
+                Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. })
+            ) {
+                let halves = match lane_use {
+                    Some(LaneUse::MbcntMask { halves }) => halves,
+                    _ => [None; 2],
+                };
+                for (operand, half) in halves.into_iter().enumerate() {
+                    if let Some(half) = half {
+                        // Console order, including both host subgroups of a wave64.
+                        let words = self.mask_words_at(i, operand, Some(half))?;
+                        srcs[operand][0] = Opd::V(words[half as usize]);
+                    } else if let Opd::B(bit) = srcs[operand][0] {
+                        // The classifier proved every bit of this word identical.
+                        let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
+                        srcs[operand][0] = Opd::V(self.g.select(bit, ones, zero));
+                    }
+                }
             }
             let mut wave = Wave::None;
             if let Some(LaneUse::Quad { sel }) = lane_use {
@@ -1434,7 +1469,7 @@ impl Tr<'_> {
                     let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
                     wave = Wave::Result(Opd::V(self.g.select(bit, ones, zero)));
                 }
-                Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank { hi: false }) => {
+                Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let bit = self.without_helpers(bit, &i.srcs[0]);
                     let r = if self.s.cooperative {
@@ -1488,12 +1523,6 @@ impl Tr<'_> {
                     };
                     let flag = if eq { same } else { self.g.bnot(same) };
                     wave = Wave::Result(Opd::B(flag));
-                }
-                Some(LaneUse::Rank { hi: true }) => {
-                    let Some(x) = dword(&srcs, 1) else {
-                        return bad("a mask count that does not start from a dword");
-                    };
-                    wave = Wave::Result(Opd::V(x));
                 }
                 Some(LaneUse::ReadHostLane) => {
                     let (Some(x), Some(lane)) = (dword(&srcs, 0), dword(&srcs, 1)) else {
@@ -1747,14 +1776,19 @@ impl Tr<'_> {
     /// Reassemble both dwords independently: the mask IR repeats the invocation's bit in
     /// each half, but an operand can contain a zero half or two different masks.
     fn mask_words(&mut self, i: &Inst) -> R<[u32; 2]> {
+        let half = match self.s.masks.lanes[&i.instr.at] {
+            LaneUse::MaskWord { half } => Some(half),
+            _ => None,
+        };
+        self.mask_words_at(i, 0, half)
+    }
+
+    fn mask_words_at(&mut self, i: &Inst, operand: usize, half: Option<u8>) -> R<[u32; 2]> {
         let mut bits = [self.g.kb(false); 2];
         let mut uniform_words = [None; 2];
-        for (k, src) in i.srcs[0].iter().enumerate() {
+        for (k, src) in i.srcs[operand].iter().enumerate() {
             let x = self.read(*src)?;
-            let half = match self.s.masks.lanes[&i.instr.at] {
-                LaneUse::MaskWord { half } => half as usize,
-                _ => k,
-            };
+            let half = half.map_or(k, usize::from);
             bits[half] = self.mask_bit(&[x]);
             // A scalar word proved all-zero/all-one also describes absent lanes. A
             // ballot alone would lose those bits in a partial wave.
@@ -1827,10 +1861,7 @@ impl Tr<'_> {
                 v
             }
         };
-        let index = match self.stage {
-            Some(_) => self.load_builtin(spirv::BuiltIn::LocalInvocationIndex, tu),
-            None => self.local_index(),
-        };
+        let index = self.console_index();
         let (zero, one, five, six, mask) = (
             self.g.k(0),
             self.g.k(1),
@@ -1929,10 +1960,7 @@ impl Tr<'_> {
                 v
             }
         };
-        let index = match self.stage {
-            Some(_) => self.load_builtin(spirv::BuiltIn::LocalInvocationIndex, tu),
-            None => self.local_index(),
-        };
+        let index = self.console_index();
         let (zero, six, low) = (self.g.k(0), self.g.k(6), self.g.k(63));
         let lane = self.g.op(Op::BitwiseAnd, tu, &[index, low]);
         let wave = self.g.op(Op::ShiftRightLogical, tu, &[index, six]);

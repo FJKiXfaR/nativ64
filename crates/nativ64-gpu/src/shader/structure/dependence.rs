@@ -70,7 +70,10 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
         | LaneUse::Quad { .. }
-        | LaneUse::Swizzle { .. } => None,
+        | LaneUse::Swizzle { .. }
+        // Console-addressed words are checked by `console_exchanges` at every
+        // host width, even when it equals the wave width.
+        | LaneUse::MbcntMask { .. } => None,
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip | LaneUse::Unused => None,
         LaneUse::FirstActive => Some("the first active lane"),
@@ -79,7 +82,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         LaneUse::FirstSet | LaneUse::MaskFirst => Some("the first lane of a mask"),
         LaneUse::FirstLane => Some("the first active lane"),
         LaneUse::ReadHostLane | LaneUse::ReadLane { .. } => Some("a read of another lane"),
-        LaneUse::Rank { .. } => Some("a rank in a mask"),
+        LaneUse::Rank => Some("a rank in a mask"),
         LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. } => {
             let uniform = inst
                 .srcs
@@ -604,12 +607,24 @@ pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, Wav
         for i in &blk.insts {
             if matches!(
                 s.masks.lanes.get(&i.instr.at),
-                Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. } | LaneUse::Swizzle { .. })
+                Some(
+                    LaneUse::MaskFirst
+                        | LaneUse::MaskWord { .. }
+                        | LaneUse::Swizzle { .. }
+                        | LaneUse::MbcntMask { .. }
+                )
             ) {
                 if !flow[b] {
                     return Err(WaveDependence {
                         at: i.instr.at,
-                        what: "console lane addressing without proved workgroup convergence",
+                        what: if matches!(
+                            s.masks.lanes.get(&i.instr.at),
+                            Some(LaneUse::MbcntMask { .. })
+                        ) {
+                            "mbcnt mask reconstruction without proved workgroup convergence"
+                        } else {
+                            "console lane addressing without proved workgroup convergence"
+                        },
                     });
                 }
                 at.insert(i.instr.at);

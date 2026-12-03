@@ -210,7 +210,8 @@ fn takes_lane_mask(name: &str) -> bool {
         || (name.contains("_co_ci_"))
 }
 
-/// Instructions whose result depends on other lanes, whatever their operands.
+/// Instructions requiring lane-use classification. MBCNT is local for numeric
+/// words, but abstract boolean masks need reconstruction before it can count bits.
 pub fn cross_lane_by_nature(i: &Instr) -> bool {
     let n = i.name();
     i.dpp.is_some()
@@ -2139,6 +2140,15 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         })
         .collect();
     divergent_scalar(f, &masks, &mut branches)?;
+    if masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+        // Rank needs every EXEC bit, including lanes a scalar VCC branch would otherwise
+        // skip in the lane-wise lowering. The launch gate makes one subgroup one wave.
+        for branch in &mut branches {
+            if let Some(BranchKind::Lane(t)) = branch {
+                *branch = Some(BranchKind::Wave(t.clone()));
+            }
+        }
+    }
     let guards = guards(f, &masks, &branches);
     let demotes = demotes(f);
     let tree = build_tree(f)?;

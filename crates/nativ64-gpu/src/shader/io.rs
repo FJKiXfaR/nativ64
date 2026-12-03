@@ -805,6 +805,19 @@ pub fn refuse_wave(
             op: format!("ds_swizzle_b32 across quads needs subgroups of at least 32 lanes, got {subgroup_size}"),
         }));
     }
+    if st
+        .masks
+        .lanes
+        .values()
+        .any(|u| *u == structure::LaneUse::Rank)
+        && (host_composed || subgroup_size != 32)
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: "a wave32 program with a rank in a mask requires full compute subgroups of 32"
+                .into(),
+        }));
+    }
     let console = if host_composed {
         HashSet::default()
     } else {
@@ -851,6 +864,19 @@ pub fn refuse_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<HashSet<usize>, SpirvError> {
+    if st
+        .masks
+        .lanes
+        .values()
+        .any(|u| *u == structure::LaneUse::Rank)
+        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % 32 == 0)
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: "a wave32 rank needs full compute subgroups with local size X divisible by 32"
+                .into(),
+        }));
+    }
     refuse_wave(func, st, subgroup_size, host_composes_waves(rec))
 }
 
@@ -949,7 +975,7 @@ pub fn prepare_stage_wave(
         .masks
         .lanes
         .values()
-        .any(|u| matches!(u, structure::LaneUse::Rank { .. }));
+        .any(|u| matches!(u, structure::LaneUse::Rank));
     if unsafe_schedule
         || float_reduce
         || absent_lane
