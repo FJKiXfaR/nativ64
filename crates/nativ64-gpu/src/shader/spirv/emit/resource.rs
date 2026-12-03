@@ -4042,7 +4042,11 @@ impl<'a> Tr<'a> {
     /// Atomic read-modify-write for operations without a native SPIR-V instruction.
     /// Retry from the value returned by compare/exchange, so concurrent updates are kept.
     fn lds_update(&mut self, ptr: u32, update: impl FnOnce(&mut Self, u32) -> u32) -> u32 {
-        let ty = self.t64();
+        let ty = if self.wide_lds() {
+            self.t64()
+        } else {
+            self.g.t_u32()
+        };
         let pf = self.g.t_ptr(StorageClass::Function, ty);
         let expected = self.g.m.id();
         self.g.locals.extend(inst(
@@ -4407,6 +4411,158 @@ impl<'a> Tr<'a> {
         Ok((var, n))
     }
 
+    /// Merge one sub-dword field in the same allocation used by ordinary LDS
+    /// accesses and atomics. CAS retries preserve concurrent disjoint bytes/halves.
+    fn lds_store_bits(&mut self, var: u32, idx: u32, shift: u32, mask: u32, value: u32) {
+        let tu = self.g.t_u32();
+        let wide = self.wide_lds();
+        let (ptr, shift, ty, mask, value) = if wide {
+            let (ptr, half) = self.lds_dword_ptr(var, idx);
+            let shift = self.g.op(Op::IAdd, tu, &[shift, half]);
+            (ptr, shift, self.t64(), self.zext(mask), self.zext(value))
+        } else {
+            let pt = self.g.t_ptr(StorageClass::Workgroup, tu);
+            (
+                self.g.op(Op::AccessChain, pt, &[var, idx]),
+                shift,
+                tu,
+                mask,
+                value,
+            )
+        };
+        let value = self.g.op(Op::BitwiseAnd, ty, &[value, mask]);
+        let value = self.g.op(Op::ShiftLeftLogical, ty, &[value, shift]);
+        let mask = self.g.op(Op::ShiftLeftLogical, ty, &[mask, shift]);
+        let keep = self.g.op(Op::Not, ty, &[mask]);
+        self.lds_update(ptr, |t, old| {
+            let old = t.g.op(Op::BitwiseAnd, ty, &[old, keep]);
+            t.g.op(Op::BitwiseOr, ty, &[old, value])
+        });
+    }
+
+    /// RDNA2 ISA, LDS/GDS instructions: byte/short reads extend to a dword;
+    /// D16 reads replace only the selected VGPR half, and D16_HI stores take
+    /// DATA[23:16] or DATA[31:16]. Keep the full byte address, even across dwords.
+    fn ds_subword(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        let name = i.name();
+        let (base, d16, hi) = if let Some(base) = name.strip_suffix("_d16_hi") {
+            (base, true, true)
+        } else if let Some(base) = name.strip_suffix("_d16") {
+            (base, true, false)
+        } else {
+            (name, false, false)
+        };
+        let (read, bits, signed) = match base {
+            "ds_write_b8" => (false, 8, false),
+            "ds_write_b16" => (false, 16, false),
+            "ds_read_u8" => (true, 8, false),
+            "ds_read_i8" => (true, 8, true),
+            "ds_read_u16" => (true, 16, false),
+            "ds_read_i16" => (true, 16, true),
+            _ => return Ok(None),
+        };
+        if i.mem.gds {
+            return refuse(&format!("{name} on GDS"));
+        }
+        let (var, _) = self.lds()?;
+        let bytes = match self.io() {
+            StageIo::Compute(c) => c.lds_bytes,
+            StageIo::Mesh(m) => m.lds_bytes,
+            _ => unreachable!(),
+        };
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let addr = self.bits_of(c.srcs[0][0]);
+        let off = self.g.k(i.mem.offset as u32 & 0xffff);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, off]);
+        let limit = self.g.k(bytes.saturating_sub(bits / 8));
+        let inside = self.g.op(Op::ULessThanEqual, tb, &[byte, limit]);
+        let inside = if bytes < bits / 8 {
+            self.g.kb(false)
+        } else {
+            inside
+        };
+        let (zero, one, two, three, eight) = (
+            self.g.k(0),
+            self.g.k(1),
+            self.g.k(2),
+            self.g.k(3),
+            self.g.k(8),
+        );
+        let word = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
+        let low = self.g.op(Op::BitwiseAnd, tu, &[byte, three]);
+        let shift = self.g.op(Op::ShiftLeftLogical, tu, &[low, three]);
+        let crossing = if bits == 16 {
+            self.g.op(Op::IEqual, tb, &[low, three])
+        } else {
+            self.g.kb(false)
+        };
+        let next = self.g.op(Op::IAdd, tu, &[word, one]);
+        let mask = self.g.k((1 << bits) - 1);
+        if read {
+            let safe = self.g.select(inside, word, zero);
+            let value = self.lds_load_dword(var, safe);
+            let mut value = self.g.op(Op::ShiftRightLogical, tu, &[value, shift]);
+            if bits == 16 {
+                let valid_next = self.g.op(Op::LogicalAnd, tb, &[inside, crossing]);
+                let safe = self.g.select(valid_next, next, zero);
+                let tail = self.lds_load_dword(var, safe);
+                let tail = self.g.op(Op::ShiftLeftLogical, tu, &[tail, eight]);
+                let tail = self.g.select(crossing, tail, zero);
+                value = self.g.op(Op::BitwiseOr, tu, &[value, tail]);
+            }
+            value = self.g.op(Op::BitwiseAnd, tu, &[value, mask]);
+            if signed {
+                let shift = self.g.k(32 - bits);
+                value = self.g.op(Op::ShiftLeftLogical, tu, &[value, shift]);
+                let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+                let signed = self.g.op(Op::Bitcast, ti, &[value]);
+                let signed = self.g.op(Op::ShiftRightArithmetic, ti, &[signed, shift]);
+                value = self.g.op(Op::Bitcast, tu, &[signed]);
+            }
+            value = self.g.select(inside, value, zero);
+            if d16 {
+                let reg = c.inst.dsts[0].0;
+                let Some((_, old)) = c.imps.iter().find(|(r, _)| *r == reg) else {
+                    return bad("a D16 DS read without its old destination");
+                };
+                let old = *old;
+                let old = self.bits_of(old);
+                let sixteen = self.g.k(16);
+                let half_mask = self.g.k(0xffff);
+                value = self.g.op(Op::BitwiseAnd, tu, &[value, half_mask]);
+                if hi {
+                    value = self.g.op(Op::ShiftLeftLogical, tu, &[value, sixteen]);
+                }
+                let keep = self.g.k(if hi { 0x0000_ffff } else { 0xffff_0000 });
+                let old = self.g.op(Op::BitwiseAnd, tu, &[old, keep]);
+                value = self.g.op(Op::BitwiseOr, tu, &[old, value]);
+            }
+            Ok(Some(vec![self.lane_result(c, 0, value)]))
+        } else {
+            let mut value = self.bits_of(c.srcs[1][0]);
+            if hi {
+                let sixteen = self.g.k(16);
+                value = self.g.op(Op::ShiftRightLogical, tu, &[value, sixteen]);
+            }
+            let byte_mask = self.g.k(0xff);
+            let first_mask = self.g.select(crossing, byte_mask, mask);
+            let ok = self.and(inside, c.active);
+            self.guarded(Some(ok), |t| {
+                t.lds_store_bits(var, word, shift, first_mask, value);
+                if bits == 16 {
+                    t.guarded(Some(crossing), |t| {
+                        let tail = t.g.op(Op::ShiftRightLogical, tu, &[value, eight]);
+                        t.lds_store_bits(var, next, zero, byte_mask, tail);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
+            Ok(Some(Vec::new()))
+        }
+    }
+
     /// `ds_read*` / `ds_write*` (b32 to b128, the `2` and `2st64` pairs): byte address plus
     /// offset, divided by 4; a dword past the LDS reads 0 and its write is dropped.
     fn ds(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
@@ -4423,6 +4579,9 @@ impl<'a> Tr<'a> {
             (_, Some(r)) => (false, r),
             _ => return Ok(None),
         };
+        if let Some(out) = self.ds_subword(c)? {
+            return Ok(Some(out));
+        }
         // (elements, scale of the paired offsets in bytes, dwords per element)
         let (elems, scale, w) = match rest {
             "_b32" => (1, 0, 1),
