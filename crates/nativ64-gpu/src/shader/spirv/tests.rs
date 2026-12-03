@@ -5947,11 +5947,12 @@ pub(crate) mod stage {
         const OP_SIZE_LOD: u32 = 103;
         const OP_SIZE: u32 = 104;
         const OP_LEVELS: u32 = 106;
-        // (form, components the size query returns): the extents past the dimension's own read 1
+        // (form, components the size query returns): the extents past the dimension's own read
+        // 1; a 1D texture is a 2D image of one row, whose height is not read
         for (line, comps) in [
             (
                 "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_1D",
-                1,
+                2,
             ),
             (
                 "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -7990,6 +7991,42 @@ pub(crate) mod stage {
             .map(|i| i.1[0])
             .collect();
         assert!(caps.contains(&55) && caps.contains(&56));
+    }
+
+    #[test]
+    fn a_one_dimensional_image_load_fetches_row_0_of_a_2d_image() {
+        // the host makes a 1D texture a 2D image of one row: a 1D-typed access to it would read
+        // a view of another type (zeros on RADV), so the fetch is 2D at (x, 0)
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_1D unorm",
+            "s_waitcnt vmcnt(0)",
+            "v_mov_b32 v6, 0",
+            "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        validate(&t.words);
+        let all = insts(&t.words);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        // OpTypeImage: result, sampled type, Dim (0 is 1D), ...; no Image1D / Sampled1D
+        assert!(all.iter().filter(|i| i.0 == 25).all(|i| i.1[2] != 0));
+        assert!(!all.iter().any(|i| i.0 == 17 && matches!(i.1[0], 43 | 44)));
+        // the fetch's coordinate is a vector of two
+        let fetch = all.iter().find(|i| i.0 == OP_IMAGE_FETCH).unwrap();
+        let coord = fetch.1[3];
+        let built = all
+            .iter()
+            .find(|i| i.0 == 80 && i.1[1] == coord)
+            .expect("the coordinate is built");
+        assert_eq!(built.1.len(), 4);
     }
 
     /// One sixteen-dword table load holds two image descriptors: the SRV at table dword 0 and

@@ -2662,14 +2662,24 @@ impl<'a> Tr<'a> {
 
     /// The `Dim` and arrayed flag of a MIMG dimension, and its coordinate count.
     fn image_dim(dim: u8) -> Option<(u32, u32, u32)> {
-        // (SPIR-V Dim, arrayed, coordinates the address holds)
+        // (SPIR-V Dim, arrayed, coordinates the address holds). The host makes every
+        // non-volume texture a 2D Vulkan image, so a 1D view is never a 1D Vulkan view: a 1D
+        // access reads row 0 of a 2D image (`pad_1d` gives it y = 0).
         match dim {
-            0 => Some((0, 0, 1)),
+            0 => Some((1, 0, 1)),
             1 => Some((1, 0, 2)),
             2 => Some((2, 0, 3)),
             3 => Some((3, 0, 3)),
             5 => Some((1, 1, 3)),
             _ => None,
+        }
+    }
+
+    /// The components of a 1D access to a texture the host holds as a 2D image of one row:
+    /// `zero` added as y, so the coordinate, gradient or offset has the 2D image's two.
+    fn pad_1d(dim: u8, comps: &mut Vec<u32>, zero: u32) {
+        if dim == 0 {
+            comps.push(zero);
         }
     }
 
@@ -2684,9 +2694,6 @@ impl<'a> Tr<'a> {
             .m
             .capability(Capability::SampledImageArrayNonUniformIndexing);
         self.g.m.capability(Capability::ShaderNonUniform);
-        if d == 0 {
-            self.g.m.capability(Capability::Sampled1D);
-        }
         let tf = self.g.t_f32();
         let img = self
             .g
@@ -2983,9 +2990,9 @@ impl<'a> Tr<'a> {
         };
         let image = self.array_element(var, img, index);
         // the extents the query returns: width, then height or layers, then depth or layers
+        // (a 1D texture is a 2D image of one row)
         let n = match dim {
-            0 => 1,
-            1 | 3 => 2,
+            0 | 1 | 3 => 2,
             _ => 3,
         };
         let tiv = if n == 1 {
@@ -3136,14 +3143,19 @@ impl<'a> Tr<'a> {
                 return refuse(&format!("{name} with a texel offset outside -8..7"));
             }
             let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-            let ks: Vec<u32> = components
+            let mut ks: Vec<u32> = components
                 .into_iter()
                 .map(|x| self.g.m.global(Op::Constant, Some(ti), &[x as u32]))
                 .collect();
-            Some(if n == 1 {
+            let izero = self.g.m.global(Op::Constant, Some(ti), &[0]);
+            Self::pad_1d(m.dim, &mut ks, izero);
+            Some(if ks.len() == 1 {
                 ks[0]
             } else {
-                let tv = self.g.m.global(Op::TypeVector, None, &[ti, n as u32]);
+                let tv = self
+                    .g
+                    .m
+                    .global(Op::TypeVector, None, &[ti, ks.len() as u32]);
                 self.g.m.global(Op::ConstantComposite, Some(tv), &ks)
             })
         } else {
@@ -3250,6 +3262,8 @@ impl<'a> Tr<'a> {
         for k in 0..ncoord {
             cs.push(self.address_f32(addr, m.a16, at_coord, k));
         }
+        let fzero = self.g.fconst(0.0);
+        Self::pad_1d(m.dim, &mut cs, fzero);
         // the level of an array's image takes no layer
         if query && m.dim == 5 {
             cs.pop();
@@ -3313,10 +3327,15 @@ impl<'a> Tr<'a> {
                 for k in 0..ngrad {
                     comps.push(self.address_f32(addr, g16, at_grad + j * grad_words, k));
                 }
-                *v = if ngrad == 1 {
+                let fzero = self.g.fconst(0.0);
+                Self::pad_1d(m.dim, &mut comps, fzero);
+                *v = if comps.len() == 1 {
                     comps[0]
                 } else {
-                    let tv = self.g.m.global(Op::TypeVector, None, &[tf, ngrad as u32]);
+                    let tv = self
+                        .g
+                        .m
+                        .global(Op::TypeVector, None, &[tf, comps.len() as u32]);
                     self.g.op(Op::CompositeConstruct, tv, &comps)
                 };
             }
@@ -3528,9 +3547,6 @@ impl<'a> Tr<'a> {
         ] {
             self.g.m.capability(cap);
         }
-        if d == 0 {
-            self.g.m.capability(Capability::Image1D);
-        }
         let tf = self.g.t_f32();
         // sampled 2 (storage), format Unknown
         let img = self
@@ -3668,12 +3684,17 @@ impl<'a> Tr<'a> {
                 w
             });
         }
-        let coord = if ncoord == 1 {
-            comps[0]
+        let mut cs = comps[..ncoord as usize].to_vec();
+        let zero = self.g.k(0);
+        Self::pad_1d(dim, &mut cs, zero);
+        let coord = if cs.len() == 1 {
+            cs[0]
         } else {
-            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
-            self.g
-                .op(Op::CompositeConstruct, tv, &comps[..ncoord as usize])
+            let tv = self
+                .g
+                .m
+                .global(Op::TypeVector, None, &[tu, cs.len() as u32]);
+            self.g.op(Op::CompositeConstruct, tv, &cs)
         };
         let index = self.bits_of(c.srcs[ns - 1][0]);
         self.non_uniform(index);
@@ -3891,9 +3912,6 @@ impl<'a> Tr<'a> {
         ] {
             self.g.m.capability(cap);
         }
-        if d == 0 {
-            self.g.m.capability(Capability::Image1D);
-        }
         let tu = self.g.t_u32();
         // sampled 2 (storage), format R32ui (33)
         let img = self
@@ -3928,9 +3946,6 @@ impl<'a> Tr<'a> {
             self.g.m.capability(cap);
         }
         self.g.m.extension("SPV_EXT_shader_image_int64");
-        if d == 0 {
-            self.g.m.capability(Capability::Image1D);
-        }
         let t = self.t64();
         // sampled 2 (storage), format R64ui (40)
         let img = self
@@ -4032,10 +4047,15 @@ impl<'a> Tr<'a> {
                 w
             });
         }
-        let coord = if ncoord == 1 {
+        let zero = self.g.k(0);
+        Self::pad_1d(dim, &mut comps, zero);
+        let coord = if comps.len() == 1 {
             comps[0]
         } else {
-            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
+            let tv = self
+                .g
+                .m
+                .global(Op::TypeVector, None, &[tu, comps.len() as u32]);
             self.g.op(Op::CompositeConstruct, tv, &comps)
         };
         let data: Vec<u32> = c.srcs[0].iter().map(|&d| self.bits_of(d)).collect();

@@ -386,6 +386,7 @@ ff038fbeac4f0111	s_mov_b32 s15, 0x11014fac
 ff020a7e01000100	v_mov_b32 v5, 0x10001
 7fc08cbf	s_waitcnt lgkmcnt(0)
 081f00f005080640	image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16
+001f00f005080600	image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_1D unorm
 703f8cbf	s_waitcnt vmcnt(0)
 121f20f00008040001060000	image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
 121f00f00008040001060000	image_load v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm
