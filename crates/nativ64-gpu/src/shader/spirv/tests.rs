@@ -2611,6 +2611,113 @@ fn v_movrels_in_a_waterfall_loop_reads_each_lanes_own_index() {
 }
 
 #[test]
+fn v_movreld_writes_the_register_m0_past_its_destination() {
+    let (v1, v2, v3, v4, v5) = (Reg::V(1), Reg::V(2), Reg::V(3), Reg::V(4), Reg::V(5));
+    let ins = |m0: u32| {
+        [
+            (Reg::S(0), m0),
+            (v1, 99),
+            (v2, 20),
+            (v3, 30),
+            (v4, 40),
+            (v5, 50),
+        ]
+    };
+    let (a, b, c) = (ins(0), ins(2), ins(300));
+    check(
+        &["s_mov_b32 m0, s0", "v_movreld_b32 v2, v1"],
+        &[
+            (&a, &[(v2, 99), (v3, 30), (v4, 40), (v5, 50)]),
+            (&b, &[(v2, 20), (v3, 30), (v4, 99), (v5, 50)]),
+            // past every register: nothing is written
+            (&c, &[(v2, 20), (v3, 30), (v4, 40), (v5, 50)]),
+        ],
+    );
+    // a scalar source
+    let d = [(Reg::S(0), 1), (Reg::S(1), 7), (v2, 20), (v3, 30)];
+    check(
+        &["s_mov_b32 m0, s0", "v_movreld_b32 v2, s1"],
+        &[(&d, &[(v2, 20), (v3, 7)])],
+    );
+}
+
+#[test]
+fn v_movreld_writes_only_the_active_lanes() {
+    let asm = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "s_mov_b32 m0, s0",
+        "v_movreld_b32 v2, v1",
+    ];
+    let (v0, v1, v2, v3) = (Reg::V(0), Reg::V(1), Reg::V(2), Reg::V(3));
+    let ins = |lane: u32| [(Reg::S(0), 1), (v0, lane), (v1, 5), (v2, 20), (v3, 30)];
+    let (on, off) = (ins(9), ins(1));
+    check(
+        &asm,
+        &[(&on, &[(v2, 20), (v3, 5)]), (&off, &[(v2, 20), (v3, 30)])],
+    );
+}
+
+#[test]
+fn a_relative_write_is_read_back_by_a_relative_read() {
+    // the compiler's indexed local array: write element m0, read element m0 (and the first)
+    let asm = [
+        "s_mov_b32 m0, s0",
+        "v_movreld_b32 v2, v1",
+        "v_movrels_b32 v6, v2",
+        "v_mov_b32 v7, v2",
+    ];
+    let (v1, v2, v3, v6, v7) = (Reg::V(1), Reg::V(2), Reg::V(3), Reg::V(6), Reg::V(7));
+    let ins = |m0: u32| [(Reg::S(0), m0), (v1, 99), (v2, 20), (v3, 30)];
+    let (a, b) = (ins(0), ins(1));
+    check(
+        &asm,
+        &[(&a, &[(v6, 99), (v7, 99)]), (&b, &[(v6, 99), (v7, 20)])],
+    );
+}
+
+#[test]
+fn v_movrelsd_moves_between_registers_m0_past_both_operands() {
+    let (v2, v3, v4, v6, v7) = (Reg::V(2), Reg::V(3), Reg::V(4), Reg::V(6), Reg::V(7));
+    let ins = |m0: u32| {
+        [
+            (Reg::S(0), m0),
+            (v2, 20),
+            (v3, 30),
+            (v4, 40),
+            (v6, 60),
+            (v7, 70),
+        ]
+    };
+    let (a, b) = (ins(0), ins(1));
+    check(
+        &["s_mov_b32 m0, s0", "v_movrelsd_b32 v6, v2"],
+        &[(&a, &[(v6, 20), (v7, 70)]), (&b, &[(v6, 60), (v7, 30)])],
+    );
+    // overlapping ranges: the source is read before the destination is written
+    check(
+        &["s_mov_b32 m0, s0", "v_movrelsd_b32 v3, v2"],
+        &[(&b, &[(v3, 30), (v4, 30)])],
+    );
+}
+
+#[test]
+fn v_movrelsd_2_takes_each_index_from_its_half_of_m0() {
+    let (v2, v3, v6, v8) = (Reg::V(2), Reg::V(3), Reg::V(6), Reg::V(8));
+    let ins = [
+        (Reg::S(0), 0x0002_0001),
+        (v2, 20),
+        (v3, 30),
+        (v6, 60),
+        (v8, 80),
+    ];
+    check(
+        &["s_mov_b32 m0, s0", "v_movrelsd_2_b32 v6, v2"],
+        &[(&ins, &[(v6, 60), (v8, 30)])],
+    );
+}
+
+#[test]
 fn v_swap_exchanges_two_registers_in_the_active_lanes() {
     let asm = [
         "v_cmp_lt_u32_e32 vcc_lo, 3, v0",

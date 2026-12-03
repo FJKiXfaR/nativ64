@@ -65,7 +65,7 @@ impl Tr<'_> {
                     && !name.starts_with("v_pack_")
                     && !name.starts_with("v_interp_p1"))
                     || name.starts_with("v_cvt_f16_")))
-            || name.starts_with("v_movrels")
+            || name.starts_with("v_movrel")
             || name.starts_with("v_writelane")
             // Odd d16 component counts keep the last VGPR's upper half (resource.rs).
             || ((name.starts_with("buffer_load_format_d16_")

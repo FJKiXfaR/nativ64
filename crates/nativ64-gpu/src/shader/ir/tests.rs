@@ -593,6 +593,25 @@ fn entry_regs_follow_the_enabled_system_values() {
     assert!(r.sgprs.iter().all(Range::is_empty));
 }
 
+#[test]
+fn a_relative_move_names_the_registers_the_program_is_allocated() {
+    // s_mov_b32 m0, s0; v_movreld_b32 v2, v1; s_endpgm
+    let code = code(&[0xbefc_0300, 0x7e04_8501, 0xbf81_0000]);
+    let regs = EntryRegs::new()
+        .with_sgprs(0..1)
+        .with_vgprs(0..2)
+        .with_allocated_vgprs(8);
+    let f = build(&code, 0, true, &regs).unwrap();
+    let i = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.instr.name() == "v_movreld_b32")
+        .unwrap();
+    let written: Vec<Reg> = i.dsts.iter().map(|d| d.0).collect();
+    assert_eq!(written, (2..8).map(Reg::V).collect::<Vec<_>>());
+}
+
 /// `NATIV64_SHADER_CORPUS=<dir of .dxbc blobs>`: builds the IR of every program with a decoded
 /// record, as `nativ64-shader --ir --stats` does, and reports the successes and the errors by
 /// kind. Fails on a read of a register the entry table does not explain or a jump through a

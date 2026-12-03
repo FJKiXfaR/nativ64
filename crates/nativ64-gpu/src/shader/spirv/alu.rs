@@ -2899,6 +2899,76 @@ impl<K: Backend> X<'_, K> {
         self.fout(r)
     }
 
+    /// The M0-relative moves (`ir.rs`, `lower_movrel`): `v[S + M0]` is a select chain over the
+    /// registers the IR reads from S up, and a relative write gives every register from D up
+    /// the value where M0 selects it, else its old one. An index past them reads 0 and writes
+    /// nothing. `v_movrelsd_2` takes the source index from M0[9:0], the destination's from
+    /// M0[25:16].
+    fn movrel(&mut self) -> R<Res<K>> {
+        if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
+            return Err(self.un());
+        }
+        let Some(m0) = self.c.imps.iter().find(|(r, _)| *r == Reg::M0).map(|p| p.1) else {
+            return Err(self.un());
+        };
+        let m0 = self.as_v(m0);
+        let (src_index, dst_index) = if self.name == "v_movrelsd_2_b32" {
+            let s = self.and_k(m0, 0x3ff);
+            let k16 = self.k(16);
+            let high = self.ib(IBin::Shr, m0, k16);
+            (s, self.and_k(high, 0x3ff))
+        } else {
+            (m0, m0)
+        };
+        let value = if self.name == "v_movreld_b32" {
+            self.v(0)?
+        } else {
+            let base = match self.i.operands.last() {
+                Some(Operand::Reg { code, .. }) if *code >= 256 => *code - 256,
+                _ => return Err(self.un()),
+            };
+            let mut regs: Vec<(u16, Opd<K>)> = self
+                .c
+                .imps
+                .iter()
+                .filter_map(|(r, o)| match r {
+                    Reg::V(n) if *n > base => Some((*n - base, *o)),
+                    _ => None,
+                })
+                .collect();
+            regs.sort_by_key(|r| r.0);
+            regs.dedup_by_key(|r| r.0);
+            let first = self.v(0)?;
+            let mut out = self.k(0);
+            for (k, o) in std::iter::once((0, Opd::V(first))).chain(regs) {
+                let v = self.as_v(o);
+                let hit = self.ick(ICmp::Eq, src_index, u32::from(k));
+                out = self.b.select(hit, v, out);
+            }
+            out
+        };
+        if self.name == "v_movrels_b32" {
+            return Ok(Res::v(value));
+        }
+        let dsts: Vec<Reg> = self.c.inst.dsts.iter().map(|d| d.0).collect();
+        let Some(&Reg::V(first)) = dsts.first() else {
+            return Err(self.un());
+        };
+        let mut data = Vec::with_capacity(dsts.len());
+        for reg in dsts {
+            let Reg::V(n) = reg else {
+                return Err(self.un());
+            };
+            let Some(old) = self.c.imps.iter().find(|(r, _)| *r == reg).map(|p| p.1) else {
+                return Err(self.un());
+            };
+            let old = self.as_v(old);
+            let hit = self.ick(ICmp::Eq, dst_index, u32::from(n - first));
+            data.push(Opd::V(self.b.select(hit, value, old)));
+        }
+        Ok(Res { data, scc: None })
+    }
+
     fn vector(&mut self) -> R<Res<K>> {
         if let Some(r) = self.vcmp()? {
             return Ok(r);
@@ -2907,43 +2977,8 @@ impl<K: Backend> X<'_, K> {
         match name {
             // -- moves and bit operations
             "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => Ok(Res::v(self.v(0)?)),
-            // `v[S + M0]`: the IR reads v[S] as the source and v[S+1..] as implicit reads
-            // (`ir.rs`); an index past them reads 0
-            "v_movrels_b32" => {
-                if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
-                    return Err(self.un());
-                }
-                let base = match self.c.inst.srcs[0].first() {
-                    Some(_) => match self.i.operands.last() {
-                        Some(Operand::Reg { code, .. }) if *code >= 256 => *code - 256,
-                        _ => return Err(self.un()),
-                    },
-                    None => return Err(self.un()),
-                };
-                let Some(m0) = self.c.imps.iter().find(|(r, _)| *r == Reg::M0).map(|p| p.1) else {
-                    return Err(self.un());
-                };
-                let index = self.as_v(m0);
-                let mut regs: Vec<(u16, Opd<K>)> = self
-                    .c
-                    .imps
-                    .iter()
-                    .filter_map(|(r, o)| match r {
-                        Reg::V(n) if *n > base => Some((*n - base, *o)),
-                        _ => None,
-                    })
-                    .collect();
-                regs.sort_by_key(|r| r.0);
-                regs.dedup_by_key(|r| r.0);
-                let mut out = self.k(0);
-                let first = self.v(0)?;
-                for (k, o) in std::iter::once((0, Opd::V(first))).chain(regs) {
-                    let v = self.as_v(o);
-                    let at = self.k(u32::from(k));
-                    let hit = self.b.icmp(ICmp::Eq, index, at);
-                    out = self.b.select(hit, v, out);
-                }
-                Ok(Res::v(out))
+            "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" => {
+                self.movrel()
             }
             // the destination gets the source and the source the destination's old value
             "v_swap_b32" => Ok(Res {
