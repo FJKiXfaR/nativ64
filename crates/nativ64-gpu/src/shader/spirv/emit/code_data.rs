@@ -842,13 +842,14 @@ impl CodeValues {
                         _ => return None,
                     });
                 }
-                if f.blocks[block].phis[index]
-                    .args
-                    .iter()
-                    .any(|(_, a)| matches!(a, Src::Val(x) if self.vexec[x.0 as usize].is_some()))
-                {
+                // Vector values only hold for the lanes their producer ran: the phi keeps them
+                // when every incoming value was built under the very same EXEC.
+                let mut under = f.blocks[block].phis[index].args.iter().map(|(_, a)| self.vexec_of(*a));
+                let first = under.next().flatten();
+                if under.any(|e| e != first) {
                     return None;
                 }
+                self.vexec[v.0 as usize] = first;
                 merged?
             }
             ValDef::Inst { block, index } => {

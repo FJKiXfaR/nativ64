@@ -1483,6 +1483,35 @@ fn pc_relative_global_loads_bound_median_shift_add_and_select_indices() {
 }
 
 #[test]
+fn pc_relative_global_loads_join_addresses_built_under_the_same_exec() {
+    // two paths build the address pair, a phi joins them: an index of 1 or 2
+    let lines = [
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_mov_b32 v3, 4",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+        "[w64] s_cmp_eq_u32 s8, 0",
+        "[w64] s_cbranch_scc1 4",
+        "[w64] v_mov_b32 v3, 8",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+    ];
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    let f = pc_func(&lines, &[load], 3);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    for (s8, want) in [(0, 0x80000001), (1, 0x80000002)] {
+        on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), s8)], &[((Reg::V(7), false), want)].into());
+    }
+    // the table stops before the larger index
+    assert!(module_of(&pc_func(&lines, &[load], 2)).is_err());
+    // an unbounded index on one path
+    let mut lanes = lines;
+    lanes[6] = "[w64] v_mov_b32 v3, s8";
+    assert!(module_of(&pc_func(&lanes, &[load], 3)).is_err());
+}
+
+#[test]
 fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     // the counted loop of the scalar reads, its load moved through a VGPR pair
     let mut lines = PC_COUNTED_LOOP[..12].to_vec();
