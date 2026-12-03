@@ -4411,6 +4411,19 @@ impl<'a> Tr<'a> {
         Ok((var, n))
     }
 
+    /// Even a read of a disjoint byte must be atomic at the backing-word width:
+    /// neighbouring byte stores use CAS on that same SPIR-V memory location.
+    fn lds_load_subword_dword(&mut self, var: u32, idx: u32) -> u32 {
+        if self.wide_lds() {
+            return self.lds_load_dword(var, idx);
+        }
+        let tu = self.g.t_u32();
+        let pt = self.g.t_ptr(StorageClass::Workgroup, tu);
+        let ptr = self.g.op(Op::AccessChain, pt, &[var, idx]);
+        let (scope, sem) = (self.g.k(2), self.g.k(0));
+        self.g.op(Op::AtomicLoad, tu, &[ptr, scope, sem])
+    }
+
     /// Merge one sub-dword field in the same allocation used by ordinary LDS
     /// accesses and atomics. CAS retries preserve concurrent disjoint bytes/halves.
     fn lds_store_bits(&mut self, var: u32, idx: u32, shift: u32, mask: u32, value: u32) {
@@ -4501,12 +4514,12 @@ impl<'a> Tr<'a> {
         let mask = self.g.k((1 << bits) - 1);
         if read {
             let safe = self.g.select(inside, word, zero);
-            let value = self.lds_load_dword(var, safe);
+            let value = self.lds_load_subword_dword(var, safe);
             let mut value = self.g.op(Op::ShiftRightLogical, tu, &[value, shift]);
             if bits == 16 {
                 let valid_next = self.g.op(Op::LogicalAnd, tb, &[inside, crossing]);
                 let safe = self.g.select(valid_next, next, zero);
-                let tail = self.lds_load_dword(var, safe);
+                let tail = self.lds_load_subword_dword(var, safe);
                 let tail = self.g.op(Op::ShiftLeftLogical, tu, &[tail, eight]);
                 let tail = self.g.select(crossing, tail, zero);
                 value = self.g.op(Op::BitwiseOr, tu, &[value, tail]);
