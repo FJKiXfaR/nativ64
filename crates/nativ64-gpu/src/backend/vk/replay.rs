@@ -834,35 +834,37 @@ impl<'g> VkBackend<'g> {
         let _t = super::profile::exec_timer(super::profile::Exec::ImageNs);
         super::profile::exec_add(super::profile::Exec::Images, 1);
         if desc.dimension == TEXTURE1D {
-            log_once("no image for a 1D texture".into());
+            log_once(format!("no image for a 1D texture: {desc:?}"));
             return None;
         }
         if desc.dimension != TEXTURE2D && desc.dimension != TEXTURE3D {
             log_once(format!(
-                "no image for resource dimension {}",
+                "no image for resource dimension {}: {desc:?}",
                 desc.dimension
             ));
             return None;
         }
         let Some(info) = format::lookup(desc.format, desc.flags) else {
-            log_once(format!("no Vulkan format for DXGI format {}", desc.format));
+            log_once(format!("no Vulkan format for DXGI format {}: {desc:?}", desc.format));
             return None;
         };
         if info.compressed && !self.gpu.caps.bc {
-            log_once("no image in a BC format: the device lacks textureCompressionBC".into());
+            log_once(format!("no image in a BC format (the device lacks textureCompressionBC): {desc:?}"));
             return None;
         }
         if desc.sample_count > 1 {
             log_once(format!(
-                "no image for a multisampled texture ({} samples)",
+                "no image for a multisampled texture ({} samples): {desc:?}",
                 desc.sample_count
             ));
             return None;
         }
         let (Ok(w), h) = (u32::try_from(desc.width), desc.height) else {
+            log_once(format!("no image for a texture too wide: {desc:?}"));
             return None;
         };
         if w == 0 || h == 0 {
+            log_once(format!("no image for an empty texture: {desc:?}"));
             return None;
         }
         let mut usage = vk::ImageUsageFlags::TRANSFER_SRC
@@ -926,7 +928,7 @@ impl<'g> VkBackend<'g> {
         }
         if !usable(usage, flags) {
             log_once(format!(
-                "no image in {:?} with usage {usage:?} on this device",
+                "no image in {:?} with usage {usage:?} on this device: {desc:?}",
                 info.format
             ));
             return None;
@@ -960,6 +962,7 @@ impl<'g> VkBackend<'g> {
             let full = self.full_at == Some(self.tex.submission);
             let written = desc.flags & GPU_WRITABLE != 0;
             if full && !written {
+                log_once(format!("no image, the memory is full this submission: {desc:?}"));
                 d.destroy_image(image, None);
                 return None;
             }
@@ -1000,6 +1003,7 @@ impl<'g> VkBackend<'g> {
             }
             let Some(memory) = mem else {
                 if self.extra {
+                    log_once(format!("no room for an extra image: {desc:?}"));
                     self.extra_full = true;
                     d.destroy_image(image, None);
                     return None;
@@ -1012,6 +1016,7 @@ impl<'g> VkBackend<'g> {
             if d.bind_image_memory(image, memory.memory, memory.offset)
                 .is_err()
             {
+                log_once(format!("vkBindImageMemory failed for {desc:?}"));
                 d.destroy_image(image, None);
                 self.heap.free(d, memory);
                 return None;
