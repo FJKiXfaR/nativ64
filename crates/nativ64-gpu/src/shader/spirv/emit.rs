@@ -1186,7 +1186,13 @@ impl Tr<'_> {
                 let (wg, semantics) = (self.g.k(2), self.g.k(0x948));
                 self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
             }
-            if self.code_address(i)? {
+            if self.code_address(i, b, k)? {
+                continue;
+            }
+            if let Some(values) = self.code_flat_load(i, b, k)? {
+                for ((reg, val), value) in i.dsts.iter().zip(values) {
+                    self.write(*reg, *val, Opd::V(value))?;
+                }
                 continue;
             }
             if let Some(values) = self.code_load(i)? {

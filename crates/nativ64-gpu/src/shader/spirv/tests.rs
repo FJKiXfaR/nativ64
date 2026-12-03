@@ -1345,6 +1345,99 @@ fn pc_relative_counted_loops_read_their_table() {
     }
 }
 
+/// A per-lane table index, bounded by a `v_cmpx` under EXEC: the lane index (0..=63) kept
+/// below 9, scaled to a byte offset in a VGPR pair and added to the program's address.
+const PC_LANE_INDEX: [&str; 6] = [
+    "[w64] v_mbcnt_lo_u32_b32 v2, -1, 0",
+    "[w64] v_mbcnt_hi_u32_b32 v2, -1, v2",
+    "[w64] v_cmpx_gt_i32 9, v2",
+    "[w64] v_ashrrev_i32 v3, 31, v2",
+    "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
+    "[w64] v_add_co_u32 v5, vcc, v3, s0",
+];
+const PC_LANE_CARRY: &str = "[w64] v_add_co_ci_u32 v6, vcc, s1, v4, vcc";
+
+#[test]
+fn pc_relative_global_loads_read_the_table_under_a_cmpx_bound() {
+    for (load, words, want) in [
+        ("[w64] global_load_dword v7, v[5:6], off", 9, 0x80000000),
+        ("[w64] global_load_ushort v7, v[5:6], off offset:2", 9, 0x8000),
+        // 16-bit read of the last word of the table
+        ("[w64] global_load_ushort v7, v[5:6], off offset:2", 9, 0x8000),
+    ] {
+        let lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
+        let f = pc_func(&lines, &[load], words);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        on_gpu(&runner(&p), &p, &[], &[], &[((Reg::V(7), false), want)].into());
+    }
+}
+
+#[test]
+fn pc_relative_global_loads_refuse_unproven_bounds() {
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    let with = |k: usize, line: &'static str| {
+        let mut lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
+        lines[k] = line;
+        lines
+    };
+    let negative = {
+        let mut l = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
+        l[0] = "[w64] v_mov_b32 v2, s8";
+        l[1] = "[w64] v_mov_b32 v2, s9";
+        l
+    };
+    let without_cmpx = {
+        let mut l = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
+        l.remove(2);
+        l
+    };
+    for (lines, words, load) in [
+        // the lanes reach index 8: a table of 8 words is too short
+        (with(5, PC_LANE_INDEX[5]), 8, load),
+        // 100 lanes would pass: the compare does not bound the index by the table
+        (with(2, "[w64] v_cmpx_gt_i32 100, v2"), 9, load),
+        // no compare at all: the lane index reaches 63
+        (without_cmpx, 9, load),
+        // a signed compare keeps negative indices: an unknown index is not known non-negative
+        (negative, 9, load),
+        // the offset reaches past the table
+        (with(5, PC_LANE_INDEX[5]), 9, "[w64] global_load_dword v7, v[5:6], off offset:4"),
+        // a store through the address, and a wider read
+        (with(5, PC_LANE_INDEX[5]), 9, "[w64] global_store_dword v[5:6], v2, off"),
+        (with(5, PC_LANE_INDEX[5]), 9, "[w64] global_load_dwordx2 v[7:8], v[5:6], off"),
+    ] {
+        let f = pc_func(&lines, &[load], words);
+        let e = module_of(&f).unwrap_err();
+        assert!(e.to_string().contains("PC-relative") || e.to_string().contains("program's own"), "{lines:?} {load}: {e}");
+    }
+}
+
+#[test]
+fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
+    // the counted loop of the scalar reads, its load moved through a VGPR pair
+    let mut lines = PC_COUNTED_LOOP[..12].to_vec();
+    lines.splice(
+        7..8,
+        [
+            "[w64] v_mov_b32 v0, s2",
+            "[w64] v_mov_b32 v1, s3",
+            "[w64] global_load_dword v2, v[0:1], off",
+            "[w64] s_waitcnt vmcnt(0)",
+            "[w64] v_readfirstlane_b32 s5, v2",
+        ],
+    );
+    let last = lines.len() - 1;
+    lines[last] = "[w64] s_cbranch_scc0 -15";
+    let f = pc_func(&lines, &[], 4);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), 0)], &[((Reg::S(4), false), 6)].into());
+    // a table one word short: the last iteration reads past it
+    let f = pc_func(&lines, &[], 3);
+    assert!(module_of(&f).is_err());
+}
+
 #[test]
 fn pc_relative_jumps_keep_constant_targets_only() {
     let lines = [

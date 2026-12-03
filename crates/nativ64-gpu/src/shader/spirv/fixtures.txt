@@ -2075,3 +2075,27 @@ c202027e	v_mov_b32 v1, 0xfffffffe
 0a0060d714010102	v_readlane_b32 s10, v20, 0
 04ff0a87ffff0000	s_and_b32 s10, s4, 0xffff
 04ff0a87ffffffff	s_and_b32 s10, s4, 0xffffffff
+# Global loads of a PC-relative table (LLVM gfx1013, wave64).
+020065d7c1000102	[w64] v_mbcnt_lo_u32_b32 v2, -1, 0
+020066d7c1040202	[w64] v_mbcnt_hi_u32_b32 v2, -1, v2
+8904287d	[w64] v_cmpx_gt_i32 9, v2
+ff04287d64000000	[w64] v_cmpx_gt_i32 100, v2
+8910287d	[w64] v_cmpx_gt_i32 9, v8
+9f040630	[w64] v_ashrrev_i32 v3, 31, v2
+0300ffd682040202	[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]
+056a0fd703010002	[w64] v_add_co_u32 v5, vcc, v3, s0
+01080c50	[w64] v_add_co_ci_u32 v6, vcc, s1, v4, vcc
+008030dc05007d07	[w64] global_load_dword v7, v[5:6], off
+028028dc05007d07	[w64] global_load_ushort v7, v[5:6], off offset:2
+048030dc05007d07	[w64] global_load_dword v7, v[5:6], off offset:4
+008070dc05077d00	[w64] global_store_dword v[5:6], v7, off
+008034dc05007d07	[w64] global_load_dwordx2 v[7:8], v[5:6], off
+0202007e	[w64] v_mov_b32 v0, s2
+0302027e	[w64] v_mov_b32 v1, s3
+008030dc00007d02	[w64] global_load_dword v2, v[0:1], off
+703f8cbf	[w64] s_waitcnt vmcnt(0)
+02050a7e	[w64] v_readfirstlane_b32 s5, v2
+f1ff84bf	[w64] s_cbranch_scc0 -15
+0802047e	[w64] v_mov_b32 v2, s8
+0902047e	[w64] v_mov_b32 v2, s9
+008070dc05027d00	[w64] global_store_dword v[5:6], v2, off
