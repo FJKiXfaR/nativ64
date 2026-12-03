@@ -7733,8 +7733,15 @@ pub(crate) mod stage {
     }
 
     /// An atomic and then `store` (one channel, `datum` the move that sets v10) on the UAV at
-    /// table dword 0: with the atomic the view is one 32-bit integer channel.
-    fn cs_counter_store(atomic: bool, datum: &'static str, store: &'static str) -> ParsedShader {
+    /// table dword 0: with the atomic (`image_atomic_<op>`) the view is one 32-bit channel.
+    fn cs_counter_store(
+        atomic: Option<&str>,
+        datum: &'static str,
+        store: &'static str,
+    ) -> ParsedShader {
+        let op = atomic.map(|n| {
+            format!("image_atomic_{n} v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16")
+        });
         let mut lines = vec![
             "s_mov_b32 s2, s5",
             "s_mov_b32 s3, 0",
@@ -7743,11 +7750,8 @@ pub(crate) mod stage {
             "v_mov_b32 v11, 0",
             "s_waitcnt lgkmcnt(0)",
         ];
-        if atomic {
-            lines.push("v_mov_b32 v7, 1");
-            lines.push(
-                "image_atomic_add v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16",
-            );
+        if let Some(op) = &op {
+            lines.extend(["v_mov_b32 v7, 1", op]);
         }
         lines.extend([datum, store]);
         let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
@@ -7766,24 +7770,43 @@ pub(crate) mod stage {
             ("v_mov_b32 v10, 0x8000", plain),
             ("v_mov_b32 v10, v0", plain),
         ] {
-            let t = translate_full(&cs_counter_store(true, datum, store), None);
+            let t = translate_full(&cs_counter_store(Some("add"), datum, store), None);
             validate(&t.words);
             assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1, "{datum} {store}");
         }
         // a 16-bit datum that may be signed, the same image without the atomic that says
         // it is one integer channel, and a store of two channels stay refused
-        let (_, why) = refused_cs(&cs_counter_store(true, "v_mov_b32 v10, 0x8000", d16));
+        let (_, why) = refused_cs(&cs_counter_store(Some("add"), "v_mov_b32 v10, 0x8000", d16));
         assert!(why.contains("below 0x8000"), "{why}");
-        let (_, why) = refused_cs(&cs_counter_store(true, "v_mov_b32 v10, v0", d16));
+        let (_, why) = refused_cs(&cs_counter_store(Some("add"), "v_mov_b32 v10, v0", d16));
         assert!(why.contains("below 0x8000"), "{why}");
-        let (_, why) = refused_cs(&cs_counter_store(false, "v_mov_b32 v10, 0", plain));
+        let (_, why) = refused_cs(&cs_counter_store(None, "v_mov_b32 v10, 0", plain));
         assert!(why.contains("dmask 0x1"), "{why}");
         let (_, why) = refused_cs(&cs_counter_store(
-            true,
+            Some("add"),
             "v_mov_b32 v10, 0",
             "image_store v[10:11], v5, s[24:31] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16",
         ));
         assert!(why.contains("dmask 0x3"), "{why}");
+    }
+
+    #[test]
+    fn a_16_bit_store_next_to_a_swap_is_only_written_as_zero() {
+        // An integer atomic proves an integer view, which extends a small half's bits; a
+        // swap also runs on a float view, which would widen it to a float: only 0 is the
+        // same texel either way.
+        let d16 = "image_store v10, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm a16 d16";
+        for (atomic, datum) in [
+            ("add", "v_mov_b32 v10, 5"),
+            ("umax", "v_mov_b32 v10, 0x7fff"),
+            ("swap", "v_mov_b32 v10, 0"),
+        ] {
+            let t = translate_full(&cs_counter_store(Some(atomic), datum, d16), None);
+            validate(&t.words);
+            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1, "{atomic} {datum}");
+        }
+        let (_, why) = refused_cs(&cs_counter_store(Some("swap"), "v_mov_b32 v10, 5", d16));
+        assert!(why.contains("as floats"), "{why}");
     }
 
     #[test]

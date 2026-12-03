@@ -1808,3 +1808,8 @@ ff02147e00800000	v_mov_b32 v10, 0x8000
 81020e7e	v_mov_b32 v7, 1
 # A partial read's old register (LLVM gfx1013).
 8502067e	v_mov_b32 v3, 5
+# Integer-only and swap views for 16-bit stores (LLVM gfx1013).
+08315cf005070640	image_atomic_umax v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
+08313cf005070640	image_atomic_swap v7, v5, s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc a16
+8502147e	v_mov_b32 v10, 5
+ff02147eff7f0000	v_mov_b32 v10, 0x7fff

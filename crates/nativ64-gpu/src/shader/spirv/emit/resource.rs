@@ -3433,7 +3433,12 @@ impl<'a> Tr<'a> {
         let m = i.img;
         // d16 loads pack the channels as half pairs; a d16 store and the status dword of tfe
         // and lwe are not translated
-        let counter = store && m.dmask == 1 && !m.tfe && !m.lwe && self.counter_view(c);
+        let view = if store && m.dmask == 1 && !m.tfe && !m.lwe {
+            self.counter_view(c)
+        } else {
+            None
+        };
+        let counter = view.is_some();
         if (m.d16 && store && !counter) || m.tfe || m.lwe {
             return refuse(&format!("{name} with d16, tfe or lwe"));
         }
@@ -3517,14 +3522,22 @@ impl<'a> Tr<'a> {
         };
         if store && counter {
             // One channel into a view the program also takes atomics on: an `R32ui` view, so
-            // the datum is the texel's bits. A 16-bit datum is extended by the view's numeric
-            // type on the console, which is the same number either way only below 0x8000.
+            // the datum is the texel's bits. A 16-bit datum is converted by the view's numeric
+            // type on the console: an integer one extends it, the same number either way only
+            // below 0x8000; a swap may also run on a float view, where the half is widened to
+            // a float of other bits (0 excepted).
             if c.srcs[0].len() != 1 {
                 return bad("an image store whose data is not one dword");
             }
             let datum = match c.inst.srcs[0].first() {
                 Some(&d) if m.d16 => match self.small_constant(d) {
-                    Some(k) => Some(k),
+                    Some(0) => Some(0),
+                    Some(k) if view == Some(true) => Some(k),
+                    Some(_) => {
+                        return refuse(&format!(
+                            "{name} of a 16-bit datum into a view a swap may take as floats"
+                        ))
+                    }
                     None => {
                         return refuse(&format!(
                             "{name} of a 16-bit datum not known to be below 0x8000"
@@ -3624,17 +3637,25 @@ impl<'a> Tr<'a> {
     }
 
     /// Whether the descriptor an image store names is also the operand of an atomic of the
-    /// program: its view then holds one 32-bit integer channel.
-    fn counter_view(&mut self, c: &Ctx<Gen>) -> bool {
+    /// program: its view then holds one 32-bit channel, `Some(true)` when every such atomic is
+    /// an integer operation, which proves the console view an integer one (a swap or compare
+    /// swap also runs on a float view).
+    fn counter_view(&mut self, c: &Ctx<Gen>) -> Option<bool> {
         let Some(Src::Val(v)) = c.inst.srcs.last().and_then(|s| s.first()) else {
-            return false;
+            return None;
         };
         let f = self.f;
         let origins = &self.res().analysis.origin;
-        let Some(origin) = origins.get(v).copied() else {
-            return false;
+        let origin = origins.get(v).copied()?;
+        let integer = |n: &str| {
+            n.strip_prefix("image_atomic_").is_some_and(|op| {
+                [
+                    "add", "sub", "smin", "umin", "smax", "umax", "and", "or", "xor", "inc", "dec",
+                ]
+                .contains(&op)
+            })
         };
-        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let mut atomics = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
             let n = i.instr.name();
             let one = n == "image_atomic_cmpswap" && i.instr.img.dmask == 3
                 || n != "image_atomic_cmpswap" && i.instr.img.dmask == 1;
@@ -3642,7 +3663,9 @@ impl<'a> Tr<'a> {
                 && !i.instr.img.d16
                 && matches!(i.srcs.last().and_then(|s| s.first()),
                     Some(Src::Val(a)) if origins.get(a) == Some(&origin))
-        })
+        });
+        let first = atomics.next()?;
+        Some(integer(first.instr.name()) && atomics.all(|i| integer(i.instr.name())))
     }
 
     /// The value of `s` when it is a vector move of a constant below 0x8000.
