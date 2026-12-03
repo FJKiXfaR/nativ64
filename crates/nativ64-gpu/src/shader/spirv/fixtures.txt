@@ -1681,3 +1681,16 @@ b6010cb0	s_movk_i32 s12, 0x1b6
 ff038fbe00000080	s_mov_b32 s15, 0x80000000
 ff038fbe000000c0	s_mov_b32 s15, 0xc0000000
 0a1f24f00008060001060000	image_store_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+000034d806070000	ds_write_b32 v6, v7
+000034d801010000	ds_write_b32 v1, v1
+000028d801020000	ds_or_b32 v1, v2
+0000d8d801000003	ds_read_b32 v3, v1
+8006847d	[w64] v_cmp_eq_u32 vcc, 0, v3
+050087bf	s_cbranch_vccnz 5
+8c000816	v_mul_u32_u24 v4, 12, v0
+ff00081600000001	v_mul_u32_u24 v4, 0x1000000, v0
+040034d804020000	ds_write_b32 v4, v2 offset:4
+000034d804020000	ds_write_b32 v4, v2
+82000a34	v_lshlrev_b32 v5, 2, v0
+001070e005030380	buffer_store_dword v3, v5, s[12:15], 0 offen
+060087bf	s_cbranch_vccnz 6

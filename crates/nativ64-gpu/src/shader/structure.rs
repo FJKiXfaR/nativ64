@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 mod dependence;
+mod lds;
 mod uniform;
 mod wave;
 pub use dependence::{
@@ -1423,6 +1424,9 @@ pub struct Structured {
     /// Entry SGPRs the stage sets to the same value in every invocation of the workgroup
     /// (a compute program's user data and thread-group ids); `io::prepare_stage_wave` fills it.
     pub uniform_sgprs: HashSet<u16>,
+    /// Thread-id VGPRs and their largest value (the group size on their axis, minus one);
+    /// `io::prepare_stage_wave` fills it. They bound workgroup-memory addresses.
+    pub thread_ids: Vec<(u16, u32)>,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -1461,6 +1465,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         exchange: HashSet::default(),
         cooperative: false,
         uniform_sgprs: HashSet::default(),
+        thread_ids: Vec::new(),
     })
 }
 

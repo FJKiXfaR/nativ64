@@ -110,7 +110,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
 /// EXEC, a restore or move of one, the saved copy of one, an `s_or_saveexec ..., -1`, a phi of
 /// them. Under such an EXEC a vector instruction writes every lane, so the old values of its
 /// destination are never read.
-fn full_values(f: &Func) -> Vec<bool> {
+pub(super) fn full_values(f: &Func) -> Vec<bool> {
     let mut full = vec![false; f.vals.len()];
     let is_full =
         |full: &[bool], a: Option<&Src>| matches!(a, Some(Src::Val(v)) if full[v.0 as usize]);
@@ -241,7 +241,7 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
     blocks[f.entry] = f.blocks[f.entry].preds.is_empty();
     let mut phis = blocks.clone();
     let mut divergent = vec![false; f.blocks.len()];
-    let lds_clean = super::uniform::clean_lds_reads(f);
+    let lds_clean = super::uniform::clean_lds_reads(f, &s.thread_ids);
     let full = full_values(f);
     let lane_eq = lane_equal_values(f, s);
     loop {

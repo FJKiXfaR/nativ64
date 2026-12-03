@@ -870,6 +870,9 @@ pub fn prepare_stage_wave(
             .clone()
             .chain(io.group_ids.iter().map(|&(s, _)| s))
             .collect();
+        st.thread_ids = (0..io.thread_ids.min(3))
+            .map(|a| (a, io.group[a as usize].saturating_sub(1)))
+            .collect();
     }
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {

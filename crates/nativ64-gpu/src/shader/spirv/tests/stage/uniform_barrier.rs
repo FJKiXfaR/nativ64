@@ -175,7 +175,7 @@ fn barrier_under_a_branch_on_an_lds_read_a_later_write_can_reach_is_refused() {
         "ds_read_b32 v5, v6",
         "s_waitcnt lgkmcnt(0)",
         "v_add_nc_u32 v7, 1, v5",
-        "ds_write_b32 v6, v7 offset:256",
+        "ds_write_b32 v6, v7",
         "[w64] v_readfirstlane_b32 s5, v5",
         "s_cmp_eq_u32 s5, 0",
         "[w64] s_cselect_b64 s[8:9], exec, 0",
@@ -183,4 +183,78 @@ fn barrier_under_a_branch_on_an_lds_read_a_later_write_can_reach_is_refused() {
     ]);
     let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
     assert!(format!("{e:?}").contains("s_barrier"), "{e:?}");
+}
+
+/// A 128-lane program that ORs a flag into LDS dword 0, reads it back after a barrier, and
+/// branches on the value (a lane-wise compare of a value every lane read at one address).
+/// The branch's region writes `12 * lane + offset` and waits at a barrier, as a workgroup
+/// reduction does after its early-out test. Every lane stores the flag.
+fn barrier_after_an_lds_flag(offset: u32, scale: u32) -> ParsedShader {
+    let write = match offset {
+        0 => "ds_write_b32 v4, v2".to_string(),
+        o => format!("ds_write_b32 v4, v2 offset:{o}"),
+    };
+    let mul = match scale {
+        0..=64 => format!("v_mul_u32_u24 v4, {scale}, v0"),
+        s => format!("v_mul_u32_u24 v4, {s:#x}, v0"),
+    };
+    // the region's dwords: the multiply (with its literal past 64), the write, wait, barrier
+    let skip = if scale > 64 {
+        "s_cbranch_vccnz 6"
+    } else {
+        "s_cbranch_vccnz 5"
+    };
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_mov_b32 v1, 0",
+        "v_mov_b32 v2, 1",
+        "ds_write_b32 v1, v1",
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "ds_or_b32 v1, v2",
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "ds_read_b32 v3, v1",
+        "s_waitcnt lgkmcnt(0)",
+        "[w64] v_cmp_eq_u32 vcc, 0, v3",
+        skip,
+        &mul,
+        &write,
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "v_lshlrev_b32 v5, 2, v0",
+        "buffer_store_dword v3, v5, s[12:15], 0 offen",
+    ]);
+    let mut c = CsSpec::new(4 << 1, [128, 1, 1]);
+    c.lds = 2048;
+    cs_blob(&lines, &c)
+}
+
+#[test]
+fn barrier_under_a_branch_on_an_lds_flag_no_later_write_reaches_is_reached_by_every_wave() {
+    // The region's writes start at dword 1 for every lane (thread ids < 128): the flag's
+    // dword is never written between the barriers, so every lane reads one value.
+    let p = barrier_after_an_lds_flag(4, 12);
+    let t = io::translate_stage(&p, &[], None, 32).unwrap();
+    validate(&t.words);
+    let Some(g) = device() else { return };
+    let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, _) = g
+        .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 128)
+        .unwrap();
+    assert!(out.iter().all(|&v| v == 1), "{out:?}");
+}
+
+#[test]
+fn barrier_under_a_branch_on_an_lds_flag_a_region_write_can_reach_is_refused() {
+    // Lane 0 writes the flag's dword (no offset); a 24-bit multiply by an operand past 24
+    // bits gives the address no bound: neither write is proved apart from the read.
+    for (offset, scale) in [(0, 12), (4, 0x0100_0000)] {
+        let p = barrier_after_an_lds_flag(offset, scale);
+        let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
+        assert!(
+            format!("{e:?}").contains("s_barrier"),
+            "{offset} {scale}: {e:?}"
+        );
+    }
 }

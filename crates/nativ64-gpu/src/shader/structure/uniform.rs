@@ -597,8 +597,10 @@ fn is_store(inst: &Inst) -> bool {
 /// may write the address in between, neither before the read (a half that ran earlier) nor
 /// after it in program order (a half that runs later reads what the first wrote). A program
 /// that is free of races between barriers has no such write unless one shares the barrier
-/// interval with the read, which the walks treat as dirtying it.
-pub(super) fn clean_lds_reads(f: &Func) -> HashSet<(BlockId, usize)> {
+/// interval with the read, which the walks treat as dirtying it. A write whose dwords are
+/// proved apart from the read's (`lds::LdsRanges`, the thread ids bounded by `thread_ids`)
+/// does not reach it.
+pub(super) fn clean_lds_reads(f: &Func, thread_ids: &[(u16, u32)]) -> HashSet<(BlockId, usize)> {
     let is_read = |i: &Inst| i.instr.enc == Enc::Ds && i.instr.name().starts_with("ds_read");
     // other DS instructions neither touch the memory (swizzles and permutes move registers)
     let writes = |i: &Inst| {
@@ -610,71 +612,75 @@ pub(super) fn clean_lds_reads(f: &Func) -> HashSet<(BlockId, usize)> {
             && !n.starts_with("ds_bpermute")
     };
     let barrier = |i: &Inst| i.instr.name() == "s_barrier";
-    let n = f.blocks.len();
-    let mut dirty_out = vec![false; n];
-    loop {
-        let mut changed = false;
-        for (b, blk) in f.blocks.iter().enumerate() {
-            let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
-            for i in &blk.insts {
-                if barrier(i) {
-                    dirty = false;
-                } else if writes(i) {
-                    dirty = true;
-                }
+    let mut ranges = super::lds::LdsRanges::new(f, thread_ids);
+    let mut written = HashMap::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            if writes(i) {
+                written.insert((b, k), ranges.dwords(i));
             }
-            if dirty && !dirty_out[b] {
-                dirty_out[b] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    // Backward: is an LDS write reachable from the start of block b before a barrier? A
-    // console wave reads then writes the address in program order, but a host half that runs
-    // later reads what the half before it wrote.
-    let mut write_in = vec![false; n];
-    loop {
-        let mut changed = false;
-        for (b, blk) in f.blocks.iter().enumerate().rev() {
-            let mut ahead = blk.succs().iter().any(|&s| write_in[s]);
-            for i in blk.insts.iter().rev() {
-                if barrier(i) {
-                    ahead = false;
-                } else if writes(i) {
-                    ahead = true;
-                }
-            }
-            if ahead && !write_in[b] {
-                write_in[b] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
     let mut clean = HashSet::default();
     for (b, blk) in f.blocks.iter().enumerate() {
-        let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
-        let mut ahead = vec![false; blk.insts.len()];
-        let mut w = blk.succs().iter().any(|&s| write_in[s]);
-        for (k, i) in blk.insts.iter().enumerate().rev() {
-            ahead[k] = w;
-            if barrier(i) {
-                w = false;
-            } else if writes(i) {
-                w = true;
-            }
-        }
         for (k, i) in blk.insts.iter().enumerate() {
-            if barrier(i) {
-                dirty = false;
-            } else if writes(i) {
-                dirty = true;
-            } else if is_read(i) && !dirty && !ahead[k] {
+            if !is_read(i) {
+                continue;
+            }
+            let read = ranges.dwords(i);
+            // Scans `insts` of block `x` (indices `range`, in `order`): `Some(true)` at a
+            // write that may reach the read, `Some(false)` at a barrier, `None` past the end.
+            let scan = |x: BlockId, ks: &mut dyn Iterator<Item = usize>| {
+                for j in ks {
+                    let inst = &f.blocks[x].insts[j];
+                    if barrier(inst) {
+                        return Some(false);
+                    }
+                    if written
+                        .get(&(x, j))
+                        .is_some_and(|w| super::lds::may_overlap(w, &read))
+                    {
+                        return Some(true);
+                    }
+                }
+                None
+            };
+            let mut dirty = false;
+            // backward to the barriers before the read
+            let mut seen = vec![false; f.blocks.len()];
+            let mut todo = Vec::new();
+            match scan(b, &mut (0..k).rev()) {
+                Some(d) => dirty |= d,
+                None => todo.extend(blk.preds.iter().copied()),
+            }
+            while let Some(x) = todo.pop() {
+                if dirty || std::mem::replace(&mut seen[x], true) {
+                    continue;
+                }
+                let n = f.blocks[x].insts.len();
+                match scan(x, &mut (0..n).rev()) {
+                    Some(d) => dirty |= d,
+                    None => todo.extend(f.blocks[x].preds.iter().copied()),
+                }
+            }
+            // forward to the barriers after it
+            let mut seen = vec![false; f.blocks.len()];
+            let n = blk.insts.len();
+            match scan(b, &mut (k + 1..n)) {
+                Some(d) => dirty |= d,
+                None => todo.extend(blk.succs()),
+            }
+            while let Some(x) = todo.pop() {
+                if dirty || std::mem::replace(&mut seen[x], true) {
+                    continue;
+                }
+                let n = f.blocks[x].insts.len();
+                match scan(x, &mut (0..n)) {
+                    Some(d) => dirty |= d,
+                    None => todo.extend(f.blocks[x].succs()),
+                }
+            }
+            if !dirty {
                 clean.insert((b, k));
             }
         }
@@ -860,7 +866,7 @@ fn uniform_fixpoint(
             stored |= is_store(inst);
         }
     }
-    let lds_clean = clean_lds_reads(f);
+    let lds_clean = clean_lds_reads(f, &[]);
     loop {
         let mut changed = false;
         for (n, info) in f.vals.iter().enumerate() {
