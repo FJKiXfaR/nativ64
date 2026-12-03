@@ -1578,8 +1578,13 @@ impl Tr<'_> {
                 _ => {}
             }
             let mut imps = Vec::new();
-            for &(r, s) in &i.imps {
-                imps.push((r, self.read(s)?));
+            for a in &i.imps {
+                // the lanes EXEC leaves out of a vector write: a code address there is no number
+                if code_data::old_value(i, a) && self.code_values.has(a.1) {
+                    imps.push((a.0, Opd::V(self.g.k(0))));
+                    continue;
+                }
+                imps.push((a.0, self.read(a.1)?));
             }
             let dst_mask: Vec<bool> = i
                 .dsts

@@ -268,6 +268,11 @@ pub(super) struct Lineage {
     limits: Vec<Limit>,
 }
 
+/// The old value a vector instruction keeps in the lanes EXEC leaves out: not an input.
+pub(super) fn old_value(i: &Inst, a: &(Reg, Src)) -> bool {
+    matches!(a.0, Reg::V(_)) && i.dsts.iter().any(|d| d.0 == a.0)
+}
+
 fn exec_src(i: &Inst) -> Option<Src> {
     i.imps.iter().find(|a| a.0 == Reg::ExecLo).map(|a| a.1)
 }
@@ -471,14 +476,27 @@ pub(super) struct CodeValues {
     vexec: Vec<Option<Src>>,
 }
 
+/// A lane mask a vector add's carry goes to: VCC or an SGPR pair.
 fn is_vcc(r: Reg) -> bool {
-    matches!(r, Reg::VccLo | Reg::VccHi)
+    matches!(r, Reg::VccLo | Reg::VccHi | Reg::S(_))
+}
+
+/// The bytes a global load reads and how many dwords it returns.
+fn table_width(name: &str) -> Option<(i64, usize)> {
+    Some(match name {
+        "global_load_ubyte" => (1, 1),
+        "global_load_ushort" => (2, 1),
+        "global_load_dword" => (4, 1),
+        "global_load_dwordx2" => (8, 2),
+        "global_load_dwordx3" => (12, 3),
+        "global_load_dwordx4" => (16, 4),
+        _ => return None,
+    })
 }
 
 /// A 32 or 16-bit global load: the VMEM read of the constant data (see `code_flat_load`).
 fn is_table_read(i: &Inst) -> bool {
-    i.instr.enc == Enc::Flat
-        && matches!(i.instr.name(), "global_load_dword" | "global_load_ushort")
+    i.instr.enc == Enc::Flat && table_width(i.instr.name()).is_some()
 }
 
 fn refusal(name: &str, at: usize, reason: &str) -> SpirvError {
@@ -567,7 +585,7 @@ impl CodeValues {
                             .iter()
                             .flatten()
                             .copied()
-                            .chain(i.imps.iter().map(|a| a.1))
+                            .chain(i.imps.iter().filter(|a| !old_value(i, a)).map(|a| a.1))
                             .collect(),
                     );
                 }
@@ -605,7 +623,7 @@ impl CodeValues {
                     .srcs
                     .iter()
                     .flatten()
-                    .chain(i.imps.iter().map(|a| &a.1))
+                    .chain(i.imps.iter().filter(|a| !old_value(i, a)).map(|a| &a.1))
                     .any(|s| this.has(*s))
                 {
                     continue;
@@ -688,7 +706,7 @@ impl CodeValues {
                             .iter()
                             .any(|d| self.kind(Src::Val(d.1)).is_some());
                     if !proven {
-                        for a in &i.imps {
+                        for a in i.imps.iter().filter(|a| !old_value(i, a)) {
                             kill(a.1, &mut dead);
                         }
                     }
@@ -804,7 +822,7 @@ impl CodeValues {
                         if u64::from(hi) >= end {
                             return None;
                         }
-                        if i.dsts[dst].0 == Reg::Scc || is_vcc(i.dsts[dst].0) {
+                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0)) {
                             CodeKind::Carry
                         } else {
                             CodeKind::Low(lo, hi)
@@ -843,7 +861,7 @@ impl CodeValues {
                             self.vector_over(f, i, &high, v)?;
                         }
                         // The high result's SCC is deliberately not a numeric zero.
-                        if i.dsts[dst].0 == Reg::Scc || is_vcc(i.dsts[dst].0) {
+                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0)) {
                             CodeKind::Carry
                         } else {
                             CodeKind::High
@@ -1123,7 +1141,10 @@ impl Tr<'_> {
                 op: format!("PC-relative {name} at +{:#x}: {reason}", i.instr.at),
             })
         };
-        if i.srcs.len() != 1 || i.instr.mem.seg != 2 || i.dsts.len() != 1 {
+        let Some((size, ndw)) = table_width(name) else {
+            return Ok(None);
+        };
+        if i.srcs.len() != 1 || i.instr.mem.seg != 2 || i.dsts.len() != ndw {
             return Err(refuse("only a plain 64-bit VGPR address is read"));
         }
         let Some(CodeKind::Low(base_lo, base_hi)) = self.code_values.kind(*lo) else {
@@ -1140,7 +1161,6 @@ impl Tr<'_> {
         {
             return Err(refuse("the address was built for other lanes than the load's"));
         }
-        let size: i64 = if name == "global_load_dword" { 4 } else { 2 };
         let imm = i64::from(i.instr.mem.offset);
         let (start, end) = (i64::from(base_lo) + imm, i64::from(base_hi) + imm + size);
         let data = self
@@ -1172,41 +1192,47 @@ impl Tr<'_> {
         // a lane EXEC leaves out may hold anything: keep the index in the array
         let top = self.g.k(count - 1);
         let word = self.g.ibin(IBin::UMin, word, top);
-        let one = self.g.k(1);
-        let next = self.g.ibin(IBin::Add, word, one);
-        let next = self.g.ibin(IBin::UMin, next, top);
         let ptr = self.g.t_ptr(StorageClass::Private, tu);
-        let a0 = self.g.op(Op::AccessChain, ptr, &[var, word]);
-        let w0 = self.g.load(tu, a0);
-        let a1 = self.g.op(Op::AccessChain, ptr, &[var, next]);
-        let w1 = self.g.load(tu, a1);
+        let mut words = Vec::new();
+        for j in 0..=ndw as u32 {
+            let j = self.g.k(j);
+            let at = self.g.ibin(IBin::Add, word, j);
+            let at = self.g.ibin(IBin::UMin, at, top);
+            let a = self.g.op(Op::AccessChain, ptr, &[var, at]);
+            words.push(self.g.load(tu, a));
+        }
         // the bytes at an address that is not dword aligned straddle two dwords
         let three = self.g.k(3);
         let low = self.g.op(Op::BitwiseAnd, tu, &[rel, three]);
         let bits = self.g.op(Op::ShiftLeftLogical, tu, &[low, three]);
-        let lower = self.g.op(Op::ShiftRightLogical, tu, &[w0, bits]);
         let (c31, c1) = (self.g.k(31), self.g.k(1));
         let back = self.g.ibin(IBin::Sub, c31, bits);
-        let up = self.g.op(Op::ShiftLeftLogical, tu, &[w1, c1]);
-        let upper = self.g.op(Op::ShiftLeftLogical, tu, &[up, back]);
-        let mut value = self.g.op(Op::BitwiseOr, tu, &[lower, upper]);
-        if size == 2 {
-            let mask = self.g.k(0xffff);
-            value = self.g.op(Op::BitwiseAnd, tu, &[value, mask]);
-        }
-        // the lanes EXEC leaves out keep the destination's old value
-        if let Some(act) = self.exec_pred(b, k, i)? {
-            let reg = i.dsts[0].0;
-            let old = match i.imps.iter().find(|a| a.0 == reg) {
-                Some(&(_, s)) => {
-                    let o = self.read(s)?;
-                    self.bits_of(o)
+        let mut out = Vec::new();
+        for j in 0..ndw {
+            let lower = self.g.op(Op::ShiftRightLogical, tu, &[words[j], bits]);
+            let up = self.g.op(Op::ShiftLeftLogical, tu, &[words[j + 1], c1]);
+            let upper = self.g.op(Op::ShiftLeftLogical, tu, &[up, back]);
+            let mut value = self.g.op(Op::BitwiseOr, tu, &[lower, upper]);
+            if size < 4 {
+                let mask = self.g.k((1 << (8 * size)) - 1);
+                value = self.g.op(Op::BitwiseAnd, tu, &[value, mask]);
+            }
+            // the lanes EXEC leaves out keep the destination's old value
+            if let Some(act) = self.exec_pred(b, k, i)? {
+                let reg = i.dsts[j].0;
+                if let Some(&(_, s)) = i.imps.iter().find(|a| a.0 == reg) {
+                    let old = if self.code_values.has(s) {
+                        self.g.k(0)
+                    } else {
+                        let o = self.read(s)?;
+                        self.bits_of(o)
+                    };
+                    value = self.g.select(act, value, old);
                 }
-                None => value,
-            };
-            value = self.g.select(act, value, old);
+            }
+            out.push(value);
         }
-        Ok(Some(vec![value]))
+        Ok(Some(out))
     }
 }
 
