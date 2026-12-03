@@ -51,7 +51,7 @@ use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -216,8 +216,9 @@ fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
     map: HashMap<Key, Outcome>,
-    /// Made on first use.
-    worker: Option<Worker>,
+    /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, so
+    /// that a module the driver takes ten minutes for holds back none of the others.
+    worker: [Option<Worker>; 2],
     /// A compute module above this many words is made by the worker.
     async_words: usize,
 }
@@ -232,19 +233,20 @@ impl<'g> Pipelines<'g> {
         Pipelines {
             gpu,
             map: HashMap::default(),
-            worker: None,
+            worker: [None, None],
             async_words: async_words(),
         }
     }
 
     /// Takes in what the slow compiler finished: a pending outcome becomes built (or failed).
     fn drain(&mut self) {
-        let Some(w) = &self.worker else { return };
         loop {
-            let done = match w.done.try_recv() {
-                Ok(d) => d,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
-            };
+            let done = self
+                .worker
+                .iter()
+                .flatten()
+                .find_map(|w| w.done.try_recv().ok());
+            let Some(done) = done else { return };
             let serial = done.key.0;
             eprintln!(
                 "nativ64-gpu: slow pipeline {serial} compiled in {} ms",
@@ -281,10 +283,11 @@ impl<'g> Pipelines<'g> {
         match made {
             Ok(Made::Ready(b)) => outcome(pd, rect, Ok(b)),
             Ok(Made::Deferred(b, words, required)) => {
-                if self.worker.is_none() {
-                    self.worker = Worker::spawn();
-                }
                 let n = words.len();
+                let lane = usize::from(n > GIANT_WORDS);
+                if self.worker[lane].is_none() {
+                    self.worker[lane] = Worker::spawn();
+                }
                 let job = Slow {
                     key: key.clone(),
                     words,
@@ -293,8 +296,7 @@ impl<'g> Pipelines<'g> {
                     device: self.gpu.device.clone(),
                     cache: self.gpu.pipeline_cache(),
                 };
-                let sent = self
-                    .worker
+                let sent = self.worker[lane]
                     .as_ref()
                     .and_then(|w| w.jobs.as_ref())
                     .is_some_and(|j| j.send(job).is_ok());
@@ -434,15 +436,16 @@ impl<'g> Pipelines<'g> {
 impl Drop for Pipelines<'_> {
     fn drop(&mut self) {
         // queued jobs are dropped, the one in flight ends, and what it made is ours to destroy
-        if let Some(mut w) = self.worker.take() {
+        for w in self.worker.iter_mut().flatten() {
             w.stop.store(true, Ordering::Release);
             w.jobs = None;
+        }
+        for w in self.worker.iter_mut().flatten() {
             if let Some(t) = w.thread.take() {
                 let _ = t.join();
             }
-            self.worker = Some(w);
-            self.drain();
         }
+        self.drain();
         for o in self.map.values() {
             if let Outcome::Built(b) = o {
                 // SAFETY: built by us; the queue is idle when the backend drops.
@@ -656,6 +659,10 @@ const MAX_MODULE_WORDS: usize = 2 << 20;
 /// A compute module above this many words (1 MiB) is compiled by the slow compiler thread
 /// (`Worker`), its dispatches skipped until it is done.
 const ASYNC_WORDS: usize = 256 * 1024;
+
+/// A deferred module above this many words (4 MiB) has a slow compiler thread of its own:
+/// RADV took 7 min for one of 1.74M words.
+const GIANT_WORDS: usize = 1 << 20;
 
 /// The largest compute module given to the slow compiler, in words (12 MiB): it holds no
 /// title thread, only a core.
