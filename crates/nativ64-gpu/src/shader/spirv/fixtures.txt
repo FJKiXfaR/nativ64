@@ -1746,3 +1746,8 @@ f5ff84bf	[w64] s_cbranch_scc0 -11
 f5ff85bf	[w64] s_cbranch_scc1 -11
 f4ff84bf	[w64] s_cbranch_scc0 -12
 0a0389be	[w64] s_mov_b32 s9, s10
+ff02047e0000807f	v_mov_b32 v2, 0x7f800000
+ff02067e00247449	v_mov_b32 v3, 0x49742400
+ff02087e0000c07f	v_mov_b32 v4, 0x7fc00000
+f3020a7e	v_mov_b32 v5, -1.0
+f302047e	v_mov_b32 v2, -1.0

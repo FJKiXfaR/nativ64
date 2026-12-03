@@ -407,8 +407,12 @@ title memory meets the image: the upload of the host's memory and copies from a 
 (decode) and copies to a buffer (encode). Half floats hold every 9e5 value exactly.
 A render target clear is rounded to 9e5 precision first (negative values to 0, the shared
 exponent picked by the largest component), so it writes what the console's texel holds.
-Deviations: shader writes and blends keep negative values and finer precision than 9e5 would (nothing clamps
-or rounds them in the image; only a copy to a buffer or a readback rounds them); blend factors that read
+A pixel program's red, green and blue exports to an R9G9B9E5 target are held to [0, 65408], the
+console's range, and to [0, 65024] for an R11G11B10_FLOAT target (`io::hdr_max`): the half float would
+store a larger value as infinity, which the title's tonemap turns into black; a NaN is written as it is
+(held at a bound, it would bias the exposure average). Deviations: storage writes and blends keep negative
+values and values past the half range, and every write keeps finer precision than 9e5 would (only a copy
+to a buffer or a readback rounds them); blend factors that read
 destination alpha become ONE / ZERO, but a storage load returns the alpha last written. A
 shader that reads the resource's memory as a buffer or through another resource at the same
 address sees the title's bytes, not the GPU's, as for every written image. Copies between a

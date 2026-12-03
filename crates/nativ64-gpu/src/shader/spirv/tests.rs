@@ -4547,6 +4547,51 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn unsigned_hdr_targets_hold_colour_exports_and_keep_nan() {
+        // inf, a value past the half float range, NaN and a negative value.
+        let ps = ps_blob(
+            0,
+            &[
+                "v_mov_b32 v2, 0x7f800000",
+                "v_mov_b32 v3, 0x49742400",
+                "v_mov_b32 v4, 0x7fc00000",
+                "v_mov_b32 v5, -1.0",
+                "exp mrt0, v2, v3, v4, v5 done",
+            ],
+        );
+        let inf = f32::INFINITY.to_bits();
+        let big = 1.0e6f32.to_bits();
+        let minus = (-1.0f32).to_bits();
+        for (format, max) in [(67u32, 65408.0f32), (26, 65024.0), (10, 0.0), (28, 0.0)] {
+            let (_, p) = io::translate_pair(&vs_blob(), &ps, &[format], 64).unwrap();
+            validate(&p.words);
+            let out = execute_half_stage(&p.words, &BTreeMap::new());
+            let o = &out[&0];
+            assert!(
+                f32::from_bits(o[2]).is_nan(),
+                "format {format}: NaN kept {o:x?}"
+            );
+            if max > 0.0 {
+                // Red, green and blue are held to [0, max]; alpha (no channel) is untouched.
+                assert_eq!(o[0], max.to_bits(), "format {format}: {o:x?}");
+                assert_eq!(o[1], max.to_bits(), "format {format}: {o:x?}");
+                assert_eq!(o[3], minus, "format {format}: {o:x?}");
+            } else {
+                assert_eq!(
+                    [o[0], o[1], o[3]],
+                    [inf, big, minus],
+                    "format {format}: {o:x?}"
+                );
+            }
+        }
+        // A negative red is held at zero.
+        let ps = ps_blob(0, &["v_mov_b32 v2, -1.0", "exp mrt0, v2, v2, v2, v2 done"]);
+        let (_, p) = io::translate_pair(&vs_blob(), &ps, &[67], 64).unwrap();
+        let o = &execute_half_stage(&p.words, &BTreeMap::new())[&0];
+        assert_eq!(o[..3], [0; 3], "{o:x?}");
+    }
+
+    #[test]
     fn dual_source_exports_share_location_zero_with_distinct_indices() {
         use spirv::Decoration::{Index, Location};
         let mut lines = VREGS.to_vec();
@@ -4829,6 +4874,10 @@ pub(crate) mod stage {
                             let v = &values[&o[4]];
                             vec![f32_to_f16_rte(v[0]) | (f32_to_f16_rte(v[1]) << 16)]
                         }
+                        43 => {
+                            let f = |id: u32| f32::from_bits(scalar(id));
+                            vec![f(o[4]).max(f(o[5])).min(f(o[6])).to_bits()]
+                        }
                         _ => panic!("unhandled GLSL instruction {}", o[3]),
                     };
                     values.insert(o[1], v);
@@ -4845,6 +4894,9 @@ pub(crate) mod stage {
                 }
                 168 => {
                     values.insert(o[1], vec![u32::from(scalar(o[2]) == 0)]);
+                }
+                156 => {
+                    values.insert(o[1], vec![u32::from(f32::from_bits(scalar(o[2])).is_nan())]);
                 }
                 128 | 164 | 165 | 166 | 167 | 169 | 170 | 171 | 176 | 194 | 196 | 197 | 199 => {
                     let a = scalar(o[2]);
