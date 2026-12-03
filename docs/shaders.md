@@ -1840,7 +1840,10 @@ it says otherwise.
      buffer only the GPU writes would otherwise be imported for one page and a fill past it fault.
      In a pool in device memory the span is 8 MiB (`POOL_ROOT_SPAN`) cut where the pool's views
      end: the first title reads a 2.3 MB buffer through a root descriptor, and a read past the
-     span hangs RADV. A longer buffer still would.
+     span hangs RADV. A longer buffer still would. An import already holding 4 MiB from the
+     address (or the whole run, if shorter) is used as it is, so that new addresses in a buffer do
+     not grow a sparse buffer each time; a run that cannot be imported falls back to the 1 MiB
+     span, then to the paths outside the pool.
    * Images: `image_sample`, `_l`, `_lz`, dmask any, dims 1D, 2D, 3D, cube, 2D array. The T#
      must be `Loaded`: `textures[index]` (`OpTypeImage` f32 per dimension, `UniformConstant`
      runtime array, set 0 binding 0, one variable per dimension aliasing the binding, `NonUniform`

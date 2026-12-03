@@ -79,6 +79,29 @@ pub struct Mapped {
 /// reachable hangs the GPU. The first title reads a 2.3 MB buffer through one.
 const POOL_ROOT_SPAN: usize = 8 << 20;
 
+/// An import already holding this many bytes after a root descriptor's address in the pool (or
+/// the span asked for if bigger, or the whole run if shorter) serves it: asking for the run at
+/// every new page would grow a sparse buffer each time.
+const POOL_ROOT_HELD: usize = 4 << 20;
+
+/// What `pool_root` asks for, in bytes from the address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// An import that already holds them.
+    Held(usize),
+    /// Importing them if need be.
+    Import(usize),
+}
+
+/// The device side of a root descriptor whose address starts a pool run of `run` bytes, of
+/// which `span` are asked for: an import already holding enough, else the whole run, else (the
+/// run cannot be imported) the span. None leaves the paths outside the pool to try.
+fn pool_root<T>(span: usize, run: usize, mut get: impl FnMut(Ask) -> Option<T>) -> Option<T> {
+    get(Ask::Held(run.min(span.max(POOL_ROOT_HELD))))
+        .or_else(|| get(Ask::Import(run)))
+        .or_else(|| (span < run).then(|| get(Ask::Import(span))).flatten())
+}
+
 /// The most `prepare` merges into one import: windows that only touch (no overlap) stop
 /// merging there. Overlapping windows (an access running past its window) always merge.
 const MERGE_CAP: usize = WINDOW;
@@ -578,9 +601,16 @@ impl<'g> GpuMemory<'g> {
                 Some(&e) => Some(e),
                 None => crate::xmem::pool_run_end(at, POOL_ROOT_SPAN),
             };
-            if let Some(end) = run {
-                self.pool_runs.insert(page, end);
-                return self.translate(va, (end - at) as u64);
+            if let Some(run_end) = run {
+                self.pool_runs.insert(page, run_end);
+                let span = usize::try_from(span).unwrap_or(usize::MAX);
+                let found = pool_root(span, run_end - at, |ask| match ask {
+                    Ask::Held(n) => self.hit(at, at + n),
+                    Ask::Import(n) => self.translate(va, n as u64),
+                });
+                if found.is_some() {
+                    return found;
+                }
             }
         }
         // the common case: an import already holds the span
@@ -1042,6 +1072,34 @@ mod tests {
         assert_eq!(m.reach(near), 0x2000);
         table::release(a).unwrap();
         m.sync();
+    }
+
+    #[test]
+    fn a_root_descriptor_in_the_pool_asks_what_is_held_then_the_run_then_the_span() {
+        const M: usize = 1 << 20;
+        // what is asked, when `ok` is the only request that succeeds
+        let asked = |span: usize, run: usize, ok: Option<Ask>| {
+            let mut asked = Vec::new();
+            let got = pool_root(span, run, |a| {
+                asked.push(a);
+                (Some(a) == ok).then_some(a)
+            });
+            assert_eq!(got, ok);
+            asked
+        };
+        // an import holding enough: nothing grows
+        let held = Ask::Held(4 * M);
+        assert_eq!(asked(M, 8 * M, Some(held)), [held]);
+        // else the run
+        let whole = Ask::Import(8 * M);
+        assert_eq!(asked(M, 8 * M, Some(whole)), [held, whole]);
+        // the run cannot be imported: the span, then the paths outside the pool
+        let part = Ask::Import(M);
+        assert_eq!(asked(M, 8 * M, Some(part)), [held, whole, part]);
+        assert_eq!(asked(M, 8 * M, None), [held, whole, part]);
+        // a run shorter than the span is asked as it is, once
+        let short = [Ask::Held(M / 2), Ask::Import(M / 2)];
+        assert_eq!(asked(M, M / 2, None), short);
     }
 
     #[test]
