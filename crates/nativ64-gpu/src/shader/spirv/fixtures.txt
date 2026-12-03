@@ -2070,5 +2070,8 @@ c202027e	v_mov_b32 v1, 0xfffffffe
 0103067e	v_mov_b32 v3, v1
 8302087e	v_mov_b32 v4, 3
 84020a7e	v_mov_b32 v5, 4
+140061d701020102	v_writelane_b32 v20, s1, 1
+010060d714030102	v_readlane_b32 s1, v20, 1
+0a0060d714010102	v_readlane_b32 s10, v20, 0
 04ff0a87ffff0000	s_and_b32 s10, s4, 0xffff
 04ff0a87ffffffff	s_and_b32 s10, s4, 0xffffffff

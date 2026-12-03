@@ -5885,11 +5885,40 @@ pub(crate) mod stage {
         pre.extend(["v_writelane_b32 v20, s0, 0", "v_readlane_b32 s0, v20, 0"]);
         let t = translate_full(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])), None);
         assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
-        // a slot that also holds a word of user data: the spill reads the word as a number
-        pre.insert(6, "v_writelane_b32 v20, s8, 0");
+        // a slot that also holds a word of user data on another path: the read joins both
+        // and reads the word as a number
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre.extend([
+            "v_writelane_b32 v20, s0, 0",
+            "s_cmp_eq_u32 s8, 0",
+            "s_cbranch_scc0 2",
+            "v_writelane_b32 v20, s8, 0",
+            "v_readlane_b32 s0, v20, 0",
+        ]);
         let (chunk, op) = refused(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
+    fn a_spill_lane_reused_for_a_number_after_the_descriptor_is_read_back_is_no_number_read() {
+        // Only the writes that reach a read count: the lane rewritten with a number after
+        // the descriptor came back is read as that number, not as the descriptor's word.
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre.extend([
+            "v_writelane_b32 v20, s0, 0",
+            "v_writelane_b32 v20, s1, 1",
+            "v_readlane_b32 s0, v20, 0",
+            "v_readlane_b32 s1, v20, 1",
+        ]);
+        let then = [
+            SAMPLE_2D,
+            "v_writelane_b32 v20, s8, 0",
+            "v_readlane_b32 s10, v20, 0",
+            "v_mov_b32 v4, s10",
+        ];
+        let t = translate_full(&ps_tables(&ps_after(&pre, &then)), None);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
     }
 
     #[test]

@@ -422,8 +422,7 @@ fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
 fn descriptor_roles(
     f: &Func,
     lanes: &HashMap<usize, LaneUse>,
-    slot_writes: &HashMap<(u16, u8), Vec<Src>>,
-    slot_reads: &[(Val, (u16, u8))],
+    slot_flow: &HashMap<Val, Vec<Src>>,
 ) -> HashMap<Val, u32> {
     let mut roles = HashMap::<Val, u32>::default();
     let mut stack = Vec::new();
@@ -451,7 +450,6 @@ fn descriptor_roles(
             }
         }
     }
-    let reads: HashMap<_, _> = slot_reads.iter().copied().collect();
     while let Some((v, role)) = stack.pop() {
         let bits = roles.entry(v).or_default();
         if *bits & role == role {
@@ -463,7 +461,7 @@ fn descriptor_roles(
                 stack.push((v, role));
             }
         };
-        if let Some(writes) = reads.get(&v).and_then(|slot| slot_writes.get(slot)) {
+        if let Some(writes) = slot_flow.get(&v) {
             writes.iter().copied().for_each(&mut push);
             continue;
         }
@@ -496,6 +494,75 @@ fn descriptor_width(n: usize) -> usize {
     } else {
         n
     }
+}
+
+/// For each spill-slot read (keyed by its destination), the writes of its slot that reach
+/// it: walking back from the read through its block and then the predecessors until every
+/// path meets a write of the slot. A path that reaches the entry without one cannot be
+/// decided, so the read takes every write of the slot, as a flow-insensitive scan would.
+fn slot_flow(f: &Func, lanes: &HashMap<usize, LaneUse>) -> HashMap<Val, Vec<Src>> {
+    type Slot = (u16, u8);
+    // Per block, in order: a write (`Some(src)`) or a read (with its destination) of each slot.
+    type Event = (usize, Slot, Option<Src>, Option<Val>);
+    let mut events: Vec<Vec<Event>> = vec![Vec::new(); f.blocks.len()];
+    let mut all: HashMap<Slot, Vec<Src>> = HashMap::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            match lanes.get(&i.instr.at) {
+                Some(&LaneUse::SlotWrite { vgpr, lane }) => {
+                    if let Some(&s) = i.srcs.first().and_then(|s| s.first()) {
+                        all.entry((vgpr, lane)).or_default().push(s);
+                        events[b].push((k, (vgpr, lane), Some(s), None));
+                    }
+                }
+                Some(&LaneUse::SlotRead { vgpr, lane }) => {
+                    if let Some(d) = i.dsts.first() {
+                        events[b].push((k, (vgpr, lane), None, Some(d.1)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let last_write = |b: usize, slot: Slot, before: usize| {
+        events[b]
+            .iter()
+            .rev()
+            .find(|e| e.0 < before && e.1 == slot && e.2.is_some())
+            .and_then(|e| e.2)
+    };
+    let mut out = HashMap::default();
+    for (b, evs) in events.iter().enumerate() {
+        for &(k, slot, _, dst) in evs {
+            let Some(dst) = dst else { continue };
+            let mut found = Vec::new();
+            let mut undecided = false;
+            if let Some(s) = last_write(b, slot, k) {
+                found.push(s);
+            } else {
+                let mut seen = HashSet::default();
+                let mut work: Vec<usize> = f.blocks[b].preds.clone();
+                undecided = f.blocks[b].preds.is_empty() || b == f.entry;
+                while let Some(p) = work.pop() {
+                    if !seen.insert(p) {
+                        continue;
+                    }
+                    if let Some(s) = last_write(p, slot, usize::MAX) {
+                        found.push(s);
+                    } else {
+                        undecided |= p == f.entry || f.blocks[p].preds.is_empty();
+                        work.extend(f.blocks[p].preds.iter().copied());
+                    }
+                }
+            }
+            if undecided || found.is_empty() {
+                found = all.get(&slot).cloned().unwrap_or_default();
+            }
+            found.dedup();
+            out.insert(dst, found);
+        }
+    }
+    out
 }
 
 /// Bits backed by the view record, not by the opaque heap tag/index. Layout facts:
@@ -612,8 +679,7 @@ fn numeric_demand(
     f: &Func,
     loaded: &HashSet<Val>,
     lanes: &HashMap<usize, LaneUse>,
-    slot_writes: &HashMap<(u16, u8), Vec<Src>>,
-    slot_reads: &[(Val, (u16, u8))],
+    slot_flow: &HashMap<Val, Vec<Src>>,
     image_words: &HashMap<Val, u32>,
     constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
@@ -711,11 +777,9 @@ fn numeric_demand(
                 next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX)));
             }
         }
-        for (dst, slot) in slot_reads {
+        for (dst, writes) in slot_flow {
             let mask = demand.get(dst).copied().unwrap_or(0);
-            if let Some(writes) = slot_writes.get(slot) {
-                next.extend(writes.iter().map(|s| (*s, mask)));
-            }
+            next.extend(writes.iter().map(|s| (*s, mask)));
         }
         for (s, mask) in next {
             if mask == 0 {
@@ -823,25 +887,9 @@ pub(in crate::shader::spirv) fn analyze(
         a.memory_addresses = reads_memory_addresses(f, &a, code);
         return Ok(a);
     }
-    // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
-    // every write of which is a loaded descriptor dword passes it on like a copy.
-    let mut slot_writes: HashMap<(u16, u8), Vec<Src>> = HashMap::default();
-    let mut slot_reads: Vec<(Val, (u16, u8))> = Vec::new();
-    for i in f.blocks.iter().flat_map(|blk| &blk.insts) {
-        match lanes.get(&i.instr.at) {
-            Some(&LaneUse::SlotWrite { vgpr, lane }) => {
-                if let Some(&s) = i.srcs.first().and_then(|s| s.first()) {
-                    slot_writes.entry((vgpr, lane)).or_default().push(s);
-                }
-            }
-            Some(&LaneUse::SlotRead { vgpr, lane }) => {
-                if let Some(d) = i.dsts.first() {
-                    slot_reads.push((d.1, (vgpr, lane)));
-                }
-            }
-            _ => {}
-        }
-    }
+    // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a read
+    // passes on the writes of its slot that reach it, like a copy.
+    let slot_flow = slot_flow(f, lanes);
     let mut flow: HashMap<Val, Vec<Src>> = HashMap::default();
     for blk in &f.blocks {
         for p in &blk.phis {
@@ -859,12 +907,12 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
-    for (dst, slot) in &slot_reads {
-        if let Some(writes) = slot_writes.get(slot).filter(|w| !w.is_empty()) {
+    for (dst, writes) in &slot_flow {
+        if !writes.is_empty() {
             flow.insert(*dst, writes.clone());
         }
     }
-    let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
+    let roles = descriptor_roles(f, lanes, &slot_flow);
     // The words of the image and sampler descriptors, and the copies and joins of only such
     // words, with the bits a view record gives.
     let mut image_words: HashMap<Val, u32> = HashMap::default();
@@ -939,15 +987,7 @@ pub(in crate::shader::spirv) fn analyze(
     let mut seeds = a.loaded.clone();
     let demand = loop {
         a.loaded = index_closure(&seeds, &flow);
-        let demand = numeric_demand(
-            f,
-            &a.loaded,
-            lanes,
-            &slot_writes,
-            &slot_reads,
-            &image_words,
-            &constants,
-        );
+        let demand = numeric_demand(f, &a.loaded, lanes, &slot_flow, &image_words, &constants);
         let mut grew = false;
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {
