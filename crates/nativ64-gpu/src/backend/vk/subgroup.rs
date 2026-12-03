@@ -110,21 +110,26 @@ impl Subgroups {
             && size.is_power_of_two()
     }
 
-    /// Full subgroup32 is a shader contract, never an assumption about the default size.
-    pub(crate) fn full_wave32_size(&self) -> Result<u32, String> {
+    /// Full subgroups of `width` (the console wave) are a shader contract, never an
+    /// assumption about the default size. The size to request, 0 for the default.
+    pub(crate) fn full_size(&self, width: u32) -> Result<u32, String> {
         if !self.max_reconvergence {
-            return Err("wave32 rank requires shaderMaximalReconvergence".into());
+            return Err(format!(
+                "wave{width} rank requires shaderMaximalReconvergence"
+            ));
         }
         if !self.full_compute {
-            return Err("wave32 rank requires computeFullSubgroups".into());
+            return Err(format!("wave{width} rank requires computeFullSubgroups"));
         }
-        if self.can_require(vk::ShaderStageFlags::COMPUTE, 32) {
-            return Ok(32);
+        if self.can_require(vk::ShaderStageFlags::COMPUTE, width) {
+            return Ok(width);
         }
-        if self.size == 32 {
+        if self.size == width {
             return Ok(0);
         }
-        Err("wave32 rank requires full subgroups of 32".into())
+        Err(format!(
+            "wave{width} rank requires full subgroups of {width}"
+        ))
     }
 
     /// The first requirement the device does not meet.
@@ -244,18 +249,18 @@ mod tests {
     #[test]
     fn full_wave32_contract_requires_the_enabled_feature_and_exact_width() {
         let mut s = all();
-        assert_eq!(s.full_wave32_size().unwrap(), 0);
+        assert_eq!(s.full_size(32).unwrap(), 0);
         s.full_compute = false;
-        assert!(s.full_wave32_size().is_err());
+        assert!(s.full_size(32).is_err());
         s.full_compute = true;
         s.max_reconvergence = false;
-        assert!(s.full_wave32_size().is_err());
+        assert!(s.full_size(32).is_err());
         s.max_reconvergence = true;
         s.size = 64;
-        assert!(s.full_wave32_size().is_err());
+        assert!(s.full_size(32).is_err());
         s.sizes = (32, 64);
         s.sized_stages = vk::ShaderStageFlags::COMPUTE;
-        assert_eq!(s.full_wave32_size().unwrap(), 32);
+        assert_eq!(s.full_size(32).unwrap(), 32);
     }
 
     #[test]

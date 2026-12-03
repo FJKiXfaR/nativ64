@@ -696,7 +696,12 @@ fn interp_wave(
                                 .position(|b| *b)
                                 .map_or(u32::MAX, |p| p as u32),
                             LaneUse::Rank => {
-                                vals[n].wrapping_add((g0..n).filter(|&k| bits[k]).count() as u32)
+                                // wave64: the low count sees lanes 0..32, the high one 32..64
+                                let hi = i.instr.name() == "v_mbcnt_hi_u32_b32";
+                                let half = |k: usize| f.wave32 || (k - g0 >= 32) == hi;
+                                vals[n].wrapping_add(
+                                    (g0..n).filter(|&k| bits[k] && half(k)).count() as u32,
+                                )
                             }
                             _ => {
                                 // the lane operand is a host lane of the group
@@ -7792,7 +7797,7 @@ pub(crate) mod stage {
             let p = cs_blob(&lines, &spec);
             let t = io::translate_stage(&p, &[], None, 32).unwrap();
             validate(&t.words);
-            assert!(t.full_subgroups);
+            assert_eq!(t.full_subgroups, 32);
             assert_eq!(
                 count(&t.words, BUILT_IN, &[spirv::BuiltIn::SubgroupId as u32]),
                 1
@@ -7823,10 +7828,11 @@ pub(crate) mod stage {
             spec.flags |= 0x20;
             assert!(io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).is_err());
         }
-        assert!(
-            !io::translate_stage(&cs_wave32_ids(), &[], None, 32)
+        assert_eq!(
+            io::translate_stage(&cs_wave32_ids(), &[], None, 32)
                 .unwrap()
-                .full_subgroups
+                .full_subgroups,
+            0
         );
     }
 

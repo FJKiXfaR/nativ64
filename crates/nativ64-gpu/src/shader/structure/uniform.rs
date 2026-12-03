@@ -137,18 +137,56 @@ fn mask_operand(m: &Masks, inst: &Inst, k: usize) -> bool {
             .all(|s| is_mask(s) || matches!(s, Src::Const(0) | Src::Undef))
 }
 
+/// The value `v` copies, through plain mask copies (`s_mov_b64 s[18:19], exec`): each
+/// destination dword takes the same-position dword of the source.
+fn copy_root(f: &Func, m: &Masks, mut v: Val) -> Val {
+    for _ in 0..f.vals.len() {
+        let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+            break;
+        };
+        let i = &f.blocks[block].insts[index];
+        let Some(k) = i.dsts.iter().position(|&(_, x)| x == v) else {
+            break;
+        };
+        let moved = super::mask_op_of(i).is_some_and(|op| op.copy) || i.instr.name() == "s_mov_b64";
+        if !moved || i.instr.enc != Enc::Sop1 {
+            break;
+        }
+        match i.srcs.first().and_then(|d| d.get(k)) {
+            Some(Src::Val(x)) if m.is_mask(*x) => v = *x,
+            _ => break,
+        }
+    }
+    v
+}
+
 /// A subgroup ballot represents the current EXEC only. The stage gate supplies a logical
 /// invocation layout in which every console wave is a full subgroup in console lane order.
+/// A wave32 count reads EXEC (or a copy) in `v_mbcnt_lo`; a wave64 count reads its low dword
+/// in `v_mbcnt_lo` and its high dword in `v_mbcnt_hi`, each with a numeric accumulator.
 pub(super) fn rank_use(f: &Func, m: &Masks, inst: &Inst) -> Option<LaneUse> {
     let i = &inst.instr;
-    let exec = inst.imps.iter().find(|(r, _)| *r == Reg::ExecLo)?.1;
-    (f.wave32
-        && i.name() == "v_mbcnt_lo_u32_b32"
-        && i.sdwa.is_none()
-        && i.dpp.is_none()
-        && i.mods == Default::default()
-        && inst.srcs.first().map(Vec::as_slice) == Some(&[exec])
-        && matches!(exec, Src::Val(v) if m.is_mask(v))
+    let name = i.name();
+    let hi = name == "v_mbcnt_hi_u32_b32";
+    if !(name == "v_mbcnt_lo_u32_b32" || (hi && !f.wave32))
+        || i.sdwa.is_some()
+        || i.dpp.is_some()
+        || i.mods != Default::default()
+    {
+        return None;
+    }
+    let exec = inst
+        .imps
+        .iter()
+        .find(|(r, _)| *r == if hi { Reg::ExecHi } else { Reg::ExecLo })?
+        .1;
+    let (Some([Src::Val(word)]), Src::Val(exec)) = (inst.srcs.first().map(Vec::as_slice), exec)
+    else {
+        return None;
+    };
+    (m.is_mask(exec)
+        && m.is_mask(*word)
+        && copy_root(f, m, *word) == exec
         && !mask_operand(m, inst, 1))
     .then_some(LaneUse::Rank)
 }

@@ -1329,10 +1329,19 @@ fn build_compute(
                     required = 32;
                     super::tcache::translate_stage(bytes, &cs, 32, gpu.host())?
                 }
+                // a wave64 count of EXEC needs full subgroups of 64 when the host defaults narrower
+                Err(e)
+                    if host != 64
+                        && e.contains("a wave64 program with a rank in a mask")
+                        && gpu.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 64) =>
+                {
+                    required = 64;
+                    super::tcache::translate_stage(bytes, &cs, 64, gpu.host())?
+                }
                 t => t?,
             };
-            if t.full_subgroups {
-                required = gpu.subgroups.full_wave32_size()?;
+            if t.full_subgroups != 0 {
+                required = gpu.subgroups.full_size(t.full_subgroups)?;
                 full_subgroups = true;
             }
             if t.memory_addresses {

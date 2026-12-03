@@ -787,7 +787,7 @@ pub fn translate_io(
         images: flags.0,
         storage_images: flags.2,
         memory_addresses: flags.1,
-        full_subgroups: s.masks.lanes.values().any(|u| *u == LaneUse::Rank),
+        full_subgroups: rank_width(f, s),
     })
 }
 
@@ -799,6 +799,17 @@ type Built = (
     (bool, bool, bool),
 );
 
+/// The full-subgroup width a stage using `LaneUse::Rank` needs (its console wave), else 0.
+pub fn rank_width(f: &Func, s: &Structured) -> u32 {
+    if !s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+        0
+    } else if f.wave32 {
+        32
+    } else {
+        64
+    }
+}
+
 fn build<'a>(
     f: &'a Func,
     s: &'a Structured,
@@ -806,14 +817,15 @@ fn build<'a>(
     lanes: Option<u32>,
     host: Host,
 ) -> Result<Built, SpirvError> {
-    if s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+    if rank_width(f, s) != 0 {
+        let width = rank_width(f, s);
         let full = match io {
-            Some(StageIo::Compute(c)) => c.group[0] % 32 == 0,
-            None => lanes.is_some_and(|n| n % 32 == 0),
+            Some(StageIo::Compute(c)) => c.group[0] % width == 0,
+            None => lanes.is_some_and(|n| n % width == 0),
             _ => false,
         };
         if !full {
-            return bad("a wave32 rank without full compute subgroups");
+            return bad("a rank without full compute subgroups");
         }
     }
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
@@ -1488,6 +1500,20 @@ impl Tr<'_> {
                             Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
                             Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
                             _ => {
+                                // Wave64: the low count sees only the low 32 lanes, the high
+                                // count only the high 32 (the host subgroup is the console
+                                // wave, so its lane id is the console lane).
+                                let bit = if self.f.wave32 {
+                                    bit
+                                } else {
+                                    let (id, k32) = (self.subgroup_id(), self.g.k(32));
+                                    let half = if i.instr.name() == "v_mbcnt_hi_u32_b32" {
+                                        self.g.icmp(ICmp::UGe, id, k32)
+                                    } else {
+                                        self.g.icmp(ICmp::ULt, id, k32)
+                                    };
+                                    self.g.band(bit, half)
+                                };
                                 let (Some(x), rank) = (dword(&srcs, 1), self.g.ballot_rank(bit))
                                 else {
                                     return bad("a mask count that does not start from a dword");

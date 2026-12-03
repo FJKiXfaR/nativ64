@@ -1935,3 +1935,10 @@ fbff89bf	s_cbranch_execnz -5
 010065d76a500102	v_mbcnt_lo_u32_b32 v1, vcc_lo, 40
 0105044a	v_add_nc_u32_e32 v2, v1, v2
 046a8487	[w64] s_and_b64 s[4:5], s[4:5], vcc
+
+# MBCNT of a copied wave64 EXEC (rank fallback): LLVM gfx1013, wavefrontsize64.
+010065d712000002	[w64] v_mbcnt_lo_u32_b32 v1, s18, s0
+010066d713020202	[w64] v_mbcnt_hi_u32_b32 v1, s19, v1
+010066d712000102	[w64] v_mbcnt_hi_u32_b32 v1, s18, 0
+010065d704000102	[w64] v_mbcnt_lo_u32_b32 v1, s4, 0
+050066d7c10a0202	[w64] v_mbcnt_hi_u32_b32 v5, -1, v5

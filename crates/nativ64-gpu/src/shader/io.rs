@@ -810,12 +810,14 @@ pub fn refuse_wave(
         .lanes
         .values()
         .any(|u| *u == structure::LaneUse::Rank)
-        && (host_composed || subgroup_size != 32)
+        && (host_composed || subgroup_size != if func.wave32 { 32 } else { 64 })
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
-            op: "a wave32 program with a rank in a mask requires full compute subgroups of 32"
-                .into(),
+            op: format!(
+                "a wave{} program with a rank in a mask requires full compute subgroups of {0}",
+                if func.wave32 { 32 } else { 64 }
+            ),
         }));
     }
     let console = if host_composed {
@@ -869,11 +871,11 @@ pub fn refuse_stage_wave(
         .lanes
         .values()
         .any(|u| *u == structure::LaneUse::Rank)
-        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % 32 == 0)
+        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % if func.wave32 { 32 } else { 64 } == 0)
     {
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
-            op: "a wave32 rank needs full compute subgroups with local size X divisible by 32"
+            op: "a rank needs full compute subgroups with local size X divisible by the wave"
                 .into(),
         }));
     }
