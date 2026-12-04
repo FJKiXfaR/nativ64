@@ -1403,6 +1403,9 @@ pub(in crate::shader::spirv) struct Res {
     sampler_cmp_array: Option<u32>,
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
+    /// The same binding with an unsigned (`false`) or signed (`true`) integer sampled type, by
+    /// image dimension: the views of integer formats.
+    int_images: BTreeMap<(u8, bool), (u32, u32)>,
     /// The same binding seen as `R32ui` images for the atomics, by image dimension.
     atomic_images: BTreeMap<u8, (u32, u32)>,
     /// The same, binding 3's `R64ui` views, for the 64-bit atomics.
@@ -1422,6 +1425,8 @@ pub(in crate::shader::spirv) struct Res {
     tmp_hi: Option<u32>,
     /// One vec4 result shared by image loads with run-time binding selection.
     tmp_image: Option<u32>,
+    /// The same for the storage reads chosen by the view's numeric class.
+    tmp_storage: Option<u32>,
     /// The shared typed-load decode functions, by `d16`.
     decoders: [Option<u32>; 2],
     /// The shared typed-load site functions, by `d16`.
@@ -1435,6 +1440,7 @@ impl Res {
         (
             !self.textures.is_empty()
                 || !self.images.is_empty()
+                || !self.int_images.is_empty()
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty()
                 || self.sampler_array.is_some()
@@ -1442,6 +1448,7 @@ impl Res {
                 || !self.samplers.is_empty(),
             self.analysis.memory_addresses,
             !self.images.is_empty()
+                || !self.int_images.is_empty()
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty(),
         )
@@ -1456,6 +1463,7 @@ impl Res {
             sampler_array: None,
             sampler_cmp_array: None,
             images: BTreeMap::new(),
+            int_images: BTreeMap::new(),
             atomic_images: BTreeMap::new(),
             atomic64_images: BTreeMap::new(),
             lds: None,
@@ -1466,6 +1474,7 @@ impl Res {
             tmp: None,
             tmp_hi: None,
             tmp_image: None,
+            tmp_storage: None,
             decoders: [None; 2],
             sites: [None; 2],
         }
@@ -4005,7 +4014,23 @@ impl<'a> Tr<'a> {
     /// The array of storage images of this dimension (set 0, binding 1): the sampled type
     /// `f32`, no format (`StorageImageReadWithoutFormat` / `WriteWithoutFormat`).
     fn storage_array(&mut self, dim: u8) -> (u32, u32) {
-        if let Some(&t) = self.res().images.get(&dim) {
+        self.storage_array_of(dim, Class::Float)
+    }
+
+    /// `storage_array` with the sampled type of this numeric class: an integer view is read
+    /// and written only through an integer sampled type of its signedness (Vulkan's numeric
+    /// format match), the views of all classes sharing binding 1.
+    fn storage_array_of(&mut self, dim: u8, class: Class) -> (u32, u32) {
+        let signed = match class {
+            Class::Float => None,
+            Class::Uint => Some(false),
+            Class::Sint => Some(true),
+        };
+        let cached = match signed {
+            None => self.res().images.get(&dim).copied(),
+            Some(s) => self.res().int_images.get(&(dim, s)).copied(),
+        };
+        if let Some(t) = cached {
             return t;
         }
         let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
@@ -4018,21 +4043,117 @@ impl<'a> Tr<'a> {
         ] {
             self.g.m.capability(cap);
         }
-        let tf = self.g.t_f32();
+        let ts = self.scalar(class);
         // sampled 2 (storage), format Unknown
         let img = self
             .g
             .m
-            .global(Op::TypeImage, None, &[tf, d, 0, arrayed, 0, 2, 0]);
+            .global(Op::TypeImage, None, &[ts, d, 0, arrayed, 0, 2, 0]);
         let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
         let var = self.global(StorageClass::UniformConstant, arr);
         self.g
             .m
             .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
         self.g.m.decorate(var, Decoration::Binding, &[BIND_STORAGE]);
-        self.g.m.name(var, &format!("images_dim{dim}"));
-        self.res().images.insert(dim, (var, img));
+        match signed {
+            None => {
+                self.g.m.name(var, &format!("images_dim{dim}"));
+                self.res().images.insert(dim, (var, img));
+            }
+            Some(s) => {
+                let n = if s { "iimages" } else { "uimages" };
+                self.g.m.name(var, &format!("{n}_dim{dim}"));
+                self.res().int_images.insert((dim, s), (var, img));
+            }
+        }
         (var, img)
+    }
+
+    /// The numeric class of the storage view registry `index` names (word 6 of its record,
+    /// `bindless::STORAGE_CLASS_AT`): 0 float, 1 unsigned, 2 signed integer. Loaded only
+    /// when `active` (else 0).
+    fn storage_class(&mut self, index: u32, active: Option<u32>) -> R<u32> {
+        let rec = self.record(index);
+        let off = self.k64(24);
+        let at = self.add64(rec, off);
+        match active {
+            Some(a) => self.guarded_load(at, a),
+            None => Ok(self.bda_u32(at)),
+        }
+    }
+
+    /// The classes a storage access branches on, with their record value.
+    const STORAGE_CLASSES: [(u32, Class); 3] =
+        [(0, Class::Float), (1, Class::Uint), (2, Class::Sint)];
+
+    /// Write the four dwords `bits` to texel `coord` of the storage view at `index` through
+    /// the alias of its numeric class: the dwords are the texel's bits in every class (an
+    /// image instruction carries no type, the view's format interprets them).
+    fn storage_write(&mut self, dim: u8, index: u32, coord: u32, bits: &[u32]) -> R<()> {
+        let class = self.storage_class(index, None)?;
+        let tb = self.g.t_bool();
+        for (value, cls) in Self::STORAGE_CLASSES {
+            let k = self.g.k(value);
+            let is = self.g.op(Op::IEqual, tb, &[class, k]);
+            self.guarded(Some(is), |t| {
+                let chans: Vec<u32> = match cls {
+                    Class::Float => bits.iter().map(|&b| t.g.as_f32(b)).collect(),
+                    Class::Uint => bits.to_vec(),
+                    Class::Sint => {
+                        let ti = t.scalar(Class::Sint);
+                        bits.iter()
+                            .map(|&b| t.g.op(Op::Bitcast, ti, &[b]))
+                            .collect()
+                    }
+                };
+                let v4 = t.vec4(cls);
+                let texel = t.g.op(Op::CompositeConstruct, v4, &chans);
+                let (var, img) = t.storage_array_of(dim, cls);
+                let image = t.image_element(var, img, index);
+                t.g.op0(Op::ImageWrite, &[image, coord, texel]);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Read texel `coord` of the storage view at `index` through the alias of its numeric
+    /// class, as a float vector holding the texel's bits (an integer read is bit-cast).
+    /// `active`: the lanes whose record may be read (None: all).
+    fn storage_read(&mut self, dim: u8, index: u32, coord: u32, active: Option<u32>) -> R<u32> {
+        let class = self.storage_class(index, active)?;
+        let v4 = self.vec4(Class::Float);
+        let tmp = if let Some(tmp) = self.res().tmp_storage {
+            tmp
+        } else {
+            let ptr = self.g.t_ptr(StorageClass::Function, v4);
+            let tmp = self.g.m.id();
+            self.g.local(ptr, tmp, None);
+            self.res().tmp_storage = Some(tmp);
+            tmp
+        };
+        let zero = self.g.m.global(Op::ConstantNull, Some(v4), &[]);
+        self.g.store(tmp, zero);
+        let tb = self.g.t_bool();
+        for (value, cls) in Self::STORAGE_CLASSES {
+            let k = self.g.k(value);
+            let is = self.g.op(Op::IEqual, tb, &[class, k]);
+            let is = self.and(is, active);
+            self.guarded(Some(is), |t| {
+                let (var, img) = t.storage_array_of(dim, cls);
+                let image = t.image_element(var, img, index);
+                let tv = t.vec4(cls);
+                let texel = t.g.op(Op::ImageRead, tv, &[image, coord]);
+                let texel = if cls == Class::Float {
+                    texel
+                } else {
+                    t.g.op(Op::Bitcast, v4, &[texel])
+                };
+                t.g.store(tmp, texel);
+                Ok(())
+            })?;
+        }
+        Ok(self.g.load(v4, tmp))
     }
 
     /// The table slot an image descriptor was loaded from and its kind (0 an SRV, 3 a UAV), when
@@ -4226,12 +4347,10 @@ impl<'a> Tr<'a> {
             if c.srcs[0].len() != 4 {
                 return bad("an image store whose data is not four dwords");
             }
-            let mut chans = Vec::new();
+            let mut bits = Vec::new();
             for &d in &c.srcs[0] {
-                let bits = self.bits_of(d);
-                chans.push(self.g.as_f32(bits));
+                bits.push(self.bits_of(d));
             }
-            let texel = self.g.op(Op::CompositeConstruct, v4, &chans);
             let active = if let Some(tag) = runtime_kind {
                 let tb = self.g.t_bool();
                 let three = self.g.k(3);
@@ -4240,12 +4359,7 @@ impl<'a> Tr<'a> {
             } else {
                 c.active
             };
-            self.guarded(active, |t| {
-                let (var, img) = t.storage_array(dim);
-                let image = t.image_element(var, img, index);
-                t.g.op0(Op::ImageWrite, &[image, coord, texel]);
-                Ok(())
-            })?;
+            self.guarded(active, |t| t.storage_write(dim, index, coord, &bits))?;
             return Ok(Some(Vec::new()));
         }
         let lod = if mip {
@@ -4279,14 +4393,14 @@ impl<'a> Tr<'a> {
                 }
                 let active = self.and(matches, c.active);
                 self.guarded(Some(active), |t| {
-                    let texel = t.image_read_at(dim, index, coord, storage, lod);
+                    let texel = t.image_read_at(dim, index, coord, storage, lod, None)?;
                     t.g.store(tmp, texel);
                     Ok(())
                 })?;
             }
             self.g.load(v4, tmp)
         } else {
-            self.image_read_at(dim, index, coord, kind == Some(3), lod)
+            self.image_read_at(dim, index, coord, kind == Some(3), lod, c.active)?
         };
         let mut vals = Vec::new();
         for ch in (0..4).filter(|ch| m.dmask >> ch & 1 != 0) {
@@ -4342,20 +4456,24 @@ impl<'a> Tr<'a> {
 
     /// Fetch through the sampled binding or read through the storage binding. Keep the
     /// descriptor load inside the selected branch: the other binding may have no image.
-    fn image_read_at(&mut self, dim: u8, index: u32, coord: u32, storage: bool, lod: u32) -> u32 {
-        let (var, img) = if storage {
-            self.storage_array(dim)
-        } else {
-            self.texture_array(dim)
-        };
+    /// `active`: the lanes whose view record a storage read may load (None: all).
+    fn image_read_at(
+        &mut self,
+        dim: u8,
+        index: u32,
+        coord: u32,
+        storage: bool,
+        lod: u32,
+        active: Option<u32>,
+    ) -> R<u32> {
+        if storage {
+            return self.storage_read(dim, index, coord, active);
+        }
+        let (var, img) = self.texture_array(dim);
         let image = self.image_element(var, img, index);
         let v4 = self.vec4(Class::Float);
-        if storage {
-            self.g.op(Op::ImageRead, v4, &[image, coord])
-        } else {
-            // ImageOperands Lod
-            self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod])
-        }
+        // ImageOperands Lod
+        Ok(self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod]))
     }
 
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {

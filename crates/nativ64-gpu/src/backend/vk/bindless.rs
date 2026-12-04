@@ -500,7 +500,33 @@ fn image_record(view: &View) -> Option<[u8; RECORD]> {
     for (k, w) in [kind, format].into_iter().chain(words).enumerate() {
         r[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
     }
+    if kind == 3 {
+        // the numeric class of the storage view, which picks the sampled type programs read
+        // and write it with (an image instruction carries no number format: the view does)
+        let class = match crate::shader::io::dxgi_class(view_format(view)?) {
+            crate::shader::io::Class::Float => 0u32,
+            crate::shader::io::Class::Uint => 1,
+            crate::shader::io::Class::Sint => 2,
+        };
+        r[STORAGE_CLASS_AT..STORAGE_CLASS_AT + 4].copy_from_slice(&class.to_le_bytes());
+    }
     Some(r)
+}
+
+/// Where a storage record (kind 3) keeps the numeric class of its view: 0 float (also UNORM,
+/// SNORM), 1 unsigned integer, 2 signed integer (`shader::spirv` `storage_class`).
+pub const STORAGE_CLASS_AT: usize = 24;
+
+/// The DXGI format of a texture view: its own, or its resource's when the view gives none.
+fn view_format(view: &View) -> Option<u32> {
+    let (rd, format) = match view {
+        View::Shader(res, desc) | View::Unordered(res, _, desc) => {
+            (info_of_checked(*res as *mut _)?.0, desc.map_or(0, |w| w[0]))
+        }
+        View::Placed(_, rd, vd) => (placed_desc(rd), if vd[1] != 0 { vd[0] } else { 0 }),
+        _ => return None,
+    };
+    Some(if format != 0 { format } else { rd.format })
 }
 
 /// `(dxgi format, image descriptor words 1 to 4)` of a 1D, 2D, 3D or cube
@@ -1235,6 +1261,28 @@ mod tests {
         ] {
             assert_eq!(image_record(&view), None);
         }
+    }
+
+    #[test]
+    fn storage_records_carry_the_numeric_class_of_their_view() {
+        // R8G8B8A8_UNORM (28): a float view unless the view names an integer format
+        let res = texture_with(8, 4, 1);
+        let class = |desc: Option<[u32; 10]>| {
+            u32_at(
+                &image_record(&View::Unordered(res, 0, desc)).unwrap(),
+                STORAGE_CLASS_AT,
+            )
+        };
+        let uav = |format: u32| Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(class(None), 0);
+        assert_eq!(class(uav(0)), 0); // format 0: the resource's
+        assert_eq!(class(uav(30)), 1); // R8G8B8A8_UINT
+        assert_eq!(class(uav(62)), 1); // R8_UINT
+        assert_eq!(class(uav(64)), 2); // R8_SINT
+        assert_eq!(class(uav(41)), 0); // R32_FLOAT
+                                       // a sampled record does not carry it
+        let sampled = image_record(&View::Shader(res, uav(62))).unwrap();
+        assert_eq!(u32_at(&sampled, STORAGE_CLASS_AT), 0);
     }
 
     fn layered(dimension: u32, depth_or_array_size: u16, mips: u16) -> usize {

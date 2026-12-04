@@ -400,6 +400,19 @@ pub struct StageImage {
     /// `R32G32_UINT` (two dwords a texel, `texels` holds their bits) and, for a storage image,
     /// its `R64_UINT` view at the same index of binding 3.
     pub wide: bool,
+    /// Another format of the image and its view (`texels` then holds the texels' bytes, four
+    /// to an `f32`); its numeric class goes to the view record as the backend writes it.
+    pub format: Option<vk::Format>,
+}
+
+impl StageImage {
+    fn format(&self) -> vk::Format {
+        self.format.unwrap_or(if self.wide {
+            vk::Format::R32G32_UINT
+        } else {
+            vk::Format::R32G32B32A32_SFLOAT
+        })
+    }
 }
 
 type HostBuffer = (vk::Buffer, vk::DeviceMemory, *mut u8);
@@ -502,10 +515,15 @@ impl Gpu {
             put64(384, base + 768);
             for image in images {
                 assert!(image.index < 8);
-                put32(
-                    768 + 32 * u64::from(image.index),
-                    if image.storage { 3 } else { 2 },
-                );
+                let record = 768 + 32 * u64::from(image.index);
+                put32(record, if image.storage { 3 } else { 2 });
+                // the numeric class of a storage view (`bindless::STORAGE_CLASS_AT`)
+                let class = match image.format() {
+                    vk::Format::R8_UINT | vk::Format::R32G32_UINT | vk::Format::R32_UINT => 1,
+                    vk::Format::R8_SINT | vk::Format::R32_SINT => 2,
+                    _ => 0,
+                };
+                put32(record + 24, class);
             }
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
@@ -606,11 +624,7 @@ impl Gpu {
                             } else {
                                 vk::ImageType::TYPE_2D
                             })
-                            .format(if im.wide {
-                                vk::Format::R32G32_UINT
-                            } else {
-                                vk::Format::R32G32B32A32_SFLOAT
-                            })
+                            .format(im.format())
                             .flags(if im.wide {
                                 vk::ImageCreateFlags::MUTABLE_FORMAT
                             } else {
@@ -657,11 +671,7 @@ impl Gpu {
                             } else {
                                 vk::ImageViewType::TYPE_2D
                             })
-                            .format(if im.wide {
-                                vk::Format::R32G32_UINT
-                            } else {
-                                vk::Format::R32G32B32A32_SFLOAT
-                            })
+                            .format(im.format())
                             .subresource_range(colour),
                         None,
                     )

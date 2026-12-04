@@ -636,10 +636,8 @@ fn storage_view_of_format(
             }
         }
     };
-    if super::format::is_integer(format) && !(wide && format == vk::Format::R32G32_UINT) {
-        log_once("an integer storage view needs an integer shader image type".into());
-        return None;
-    }
+    // an integer view is read and written through the integer-typed alias of binding 1 that
+    // the numeric class in its record selects (`bindless::STORAGE_CLASS_AT`)
     if twin.is_some() && wide {
         return None;
     }

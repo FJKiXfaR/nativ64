@@ -2606,3 +2606,5 @@ a000063a	v_xor_b32 v3, 32, v0
 058306bf	s_cmp_eq_u32 s5, 3
 f9ff84bf	s_cbranch_scc0 -7
 1d0088bf	s_cbranch_execz 29
+0801104a	v_add_nc_u32 v8, v8, v0
+081f20f000080800	image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
