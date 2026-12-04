@@ -110,6 +110,8 @@ pub struct Gen {
     /// Private invocation state, updated along the program's actual scalar control flow.
     mode: Option<u32>,
     initial_mode: u32,
+    /// The host has `shaderIntegerDotProduct`: packed byte dot products are one instruction.
+    dot4: bool,
 }
 
 impl Gen {
@@ -134,6 +136,7 @@ impl Gen {
             half_rte: false,
             mode: None,
             initial_mode: crate::shader::native::DEFAULT_MODE,
+            dot4: false,
         }
     }
 
@@ -421,6 +424,17 @@ impl Backend for Gen {
         let var = self.mode_var();
         self.store(var, mode);
     }
+    fn dot4_packed(&mut self, signed: bool, a: u32, b: u32) -> Option<u32> {
+        if !self.dot4 {
+            return None;
+        }
+        self.m.capability(Capability::DotProduct);
+        self.m.capability(Capability::DotProductInput4x8BitPacked);
+        self.m.extension("SPV_KHR_integer_dot_product");
+        let t = self.t_u32();
+        // operand 3: PackedVectorFormat4x8Bit
+        Some(self.op(if signed { Op::SDot } else { Op::UDot }, t, &[a, b, 0]))
+    }
     fn precise(&mut self, op: FBin, a: u32, b: u32) -> u32 {
         let (a, b) = (self.as_f32(a), self.as_f32(b));
         let f = self.t_f32();
@@ -472,6 +486,15 @@ impl Backend for Gen {
         };
         if let Some(o) = o {
             return self.op(o, t, &[a, b]);
+        }
+        if let IBin::SByte | IBin::UByte = op {
+            let eight = self.k(8);
+            let o = if op == IBin::SByte {
+                Op::BitFieldSExtract
+            } else {
+                Op::BitFieldUExtract
+            };
+            return self.op(o, t, &[a, b, eight]);
         }
         match op {
             IBin::UMin => self.ext(t, GL::UMin, &[a, b]),
@@ -768,6 +791,8 @@ pub struct Host {
     /// Mesh output counts from `m0` of the allocation request instead of the declared maxima
     /// (`NATIV64_MESH_ALLOC_COUNTS=1`, `emit::mesh`): the old path, kept for A/B runs.
     pub mesh_alloc_counts: bool,
+    /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
+    pub integer_dot: bool,
 }
 
 impl Default for Host {
@@ -780,6 +805,7 @@ impl Default for Host {
             resource_min_lod: true,
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
+            integer_dot: true,
         }
     }
 }
@@ -801,6 +827,17 @@ pub fn translate(f: &Func, s: &Structured) -> Result<Probe, SpirvError> {
 #[cfg(test)]
 pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Probe, SpirvError> {
     probe(f, s, Some(lanes))
+}
+
+/// The probe for a host that may lack what the default one has.
+#[cfg(test)]
+pub(crate) fn translate_on(f: &Func, s: &Structured, host: Host) -> Result<Probe, SpirvError> {
+    let (words, inputs, outputs, _, _) = build(f, s, None, None, host)?;
+    Ok(Probe {
+        words,
+        inputs,
+        outputs,
+    })
 }
 
 fn probe(f: &Func, s: &Structured, lanes: Option<u32>) -> Result<Probe, SpirvError> {
@@ -871,6 +908,7 @@ fn build<'a>(
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.initial_mode = f.mode;
+    g.dot4 = host.integer_dot;
     let (tu, tb) = (g.t_u32(), g.t_bool());
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);

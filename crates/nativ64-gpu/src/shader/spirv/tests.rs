@@ -2290,6 +2290,60 @@ const fn f(x: f32) -> u32 {
 const INF: f32 = f32::INFINITY;
 
 /// Runs a case: the program translates and validates, and every vector gives its outputs.
+/// A byte dot product is one `OpSDot`/`OpUDot` where the host has them, else one field extract
+/// per byte and operand, never a shift pair: the title's four heaviest compute programs were
+/// 800k words, a third of it these shifts and multiplies.
+#[test]
+fn dot4_uses_the_packed_dot_product_or_field_extracts() {
+    let count = |asm: &str, host: super::Host, op: u32| {
+        let fun = func(&[asm]);
+        let s = structure(&fun).unwrap();
+        let p = super::emit::translate_on(&fun, &s, host).unwrap();
+        validate(&p.words);
+        let (mut at, mut n) = (5, 0);
+        while at < p.words.len() {
+            let w = p.words[at];
+            n += usize::from((w & 0xffff) == op);
+            at += (w >> 16) as usize;
+        }
+        n
+    };
+    let with = super::Host::default();
+    let without = super::Host {
+        integer_dot: false,
+        ..with
+    };
+    for (asm, dot, ext) in [
+        (
+            "v_dot4_i32_i8 v3, v0, v1, v2",
+            spirv::Op::SDot,
+            spirv::Op::BitFieldSExtract,
+        ),
+        (
+            "v_dot4_u32_u8 v3, v0, v1, v2",
+            spirv::Op::UDot,
+            spirv::Op::BitFieldUExtract,
+        ),
+    ] {
+        assert_eq!(count(asm, with, dot as u32), 1, "{asm}");
+        assert_eq!(count(asm, with, ext as u32), 0, "{asm}");
+        assert_eq!(count(asm, without, dot as u32), 0, "{asm}");
+        assert_eq!(count(asm, without, ext as u32), 8, "{asm}");
+        assert_eq!(
+            count(asm, without, spirv::Op::ShiftLeftLogical as u32),
+            0,
+            "{asm}"
+        );
+    }
+    // the products still come out right
+    let dot: Io = Box::leak(Box::new([
+        (V0, 0x80_03_fe_01),
+        (V1, 0xff_f9_06_05),
+        (V2, 0x10),
+    ]));
+    check(&["v_dot4_i32_i8 v3, v0, v1, v2"], &[(dot, &[(V3, 116)])]);
+}
+
 fn check(asm: &[&str], vecs: &[(Io, Io)]) {
     let fun = func(asm);
     let s = structure(&fun).unwrap_or_else(|e| panic!("{asm:?}: {e}"));

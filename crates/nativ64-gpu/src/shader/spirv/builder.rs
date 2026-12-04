@@ -406,6 +406,8 @@ pub(crate) const PURE_OPS: &[Op] = &[
     Op::Phi,
     Op::BitFieldInsert,
     Op::BitFieldSExtract,
+    Op::SDot,
+    Op::UDot,
     Op::BitFieldUExtract,
     Op::BitReverse,
     Op::BitCount,
@@ -414,7 +416,14 @@ pub(crate) const PURE_OPS: &[Op] = &[
 
 /// `table[op]` is true for the opcodes of [`PURE_OPS`].
 pub(crate) fn pure_table() -> Vec<bool> {
-    let mut pure = vec![false; 512];
+    let mut pure = vec![
+        false;
+        PURE_OPS
+            .iter()
+            .map(|op| *op as usize + 1)
+            .max()
+            .unwrap_or(0)
+    ];
     for op in PURE_OPS {
         pure[*op as usize] = true;
     }

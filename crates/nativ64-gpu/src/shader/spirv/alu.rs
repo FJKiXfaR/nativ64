@@ -43,6 +43,11 @@ pub enum IBin {
     SMax,
     UMulHi,
     SMulHi,
+    /// The byte of `a` at bit offset `b` (0, 8, 16 or 24), sign extended: one field extract
+    /// where a shift pair would take two operations.
+    SByte,
+    /// The same byte, zero extended.
+    UByte,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +157,12 @@ pub trait Backend {
     fn band(&mut self, a: Self::B, b: Self::B) -> Self::B;
     fn bor(&mut self, a: Self::B, b: Self::B) -> Self::B;
     fn bxor(&mut self, a: Self::B, b: Self::B) -> Self::B;
+    /// The sum of the four products of the bytes of `a` and `b` (signed or unsigned), when the
+    /// backend has a native packed dot product: one operation where the table's
+    /// byte-by-byte form takes sixteen.
+    fn dot4_packed(&mut self, _signed: bool, _a: Self::V, _b: Self::V) -> Option<Self::V> {
+        None
+    }
 }
 
 /// A value of an operand or result: bits, or a lane mask.
@@ -406,6 +417,8 @@ impl Backend for Cpu {
             IBin::SMax => (a as i32).max(b as i32) as u32,
             IBin::UMulHi => ((u64::from(a) * u64::from(b)) >> 32) as u32,
             IBin::SMulHi => ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32,
+            IBin::SByte => i32::from((a >> (b & 31)) as u8 as i8) as u32,
+            IBin::UByte => (a >> (b & 31)) & 0xff,
         }
     }
     fn iun(&mut self, op: IUn, a: u32) -> u32 {
@@ -1612,17 +1625,13 @@ impl<K: Backend> X<'_, K> {
 
     /// `c` plus the four products of the bytes of `a` and `b`, sign or zero extended.
     fn dot4(&mut self, signed: bool, a: K::V, b: K::V, c: K::V) -> K::V {
+        if let Some(d) = self.b.dot4_packed(signed, a, b) {
+            return self.ib(IBin::Add, c, d);
+        }
         let mut acc = c;
         for k in 0..4 {
-            let (x, y) = if signed {
-                let x = self.shl_k(a, 24 - 8 * k);
-                let y = self.shl_k(b, 24 - 8 * k);
-                (self.ibk(IBin::Sar, x, 24), self.ibk(IBin::Sar, y, 24))
-            } else {
-                let x = self.shr_k(a, 8 * k);
-                let y = self.shr_k(b, 8 * k);
-                (self.and_k(x, 0xff), self.and_k(y, 0xff))
-            };
+            let op = if signed { IBin::SByte } else { IBin::UByte };
+            let (x, y) = (self.ibk(op, a, 8 * k), self.ibk(op, b, 8 * k));
             let p = self.ib(IBin::Mul, x, y);
             acc = self.ib(IBin::Add, acc, p);
         }

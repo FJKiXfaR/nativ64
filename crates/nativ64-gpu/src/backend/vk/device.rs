@@ -205,6 +205,8 @@ pub(super) struct Caps {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    /// `shaderIntegerDotProduct`: packed byte dot products in one instruction.
+    pub integer_dot: bool,
     /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
     pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
@@ -348,6 +350,7 @@ impl Gpu {
             sample_rate_shading: self.caps.sample_rate_shading,
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
+            integer_dot: self.caps.integer_dot,
             resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
@@ -455,6 +458,7 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    integer_dot: have.f13.shader_integer_dot_product != 0,
                     resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
                     max_draw_indirect_count: limits.max_draw_indirect_count,
@@ -659,6 +663,7 @@ impl Gpu {
             .dynamic_rendering(true)
             .synchronization2(true)
             .shader_demote_to_helper_invocation(true)
+            .shader_integer_dot_product(have_f.f13.shader_integer_dot_product != 0)
             .subgroup_size_control(have_f.f13.subgroup_size_control != 0)
             .compute_full_subgroups(have_f.f13.compute_full_subgroups != 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core);
