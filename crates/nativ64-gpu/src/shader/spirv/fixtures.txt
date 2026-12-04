@@ -2225,3 +2225,16 @@ f302047e	v_mov_b32 v2, -1.0
 00300ce004070180	buffer_load_format_xyzw v[7:10], v[4:5], s[4:7], 0 idxen offen
 002000e2000b0180	buffer_load_format_d16_x v11, v0, s[4:7], 0 idxen
 00200ce2000c0180	buffer_load_format_d16_xyzw v[12:13], v0, s[4:7], 0 idxen
+02007cd801020000	ds_write_b16 v1, v2 offset:2
+020084da01020000	ds_write_b16_d16_hi v1, v2 offset:2
+000034d901020000	ds_write_b64 v1, v[2:3]
+8202024a	v_add_nc_u32 v1, 2, v1
+8602024a	v_add_nc_u32 v1, 6, v1
+80000236	v_and_b32 v1, 0, v0
+8202027e	v_mov_b32 v1, 2
+8602027e	v_mov_b32 v1, 6
+ff02047e1122ff80	v_mov_b32 v2, 0x80ff2211
+ff02047eaddeefbe	v_mov_b32 v2, 0xbeefdead
+ff02047eefbeadde	v_mov_b32 v2, 0xdeadbeef
+ff02067e5566ff80	v_mov_b32 v3, 0x80ff6655
+ff02067e55667788	v_mov_b32 v3, 0x88776655

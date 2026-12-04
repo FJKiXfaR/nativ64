@@ -462,3 +462,84 @@ fn constant_lds_alignment_follows_copies_under_partial_exec() {
         assert!(why.contains("unaligned constant LDS address 0x1"), "{why}");
     }
 }
+
+#[test]
+fn halfword_loads_at_two_mod_four_read_the_upper_half() {
+    // These addresses are aligned for u16, but not b32. Check the first and
+    // second dword of a qword, including the last two bytes of the allocation.
+    for wide in [false, true] {
+        for byte in [2, 6] {
+            for dynamic in [false, true] {
+                for (name, expected) in [
+                    ("ds_read_u16", 0x80ff),
+                    ("ds_read_i16", 0xffff80ff),
+                    ("ds_read_u16_d16", 0xa55a80ff),
+                    ("ds_read_u16_d16_hi", 0x80ffc33c),
+                ] {
+                    let mut lines = vec![
+                        "v_mov_b32 v1, 0".into(),
+                        "v_mov_b32 v2, 0x80ff2211".into(),
+                        "v_mov_b32 v3, 0x80ff6655".into(),
+                        "s_mov_b64 exec, 1".into(),
+                        "ds_write_b64 v1, v[2:3]".into(),
+                        "s_mov_b64 exec, -1".into(),
+                        "s_barrier".into(),
+                        "v_mov_b32 v6, 0xa55ac33c".into(),
+                    ];
+                    if dynamic {
+                        // The address is not folded to a constant by the IR.
+                        lines.extend([
+                            "v_and_b32 v1, 0, v0".into(),
+                            format!("v_add_nc_u32 v1, {byte}, v1"),
+                        ]);
+                    } else {
+                        lines.push(format!("v_mov_b32 v1, {byte}"));
+                    }
+                    lines.extend([
+                        format!("{name} v6, v1"),
+                        "v_lshlrev_b32 v4, 2, v0".into(),
+                        "buffer_store_dword v6, v4, s[12:15], 0 offen".into(),
+                    ]);
+                    if let Some(out) = output(&program(&lines, wide, 8), wide) {
+                        assert_eq!(
+                            out,
+                            vec![expected; 64],
+                            "{name}, byte {byte}, wide {wide}, dynamic {dynamic}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn halfword_stores_at_two_mod_four_preserve_the_lower_half() {
+    for wide in [false, true] {
+        for byte in [2, 6] {
+            for (name, data) in [
+                ("ds_write_b16", "0xdeadbeef"),
+                ("ds_write_b16_d16_hi", "0xbeefdead"),
+            ] {
+                let lines = [
+                    "v_mov_b32 v1, 0".into(),
+                    "v_mov_b32 v2, 0x44332211".into(),
+                    "v_mov_b32 v3, 0x88776655".into(),
+                    "s_mov_b64 exec, 1".into(),
+                    "ds_write_b64 v1, v[2:3]".into(),
+                    format!("v_mov_b32 v2, {data}"),
+                    format!("{name} v1, v2 offset:{byte}"),
+                    "s_mov_b64 exec, -1".into(),
+                    "s_barrier".into(),
+                    format!("ds_read_b32 v6, v1 offset:{}", byte & !3),
+                    "v_lshlrev_b32 v4, 2, v0".into(),
+                    "buffer_store_dword v6, v4, s[12:15], 0 offen".into(),
+                ];
+                if let Some(out) = output(&program(&lines, wide, 8), wide) {
+                    let expected = if byte == 2 { 0xbeef2211 } else { 0xbeef6655 };
+                    assert_eq!(out, vec![expected; 64], "{name}, byte {byte}, wide {wide}");
+                }
+            }
+        }
+    }
+}
