@@ -2456,3 +2456,22 @@ c12594be	s_or_saveexec_b64 s[20:21], -1
 7e04d8be	[w64] s_mov_b64 s[88:89], exec
 587e8487	[w64] s_and_b64 s[4:5], s[88:89], exec
 041486be	[w64] s_ff1_i32_b64 s6, s[4:5]
+8002467e	v_mov_b32 v35, 0
+80024a7e	v_mov_b32 v37, 0
+6a3c94be	s_and_saveexec_b32 s20, vcc_lo
+280065d7c1000102	v_mbcnt_lo_u32_b32 v40, -1, 0
+197e1087	s_and_b32 s16, s25, exec_lo
+197e1187	s_and_b32 s17, s25, exec_lo
+101390be	s_ff1_i32_b32 s16, s16
+7e111f87	s_and_b32 s31, exec_lo, s17
+7e039dbe	s_mov_b32 s29, exec_lo
+1050247d	v_cmpx_eq_i32 s16, v40
+1f0f9fbe	s_bcnt1_i32_b32 s31, s31
+1f02467e	v_mov_b32 v35, s31
+1d03febe	s_mov_b32 exec_lo, s29
+7e111187	s_and_b32 s17, exec_lo, s17
+100060d723210002	v_readlane_b32 s16, v35, s16
+230065d711000102	v_mbcnt_lo_u32_b32 v35, s17, 0
+10464a4a	v_add_nc_u32 v37, s16, v35
+1403febe	s_mov_b32 exec_lo, s20
+150088bf	s_cbranch_execz 21

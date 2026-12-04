@@ -731,6 +731,8 @@ struct Tr<'a> {
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
     /// its definition left it: the section may reuse the register afterwards.
     leaves: HashMap<Val, u32>,
+    /// By mask value: the ballot count taken where it is made, for `LaneUse::EarlyCount`.
+    early_counts: HashMap<Val, u32>,
     /// The workgroup arrays of `wave_first_lane`, one dword per console wave of the group:
     /// the first lane's key and its value.
     exchange_vars: Option<[u32; 2]>,
@@ -996,6 +998,20 @@ fn build<'a>(
             });
         }
     }
+    let mut early_counts: HashMap<Val, u32> = HashMap::default();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if s.masks.lanes.get(&i.instr.at) != Some(&LaneUse::EarlyCount) {
+            continue;
+        }
+        if let Some(&Src::Val(mask)) = i.srcs.first().and_then(|w| w.first()) {
+            early_counts.entry(mask).or_insert_with(|| {
+                let v = g.m.global_var(pu, StorageClass::Private, Some(zero));
+                g.m.name(v, &format!("count_{}", mask.0));
+                iface.push(v);
+                v
+            });
+        }
+    }
     let cooperative_wave = s.cooperative.then(|| {
         let v = g.m.global_var(pu, StorageClass::Private, Some(zero));
         iface.push(v);
@@ -1020,6 +1036,7 @@ fn build<'a>(
         barrier_flow: None,
         slots,
         leaves,
+        early_counts,
         exchange_vars: None,
         mask_exchange: None,
         swizzle_exchange: None,
@@ -1242,6 +1259,11 @@ impl Tr<'_> {
             }
         };
         self.g.store(var, x);
+        if let Some(&keep) = self.early_counts.get(&val) {
+            let bit = self.mask_bit(&[if mask { Opd::B(x) } else { Opd::V(x) }]);
+            let count = self.g.ballot_count(bit);
+            self.g.store(keep, count);
+        }
         if let Some(&keep) = self.leaves.get(&val) {
             let x = if mask {
                 let (one, zero) = (self.g.k(1), self.g.k(0));
@@ -1420,7 +1442,9 @@ impl Tr<'_> {
                     }
                     lane => lane,
                 },
-                Some(LaneUse::MbcntMask { .. }) => self.lane_index(i.instr.wave32)?,
+                Some(LaneUse::MbcntMask { .. } | LaneUse::ExecMbcnt { .. }) => {
+                    self.lane_index(i.instr.wave32)?
+                }
                 _ => None,
             };
             let mut srcs = Vec::new();
@@ -1450,6 +1474,13 @@ impl Tr<'_> {
                         srcs[operand][0] = Opd::V(self.g.select(bit, ones, zero));
                     }
                 }
+            }
+            if let Some(LaneUse::ExecMbcnt { half }) = lane_use {
+                let Some(me) = lane else {
+                    return bad("a rank in a mask in a vertex or pixel program");
+                };
+                let bit = self.mask_bit(&srcs[0]);
+                srcs[0][0] = Opd::V(self.exec_mask_word(me, bit, half));
             }
             let mut wave = Wave::None;
             if let Some(LaneUse::Quad { sel }) = lane_use {
@@ -1599,6 +1630,24 @@ impl Tr<'_> {
                         self.g.shuffle(x, lane)
                     };
                     wave = Wave::Result(Opd::V(value));
+                }
+                Some(LaneUse::ExecFirst) => {
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return bad("a first lane of a mask in a vertex or pixel program");
+                    };
+                    let bit = self.mask_bit(&srcs[0]);
+                    let none = self.g.k(u32::MAX);
+                    let mine = self.g.select(bit, me, none);
+                    let first = self.g.group_op(WaveOp::UMin, Scan::Reduce, mine);
+                    wave = Wave::Result(Opd::V(first));
+                }
+                Some(LaneUse::EarlyCount) => {
+                    let Some(&Src::Val(mask)) = i.srcs.first().and_then(|w| w.first()) else {
+                        return bad("a lane count of something that is not a mask");
+                    };
+                    let tu = self.g.t_u32();
+                    let count = self.g.load(tu, self.early_counts[&mask]);
+                    wave = Wave::Result(Opd::V(count));
                 }
                 // no value: what read it is a `FirstActive` compare
                 Some(LaneUse::Unused) => {
@@ -1913,6 +1962,22 @@ impl Tr<'_> {
         let upper = self.g.select(has_high, upper, absent);
         let has_low = self.g.icmp(ICmp::Ne, lo, zero);
         self.g.select(has_low, low, upper)
+    }
+
+    /// The word of console half `half` of a mask no lane outside the current EXEC is in, under
+    /// lane-wise flow: the invocations that run the instruction each set their own console bit.
+    fn exec_mask_word(&mut self, me: u32, bit: u32, half: u8) -> u32 {
+        let (five, low) = (self.g.k(5), self.g.k(31));
+        let mine = self.g.ibin(IBin::Shr, me, five);
+        let want = self.g.k(u32::from(half));
+        let here = self.g.icmp(ICmp::Eq, mine, want);
+        let bit = self.g.band(bit, here);
+        let at = self.g.ibin(IBin::And, me, low);
+        let one = self.g.k(1);
+        let flag = self.g.ibin(IBin::Shl, one, at);
+        let zero = self.g.k(0);
+        let flag = self.g.select(bit, flag, zero);
+        self.g.group_op(WaveOp::Or, Scan::Reduce, flag)
     }
 
     /// A program with `v_mbcnt` can tell console lanes apart, and Vulkan does not map them

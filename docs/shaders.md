@@ -423,6 +423,14 @@ that almost every use has a size-independent reading:
    empty mask reads the wave's last lane, 0 when it does not run the read). As for a constant
    `v_readlane`, the host subgroup stands for the console wave; a wave64 on subgroups of 32
    takes the cooperative fallback, where both go through the console mask in workgroup memory.
+   **Masks bounded by EXEC under lane-wise flow.** A mask made by an `s_and` with EXEC holds
+   only lanes that run the code there, so the invocations can decide among themselves without
+   a converged workgroup: `s_ff1` of it is the minimum console lane over the set bits,
+   `v_mbcnt` of it counts a word assembled by a subgroup OR at console bit positions (both need
+   the `s_and` in the same block with EXEC unchanged since), and a wave32 `s_bcnt1` of it, read
+   where fewer lanes run (the elected lane of a wave-aggregated atomic), takes the ballot count
+   made where the mask is made. The host subgroup stands for the console wave; the cooperative
+   fallback turns the first two back into console words in workgroup memory.
 5. **Whole-wave sections** are raised to one subgroup operation (an independent implementation's approach, no code copied): simulate the section on 64 symbolic lanes; a value it
    leaves that turns out to be the reduction, inclusive or exclusive prefix of one associative
    operation over the lanes' masked inputs becomes `OpGroupNonUniform{IAdd,FAdd,UMin,...}`

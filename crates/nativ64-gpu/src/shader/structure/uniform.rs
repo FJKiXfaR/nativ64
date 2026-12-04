@@ -53,6 +53,16 @@ pub enum LaneUse {
     FirstSet,
     /// The exact console index of the first set bit, including an empty mask (-1).
     MaskFirst,
+    /// `s_ff1_i32` of a lane mask bounded by the current EXEC, under lane-wise flow: the lowest
+    /// console lane whose bit is set (-1 for none). Every set lane runs the instruction, so
+    /// the invocations that do decide it among themselves.
+    ExecFirst,
+    /// `s_bcnt1_i32_b32` under lane-wise flow of a mask an `s_and` with EXEC made: the count is
+    /// taken where the mask is made, by every lane that can be in it; the lanes that reach the
+    /// count may be fewer.
+    EarlyCount,
+    /// `v_mbcnt` of such a mask word (of console half `half`) onto a number.
+    ExecMbcnt { half: u8 },
     /// `v_readlane` of the lane a `FirstSet` found: that invocation's value, in every one.
     ReadHostLane,
     /// `v_readlane` of a value the lanes may disagree on, at a constant console lane: that
@@ -2309,6 +2319,60 @@ fn reaches_only(f: &Func, v: Val, ok: &HashSet<usize>) -> bool {
     true
 }
 
+/// The one-word mask operand of `inst` is the result of an `s_and_b32` with EXEC.
+fn made_with_exec(f: &Func, inst: &Inst) -> bool {
+    let Some([Src::Val(v)]) = inst.srcs.first().map(Vec::as_slice) else {
+        return false;
+    };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let and = &f.blocks[block].insts[index];
+    and.instr.name() == "s_and_b32"
+        && and
+            .srcs
+            .iter()
+            .flatten()
+            .any(|s| matches!(s, Src::Val(x) if f.vals[x.0 as usize].reg == Reg::ExecLo))
+}
+
+/// The mask operand of the instruction at `index` of block `b` holds no lane the current
+/// EXEC lacks: each word (the first being of console half `half`) is EXEC itself, zero, or an `s_and` with EXEC made earlier in the
+/// block with no EXEC write since.
+fn within_current_exec(f: &Func, b: BlockId, index: usize, half: usize) -> bool {
+    let insts = &f.blocks[b].insts;
+    let exec = |s: &Src, k: usize| {
+        let want = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+        matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == want)
+    };
+    insts[index].srcs.first().is_some_and(|words| {
+        words.iter().enumerate().all(|(k, s)| {
+            let k = k + half;
+            if exec(s, k) || *s == Src::Const(0) {
+                return true;
+            }
+            let Src::Val(v) = s else { return false };
+            let ValDef::Inst { block, index: def } = f.vals[v.0 as usize].def else {
+                return false;
+            };
+            if block != b || def >= index {
+                return false;
+            }
+            let and = &insts[def];
+            matches!(and.instr.name(), "s_and_b32" | "s_and_b64")
+                && and
+                    .srcs
+                    .iter()
+                    .any(|o| o.get(k - half).is_some_and(|s| exec(s, k)))
+                && insts[def..index].iter().all(|i| {
+                    i.dsts
+                        .iter()
+                        .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
+                })
+        })
+    })
+}
+
 /// Items 1-4 for every instruction that is cross-lane by nature: the `LaneUse`s found, by the
 /// byte offset of the instruction.
 pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<usize, LaneUse> {
@@ -2332,7 +2396,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     let mut regions = None;
     let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
-        for inst in &blk.insts {
+        for (index, inst) in blk.insts.iter().enumerate() {
             if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set) {
                 // a read of a value the lanes of its loop agree on is a copy there
                 if matches!(u, LaneUse::FirstLane)
@@ -2358,6 +2422,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                 if matches!(
                     u,
                     LaneUse::RowShift { .. }
+                        | LaneUse::BallotCount
                         | LaneUse::MaskFirst
                         | LaneUse::MaskWord { .. }
                         | LaneUse::MbcntMask { .. }
@@ -2373,8 +2438,26 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                     if (divergent.contains(&b) && !rejoined) || looping.contains(&b) {
                         // the exact words need the whole workgroup to converge here; a
                         // current-EXEC wave32 count can use its launch-checked subgroup rank
-                        if matches!(u, LaneUse::MbcntMask { .. }) {
-                            out.insert(inst.instr.at, rank_use(f, m, inst).unwrap_or(u));
+                        if let LaneUse::MbcntMask { halves } = u {
+                            let local = match halves {
+                                [Some(half), None]
+                                    if within_current_exec(f, b, index, usize::from(half)) =>
+                                {
+                                    LaneUse::ExecMbcnt { half }
+                                }
+                                _ => u,
+                            };
+                            out.insert(inst.instr.at, rank_use(f, m, inst).unwrap_or(local));
+                        }
+                        if u == LaneUse::BallotCount && f.wave32 && made_with_exec(f, inst) {
+                            out.insert(inst.instr.at, LaneUse::EarlyCount);
+                            continue;
+                        }
+                        if u == LaneUse::MaskFirst && within_current_exec(f, b, index, 0) {
+                            out.insert(inst.instr.at, LaneUse::ExecFirst);
+                        }
+                        if u == LaneUse::BallotCount {
+                            out.insert(inst.instr.at, u);
                         }
                         continue;
                     }

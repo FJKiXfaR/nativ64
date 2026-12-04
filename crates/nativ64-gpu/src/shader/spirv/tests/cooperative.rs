@@ -144,6 +144,44 @@ const WAVE64_FIRST_SET_READ: [&str; 12] = [
     "[w64] s_mov_b64 exec, s[2:3]",
 ];
 
+/// The wave-aggregated atomic a compiler writes: the first remaining lane, found by comparing
+/// the first set bit of the entry EXEC and EXEC with the console index, counts the lanes; every
+/// lane reads that count and adds its rank.
+const WAVE32_AGGREGATE: [&str; 20] = [
+    "s_mov_b32 s25, exec_lo",
+    "v_mov_b32 v35, 0",
+    "v_mov_b32 v37, 0",
+    "v_cmp_lt_u32 vcc_lo, 3, v0",
+    "s_and_saveexec_b32 s20, vcc_lo",
+    "s_cbranch_execz 21",
+    "v_mbcnt_lo_u32_b32 v40, -1, 0",
+    "s_and_b32 s16, s25, exec_lo",
+    "s_and_b32 s17, s25, exec_lo",
+    "s_ff1_i32_b32 s16, s16",
+    "s_and_b32 s31, exec_lo, s17",
+    "s_mov_b32 s29, exec_lo",
+    "v_cmpx_eq_i32 s16, v40",
+    "s_cbranch_execz 2",
+    "s_bcnt1_i32_b32 s31, s31",
+    "v_mov_b32 v35, s31",
+    "s_mov_b32 exec_lo, s29",
+    "s_and_b32 s16, s25, exec_lo",
+    "s_and_b32 s17, s25, exec_lo",
+    "s_ff1_i32_b32 s16, s16",
+];
+
+fn wave32_aggregate() -> Vec<&'static str> {
+    let mut lines = WAVE32_AGGREGATE.to_vec();
+    lines.extend([
+        "s_and_b32 s17, exec_lo, s17",
+        "v_readlane_b32 s16, v35, s16",
+        "v_mbcnt_lo_u32_b32 v35, s17, 0",
+        "v_add_nc_u32 v37, s16, v35",
+        "s_mov_b32 exec_lo, s20",
+    ]);
+    lines
+}
+
 fn uses_of(st: &Structured, want: LaneUse) -> usize {
     st.masks.lanes.values().filter(|u| **u == want).count()
 }
@@ -170,6 +208,48 @@ fn first_set_reads_next_to_console_lane_indices_elect_by_console_lane() {
     assert!(crate::shader::structure::cooperative_masks_proved(&f, &s));
     for lanes in [64, 128] {
         validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+#[test]
+fn wave32_aggregate_by_the_first_remaining_lane_on_a_device() {
+    let lines = wave32_aggregate();
+    let (f, st) = wave_ok(&lines);
+    assert_eq!(uses_of(&st, LaneUse::ExecFirst), 1);
+    assert_eq!(uses_of(&st, LaneUse::EarlyCount), 1);
+    let p = translate(&f, &st).unwrap();
+    validate(&p.words);
+    assert_eq!(uses_of(&st, LaneUse::ExecMbcnt { half: 0 }), 1);
+    assert!(crate::shader::io::refuse_wave(&f, &st, 32, false).is_ok());
+    if !super::gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new().unwrap();
+    let p = translate_wave(&f, &st, 32).unwrap();
+    validate(&p.words);
+    let width = p.outputs.len();
+    let run = gpu.load(&p.words, p.inputs.len() * 32, width * 32).unwrap();
+    for first in [0u32, 4, 17, 31, 32] {
+        let v0 = |l: u32| if l >= first { 100 + l } else { l % 8 };
+        let mut ins = Vec::new();
+        for lane in 0..32 {
+            ins.extend(p.inputs.iter().map(|r| if *r == V0 { v0(lane) } else { 0 }));
+        }
+        let got = run.go(&ins).unwrap();
+        let k = p.outputs.iter().position(|k| k.0 == Reg::V(37)).unwrap();
+        let active: Vec<u32> = (0..32).filter(|&l| v0(l) > 3).collect();
+        for lane in 0..32u32 {
+            let want = active
+                .iter()
+                .position(|&l| l == lane)
+                .map_or(0, |rank| (active.len() + rank) as u32);
+            assert_eq!(
+                got[lane as usize * width + k],
+                want,
+                "first {first}, lane {lane}"
+            );
+        }
     }
 }
 

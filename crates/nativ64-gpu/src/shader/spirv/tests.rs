@@ -717,6 +717,7 @@ fn interp_wave(
                     u @ (LaneUse::BallotCount
                     | LaneUse::FirstSet
                     | LaneUse::Rank
+                    | LaneUse::ExecFirst
                     | LaneUse::ReadHostLane),
                 ) => {
                     // the lane's bit of the mask operand, and its lane operand / count source
@@ -746,7 +747,7 @@ fn interp_wave(
                             LaneUse::BallotCount => {
                                 bits[group].iter().filter(|b| **b).count() as u32
                             }
-                            LaneUse::FirstSet => bits[group]
+                            LaneUse::FirstSet | LaneUse::ExecFirst => bits[group]
                                 .iter()
                                 .position(|b| *b)
                                 .map_or(u32::MAX, |p| p as u32),

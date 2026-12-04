@@ -972,7 +972,7 @@ fn wide_blocker(
                                 LaneUse::FirstLane | LaneUse::FirstSet | LaneUse::ReadHostLane
                             ))
                             || (cross_ok
-                                && *u == LaneUse::BallotCount
+                                && matches!(u, LaneUse::BallotCount | LaneUse::EarlyCount)
                                 && i.srcs[0].iter().all(|w| match w {
                                     Src::Val(v) => own_bit(f, s, region, *v, &mut Vec::new()),
                                     _ => true,
@@ -2493,6 +2493,18 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
             }
         }
     }
+    // The converged flow lets the console words be collected exactly.
+    for u in s.masks.lanes.values_mut() {
+        match *u {
+            LaneUse::ExecFirst => *u = LaneUse::MaskFirst,
+            LaneUse::ExecMbcnt { half } => {
+                *u = LaneUse::MbcntMask {
+                    halves: [Some(half), None],
+                }
+            }
+            _ => {}
+        }
+    }
     s.guards = guards(f, &s.masks, &s.branches);
     s.cooperative = true;
 }
@@ -2515,7 +2527,7 @@ pub fn cooperative_mask_refusal(f: &Func, s: &Structured) -> Option<WaveDependen
             });
         }
         let proved = match s.masks.lanes.get(&i.instr.at) {
-            Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
+            Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::ExecFirst) => {
                 (i.srcs[0].len() == 2
                     && uniform::canonical_mask_at_with_scc(f, &s.masks, i, 0, true))
                     || mask_count_half(f, &s.masks, i, true).is_some()
