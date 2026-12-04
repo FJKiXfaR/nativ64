@@ -812,3 +812,40 @@ fn cooperative_wave64_requires_canonical_mask_words() {
         )),
     }
 }
+
+/// A wave64 compute kernel that widens its entry EXEC to whole quads, narrows it twice and
+/// counts a mask built from the saved copies.
+fn wqm_masked_count(wqm_source: &'static str) -> Vec<&'static str> {
+    vec![
+        "[w64] s_mov_b64 s[56:57], exec",
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        wqm_source,
+        "[w64] v_cmp_gt_u32 s[20:21], 100, v0",
+        "[w64] s_and_saveexec_b64 s[6:7], s[20:21]",
+        "[w64] s_mov_b64 exec, s[6:7]",
+        "[w64] s_and_b64 s[0:1], s[20:21], exec",
+        "[w64] s_and_b64 s[2:3], s[56:57], exec",
+        "[w64] s_and_b64 s[0:1], s[0:1], s[2:3]",
+        "[w64] s_xor_b64 s[0:1], s[0:1], s[2:3]",
+        "[w64] s_bcnt1_i32_b64 s4, s[0:1]",
+    ]
+}
+
+#[test]
+fn cooperative_wave64_masks_keep_their_halves_through_a_wqm_of_the_entry_exec() {
+    let (f, _, s) = cooperative_program(&wqm_masked_count("[w64] s_wqm_b64 exec, exec"));
+    assert!(crate::shader::structure::cooperative_masks_proved(&f, &s));
+    for lanes in [64, 128] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+#[test]
+fn cooperative_wave64_refuses_a_wqm_of_a_narrowed_mask() {
+    // the emitter copies `s_wqm` lane by lane: a quad member the source leaves out would
+    // stay out of the count
+    let f = func(&wqm_masked_count("[w64] s_wqm_b64 exec, vcc"));
+    if let Ok(s) = structure(&f) {
+        assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s));
+    }
+}

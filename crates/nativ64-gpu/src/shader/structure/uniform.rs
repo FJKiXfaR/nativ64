@@ -255,8 +255,20 @@ fn mask_half_with_scc(
                         _ => false,
                     };
                 }
+                // `s_wqm` fills quads, which never cross a dword, and the emitter copies it
+                // lane by lane: exact only for a source that already holds whole quads,
+                // here the entry EXEC (`wqm_off_entry`).
+                let widens = i.instr.name().starts_with("s_wqm")
+                    && !i.srcs.iter().flatten().all(|s| match s {
+                        Src::Val(x) => {
+                            let x = &f.vals[x.0 as usize];
+                            matches!(x.def, ValDef::Arg) && is_exec(x.reg)
+                        }
+                        Src::Const(c) => *c == 0 || *c == u32::MAX,
+                        _ => false,
+                    });
                 if half != want
-                    || i.instr.name().starts_with("s_wqm")
+                    || widens
                     || (!scalar_scc
                         && i.imps.iter().any(|(r, src)| {
                             *r == Reg::Scc && matches!(src, Src::Val(x) if m.scc_of.contains_key(x))
