@@ -359,3 +359,27 @@ fn ordered_float_proof_does_not_promote_vector_reduction_results() {
     );
     assert!(s.ordered_reductions.is_empty());
 }
+
+#[test]
+fn cooperative_wqm_entry_exec_refuses_partial_compute_quads() {
+    let lines = super::super::cooperative::wqm_masked_count("[w64] s_wqm_b64 exec, exec");
+    let p = cs_blob(&lines, &CsSpec::new(0, [3, 1, 1]));
+    for host in [32, 64] {
+        let (f, mut s) = wave_ok(&lines);
+        let e = io::prepare_stage_wave(&f, &mut s, host, p.record().unwrap())
+            .expect_err("s_wqm adds a fourth console lane to the three launched lanes");
+        assert!(e.to_string().contains("whole quads"), "{e}");
+        assert!(!s.cooperative);
+    }
+}
+
+#[test]
+fn cooperative_wqm_entry_exec_accepts_complete_compute_quads() {
+    let lines = super::super::cooperative::wqm_masked_count("[w64] s_wqm_b64 exec, exec");
+    for group in [[4, 1, 1], [3, 4, 1], [36, 1, 1], [64, 1, 1]] {
+        let p = cs_blob(&lines, &CsSpec::new(0, group));
+        for host in [32, 64] {
+            validate(&io::translate_stage(&p, &[], None, host).unwrap().words);
+        }
+    }
+}

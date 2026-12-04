@@ -815,7 +815,7 @@ fn cooperative_wave64_requires_canonical_mask_words() {
 
 /// A wave64 compute kernel that widens its entry EXEC to whole quads, narrows it twice and
 /// counts a mask built from the saved copies.
-fn wqm_masked_count(wqm_source: &'static str) -> Vec<&'static str> {
+pub(super) fn wqm_masked_count(wqm_source: &'static str) -> Vec<&'static str> {
     vec![
         "[w64] s_mov_b64 s[56:57], exec",
         "[w64] v_cmp_lt_u32 vcc, 31, v0",

@@ -2802,7 +2802,8 @@ that straddle an EXEC boundary (typically the edge of a bounds test) take the
 inactive members' current register values, as the hardware's quad does, while
 complete quads are exact; there is no LOD substitution and there are no helper
 lanes. `s_wqm` is translated as a lane-wise copy, which is exact only on a mask
-that already covers whole quads: the sample is refused when a program's `s_wqm`
+that already covers whole quads: compute stages using `s_wqm` require a workgroup
+size divisible by four (`io::prepare_stage_wave`), even without a sample. The sample is refused when a program's `s_wqm`
 reads anything but the entry EXEC (`structure::wqm_off_entry`; a compute entry
 EXEC covers whole quads since the group is a multiple of four), because after an
 exact section the console re-enables quad members whose coordinates the host

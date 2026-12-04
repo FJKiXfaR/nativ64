@@ -257,7 +257,8 @@ fn mask_half_with_scc(
                 }
                 // `s_wqm` fills quads, which never cross a dword, and the emitter copies it
                 // lane by lane: exact only for a source that already holds whole quads,
-                // here the entry EXEC (`wqm_off_entry`).
+                // here the entry EXEC (`wqm_off_entry`). `prepare_stage_wave` rejects
+                // compute launches whose size is not divisible by four before emission.
                 let widens = i.instr.name().starts_with("s_wqm")
                     && !i.srcs.iter().flatten().all(|s| match s {
                         Src::Val(x) => {

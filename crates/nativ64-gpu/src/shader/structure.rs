@@ -863,8 +863,8 @@ fn region_blocks(f: &Func, d: BlockId, j: Option<BlockId>) -> Vec<BlockId> {
 /// The first `s_wqm` of `f` whose source is not the entry EXEC, as `name at +offset`.
 ///
 /// The emitter treats `s_wqm` as a lane-wise copy (`spirv::alu`), which is exact only when its
-/// source already covers whole quads: a compute entry EXEC does (the group is a multiple of
-/// four lanes). After an exact section it would leave out the quad members the console
+/// source already covers whole quads: `io::prepare_stage_wave` requires a compute group
+/// with `s_wqm` to be a multiple of four lanes. After an exact section it would leave out the quad members the console
 /// re-enables, whose coordinates an implicit-derivative sample then reads stale.
 pub fn wqm_off_entry(f: &Func) -> Option<String> {
     let entry: HashSet<Val> = f

@@ -1005,6 +1005,25 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    // `s_wqm` is emitted as a lane-wise copy. Even the entry EXEC can gain lanes
+    // on the console when the compute launch ends in a partial quad. Check before
+    // either wave path: the cooperative fallback cannot create unlaunched lanes.
+    if matches!(&rec.data, StageData::Compute(c) if c.group.iter().product::<u32>() % 4 != 0) {
+        if let Some(i) = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.instr.name().starts_with("s_wqm"))
+        {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 7,
+                op: format!(
+                    "{} at +{:#x} requires whole quads: compute workgroup size must be divisible by four",
+                    i.instr.name(), i.instr.at
+                ),
+            }));
+        }
+    }
     st.ordered_reductions.clear();
     // `uniform_sgprs` first: `workgroup_flow` proves barriers from it.
     if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
