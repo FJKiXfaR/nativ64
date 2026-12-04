@@ -2359,3 +2359,7 @@ ff0382beff000000	s_mov_b32 s2, 0xff
 09050a7e	v_readfirstlane_b32 s5, v9
 058006bf	[w64] s_cmp_eq_u32 s5, 0
 0502067e	v_mov_b32 v3, s5
+# First-lane reads of a PC-relative vector address (gfx1013, wave64; VOP1/SOPP encodings as above).
+0505047e	[w64] v_readfirstlane_b32 s2, v5
+0605067e	[w64] v_readfirstlane_b32 s3, v6
+000080bf	[w64] s_nop 0

@@ -519,51 +519,60 @@ fn same_in_every_lane(f: &Func, values: &[bool]) -> Vec<bool> {
 /// of, in every lane, reads that value whichever lane is first: a copy, which needs no
 /// exchange between the halves of a wave. A source written under a partial EXEC is not one:
 /// the lanes left out keep their old value, which their copy would read. A copy's result is
-/// uniform in turn, so the promotion runs to a fixed point. A read under an EXEC that holds at
-/// most one lane, by a compare of the one thread id that varies in the workgroup, is a copy
-/// too (`uniform::lone_lane_copy`).
+/// uniform in turn, and may be what makes its own source uniform (a loop counter whose exit
+/// test reads a scalar the first-lane read fed): the promotion starts from every first-lane
+/// read taken as a copy and withdraws, to a fixed point, those whose source is then not the
+/// same in every lane. What is left holds by induction over the execution: each read's source
+/// was computed from earlier copies only. A read under an EXEC that holds at most one lane of
+/// the workgroup is a copy too (`uniform::lone_lane_copy`).
 pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
-    // the thread-id VGPR of the only axis of the group with an extent above 1
-    let axis = s
-        .thread_ids
+    let lone: Vec<usize> = f
+        .blocks
         .iter()
-        .map(|&(a, _)| a)
-        .find(|&a| (0..3).all(|k| k == usize::from(a) || s.group[k] == 1));
-    if let Some(axis) = axis {
-        let lone: Vec<usize> = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| {
-                s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
-                    && i.instr.name() == "v_readfirstlane_b32"
-                    && super::uniform::lone_lane_copy(f, &s.masks, i, axis)
-            })
-            .map(|i| i.instr.at)
-            .collect();
-        for at in lone {
-            s.masks.lanes.insert(at, LaneUse::Copy);
-        }
+        .flat_map(|b| &b.insts)
+        .filter(|i| {
+            s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+                && i.instr.name() == "v_readfirstlane_b32"
+                && super::uniform::lone_lane_copy(
+                    f,
+                    &s.masks,
+                    i,
+                    &s.thread_ids,
+                    s.group,
+                    &s.branches,
+                )
+        })
+        .map(|i| i.instr.at)
+        .collect();
+    for at in lone {
+        s.masks.lanes.insert(at, LaneUse::Copy);
+    }
+    let mut assumed: Vec<&Inst> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| {
+            s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+                && i.instr.name() == "v_readfirstlane_b32"
+        })
+        .collect();
+    for i in &assumed {
+        s.masks.lanes.insert(i.instr.at, LaneUse::Copy);
     }
     loop {
         let (_, values) = workgroup_uniform(f, s);
         let values = same_in_every_lane(f, &values);
-        let mut promote = Vec::new();
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            if s.masks.lanes.get(&inst.instr.at) == Some(&LaneUse::FirstLane)
-                && inst.instr.name() == "v_readfirstlane_b32"
-                && matches!(inst.srcs.first().and_then(|a| a.first()),
-                    Some(Src::Val(v)) if values[v.0 as usize])
-            {
-                promote.push(inst.instr.at);
-            }
-        }
-        if promote.is_empty() {
+        let (keep, withdraw): (Vec<&Inst>, Vec<&Inst>) = assumed.into_iter().partition(|i| {
+            matches!(i.srcs.first().and_then(|a| a.first()),
+                Some(Src::Val(v)) if values[v.0 as usize])
+        });
+        if withdraw.is_empty() {
             return;
         }
-        for at in promote {
-            s.masks.lanes.insert(at, LaneUse::Copy);
+        for i in withdraw {
+            s.masks.lanes.insert(i.instr.at, LaneUse::FirstLane);
         }
+        assumed = keep;
     }
 }
 

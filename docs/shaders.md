@@ -699,8 +699,25 @@ the pixel `v_readfirstlane` refusals ("unproved WQM state") away.
   axis's thread-id VGPR (as it enters the program) against a constant or scalar holds at most
   one lane of the wave. That lane is the first active one on any host subgroup width, so a
   `v_readfirstlane` under it is a `Copy` when its result is only read by lanes of that EXEC
-  (`read_within`). A second varying axis, a derived id or a per-lane right side keep the read
-  `FirstLane`.
+  (`read_within`). The id may also be `(y << k) + x` (`v_lshl_add_u32` on every lane) of the
+  thread ids of the group's only two varying axes, `x` staying below `2^k` and the sum
+  fitting in 32 bits (a wrapping shift could name several threads); and the compare
+  may test, against a constant `c`, a flag that only such a lane can hold: a VGPR written
+  under a one-lane EXEC whose other lanes keep a value never `c` (a `v_mov` of another
+  constant, or a phi of those), or a phi outside any cycle of one such write and values
+  never `c` (`Lone::lone_flag`; a phi in a loop could gather a lane per iteration). A third
+  varying axis, another derived id or a per-lane right side keep the read `FirstLane`.
+  A branch may test the copy (or what scalar code makes of it) only inside the region of a
+  `Lane` branch on that EXEC whose other side is its join or the end of the program
+  (`Lone::regions`): no other invocation runs that test, so none branches on a read made with
+  no lane (a host subgroup holding none of the wave's active lanes).
+- Self-proving reads (`promote_uniform_first_lanes`): the promotion is a greatest fixed point.
+  Every `FirstLane` `v_readfirstlane_b32` starts as a `Copy`; each round recomputes the
+  workgroup-uniform values and withdraws the reads whose source is not the same in every
+  lane, until none is withdrawn. A loop counter that a first-lane read turns into a scalar
+  address, whose loads feed the loop's own exit test, is thus proved: the least fixed point
+  never could, the exit branch looking lane-wise until the read was a copy. Sound by
+  induction over the execution: a kept read's source only depends on earlier kept reads.
 
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the

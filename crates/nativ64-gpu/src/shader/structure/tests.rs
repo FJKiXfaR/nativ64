@@ -569,3 +569,88 @@ fn readfirstlane_under_one_thread_id_is_a_copy() {
         LaneUse::FirstLane
     );
 }
+
+#[test]
+fn readfirstlane_feeding_its_own_loop_exit_is_a_copy() {
+    // v_mov v1, <init>; loop: v_add_nc_u32 v1, 1, v1; v_readfirstlane_b32 s0, v1 (+0x08);
+    // s_cmp_lt_u32 s0, 8; s_cbranch_scc1 loop; s_endpgm
+    let with = |init: u32| {
+        vec![
+            init, 0x4a020281, 0x7e000501, 0xbf0a8800, 0xbf85fffc, 0xbf810000,
+        ]
+    };
+    // from 0 the counter is the same in every lane at each iteration, given the exit test
+    // its own read feeds
+    let zero = with(0x7e020280);
+    assert_eq!(lane_after_promotion_at(&zero, 0x08), LaneUse::Copy);
+    // from the thread id it is not
+    let tid = with(0x7e020300);
+    assert_eq!(lane_after_promotion_at(&tid, 0x08), LaneUse::FirstLane);
+}
+
+/// The meaning of the `v_readfirstlane` at `at` once `promote_uniform_first_lanes` ran for a
+/// 64-thread one-dimensional group.
+fn lane_after_promotion_at(words: &[u32], at: usize) -> LaneUse {
+    lane_after_promotion_in(words, at, vec![(0, 63)], [64, 1, 1])
+}
+
+/// `lane_after_promotion_at` for a launch of the given thread ids and group size.
+fn lane_after_promotion_in(
+    words: &[u32],
+    at: usize,
+    thread_ids: Vec<(u16, u32)>,
+    group: [u32; 3],
+) -> LaneUse {
+    let f = func(words);
+    let mut s = structure(&f).unwrap();
+    s.thread_ids = thread_ids;
+    s.group = group;
+    promote_uniform_first_lanes(&f, &mut s);
+    s.masks.lanes[&at]
+}
+
+#[test]
+fn readfirstlane_under_a_flag_of_one_flattened_thread_is_a_copy() {
+    // v_lshl_add_u32 v2, v1, <shift>, v0; v_mov v0, 0; s_mov_b64 s[0:1], exec;
+    // v_cmpx_eq_u32 0, v2; s_cbranch_execz +1; v_mov v0, -1; s_mov_b64 exec, s[0:1];
+    // v_cmpx_eq_u32 <flag>, v0; s_cbranch_execz +4; ds_read_b32 v5, v3;
+    // v_readfirstlane_b32 s14, v5 (+0x30); v_mov v6, s14; s_endpgm
+    let with = |shift: u32, flag: u32| {
+        vec![
+            0xd7460002, shift, 0x7e000280, 0xbe80047e, 0x7da40480, 0xbf880001, 0x7e0002c1,
+            0xbefe0400, flag, 0xbf880004, 0xd8d80000, 0x05000003, 0x7e1c0505, 0x7e0c020e,
+            0xbf810000,
+        ]
+    };
+    let run = |w: &[u32]| lane_after_promotion_in(w, 0x30, vec![(0, 15), (1, 15)], [16, 16, 1]);
+    // (y << 4) + x names one thread of a 16x16 group, so only one lane holds the flag -1
+    assert_eq!(run(&with(0x04010901, 0x7da400c1)), LaneUse::Copy);
+    // (y << 28) + x is still injective: the largest y is 15.
+    assert_eq!(run(&with(0x04013901, 0x7da400c1)), LaneUse::Copy);
+    // Larger shifts wrap u32: y=8 (or y=2) aliases y=0, even though x fits.
+    assert_eq!(run(&with(0x04013b01, 0x7da400c1)), LaneUse::FirstLane);
+    assert_eq!(run(&with(0x04013f01, 0x7da400c1)), LaneUse::FirstLane);
+    // (y << 3) + x does not: x reaches 15
+    assert_eq!(run(&with(0x04010701, 0x7da400c1)), LaneUse::FirstLane);
+    // every other lane holds 0
+    assert_eq!(run(&with(0x04010901, 0x7da40080)), LaneUse::FirstLane);
+}
+
+#[test]
+fn a_branch_on_a_lone_copy_inside_its_skipped_region_keeps_it_a_copy() {
+    // the flag shape of `readfirstlane_under_a_flag_of_one_flattened_thread_is_a_copy`, with
+    // `<skip>` at +0x24, then ds_read_b32 v5, v3; v_readfirstlane_b32 s14, v5 (+0x30);
+    // s_cmp_eq_u32 s14, 0; s_cbranch_scc1 +1; v_mov v6, s14; s_endpgm
+    let with = |skip: u32| {
+        vec![
+            0xd7460002, 0x04010901, 0x7e000280, 0xbe80047e, 0x7da40480, 0xbf880001, 0x7e0002c1,
+            0xbefe0400, 0x7da400c1, skip, 0xd8d80000, 0x05000003, 0x7e1c0505, 0xbf06800e,
+            0xbf850001, 0x7e0c020e, 0xbf810000,
+        ]
+    };
+    let run = |w: &[u32]| lane_after_promotion_in(w, 0x30, vec![(0, 15), (1, 15)], [16, 16, 1]);
+    // s_cbranch_execz to the end: only the flagged lane runs the scalar branch
+    assert_eq!(run(&with(0xbf880006)), LaneUse::Copy);
+    // without it (s_nop) every invocation tests a read that may have had no lane
+    assert_eq!(run(&with(0xbf800000)), LaneUse::FirstLane);
+}

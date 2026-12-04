@@ -14191,3 +14191,35 @@ fn dynamic_writelane_in_whole_wave_sections_has_a_precise_refusal() {
         }
     }
 }
+
+#[test]
+fn pc_relative_scalar_loads_take_first_lane_reads_of_a_bounded_vector_address() {
+    // a clamped index made into a vector address, read back to scalars for s_load
+    let lines = |between: &'static str| {
+        vec![
+            "[w64] v_med3_i32 v2, 3, 0, 8",
+            "[w64] v_ashrrev_i32 v3, 31, v2",
+            "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
+            "[w64] v_add_co_u32 v5, vcc, v3, s0",
+            PC_LANE_CARRY,
+            "[w64] v_readfirstlane_b32 s2, v5",
+            between,
+            "[w64] v_readfirstlane_b32 s3, v6",
+        ]
+    };
+    let f = pc_func(
+        &lines("[w64] s_nop 0"),
+        &["[w64] s_load_dword s4, s[2:3], 0"],
+        9,
+    );
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    // the halves read under different EXECs may come from different lanes
+    let f = pc_func(
+        &lines("[w64] s_mov_b64 exec, 0xffffffff"),
+        &["[w64] s_load_dword s4, s[2:3], 0"],
+        9,
+    );
+    let e = translate(&f, &structure(&f).unwrap()).expect_err("unpaired first-lane reads");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+}

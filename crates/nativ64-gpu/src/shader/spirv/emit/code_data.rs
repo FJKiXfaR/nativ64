@@ -1045,6 +1045,21 @@ impl CodeValues {
                         self.vector_over(f, i, i.srcs.first()?.first()?, v)?;
                         k
                     }
+                    // the lane read is one of the reader's EXEC, which the source holds for:
+                    // its bounds or its half hold for the scalar
+                    "v_readfirstlane_b32" if dst == 0 => {
+                        let src = *i.srcs.first()?.first()?;
+                        let k = self.prove(f, src, depth + 1)?;
+                        if let Src::Val(x) = src {
+                            if !lineage(f, exec_src(i)).within(self.vexec[x.0 as usize]) {
+                                return None;
+                            }
+                        }
+                        if matches!(k, CodeKind::Carry) {
+                            return None;
+                        }
+                        k
+                    }
                     "s_add_u32" | "v_add_co_u32" => {
                         let vector = i.instr.name() == "v_add_co_u32";
                         let (a, b) = (*i.srcs.first()?.first()?, *i.srcs.get(1)?.first()?);
@@ -1156,6 +1171,33 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
                 };
             }
         }
+    }
+    // Two first-lane reads under the same EXEC read the same lane: they pair when their
+    // sources do.
+    let first_lane = |s: Src| match s {
+        Src::Val(v) => match f.vals[v.0 as usize].def {
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                (i.instr.name() == "v_readfirstlane_b32" && plain(i)).then_some(i)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    match (first_lane(low), first_lane(high)) {
+        (Some(a), Some(b)) => {
+            let (Some(&sa), Some(&sb)) = (
+                a.srcs.first().and_then(|d| d.first()),
+                b.srcs.first().and_then(|d| d.first()),
+            ) else {
+                return false;
+            };
+            return exec_src(a).is_some()
+                && exec_src(a) == exec_src(b)
+                && paired_in(f, sa, sb, depth + 1, budget);
+        }
+        (None, None) => {}
+        _ => return false,
     }
     // Unwrap copies on BOTH halves before matching phis by predecessor. Expanding
     // a low phi before a copied high phi would incorrectly compare unrelated edges.
