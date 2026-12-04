@@ -371,7 +371,7 @@ impl Tr<'_> {
                             {
                                 return unsupported("computed interpolation has undefined preserved coordinate bits");
                             }
-                            todo.extend(producer.srcs.iter().flatten().map(|s| (*s, kept)));
+                            todo.extend(producer.srcs.iter().flatten().map(|s| (*s, false)));
                             todo.extend(
                                 self.bary_imps(block, index)
                                     .filter(|(s, _)| **s != Src::Undef)

@@ -2323,3 +2323,5 @@ f2020c7e	v_mov_b32 v6, 1.0
 180fc8f000046000	image_sample_d_o v[4:7], v[0:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
 060d0a06	v_add_f32 v5, v6, v6
 040b0c7e	v_cvt_f32_i32 v6, v4
+060d0c06	v_add_f32 v6, v6, v6
+8008847d	v_cmp_eq_u32 vcc_lo, 0, v4

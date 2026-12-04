@@ -579,6 +579,43 @@ fn bary_coordinate_with_an_undefined_old_destination_only_is_translated() {
 }
 
 #[test]
+fn bary_coordinate_computed_from_an_undefined_value_through_a_preserved_register_is_refused() {
+    // X = v_add(v6, v6) reads the undefined-or-1.0 v6 as data; the next masked write of v6
+    // preserves X for its skipped lanes, and the coordinate reads those lanes: real data
+    // computed from an undefined value, not just a preserved old destination.
+    let ps = pixel_attr(
+        0x1022,
+        &[
+            "v_cmp_ne_u32 vcc_lo, 0, v4",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "s_cbranch_execz 1",
+            "v_mov_b32 v6, 1.0",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "s_cbranch_execz 1",
+            "v_add_f32 v6, v6, v6",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "v_cmp_eq_u32 vcc_lo, 0, v4",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "v_cvt_f32_i32 v6, v4",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "v_add_f32 v5, v6, v6",
+            "v_interp_p1_f32 v4, v5, attr0.x",
+            "v_interp_p2_f32 v4, v3, attr0.x",
+            "exp mrt0, v4, v4, v4, v4 done",
+        ],
+        0,
+        |p| put32(p, PS_AT + 0x14, 0x20),
+    );
+    let r = on(&ps, None, true);
+    assert!(
+        matches!(&r, Err(io::StageError::Spirv(SpirvError::Unsupported(_)))),
+        "{:?}",
+        r.as_ref().map(|_| ())
+    );
+}
+
+#[test]
 fn bary_preserved_entry_weights_can_be_exported_without_interpolation() {
     for flow in 0..3 {
         let mut lines = Vec::new();
