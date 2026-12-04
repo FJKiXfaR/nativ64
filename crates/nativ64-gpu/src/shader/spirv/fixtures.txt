@@ -2381,3 +2381,25 @@ ff0382beff000000	s_mov_b32 s2, 0xff
 387e8287	[w64] s_and_b64 s[2:3], s[56:57], exec
 00028087	[w64] s_and_b64 s[0:1], s[0:1], s[2:3]
 00028089	[w64] s_xor_b64 s[0:1], s[0:1], s[2:3]
+# Unrolled table counters and overwritten per-lane table addresses (gfx1013, wave64).
+0a0386be	[w64] s_mov_b32 s6, s10
+0a9f0791	[w64] s_ashr_i32 s7, s10, 31
+0a810a81	[w64] s_add_i32 s10, s10, 1
+0a810981	[w64] s_add_i32 s9, s10, 1
+098808bf	[w64] s_cmp_gt_u32 s9, 8
+e3ff84bf	[w64] s_cbranch_scc0 -29
+88090abf	[w64] s_cmp_lt_u32 8, s9
+098909bf	[w64] s_cmp_ge_u32 s9, 9
+09880bbf	[w64] s_cmp_le_u32 s9, 8
+e3ff85bf	[w64] s_cbranch_scc1 -29
+098908bf	[w64] s_cmp_gt_u32 s9, 9
+098802bf	[w64] s_cmp_gt_i32 s9, 8
+098806bf	[w64] s_cmp_eq_u32 s9, 8
+080c0c7e	[w64] v_cvt_f32_u32 v6, s8
+0c04febe	[w64] s_mov_b64 exec, s[12:13]
+0603107e	[w64] v_mov_b32 v8, v6
+8404287d	[w64] v_cmpx_gt_i32 4, v2
+08140c7e	[w64] v_cvt_f16_f32 v6, s8
+08040c56	[w64] v_fmac_f32 v6, s8, v2
+008030dc05007d05	[w64] global_load_dword v5, v[5:6], off
+0503127e	[w64] v_mov_b32 v9, v5

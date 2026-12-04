@@ -1609,7 +1609,14 @@ impl Tr<'_> {
                     imps.push((a.0, Opd::V(self.g.k(0))));
                     continue;
                 }
-                imps.push((a.0, self.read(a.1)?));
+                // or lanes the code value's own write left out too: they hold the value before
+                // it, as the register does there (a code value never writes the register)
+                let s = if self.code_values.has(a.1) {
+                    code_data::old_source(self.f, i, a)
+                } else {
+                    a.1
+                };
+                imps.push((a.0, self.read(s)?));
             }
             let dst_mask: Vec<bool> = i
                 .dsts

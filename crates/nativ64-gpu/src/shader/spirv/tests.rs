@@ -1433,6 +1433,76 @@ fn pc_relative_counted_loops_read_their_table() {
     }
 }
 
+/// A table loop unrolled three times: three reads per trip at the counter, `counter + 1` and
+/// `counter + 2` (adds chained on adds), then back while `counter + 3 <= 8` (an unsigned
+/// `s_cmp_gt_u32` guard). The counter takes 0, 3 and 6, so words 0 to 8 are read.
+fn pc_unrolled_loop(guard: &'static str, branch: &'static str) -> Vec<&'static str> {
+    let read = |r: &'static str| -> Vec<&'static str> {
+        let leak = |l: String| -> &'static str { Box::leak(l.into_boxed_str()) };
+        vec![
+            leak(format!("[w64] s_mov_b32 s6, {r}")),
+            leak(format!("[w64] s_ashr_i32 s7, {r}, 31")),
+            "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+            "[w64] s_add_u32 s2, s6, s0",
+            "[w64] s_addc_u32 s3, s7, s1",
+            "[w64] s_load_dword s5, s[2:3], 0",
+            "[w64] s_add_u32 s4, s4, s5",
+        ]
+    };
+    [
+        vec!["[w64] s_mov_b32 s9, 0", "[w64] s_mov_b32 s4, 0"],
+        read("s9"),
+        vec!["[w64] s_add_i32 s10, s9, 1"],
+        read("s10"),
+        vec!["[w64] s_add_i32 s10, s10, 1"],
+        read("s10"),
+        vec!["[w64] s_add_i32 s9, s10, 1", guard, branch],
+    ]
+    .concat()
+}
+
+#[test]
+fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
+    let (gt, back) = ("[w64] s_cmp_gt_u32 s9, 8", "[w64] s_cbranch_scc0 -29");
+    let f = pc_func(&pc_unrolled_loop(gt, back), &[], 9);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    // words 0x80000000 | k for k in 0..9
+    let want = [((Reg::S(4), false), 0x80000024)].into();
+    on_gpu(&runner(&p), &p, &[], &[], &want);
+    // the same guard written `8 < counter`, and `counter >= 9`
+    for (guard, branch) in [
+        ("[w64] s_cmp_lt_u32 8, s9", back),
+        ("[w64] s_cmp_ge_u32 s9, 9", back),
+        ("[w64] s_cmp_le_u32 s9, 8", "[w64] s_cbranch_scc1 -29"),
+    ] {
+        let f = pc_func(&pc_unrolled_loop(guard, branch), &[], 9);
+        assert!(module_of(&f).is_ok(), "{guard} {branch}");
+    }
+    for (guard, branch, words) in [
+        // the last trip reads past an eight-word table
+        (gt, back, 8),
+        // a counter of 9 passes `<= 9`: words 9 to 11 are read too
+        ("[w64] s_cmp_gt_u32 s9, 9", back, 9),
+        // a signed compare bounds no unsigned counter
+        ("[w64] s_cmp_gt_i32 s9, 8", back, 9),
+        // an equality the step jumps over bounds nothing
+        ("[w64] s_cmp_eq_u32 s9, 8", back, 9),
+    ] {
+        let f = pc_func(&pc_unrolled_loop(guard, branch), &[], words);
+        let e = module_of(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("PC-relative"),
+            "{guard} {branch}: {e}"
+        );
+    }
+    // a start nothing bounds
+    let mut lines = pc_unrolled_loop(gt, back);
+    lines[0] = "[w64] s_mov_b32 s9, s8";
+    let e = module_of(&pc_func(&lines, &[], 9)).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+}
+
 /// A per-lane table index, bounded by a `v_cmpx` under EXEC: the lane index (0..=63) kept
 /// below 9, scaled to a byte offset in a VGPR pair and added to the program's address.
 const PC_LANE_INDEX: [&str; 6] = [
@@ -1558,6 +1628,62 @@ fn pc_relative_global_loads_refuse_old_code_lanes_after_exec_widens() {
         assert!(f.blocks.iter().all(|b| b.phis.is_empty()));
         let e = module_of(&f).expect_err("REFUSED: old code lanes survive the overwrite");
         assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+}
+
+/// A per-lane table address whose low half the table read overwrites and whose high half a
+/// number overwrites, under the very EXEC it was built under, then read by every lane once
+/// EXEC is restored: the lanes that kept their old value never held the address.
+fn pc_overwritten_high(extra: &[&'static str], over: &'static str) -> Vec<&'static str> {
+    [
+        &["[w64] s_mov_b64 s[12:13], exec"][..],
+        &PC_LANE_INDEX[..],
+        &[PC_LANE_CARRY, "[w64] global_load_dword v5, v[5:6], off"],
+        extra,
+        &[
+            over,
+            "[w64] s_mov_b64 exec, s[12:13]",
+            "[w64] v_mov_b32 v8, v6",
+            "[w64] v_mov_b32 v9, v5",
+        ],
+    ]
+    .concat()
+}
+
+#[test]
+fn pc_relative_global_loads_overwrite_the_address_under_its_own_exec() {
+    let f = pc_func(
+        &pc_overwritten_high(&[], "[w64] v_cvt_f32_u32 v6, s8"),
+        &[],
+        9,
+    );
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 3)],
+        &[
+            ((Reg::V(9), false), 0x80000000),
+            ((Reg::V(8), false), 3.0f32.to_bits()),
+        ]
+        .into(),
+    );
+    for (extra, over) in [
+        // a narrower EXEC leaves lanes 4 to 8 holding the address
+        (
+            &["[w64] v_cmpx_gt_i32 4, v2"][..],
+            "[w64] v_cvt_f32_u32 v6, s8",
+        ),
+        // a 16-bit write keeps the address's upper half in the active lanes
+        (&[][..], "[w64] v_cvt_f16_f32 v6, s8"),
+        // an accumulator reads it in the active lanes
+        (&[][..], "[w64] v_fmac_f32 v6, s8, v2"),
+    ] {
+        let f = pc_func(&pc_overwritten_high(extra, over), &[], 9);
+        let e = module_of(&f).expect_err(over);
+        assert!(e.to_string().contains("PC-relative"), "{over}: {e}");
     }
 }
 

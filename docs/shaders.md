@@ -1320,6 +1320,28 @@ step `d` and an exit test for equality with a constant `n` is accepted when `n -
 multiple of `d` (the counter then meets `n` exactly and every read stays bounded). A step that
 skips the limit or a start that never reaches it stays refused.
 
+When that form does not apply, the counter's values are enumerated. The cycle is made of
+phis, `s_mov_b32` copies and constant `s_add` steps, and an add may read another add, as in a
+loop unrolled into several reads per trip (`i`, `i + 1`, `i + 2`, then `i += 3`). The inputs
+from outside the cycle seed it: each is a bounded range of at most 1024 values. An add adds
+its step and must not wrap. An edge past an unsigned order test keeps only the values that
+take it: `s_cmp_{gt,ge,lt,le}_u32` of the value against a constant, either operand order,
+with `s_cbranch_scc0/1` in the same block. A counter that starts at 0, steps by 3 and loops
+back while it is `<= 8` takes 0, 3 and 6, so it reads words 0 to 8. Every value the program
+computes is in these sets, by induction over the execution. A set that grows past 1024
+values is unbounded and stays refused, and so are signed compares. An equality test bounds
+nothing here: only the exact form above uses it.
+
+A per-lane table address (`v_add_co_u32` / `v_add_co_ci_u32` under a `v_cmpx` bound) may be
+overwritten by a number, or by the table read itself, under an EXEC whose lanes include
+every lane the address was written for. The lanes left out then never held the address:
+they hold the value the register had before the address was written. The proof and the
+emitter read that older value for them, following back through such writes. This only
+applies when the overwrite writes whole 32-bit registers in its active lanes: a table read,
+or a vector ALU operation without 16-bit halves, accumulators, lane access or
+interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
+the address would keep it.
+
 Kept refusals, because the index has no static bound: an index read from a root constant at
 run time (seen at byte offset 0x268 of the shader), and an index produced by
 `v_cvt_i32_f32` then `v_readfirstlane_b32` (offsets 0x608, 0x620 and 0x624). Bounding either

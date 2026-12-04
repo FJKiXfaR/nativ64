@@ -24,6 +24,9 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
         ValDef::Phi { block, index } => {
             // a phi on a cycle never bounds by recursion: it is a counter or nothing
             if let Some(counter) = counted(f, v, depth) {
+                return counter.or_else(|| enumerated(f, v, depth).flatten());
+            }
+            if let Some(counter) = enumerated(f, v, depth) {
                 return counter;
             }
             let mut range = None;
@@ -250,6 +253,217 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
     })
 }
 
+/// An unsigned order `value <rel> n` an edge `pred -> succ` is taken under: `pred` ends on
+/// a branch on the SCC of `s_cmp_{gt,ge,lt,le}_u32` of `value` and a constant, in `pred`.
+fn ordered_guard(f: &Func, value: Val, pred: usize, succ: usize) -> Option<Order> {
+    let Term::Branch {
+        op,
+        cond,
+        taken,
+        fall,
+    } = &f.blocks[pred].term
+    else {
+        return None;
+    };
+    let &[(Reg::Scc, Src::Val(c))] = cond.as_slice() else {
+        return None;
+    };
+    let ValDef::Inst { block, index } = f.vals[c.0 as usize].def else {
+        return None;
+    };
+    let cmp = &f.blocks[block].insts[index];
+    if block != pred || taken == fall || cmp.dsts.first()?.1 != c {
+        return None;
+    }
+    // the SCC this edge is taken with
+    let scc = match *op {
+        "s_cbranch_scc1" => succ == *taken,
+        "s_cbranch_scc0" => succ != *taken,
+        _ => return None,
+    };
+    if succ != *taken && succ != *fall {
+        return None;
+    }
+    let rel = cmp
+        .instr
+        .name()
+        .strip_prefix("s_cmp_")?
+        .strip_suffix("_u32")?;
+    let (n, swapped) = match (*cmp.srcs.first()?.first()?, *cmp.srcs.get(1)?.first()?) {
+        (Src::Val(x), Src::Const(n)) if x == value => (n, false),
+        (Src::Const(n), Src::Val(x)) if x == value => (n, true),
+        _ => return None,
+    };
+    // `n <rel> x` is `x <mirror rel> n`
+    let rel = match (rel, swapped) {
+        ("gt", false) | ("lt", true) => 0,
+        ("ge", false) | ("le", true) => 1,
+        ("lt", false) | ("gt", true) => 2,
+        ("le", false) | ("ge", true) => 3,
+        _ => return None,
+    };
+    Some(Order { rel, n, scc })
+}
+
+/// `value <rel> n` (0: `>`, 1: `>=`, 2: `<`, 3: `<=`) is `scc` on a guarded edge.
+#[derive(Clone, Copy)]
+struct Order {
+    rel: u8,
+    n: u32,
+    scc: bool,
+}
+
+impl Order {
+    fn admits(self, x: u32) -> bool {
+        let holds = match self.rel {
+            0 => x > self.n,
+            1 => x >= self.n,
+            2 => x < self.n,
+            _ => x <= self.n,
+        };
+        holds == self.scc
+    }
+}
+
+/// An input of a counter node and the edge `(pred, succ)` it comes by (none for an add).
+type Input = (Src, Option<(usize, usize)>);
+
+/// The bounds of a phi on a cycle of phis, `s_mov_b32` copies and constant `s_add` steps
+/// (adds may read adds), from the sets of values each of them can take: the inputs from
+/// outside the cycle seed them (each a bounded range of at most `CAP` values), an add adds
+/// its step without wrapping, and an edge past an unsigned order guard (`ordered_guard`)
+/// keeps only the values that take it. Every value the program computes is in these sets
+/// (by induction over the execution: they are closed under every step). `None` when `v` is
+/// on no such cycle; `Some(None)` when a set grows past `CAP` (an unbounded counter).
+fn enumerated(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
+    const CAP: usize = 1024;
+    if depth > 24 {
+        return None;
+    }
+    let add_of = |x: Val| -> Option<(Src, u32)> {
+        let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+            return None;
+        };
+        let i = &f.blocks[block].insts[index];
+        if !matches!(i.instr.name(), "s_add_i32" | "s_add_u32") || i.dsts.first()?.1 != x {
+            return None;
+        }
+        match (*i.srcs.first()?.first()?, *i.srcs.get(1)?.first()?) {
+            (Src::Const(d @ 1..=0xffff), y) | (y, Src::Const(d @ 1..=0xffff)) => Some((y, d)),
+            _ => None,
+        }
+    };
+    let copy_of = |x: Val| -> Option<(Src, usize)> {
+        let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+            return None;
+        };
+        let i = &f.blocks[block].insts[index];
+        if i.instr.name() != "s_mov_b32" || i.dsts.first()?.1 != x {
+            return None;
+        }
+        Some((*i.srcs.first()?.first()?, block))
+    };
+    let phi_of = |x: Val| match f.vals[x.0 as usize].def {
+        ValDef::Phi { block, index } => Some((block, index)),
+        _ => None,
+    };
+    let internal = |x: Val| phi_of(x).is_some() || copy_of(x).is_some() || add_of(x).is_some();
+    // per node: its step (0 for a phi or a copy) and its inputs with the edge they come by
+    let mut nodes = vec![v];
+    let mut steps = Vec::new();
+    let mut ins: Vec<Vec<Input>> = Vec::new();
+    let mut k = 0;
+    while let Some(&x) = nodes.get(k) {
+        k += 1;
+        if nodes.len() > 64 {
+            return None;
+        }
+        let (step, inputs) = if let Some((b, i)) = phi_of(x) {
+            let args = f.blocks[b].phis[i].args.iter();
+            (0, args.map(|&(p, s)| (s, Some((p, b)))).collect())
+        } else if let Some((s, b)) = copy_of(x) {
+            let edge = match f.blocks[b].preds.as_slice() {
+                &[p] if p != b => Some((p, b)),
+                _ => None,
+            };
+            (0, vec![(s, edge)])
+        } else {
+            let (s, d) = add_of(x)?;
+            (d, vec![(s, None)])
+        };
+        for (s, _) in &inputs {
+            if let Src::Val(y) = *s {
+                if internal(y) && !nodes.contains(&y) {
+                    nodes.push(y);
+                }
+            }
+        }
+        steps.push(step);
+        ins.push(inputs);
+    }
+    let index = |y: Val| nodes.iter().position(|&n| n == y);
+    if !ins.iter().flatten().any(|(s, _)| *s == Src::Val(v)) {
+        return None;
+    }
+    let guard = |s: Src, edge: Option<(usize, usize)>| match (s, edge) {
+        (Src::Val(y), Some((p, b))) => ordered_guard(f, y, p, b),
+        _ => None,
+    };
+    let pass = |g: Option<Order>, x: u32| g.is_none_or(|g| g.admits(x));
+    let mut sets: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); nodes.len()];
+    let mut work = Vec::new();
+    // readers[y]: (reader node, edge) for every internal input
+    let mut readers = vec![Vec::new(); nodes.len()];
+    for (n, inputs) in ins.iter().enumerate() {
+        for &(s, edge) in inputs {
+            if let Some(y) = match s {
+                Src::Val(y) => index(y),
+                _ => None,
+            } {
+                readers[y].push((n, guard(s, edge)));
+                continue;
+            }
+            let Some((lo, hi)) = bounds(f, s, depth + 1) else {
+                return Some(None);
+            };
+            if hi - lo >= CAP as u32 {
+                return Some(None);
+            }
+            let g = guard(s, edge);
+            for x in lo..=hi {
+                if pass(g, x) {
+                    let Some(out) = x.checked_add(steps[n]) else {
+                        return Some(None);
+                    };
+                    if sets[n].insert(out) {
+                        work.push((n, out));
+                    }
+                }
+            }
+        }
+    }
+    while let Some((y, x)) = work.pop() {
+        for &(n, g) in &readers[y] {
+            if !pass(g, x) {
+                continue;
+            }
+            let Some(out) = x.checked_add(steps[n]) else {
+                return Some(None);
+            };
+            if sets[n].insert(out) {
+                if sets[n].len() > CAP {
+                    return Some(None);
+                }
+                work.push((n, out));
+            }
+        }
+    }
+    let (Some(&lo), Some(&hi)) = (sets[0].first(), sets[0].last()) else {
+        return Some(None);
+    };
+    Some(Some((lo, hi)))
+}
+
 /// How a `v_cmpx` constrains one value for the lanes it leaves set.
 #[derive(Clone, Copy, Debug)]
 struct Limit {
@@ -289,6 +503,57 @@ pub(super) struct Lineage {
 /// The old value a vector instruction keeps in the lanes EXEC leaves out: not an input.
 pub(super) fn old_value(i: &Inst, a: &(Reg, Src)) -> bool {
     matches!(a.0, Reg::V(_)) && i.dsts.iter().any(|d| d.0 == a.0)
+}
+
+/// `i` writes all 32 bits of its VGPRs in each active lane and keeps the old value only in the
+/// lanes EXEC leaves out: a table read (bytes and words zero-extended), or a vector ALU
+/// operation without 16-bit half, accumulator, lane access or interpolation.
+fn whole_write(i: &Inst) -> bool {
+    let n = i.instr.name();
+    is_table_read(i)
+        || plain(i)
+            && matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3)
+            && ![
+                "16", "mac", "mix", "dot", "interp", "movrel", "swap", "lane", "pk_",
+            ]
+            .iter()
+            .any(|p| n.contains(p))
+}
+
+/// The value the lanes `i` leaves out hold, for its old-value operand `a`: when `i` writes
+/// whole registers and the old value was itself written under an EXEC whose lanes are all
+/// lanes of `i`'s, the lanes `i` leaves out are ones that write left out too, so they hold
+/// the value before it (followed through such writes). A code address the old value held in
+/// the overwritten lanes is then no operand of `i`. Writes that ignore EXEC end the chain.
+pub(super) fn old_source(f: &Func, i: &Inst, a: &(Reg, Src)) -> Src {
+    let Some(ei) = exec_src(i).filter(|_| old_value(i, a) && whole_write(i)) else {
+        return a.1;
+    };
+    let mut s = a.1;
+    for _ in 0..16 {
+        let Src::Val(x) = s else { break };
+        let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+            break;
+        };
+        let j = &f.blocks[block].insts[index];
+        let masked = !matches!(
+            j.instr.enc,
+            Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem
+        ) && !["writelane", "movrel", "swap"]
+            .iter()
+            .any(|p| j.instr.name().contains(p));
+        let Some(ej) = exec_src(j).filter(|_| masked) else {
+            break;
+        };
+        if !j.dsts.contains(&(a.0, x)) || !lineage(f, Some(ej)).within(Some(ei)) {
+            break;
+        }
+        let Some(&(_, old)) = j.imps.iter().find(|b| b.0 == a.0 && old_value(j, b)) else {
+            break;
+        };
+        s = old;
+    }
+    s
 }
 
 /// A discarded inactive value must never be observed after EXEC widens. Follow phi
@@ -793,7 +1058,7 @@ impl CodeValues {
                             i.imps
                                 .iter()
                                 .filter(|a| old_value(i, a) && !ignored(i, a))
-                                .map(|a| a.1)
+                                .map(|a| old_source(f, i, a))
                                 .collect(),
                         );
                     }
@@ -806,7 +1071,12 @@ impl CodeValues {
                             .iter()
                             .flatten()
                             .copied()
-                            .chain(i.imps.iter().filter(|a| !ignored(i, a)).map(|a| a.1))
+                            .chain(
+                                i.imps
+                                    .iter()
+                                    .filter(|a| !ignored(i, a))
+                                    .map(|a| old_source(f, i, a)),
+                            )
                             .collect(),
                     );
                 }
@@ -844,13 +1114,14 @@ impl CodeValues {
                     .srcs
                     .iter()
                     .flatten()
+                    .copied()
                     .chain(
                         i.imps
                             .iter()
                             .filter(|a| !this.ignores_old(i, a))
-                            .map(|a| &a.1),
+                            .map(|a| old_source(f, i, a)),
                     )
-                    .any(|s| this.has(*s))
+                    .any(|s| this.has(s))
                 {
                     continue;
                 }
@@ -931,7 +1202,7 @@ impl CodeValues {
                         || i.dsts.iter().any(|d| self.kind(Src::Val(d.1)).is_some());
                     for a in &i.imps {
                         if !self.ignores_old(i, a) && (!proven || old_value(i, a)) {
-                            kill(a.1, &mut dead);
+                            kill(old_source(f, i, a), &mut dead);
                         }
                     }
                 }
@@ -1530,6 +1801,8 @@ impl Tr<'_> {
                         if self.code_values.has(s) && self.code_values.ignores_old(i, &(reg, s)) {
                             self.g.k(0)
                         } else {
+                            // lanes a code value's own write left out hold the value before it
+                            let s = old_source(self.f, i, &(reg, s));
                             let o = self.read(s)?;
                             self.bits_of(o)
                         };
