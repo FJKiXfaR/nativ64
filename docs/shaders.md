@@ -2588,7 +2588,7 @@ it says otherwise.
      `...Unclamped`; an array's layer and the cube face are not part of the coordinate (a cube
      takes its direction). **[unverified]**: Vulkan's level is relative to the view's base
      level, the console's may not be. `image_sample_d`:
-     explicit gradients on 1D, 2D, 2D array and 3D (cube refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
+     explicit gradients on 1D, 2D, 2D array, 3D and cube (a cube's gradients are face-space `ds`, `dt`; they become direction deltas `2 * (ds, dt)` along the face's `sc` / `tc` with the major axis fixed, which Vulkan projects back to the same face derivatives; **[unverified]** on a device; with a texel offset: refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
      `ds_read2*` b32/b64) → a `Workgroup` u32 array of the record's LDS size (address in bytes
      + offset, / 4; out of range: write dropped, read 0); `s_barrier` →
      `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`, refused by
@@ -2631,7 +2631,7 @@ it says otherwise.
    the record's LDS size (out of range: read 0, write dropped); `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, `image_store_mip` on a slot no used row names, cube / MSAA / 1D-array dims, d16 store /
-   tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
+   tfe / lwe, `image_sample_d` with an offset on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
    `s_barrier` outside compute or under a per-lane `If` not proved workgroup-uniform (`workgroup_flow`), LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** outside the proven compute cases described
    below (the original compute emitter refused all such samples). Not wired: the console lane index (`LocalInvocationIndex % 64`)
@@ -3284,3 +3284,9 @@ converged, so wave64 MBCNT loops can run across two host subgroups of 32 without
 the native rank path's full-subgroup layout requirement. The stage's original
 thread IDs and numeric accumulators are preserved. The fallback's memory,
 floating point and absent-lane restrictions remain in force.
+
+**Interpolation slice and undefined registers.** The backward slice of a computed barycentric
+coordinate follows the old contents a masked write leaves in its destination only as
+preservation: an undefined entry (a register nothing wrote, merged by a phi) reached solely that
+way is skipped, since the lane's stale value is not read as data. Undefined values reached
+through data operands, accumulators or preserved f16 halves still refuse.
