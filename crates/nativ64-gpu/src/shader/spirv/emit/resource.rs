@@ -402,9 +402,11 @@ fn index_closure(roots: &HashSet<Val>, flow: &HashMap<Val, Vec<Src>>) -> HashSet
         if !indices.contains(&v) || roots.contains(&v) {
             continue;
         }
+        // an undefined edge is a register no path before the join wrote (emitted as 0): no value
+        // to prove
         if !flow[&v]
             .iter()
-            .all(|s| matches!(s, Src::Val(src) if indices.contains(src)))
+            .all(|s| matches!(s, Src::Undef) || matches!(s, Src::Val(src) if indices.contains(src)))
         {
             indices.remove(&v);
             work.extend(users.get(&v).into_iter().flatten().copied());
@@ -1108,6 +1110,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
             let mut keep = u32::MAX;
             let mut any = false;
+            // an undefined edge (the register no path before the join wrote) carries no word
             let all = srcs.iter().all(|s| match s {
                 Src::Val(v) if v == dst => true,
                 Src::Val(v) => image_words.get(v).is_some_and(|m| {
@@ -1115,6 +1118,7 @@ pub(in crate::shader::spirv) fn analyze(
                     any = true;
                     true
                 }),
+                Src::Undef => true,
                 _ => false,
             });
             if all && any {
@@ -5271,7 +5275,7 @@ mod index_tests {
     use super::*;
 
     #[test]
-    fn cycles_need_table_roots_and_no_numeric_or_undefined_inputs() {
+    fn cycles_need_table_roots_and_no_numeric_inputs() {
         let roots = [Val(0), Val(1)].into_iter().collect();
         let flow = [
             (Val(2), vec![Src::Val(Val(0)), Src::Val(Val(3))]),
@@ -5280,15 +5284,16 @@ mod index_tests {
             (Val(5), vec![Src::Val(Val(1)), Src::Val(Val(6))]),
             (Val(6), vec![Src::Val(Val(5)), Src::Const(0)]), // poisons the cycle
             (Val(7), vec![Src::Val(Val(2)), Src::Val(Val(1))]),
+            // an undefined edge reads 0 in the lanes of the path that never wrote the register
             (Val(8), vec![Src::Val(Val(7)), Src::Undef]),
-            (Val(9), vec![Src::Val(Val(8))]), // poisons downstream copies too
+            (Val(9), vec![Src::Val(Val(8))]),
             (Val(10), vec![Src::Val(Val(0)), Src::Val(Val(11))]), // user argument
         ]
         .into_iter()
         .collect();
         assert_eq!(
             index_closure(&roots, &flow),
-            [Val(0), Val(1), Val(2), Val(3), Val(7)]
+            [Val(0), Val(1), Val(2), Val(3), Val(7), Val(8), Val(9)]
                 .into_iter()
                 .collect()
         );

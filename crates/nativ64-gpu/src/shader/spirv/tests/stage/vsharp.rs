@@ -515,6 +515,71 @@ fn a_compare_with_another_value_still_reads_the_descriptor_bits() {
     assert!(op.contains("image operand"), "{op}");
 }
 
+/// A waterfall over a loaded 4-dword sampler: its words are copied to VGPRs, read back by
+/// `v_readfirstlane` and compared with `v_cmp_eq_u64`. `guarded` copies the words only in a
+/// lane branch, so the registers join the copy with an undefined value.
+fn waterfall_sampler(guarded: bool) -> ParsedShader {
+    let mut lines: Vec<String> = [
+        "s_mov_b32 s9, 0",
+        "s_load_dwordx8 s[16:23], s[8:9], 0x20",
+        "s_load_dwordx4 s[24:27], s[8:9], 0x40",
+        "s_waitcnt lgkmcnt(0)",
+    ]
+    .iter()
+    .chain(&VREGS)
+    .map(|l| l.to_string())
+    .collect();
+    if guarded {
+        lines.extend(
+            [
+                "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+                "[w64] s_and_saveexec_b64 s[46:47], vcc",
+                "[w64] s_cbranch_execz 4",
+            ]
+            .map(String::from),
+        );
+    }
+    for k in 0..4 {
+        lines.push(format!("v_mov_b32 v{}, s{}", 10 + k, 24 + k));
+    }
+    if guarded {
+        lines.push("[w64] s_or_b64 exec, exec, s[46:47]".into());
+    }
+    lines.push("[w64] s_mov_b64 s[44:45], exec".into());
+    let start = lines.len();
+    for k in 0..4 {
+        lines.push(format!("v_readfirstlane_b32 s{}, v{}", 32 + k, 10 + k));
+    }
+    lines.push("[w64] v_cmp_eq_u64 s[42:43], s[32:33], v[10:11]".into());
+    lines.push("[w64] v_cmp_eq_u64 vcc, s[34:35], v[12:13]".into());
+    lines.push("[w64] s_and_b64 s[42:43], s[42:43], vcc".into());
+    lines.push("[w64] s_and_saveexec_b64 s[40:41], s[42:43]".into());
+    lines.push(
+        "image_sample v[4:7], v[2:3], s[16:23], s[32:35] dmask:0xf dim:SQ_RSRC_IMG_2D".into(),
+    );
+    lines.push("[w64] s_xor_b64 exec, exec, s[40:41]".into());
+    let words: usize = lines[start..].iter().map(|l| encoding(l).len() / 4).sum();
+    lines.push(format!("s_cbranch_execnz {}", -(words as i32 + 1)));
+    lines.push("[w64] s_mov_b64 exec, s[44:45]".into());
+    lines.push("exp mrt0, v4, v5, v6, v7 done".into());
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    ps_tables(&refs)
+}
+
+#[test]
+fn a_waterfall_over_a_loaded_sampler_descriptor_reads_none_of_its_bits() {
+    let t = translate_full(&waterfall_sampler(false), None);
+    assert!(!t.words.is_empty());
+}
+
+#[test]
+fn a_waterfall_over_a_sampler_copied_in_a_lane_branch_reads_none_of_its_bits() {
+    // the registers join the copy with an undefined value: the sampler is still only compared
+    // with its own first-lane read
+    let t = translate_full(&waterfall_sampler(true), None);
+    assert!(!t.words.is_empty());
+}
+
 /// A vector write whose old value is the copy of a loaded descriptor word. `lane_branch`
 /// runs the write under a lane-dependent EXEC (the old value survives in the off lanes).
 fn old_descriptor_word(lane_branch: bool) -> ParsedShader {
