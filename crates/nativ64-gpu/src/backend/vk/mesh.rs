@@ -1,7 +1,7 @@
 //! Optional EXT mesh support. Unsupported devices keep replaying ordinary graphics;
 //! mesh pipelines fail with a named reason instead of calling an unavailable entry point.
-//! Console call facts: VIctory `list.rs` DispatchMeshX and `draw.rs` dispatch_mesh
-//! (read only): the direct X form uses graphics roots and dispatches (x, 1, 1).
+//! Console call facts reported by an independent implementation [unverified]
+//! (DispatchMeshX): the direct X form uses graphics roots and dispatches (x, 1, 1).
 
 use super::draw::Skip;
 use crate::d3d12::command::Command;

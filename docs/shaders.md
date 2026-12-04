@@ -8,7 +8,7 @@ deviations, G4) places it in the GPU work.
 
 Fact tags: **[seen]** checked on the title's own blobs (how is said once, in Sources);
 **[llvm]** checked with `llvm-mc` (LLVM 23.1.5, `-mcpu=gfx1030` and `gfx1013` decode these blobs
-identically); **[VIctory]** read in VIctory's `victory-shader` (GPL-3, facts only), not checked
+identically); **[independent]** reported by an independent implementation (facts only), not checked
 here; **[spec]** from AMD/Khronos documents, not checked here; **[unverified]** a guess to
 confirm.
 
@@ -42,24 +42,18 @@ development checks, not current totals.
   (the URL answers a plain `curl` with an empty page: read it in a browser). Machine-checkable
   oracle: `llvm-mc -arch=amdgcn -mcpu=gfx1030 -disassemble` (installed here, Apache-2.0 with
   LLVM exception; run as a tool, never linked). LLVM's `AMDGPUAsmGFX1030.rst` lists every form.
-  Xbox2Windows calls the target gfx1013 **[unverified]**. The 10 embedded blobs decode the same
+  An independent implementation calls the target gfx1013 **[unverified]**. The 10 embedded blobs decode the same
   under both LLVM targets, but a title run's 8634 blobs do not: they use `v_mad_f32`, `v_mac_f32`,
   `v_madak_f32` (gfx10.1 opcodes that gfx1030 lacks), and the same opcode can have another name
   (VOP3 0x140: `v_mad_legacy_f32` on gfx1013, `v_fma_legacy_f32` on gfx1030). **[llvm, seen]**
   The decoder's oracle is therefore `-mcpu=gfx1013`.
-- **VIctory** (`../VIctory-mirror/crates/victory-shader`, GPL-3, targets DXIL): container
-  offsets, stage data, root layout tables, the per-lane structuring argument. Facts only: no
-  code, no module split, no names copied.
-- **XCL** (`../xcl-mirror`, GPL-2, targets HLSL → DXIL): `docs/wave64-on-wave32.md` on running
-  wave64 programs on 32-lane GPUs. Facts only.
-- **Xbox2Windows** (`R0Y00/Xbox2Windows`): LICENSE is MIT (**[seen]**: raw LICENSE file, and
-  the GitHub API reports `spdx_id: MIT`), so its code may be reused with its notice in
-  `THIRD_PARTY.md`. It targets DXIL from Python/C++ tooling; it offers instruction-form
-  coverage tables (`docs/coverage/rdna2.tsv`, `gfx1013.tsv`: 1968 forms, generated from LLVM's
-  GFX10 asm docs), HLSL helpers (`wave64_emulate.hlsli`, `rgb9e5.hlsli`,
-  `ffx_float_to_int.hlsli`) and hardware-measured fixtures (`tests/data/rdna_cvt_pk_u8_measured.tsv`,
-  per-instruction `.s` tests). Use: its coverage table as our checklist, its measured data
-  as test vectors (with notice). Its translator is HLSL-shaped; we keep our own.
+- **Independent implementations** (read only, facts only: no code, no module split, no names
+  copied; all **[independent]**, unverified). One targets DXIL: container offsets, stage data,
+  root layout tables, the per-lane structuring argument. One targets HLSL → DXIL and documents
+  running wave64 programs on 32-lane GPUs. One offers instruction-form coverage tables (1968
+  forms, generated from LLVM's GFX10 asm docs), HLSL helpers and hardware-measured fixtures.
+  Use: its coverage table as our checklist and its measured data as test vectors, only after a
+  licence check. Its translator is HLSL-shaped; we keep our own.
 
 ## Container
 
@@ -77,16 +71,16 @@ unpacked  "FSSM", u32 0x101, u64 payload size, payload                          
 payload   +0x00 u64 6, +0x08..0x38 record offsets LS HS ES GS VS PS (absent:
           0xDEADBEEF_DEADBEEF), mesh at +0x48, compute at +0x60                    [seen VS/PS]
 record    +0x00 u64 code offset, +0x08 u64 code size (payload-relative)            [seen]
-          +0x14 u32 flags, bit 5 wave32 (clear on all 10: wave64)                  [VIctory]
+          +0x14 u32 flags, bit 5 wave32 (clear on all 10: wave64)                  [independent]
           +0x28 u64 root layout table, +0x30 u64 used-resource table, +0x38/+0x3c counts [seen]
           +0x4c u32 LDS bytes, +0x50 u32 bits 0-9 VGPRs, bits 20-27 SGPRs          [seen]
 layout    20 B: u32 root type, u32 table offset (dwords), u32 user SGPR count,
           u32 base register, u8 first user-data dword, u8 root slot, u16 0         [seen]
 used      20 B: u8 kind (0 SRV, 1 sampler, 2 CBV, 3 UAV), u8 root type, u16 0,
           u32 table offset, u32 lower bound, u32 stride, u8 descriptor dwords,
-          u8 first user-data dword, u8 root slot, u8 0                             [seen layout, VIctory kinds]
+          u8 first user-data dword, u8 root slot, u8 0                             [seen layout, independent kinds]
 root type 0 constants, 1 root descriptor (64-bit address), 3 table (32-bit heap
-          address), 4 static sampler, 5 resource heap, 6 sampler heap             [VIctory; 1 seen]
+          address), 4 static sampler, 5 resource heap, 6 sampler heap             [independent; 1 seen]
 ```
 
 Stage data follows each record (E = record + 0x54):
@@ -104,8 +98,8 @@ PS  E+0x24 32 inputs × 8 B {usage, row, mask, attr, default, 2nd row, param slo
 **[seen]** on the corpus: VS output `{6, row 1, param 0}`; PS input `{6, row 1, mask 0xf,
 attr 0, flags flat}`; `SPI_PS_INPUT_ADDR` 0x2; PS patch at dword 9 (size 6) whose 32_ABGR
 variant is `s_nop ×4; exp mrt0 v2 done vm` in place of `v_cvt_pkrtz…; exp mrt0 … compr`.
-Usage 6 = generic, 7 = clip distance **[VIctory]**. Merged stages (ES/GS, LS/HS, NGG) and mesh
-keep other layouts **[VIctory: not decoded]**; the corpus has none.
+Usage 6 = generic, 7 = clip distance **[independent]**. Merged stages (ES/GS, LS/HS, NGG) and mesh
+keep other layouts **[independent: not decoded]**; the corpus has none.
 
 **Chunk 1 check** (`shader/`, run on the 10 embedded blobs: all parse, 1 VS and 9 PS; VS and PS
 fields above reproduced, `nativ64-shader` prints them). Precisions and corrections **[seen]**:
@@ -131,11 +125,11 @@ fields above reproduced, `nativ64-shader` prints them). Precisions and correctio
 **Code.** Starts with two 12-byte VOP3 words of opcode 0x180 (`v_nop` in VOP3 form with junk
 operand fields and a literal: a marker or hash) and `s_inst_prefetch 3`; `llvm-mc` rejects the
 two (bad operands for `v_nop`) **[seen, llvm]**. The program ends at `s_endpgm`, padded with
-`s_code_end`; compilers may append constant data after it **[VIctory]**. So instructions are
+`s_code_end`; compilers may append constant data after it **[independent]**. So instructions are
 found by following control flow from offset 0, never by a linear sweep, and `v_nop` decodes
 whatever its operand bits say.
 
-**`ACCC` instead of `DXIL`** **[VIctory, seen]**. The compute programs of a vendor upscaler
+**`ACCC` instead of `DXIL`** **[independent, seen]**. The compute programs of a vendor upscaler
 library (29 in its DLL; the title creates them in the Series S mode only) are containers
 `SFI0 ISG1 OSG1 PSV0 RTS0 HASH ACCC` with no `DXIL` part: the `ACCC` data is an `FSPX`
 program another compiler made, always compute.
@@ -166,7 +160,7 @@ the usual entry (+24, `s_inst_prefetch 3`).
 
 **Decisions.** One `Container` parser (DXBC) and one `NativeProgram` reader (XDAT → XBCH →
 `miniz_oxide` inflate → FSSM → records), refusing any unknown version or an unpacked size over 16 MiB. A VS may carry two kind-0x0d
-programs, compiled with and without a geometry stage **[VIctory]**: take the one with a VS
+programs, compiled with and without a geometry stage **[independent]**: take the one with a VS
 record. The PS export patch is applied with the 32_ABGR
 variant (exports carry raw 32-bit values) and the render-target format is handled by Vulkan
 (see Outputs). The digest is not checked (our checksum code is unverified).
@@ -294,7 +288,7 @@ boolean per invocation.
    the wave chunk (7).
 2. **Branches.** A wave-wide test of a mask (`s_cbranch_execz`, `vccz`, SCC of a mask op)
    becomes a test of the lane's own bit. Sound because compiled code skips only work the
-   lanes outside the mask would not change, so each lane can decide alone **[VIctory]**. A
+   lanes outside the mask would not change, so each lane can decide alone **[independent]**. A
    branch on a scalar non-mask value is uniform: same in every invocation. A scalar value
    defined in a region some lanes skip and used after the join would diverge: error.
 3. **Guards.** Each vector instruction is guarded by `active` (EXEC's bit). A path-sensitive
@@ -303,7 +297,7 @@ boolean per invocation.
    exports and `image_store` inside `if (active)`.
 4. **Pixel discard.** `s_andn2 live, live, exec` then a branch when no lane is live, and
    `s_wqm` keeping helpers, become `OpDemoteToHelperInvocation` at that point: the lane keeps
-   running as a helper (derivatives read it), its outputs and stores are dropped **[VIctory
+   running as a helper (derivatives read it), its outputs and stores are dropped **[independent
    for the pattern; spec for demote]**. The final `exp … done` with the lane's bit clear is a
    demote too.
 5. **Structured tree.** The CFG must be reducible (else error). A dominator-tree algorithm
@@ -399,7 +393,7 @@ are:
 
 Decision: **keep the per-lane model of chunk 5** (one invocation per console lane, structured
 per-lane flow) and give each use a meaning that does not depend on the host's subgroup size.
-XCL's split form (two wave32 halves meeting through groupshared, uniform flow per console wave)
+The split form (two wave32 halves meeting through groupshared, uniform flow per console wave)
 would need a second translation model and costs 1.1–4× on its benchmark, while the survey shows
 that almost every use has a size-independent reading:
 
@@ -422,8 +416,7 @@ that almost every use has a size-independent reading:
    `max(lane - 32, 0) + x`, where `lane` = the console lane index: in compute and mesh
    `LocalInvocationIndex % 64` (wave64; `% 32` in wave32), never the host's subgroup id. In PS
    and VS the console lane is not observable; lane-index uses there are refused by name.
-5. **Whole-wave sections** are raised to one subgroup operation (VIctory's approach, read from
-   `emit/wave.rs`, no code copied): simulate the section on 64 symbolic lanes; a value it
+5. **Whole-wave sections** are raised to one subgroup operation (an independent implementation's approach, no code copied): simulate the section on 64 symbolic lanes; a value it
    leaves that turns out to be the reduction, inclusive or exclusive prefix of one associative
    operation over the lanes' masked inputs becomes `OpGroupNonUniform{IAdd,FAdd,UMin,...}`
    `Reduce` / `InclusiveScan` / `ExclusiveScan` over the host's active invocations. That is the
@@ -444,7 +437,7 @@ that almost every use has a size-independent reading:
    memory on a narrower host.
 8. **The rest is refused by name**: `v_readlane` at a computed lane outside 7, `v_writelane`
    outside 2, `ds_bpermute`, DPP or `v_permlanex16` outside a whole-wave section. If the corpus
-   count after items 1–7 shows such programs on the first screen's path, the split form (XCL) is
+   count after items 1–7 shows such programs on the first screen's path, the split form is
    the fallback, for compute and mesh only.
 
 Requirements: SPIR-V `GroupNonUniform`, `…Ballot`, `…Arithmetic`, `…Quad`, `…Shuffle`, and
@@ -653,7 +646,7 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
 - **Split form**: not decided. The largest blocker is `v_readfirstlane`, which items 1-8 leave
   refused when uniformity is not proved; sampled cases are a loop counter or a scalar copied
   into a VGPR and merged under lane-wise flow, so a sharper uniformity (or a host-wide
-  broadcast-first with the `WaveReadLaneFirst` meaning) should be measured before XCL's split
+  broadcast-first with the `WaveReadLaneFirst` meaning) should be measured before the split
   form.
 
 **As built (7e, first lane)** (`structure/uniform.rs`, `spirv/emit.rs`):
@@ -1064,12 +1057,12 @@ corpus run.
 ## Inputs and outputs
 
 **User SGPRs.** A VS/PS/CS receives user-data dword i in `s[i]`; merged stages and mesh have 8
-system SGPRs first (`s[i+8]`) **[VIctory]**. Seen: the VS's root descriptor (layout `user
+system SGPRs first (`s[i+8]`) **[independent]**. Seen: the VS's root descriptor (layout `user
 data 8, 2 SGPRs`) is read as `s8:s9`; the PS gets the primitive mask in `s10`, right after
 its user SGPRs (`s_mov_b32 m0, s10` before `v_interp`) **[seen]**.
 
 **Entry SGPRs below s8, per stage** (first reads before any write, whole corpus **[seen]**;
-meanings **[VIctory]** unless said):
+meanings **[independent]** unless said):
 
 | Stage | Reads in s0..s7 | Meaning |
 |---|---|---|
@@ -1128,12 +1121,12 @@ Interpreter tests cover every available constant index at all five widths, compu
 the emitted modules are checked with `spirv-val`.
 
 **Vertex input.** The console prefixes a fetch routine that loads attribute k's channels into
-VGPR `first + k` **[VIctory]**. Ours: each VS input (stage data) → its `ISG1` row → semantic
+VGPR `first + k` **[independent]**. Ours: each VS input (stage data) → its `ISG1` row → semantic
 name and index → the pipeline's `InputElement` with that name and index → a Vulkan vertex
 attribute (location = input index, format from the DXGI format, binding = input slot, offset),
 strides set at draw (`vkCmdBindVertexBuffers2`). The VGPRs start as those attribute values. The
 corpus VS has no inputs and pulls its vertices itself through a raw buffer **[seen]**. System
-VGPRs of a hardware VS: v0 vertex id, v3 instance id (v2 primitive id) **[VIctory]** →
+VGPRs of a hardware VS: v0 vertex id, v3 instance id (v2 primitive id) **[independent]** →
 `VertexIndex` / `InstanceIndex` (minus the bases, D3D ids start at 0).
 
 **Pixel input.** `SPI_PS_INPUT_ADDR` enables input VGPR groups in a fixed order (persp sample,
@@ -1228,10 +1221,9 @@ the UNORM/FP16 conversion); `exp mrtz` → `FragDepth` / stencil (`SPV_EXT_shade
 **Dual-source blending.** The pipeline's fixed state uses `D3D12_BLEND` values:
 16/17 = SRC1_COLOR / INV_SRC1_COLOR, 18/19 = SRC1_ALPHA / INV_SRC1_ALPHA
 ([Microsoft enum](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_blend)).
-These are not the CB_BLEND hardware codes (SRC1 starts at 15 there; X2W
-`src/startup_stubs/cb_blend.h`). The second source is the MRT1 export (EXP target 1):
-AMD RDNA2 section 11.1 identifies targets 0..7 as MRT0..7, X2W
-`tools/startup/gfx2hlsl.py` maps MRT1 to SV_Target1, and Microsoft's
+These are not the CB_BLEND hardware codes (SRC1 starts at 15 there, per an independent implementation [unverified]). The second source is the MRT1 export (EXP target 1):
+AMD RDNA2 section 11.1 identifies targets 0..7 as MRT0..7, an independent implementation
+maps MRT1 to SV_Target1, and Microsoft's
 [dual-source contract](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-output-merger-stage#dual-source-color-blending)
 feeds outputs 0 and 1 to the single target at slot 0. Facts only; no reference code copied.
 For an enabled SRC1 blend factor, the backend enables the optional `dualSrcBlend` device
@@ -1455,8 +1447,8 @@ Copies and spills transfer operand roles without turning ordinary numeric values
 registry indices.
 
 The console size fields are 16 bits, matching the sampled programs' 16-bit width mask and
-height extract and the layout documented by VIctory-mirror
-`victory-shader/src/emit/mod.rs`. xcl-mirror `gpu/desc.rs` documents the generic GFX10 T#'s
+height extract and the layout reported by an independent
+implementation [unverified]. Another documents the generic GFX10 T#'s
 narrower 14-bit dimensions and the V#'s 14-bit stride. These references supplied layout facts
 only. The size record preserves resource-level-zero dimensions and the view's absolute mip
 range; querying a host view alone would instead give dimensions relative to its base mip.
@@ -1585,7 +1577,7 @@ record's LDS size (compute later).
   `v_ldexp`, `v_bfe`/`v_bfi`/`v_alignbit`, 24-bit multiplies, carries of `v_add_co`/`v_addc`,
   `s_*` SCC rules, denorm/round mode from `s_setreg`/`s_round_mode`/`s_denorm_mode` (fixed
   per program: if it changes mid-program, error). One table entry per opcode, unit-tested on
-  vectors (Xbox2Windows' measured data where it has some).
+  vectors (an independent project's measured data where it has some).
 - **Stages**: hardware VS → `Vertex`, PS → `Fragment` (`OriginUpperLeft`, `DepthReplacing` if
   it writes depth, `EarlyFragmentTests` from `DB_SHADER_CONTROL`, later), CS → `GLCompute`
   (later). Wave64 and wave32 translate the same; the wave size only sizes masks.
@@ -1717,8 +1709,8 @@ it says otherwise.
      merge after `LOOP_LIMIT` (2^20, `emit.rs`), as if the loop had ended. A trip count read
      from memory the host never wrote, or wrote late, can be billions: one such dispatch
      (`[1, 1, 1]`, a loop until a scalar counter equals a per-lane count) kept the GPU busy
-     until the device was lost at the title's first autosave. VIctory (`LOOP_LIMIT`, 2^20)
-     and XCL (`LOOP_GUARD`, 2^16) cap their loops the same way. Atomic compare-exchange
+     until the device was lost at the title's first autosave. Two independent implementations (limits 2^20 and 2^16)
+     cap their loops the same way. Atomic compare-exchange
      loops are not capped. A multi-level `Br` stores a `target` code (block * 2 + kind + 1) in a function variable,
      breaks, and the `forwards` re-tests after each merge (reset to 0 where it resolves).
      Phi dsts need no copies: they share the register variable with their inputs; only a
@@ -2256,7 +2248,7 @@ it says otherwise.
    vertex-coloured quad: `s_load_dwordx8` of a T# at table SGPR + 0x20 (SRV row: table dword 8,
    register 277), a constant S# (`0x400, 0xc00000, 0x18f00000, 0`), `image_sample` 2D, times
    COLOR0. 19 is not a topology type: it is the console's `D3D_PRIMITIVE_TOPOLOGY` **QUADS**
-   (VIctory `crates/victory-gpu/src/draw.rs:2023-2026`: 17 rectangles, 18 line loop, 19 quads,
+   (per an independent implementation [unverified]: 17 rectangles, 18 line loop, 19 quads,
    20 quad strip); vs d2a23874 calls a fetch shader (`s_swappc_b64`).
    * **Images of title resources**: `VkBackend::images` stays the one map from resource to
      `TitleImage` (`replay.rs`). Each `TitleImage` gains an owner: **GPU** once it has been a
@@ -2268,8 +2260,8 @@ it says otherwise.
      samples it, then again at a later one only if its content changed: an FNV/xx-style
      64-bit hash of its whole host memory (the console layout's size) is taken at the first
      sampled use in each submission and compared with the last upload's (counted: bytes
-     hashed, uploads, in `ReplayStats`; VIctory tracks pages with write guards instead, its
-     `watch.rs`: our upgrade path if the hash shows up in a profile). Upload: `texture::Layout`
+     hashed, uploads, in `ReplayStats`; an independent implementation tracks pages with write guards instead:
+     our upgrade path if the hash shows up in a profile). Upload: `texture::Layout`
      from the resource's description, `detile` of every mip and array slice of plane 0 into a
      staging buffer laid out linearly (BC formats by blocks), `vkCmdCopyBufferToImage` per
      subresource, then a global barrier; the image stays in `GENERAL`. A format or layout
@@ -2420,9 +2412,9 @@ it says otherwise.
    (every frame from 3 on, both skipped as `state`). A rectangle is three corners in any order;
    the hardware adds the fourth opposite the right angle, from the **vertex shader's outputs**.
    Trace 50546's vs reads its vertices from an SRV and 50545's through a fetch shader, so an
-   expansion of the vertex inputs on the CPU (VIctory's fallback) does not apply: the fourth
-   corner is made on the GPU by a generated geometry shader, as VIctory does when it can
-   (facts: VIctory `crates/victory-shader/src/emit/rect.rs`).
+   expansion of the vertex inputs on the CPU (an independent implementation's fallback) does not apply: the fourth
+   corner is made on the GPU by a generated geometry shader, as an independent implementation does when it can
+   (facts, unverified).
    * Device: `geometryShader` becomes required when present and optional otherwise; without it
      rectangle draws are skipped by name (`pipeline`).
    * Pipeline: a pipeline whose type is 19 (or a list topology of 17 at its first draw: build
@@ -2451,7 +2443,7 @@ it says otherwise.
    * Device: `geometryShader` is enabled when the device has it (`Caps::geometry`), never
      required; without it a rectangle draw is a `pipeline` skip with the reason logged.
    * `rect::rectangle_gs(&RectInterface)` writes the geometry shader directly with the module
-     builder (not through the DXBC-style `Shader` of the VIctory facts). The interface is the VS's
+     builder (not through the DXBC-style `Shader` of the independent facts). The interface is the VS's
      `Position`, `ClipDistance` (when the VS exports clip distances) and every linked `Location`
      (always `vec4` of `f32`: the VS outputs are never integer; a location is flat when the
      pixel shader reads it flat, decorated `Flat` on the GS output only). The right angle is
@@ -2989,9 +2981,8 @@ has sufficient intermediate precision for this path. This was the initial
 implementation; the mode-aware, single-rounding extension below also handles
 FMA. Float inline selectors carry their half encoding in the low 16 bits
 (including 1/(2*pi) = 0x3118), while literals and register words stay raw. The inline-selector layout was checked against
-facts in `../VIctory-mirror/crates/victory-shader/src/emit/valu_tests.rs`
-(at `63bcca43c6a00a758510398fa43096ce7e4f7df0`),
-`packed_add_selects_halves_of_inline_constants`; no implementation was copied.
+facts reported by an independent implementation [unverified] (packed add selecting halves of
+inline constants); no implementation was copied.
 
 Synthetic tests check the separate bias operand, a16/d16 and dimensions;
 KHR/NV compute feature and EXEC refusals; packed source halves, both sign
@@ -3246,14 +3237,14 @@ private corpus programs is claimed here.
   `v_mad_f32` / `v_mac_f32` are `OpFMul` + `OpFAdd` without `NoContraction`, so a driver may
   fuse them.
 - `s_wqm` is a move in the probe; in a pixel shader it is a quad-wise OR (chunk 8).
-- Wave32 bit (record +0x14 bit 5) and the VS system VGPR layout are VIctory's readings, not
+- Wave32 bit (record +0x14 bit 5) and the VS system VGPR layout are an independent implementation's readings, not
   confirmed by the corpus (all wave64, VS reads only v0).
 - Root-layout and used-resource tables have up to a few hundred entries (the chunk 1 cap of 64
   refused 2486 vertex/pixel blobs; now 512, bounds-checked against the payload).
 - VOP3 interpolation (`v_interp_*_e64`) decodes; the f16 forms print `high`, not decoded.
 - The VS fetch routine: its address arrives in `s[4:5]`, its code is not in the blob. That it
   only loads attributes into the stage data's VGPRs (and keeps every other register) is
-  VIctory's reading; chunk 4 checks that the stage data of each of the 332 lists attributes.
+  an independent implementation's reading; chunk 4 checks that the stage data of each of the 332 lists attributes.
 - Compute programs reading `s0..s3` (about 50 `s_mov` / `s_and`): user data, or system SGPRs
   before it when `RSRC2` says few user SGPRs? Chunk 4 answers it by decoding `RSRC2`.
 - Kind 0x12 XDAT entry, `PRIV` part (12 bytes), program-record bytes not listed: meaning unknown,

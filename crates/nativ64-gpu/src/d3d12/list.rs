@@ -101,7 +101,7 @@ const _: () = assert!(std::mem::offset_of!(ListData, kind) == 0x08);
 const _: () = assert!(std::mem::offset_of!(ListData, put) == 0x10);
 const _: () = assert!(std::mem::offset_of!(ListData, pipeline_shadow) + 32 + 8 == 0x560);
 
-/// The title's layout is the "newer" one of VIctory: every method from the base list's slot 59
+/// The title's layout is the "newer" of the two known layouts: every method from the base list's slot 59
 /// on sits two slots later than on PC-derived tables (confirmed by the title's pipeline sync
 /// calls at `+0x418`/`+0x420`). Slots below 59 are as on PC.
 static TABLE: SlotTable<160> = list_record::with_recording(

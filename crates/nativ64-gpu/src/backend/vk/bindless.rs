@@ -502,9 +502,9 @@ fn image_record(view: &View) -> Option<[u8; RECORD]> {
 /// `(dxgi format, image descriptor words 1 to 4)` of a 1D, 2D, 3D or cube
 /// texture view: word 1 bits 30-31 and word 2 bits 0-13 are the width - 1, word 2 bits 14-29 the
 /// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (8 1D, 9 2D,
-/// 10 3D, 11 cube, 12 1D array, 13 2D array). Console dimension widths are layout facts documented in
-/// VIctory-mirror `victory-shader/src/emit/mod.rs`, matching the corpus's 16-bit extracts;
-/// xcl-mirror `gpu/desc.rs` has the narrower generic GFX10 dimension fields. Other bits
+/// 10 3D, 11 cube, 12 1D array, 13 2D array). Console dimension widths are layout facts reported by an
+/// independent implementation [unverified], matching the corpus's 16-bit extracts;
+/// another one has the narrower generic GFX10 dimension fields. Other bits
 /// (native address, format, swizzle, tiling) are opaque and numeric reads are refused.
 fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
     let (rd, desc, unordered) = match view {

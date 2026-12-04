@@ -2,8 +2,8 @@
 //!
 //! Public GDK Simple120Hz sample: D3D12 device QI -> IDXGIDevice::GetAdapter ->
 //! IDXGIAdapter::EnumOutputs -> IDXGIOutput::GetDisplayModeListX. PC DXGI layouts/order
-//! follow Microsoft Learn; the console mode's 32-byte layout and slot 21 are facts read
-//! in VIctory `victory-gpu/src/dxgi.rs`, not copied code. Unimplemented slots still trap.
+//! follow Microsoft Learn; the console mode's 32-byte layout and slot 21 are facts reported
+//! by an independent implementation [unverified], not copied code. Unimplemented slots still trap.
 
 use std::ffi::c_void;
 

@@ -57,7 +57,7 @@ Mask consumers must retain canonical console low/high word provenance. Half-word
 mask ranks, absent-lane reads, reductions in partial waves and unproved floating point
 reassociation remain refused. The existing pixel/vertex partial-wave model and other
 subgroup widths are unchanged. The RDNA2 opcode contracts above agree with the execution
-model described in the local `xcl-mirror/docs/wave64-on-wave32.md`; no reference code was
+model described by an independent implementation [unverified]; no reference code was
 copied.
 
 ## Storage and validation

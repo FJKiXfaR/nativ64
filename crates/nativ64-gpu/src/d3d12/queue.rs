@@ -52,8 +52,8 @@ pub static QUEUE_IIDS: [Guid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
-/// Ticks per second of GPU timestamps: the console's 100 MHz clock (VIctory's choice; xcl's
-/// null device says 10 MHz, which only matters to the title's own conversions).
+/// Ticks per second of GPU timestamps: the console's 100 MHz clock (one independent implementation's
+/// choice; another one's null device says 10 MHz, which only matters to the title's own conversions).
 pub const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
 static TABLE: SlotTable<38> =

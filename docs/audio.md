@@ -10,8 +10,8 @@ The goal for now is that the engine starts and never waits forever on hardware t
 
 ## Facts
 
-Two reference projects document these interfaces; they agree on most of it. Facts only, no code
-shared. "VI" and "XCL" below name them.
+Two independent implementations document these interfaces (unverified: not measured on
+hardware); they agree on most of it. Facts only, no code shared. "A" and "B" below name them.
 
 - Imports used by the title: AcpHal `AcpHalAllocateShapeContexts`, `AcpHalCreate`,
   `AcpHalReleaseShapeContexts`, `ApuAlloc`, `ApuCreateHeap`, `ApuFree`,
@@ -21,7 +21,7 @@ shared. "VI" and "XCL" below name them.
   non-zero); `ApuAlloc(&va, &apu, size, align, flags)` returns zeroed memory; `ApuFree(va)`;
   `ApuMapApuAddress(apu) -> va`. Observed allocations: 0x5780 (align 0x100), 0x222E00 (0x800,
   flags 2), 0x1913AFA0 (0x800, flags 1).
-- SHAPE contexts: a request of counts, then host pointers from +24 (both references), then (VI)
+- SHAPE contexts: a request of counts, then host pointers from +24 (both references), then (A)
   device addresses from +72. Kinds: rate conversion, EQ/compression, filter/volume, DMA, XMA, PCM.
 - HAL object from `AcpHalCreate(&hal)`: no IUnknown, vtable = Connect(commands, messages),
   Disconnect, SubmitCommand(type, id, frame, data, last), PopMessage(&msg) -> bool,
@@ -38,27 +38,27 @@ shared. "VI" and "XCL" below name them.
 
 ## Where the references disagree, and the choice
 
-- Message layout: VI is 28 bytes (kind, dropped, usec, then a 16-byte payload: command, id, frame);
-  XCL is 24 (kind, reserved, value u64, id u64). Both put the id at +16. Chosen: 24 bytes, VI's
+- Message layout: A is 28 bytes (kind, dropped, usec, then a 16-byte payload: command, id, frame);
+  B is 24 (kind, reserved, value u64, id u64). Both put the id at +16. Chosen: 24 bytes, A's
   fields minus the frame, so a title with the smaller buffer is never overrun.
-- Kind 2: XCL calls it an audio frame, VI a flowgraph completion. Chosen: audio frame (task and
-  XCL's observation). VI's message mask (command 2 registers kinds) is ignored: all are delivered.
-- `ApuMapVirtualAddress`: XCL `(&apu, va, size) -> HRESULT`, VI `(ptr) -> u32`. Chosen XCL, which
-  says it was observed on retail titles; the VI form cannot report errors.
-- `ApuFree`: void in VI, HRESULT in XCL. Chosen HRESULT (a void caller ignores it).
-- `ApuIsVirtualAddressValid(va, x)`: XCL always true, VI checks the heap and treats x as alignment.
+- Kind 2: B calls it an audio frame, A a flowgraph completion. Chosen: audio frame (task and
+  B's observation). A's message mask (command 2 registers kinds) is ignored: all are delivered.
+- `ApuMapVirtualAddress`: B `(&apu, va, size) -> HRESULT`, A `(ptr) -> u32`. Chosen B, which
+  says it was observed on retail titles; the A form cannot report errors.
+- `ApuFree`: void in A, HRESULT in B. Chosen HRESULT (a void caller ignores it).
+- `ApuIsVirtualAddressValid(va, x)`: B always true, A checks the heap and treats x as alignment.
   Chosen: true if a region holds the address, x ignored.
-- `ApuCreateHeap`: VI fails a second call (0x8ACA0001); XCL always succeeds. Chosen: idempotent,
+- `ApuCreateHeap`: A fails a second call (0x8ACA0001); B always succeeds. Chosen: idempotent,
   because a failure made one title drop all its audio and nothing shows a retail check.
-- SHAPE structure: five counts and a reserved word (XCL) or six counts (VI, one more kind and the
-  device addresses). Chosen: VI's, but the sixth pointer and the addresses are written only if the
+- SHAPE structure: five counts and a reserved word (B) or six counts (A, one more kind and the
+  device addresses). Chosen: A's, but the sixth pointer and the addresses are written only if the
   sixth count is non-zero. A second request replaces the first; release without one succeeds.
-- `SubmitCommand`'s last argument: VI a device address of a notification word (set to 1), XCL a
+- `SubmitCommand`'s last argument: A a device address of a notification word (set to 1), B a
   size. Chosen: store 1 only when it falls in a region (regions start at 256 MB, sizes do not).
-- `XApuGetResultCount` and `XApuEnqueueCommand` `total`: counts so far (VI) or results waiting
-  (XCL). Chosen: VI's (commands queued, results dequeued); the return value is results waiting.
-- Process on an inactive stream: VI reports an invalid-stream error in the result, XCL answers
-  silence. Chosen VI's.
+- `XApuGetResultCount` and `XApuEnqueueCommand` `total`: counts so far (A) or results waiting
+  (B). Chosen: A's (commands queued, results dequeued); the return value is results waiting.
+- Process on an inactive stream: A reports an invalid-stream error in the result, B answers
+  silence. Chosen A's.
 
 ## Design
 

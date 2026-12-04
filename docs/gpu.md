@@ -181,7 +181,7 @@ separate limits, not total process or device memory measurements.
   `gpumem` test `chunked_pool_end_to_end` covers it in a process of its own with
   `NATIV64_XMEM_POOL=vulkan` (skips where the dma-buf cannot be mapped at an offset: NVIDIA).
 
-## What the title expects (facts from reading VIctory, to confirm on our run)
+## What the title expects (facts reported by an independent implementation, to confirm on our run)
 
 The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
 `D3D12SerializeVersionedRootSignature` (plus `D3D12ConfigureVirtualMemoryX`); from `xg_xs`
@@ -201,9 +201,9 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   `PresentX` and `ExecuteCommandListsX`, device `CreateCommandQueueX`/`CreateCommandListX`,
   placed views from a GPU address, page pools, frame pacing (`SetFrameIntervalX`,
   `ScheduleFrameEventX`, `WaitFrameEventX`, statistics).
-- **Slot layouts depend on the title's SDK.** VIctory carries two queue and two list layouts
+- **Slot layouts depend on the title's SDK.** One independent implementation carries two queue and two list layouts
   (one shifted by 2 slots). We only trust slot numbers that our own run confirms. Confirmed
-  on our title: the device follows VIctory's layout (slot 48 = `CreateCommandQueueX`); the
+  on our title: the device follows that implementation's layout (slot 48 = `CreateCommandQueueX`); the
   command list uses the "newer" layout (every slot from 59 on shifted by +2; syncs at +0x418
   and +0x420); the queue uses the same "newer" layout (every slot from 14 on is two later than the older SDK's; confirmed by slot 18 = `GetTimestampFrequency`, which only fits there).
 - **Methods returning a struct take the hidden return pointer first** (`rcx`), `this` second
@@ -212,7 +212,7 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   before writing it. `ID3D12Resource::GetDesc` is the exception seen so far: `this` first (`rcx`),
   buffer second (`rdx`), as its call site loads them.
 - **`D3D12XboxCreateDevice(adapter, params, iid, out)`**: `params[0]` is the interface version
-  (0x00020004 for the title VIctory follows), the rest (ring sizes, opt-outs) can be ignored at
+  (0x00020004 for the title that implementation follows), the rest (ring sizes, opt-outs) can be ignored at
   first; `iid` is one of ID3D12Device, Device1..Device8, Device11.
 - **Memory is unified.** A resource's GPU address is its CPU address in memory the title got
   from `XMemAlloc`; descriptor heaps are title memory holding raw RDNA2 descriptors (32-byte
@@ -263,15 +263,12 @@ internal targets and RSS/pins/VRAM against the 10 GB / 4 GB limits. Use
 `NATIV64_TRACE_FILTER=RegOpenKey,RegQueryValue,RegGetValue` with `nativ64-run --trace-imports`
 to identify the linked-thunk path; trace output is local only and must be sanitized before sharing.
 
-Facts only, no reference code copied: VIctory `victory-hle/src/modules/xsystem.rs` documents
-the linked registry thunk (`0x60` Series S, `0x64` Series X, absent PC);
-`victory-gpu/src/dxgi.rs` supplies the console mode layout/slot and advertises fixed 4K60;
-`victory-gpu/src/console.rs` supplies the Series X 10 GiB + 3.5 GiB split and the conservative
-7776 MiB Series S allowance.
-XCL `hle/kernelx.rs` and `hle/xgameruntime/mod.rs` agree on the model mapping and offer
-Series S/X; its `d3d12x/dxgi_device.rs` exposes the host adapter. X2W's
-`startup_stubs/console_mode.h` supports the same registry mapping when overridden, while
-`xgameruntime_shim.cpp`'s direct query defaults to PC. None proves which path this particular
+Facts only, no reference code copied; they come from independent implementations and are
+unverified. One documents the linked registry thunk (`0x60` Series S, `0x64` Series X, absent
+PC), the console mode layout/slot (fixed 4K60 advertised), the Series X 10 GiB + 3.5 GiB split
+and the conservative 7776 MiB Series S allowance. A second agrees on the model mapping and
+offers Series S/X, and exposes the host adapter. A third supports the same registry mapping
+when overridden, while its direct runtime query defaults to PC. None proves which path this particular
 title takes without a run. Microsoft's
 [Simple120Hz sample](https://github.com/microsoft/Xbox-GDK-Samples/blob/main/Samples/Graphics/Simple120Hz/Simple120Hz.cpp)
 shows the device-to-output query chain and `DXGIXBOX_MODE_DESC`; the
@@ -286,8 +283,8 @@ distinguishes the generic XDisplay availability flag from output modes.
 
 - Own code, clean licences: Vulkan through `ash` (MIT/Apache, bindings only), Wayland through
   `wayland-client` + `wayland-protocols` (MIT), zlib through `miniz_oxide`. No vkd3d,
-  dxil-spirv, DXVK, Mesa code. VIctory is read for facts (offsets, slot meanings, formats),
-  never copied (GPL-3).
+  dxil-spirv, DXVK, Mesa code. Independent implementations are read for facts (offsets, slot meanings, formats),
+  never copied.
 - **Unknown slot = stop, like an unresolved import.** Every slot of every table starts as a
   trap that prints `nativ64: unimplemented ID3D12Device slot 12 (+0x60)` and aborts. The loop
   stays run → implement the slot that stopped → rerun, one Sonnet agent per round.
@@ -330,7 +327,7 @@ distinguishes the generic XDisplay availability flag from output modes.
 - **Buffers without copies.** All three drivers here have `VK_EXT_external_memory_host` and
   `VK_KHR_buffer_device_address`: title memory is imported as `VkDeviceMemory`, buffers are
   bound to it, and a GPU address stays the title's address. No shadow copies and no page
-  watching, unlike VIctory (which needs them on D3D12). Cost: on the discrete GPU these
+  watching, unlike an independent implementation that needs them on D3D12. Cost: on the discrete GPU these
   buffers live in system memory over PCIe; acceptable until measured.
 - **Textures and render targets are device-local `VkImage`s.** The title lays textures out with
   RDNA swizzle modes (`xg_xs`); uploads detile on the CPU first (compute shader later). A
@@ -341,7 +338,7 @@ distinguishes the generic XDisplay availability flag from output modes.
   bindless array (`VK_EXT_descriptor_indexing`, core in 1.2). Translated shaders look
   descriptors up by index in that array (see Shaders).
 - **Synchronisation:** first, every `ExecuteCommandLists` waited for idle (CPU and GPU never
-  overlapped, as in VIctory); now the replay runs on one GPU thread (see "Asynchronous queue"),
+  overlapped, as in one independent implementation); now the replay runs on one GPU thread (see "Asynchronous queue"),
   each item still waiting for idle there. Later D3D12 fences map to Vulkan timeline semaphores (core 1.2), one
   per fence, and queue `Wait`/`Signal` become semaphore waits/signals. One mutex per `VkQueue`.
 - **Shaders: GFX10 ISA → our IR → SPIR-V.** Steps: unpack the container (DXBC parts, `XDAT`,
@@ -349,7 +346,7 @@ distinguishes the generic XDisplay availability flag from output modes.
   become per-lane booleans; SPIR-V needs structured control flow) → resource tracing (which
   descriptor a load comes from: root parameter, heap index) → SPIR-V emitter (own code over the
   `spirv` enums crate, Apache-2.0) → validate with `spirv-val` in tests when present. Cached on
-  disk by content hash under `$XDG_CACHE_HOME/nativ64/shaders`. VIctory's version of this is
+  disk by content hash under `$XDG_CACHE_HOME/nativ64/shaders`. One independent implementation's version of this is
   about 23k lines (decoder 3.6k, IR + structuring 3.3k, resources 3.6k, DXIL emitter 19k): it
   is the long part, with its own spec before any code.
 
@@ -478,13 +475,11 @@ define the rules used here. Tests simulate differing storage format support and 
 typed R16 writes, sRGB/UNORM views, array layers and depth refusal when Vulkan is available.
 No extra image or staging allocation is introduced; RAM/VRAM changes still need a title run.
 
-Fact checks (read-only; no reference implementation copied): XCL `gpu/desc.rs:77-78,
-123-147,151-163` establishes unified image codes, packed order, sRGB and DST_SEL;
-X2W `startup_stubs/buffer_format_word3.h:1-4,40-59` establishes buffer selectors
-and `tools/startup/gfx2hlsl.py:173-178` the constant types and RESOURCE_LEVEL selection;
-VIctory `victory-gpu/src/resource.rs:125-128` and the NVIDIA mirror's same file `142-145`
-agree on ordinary packed/X8 sizes. Console 118-120 layouts differ between reference
-summaries and XCL's flag-dependent plane handling (`hle/xg.rs:165-203`); keep the current
+Fact checks (read-only; no reference implementation copied; independent implementations,
+unverified): one establishes unified image codes, packed order, sRGB and DST_SEL; another
+establishes buffer selectors, the constant types and RESOURCE_LEVEL selection; two more agree
+on ordinary packed/X8 sizes. Console 118-120 layouts differ between reference
+summaries and one implementation's flag-dependent plane handling; keep the current
 layout pending independent evidence. Sizes for other console-only formats remain unknown.
 The [DXGI format specification](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format),
 [X-channel interpretation](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/interpretation-of-x-channel),
@@ -513,7 +508,7 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
 - **Plane** (`D3D12XBOX_PRESENT_PLANE_PARAMETERS`): `+0x00 u64 token` (the frame token
   `WaitFrameEventX` handed out), `+0x08 u32 resource_count`, `+0x10 ID3D12Resource **resources`,
   `+0x18 const RECT *source_rect` (may be NULL), rest unread (destination, flags, colour space:
-  to identify from the logged words). Stride 0x48: xcl's reading of another title, unverified
+  to identify from the logged words). Stride 0x48: an independent implementation's reading of another title, unverified
   on ours (only matters with two planes or more). `params` is unread.
 - **Now (null backend), `d3d12/present.rs`:** never fails for the title (S_OK, as on the
   console and in both references), also for 0 planes or NULL pointers (logged once).
@@ -534,13 +529,13 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   left every boot, setup and legal screen black, as they are drawn only in plane 1. Each
   plane with a resource of ours is passed on (`shown_planes`); with two, the compute shader of
   `shader/spirv/composite.rs` (`backend/vk/composite.rs`) writes `over + under * (1 - over.a)`
-  (premultiplied alpha, as the display and VIctory's compositor blend), each sampled
+  (premultiplied alpha, as the display and an independent compositor blend), each sampled
   linearly in its source window, into an `rgba8` image the size of the largest window; the
   swapchain blit and the frame dump take that image. Planes past the second are ignored.
 
 ### CopyPageMappingsBatchX (queue slot 31, +0xf8)
 
-- **Call** (VIctory, older layout slot 29; ours reached it after 64 frames):
+- **Call** (independent implementation, older layout slot 29; ours reached it after 64 frames):
   `HRESULT CopyPageMappingsBatchX(this, u32 count, const Batch *batches, u64 pool, u32
   pool_pages, u32 flags)`. `Batch { u64 destination; u32 count; const Range *ranges }` (16+8
   bytes, pointer at +0x10), `Range { u32 kind; u32 start; u32 count }`, pages of 64 KiB. From
@@ -548,7 +543,7 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   kind 0 = pool pages `start..start+count` one to one; kind 1 = pool page `start` repeated
   `count` times; kind 2 = unmap; kind 3 = leave as is. Any other kind or a range past
   `pool_pages` fails that range (logged once), the call still returns S_OK.
-- **`pool`**: VIctory reads it as the pool's address. Our `RegisterPagePoolX` hands out
+- **`pool`**: that implementation reads it as the pool's address. Our `RegisterPagePoolX` hands out
   index + 1 handles: on the first call, log the raw arguments and accept both (a value that
   is a live handle maps to its pool's address; otherwise it is an address).
 - **Mapping = aliasing, never a copy**: the title keeps writing the pool and expects the
@@ -765,8 +760,8 @@ report also prints cumulative counts. Synthetic backend tests check translated m
 the direct X form, graphics roots, scissor, cached pipelines, depth without a PS and named
 refusals. Mesh rendering tests print a skip when the device has no mesh support.
 
-Console facts were read in VIctory `crates/victory-gpu/src/list.rs` (`dispatch_mesh_x`)
-and `draw.rs` (`dispatch_mesh`, graphics roots), without copying code. The Vulkan contract is
+Console facts (`dispatch_mesh_x`, graphics roots) were reported by an independent
+implementation [unverified], without copying code. The Vulkan contract is
 [EXT mesh shader](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
 and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawMeshTasksEXT.html).
 

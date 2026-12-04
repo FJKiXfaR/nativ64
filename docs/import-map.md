@@ -65,49 +65,50 @@ has its own percentage, labels and filters; the URL keeps the selected tab
 
 The page layout lives in `tools/import_map.html` (the script fills in the data).
 
-## VIctory views
+## Reference-layer views
 
-`tools/victory_status.py` reads a VIctory checkout (it never builds or runs it) and writes
-a status file from how VIctory resolves each import:
+`tools/reference_status.py` reads a checkout of another compatibility layer, called the
+"reference layer" here (it never builds or runs it), and writes a status file from how
+that layer resolves each import:
 
-1. its own implementation (`crates/victory-hle/src/modules`, registered in `all()`);
-2. the host's Windows DLL, if `HostPolicy` allows it (`crates/victory-hle/src/host.rs`);
+1. its own implementation (`crates/<name>-hle/src/modules`, registered in `all()`);
+2. the host's Windows DLL, if `HostPolicy` allows it (`crates/<name>-hle/src/host.rs`);
 3. the DLLs shipped with the game;
 4. nothing: the call traps.
 
-Host pass-through beats shipped DLLs (`msvcp140*` and `vcruntime140*` are on VIctory's
-allow list), so the Windows view sets `"shipped": "fallback"`.
+Host pass-through beats shipped DLLs (`msvcp140*` and `vcruntime140*` are on the reference
+layer's allow list), so the Windows view sets `"shipped": "fallback"`.
 
 Two views, shown as two tabs of the same page:
 
 | Tab | 🟩 | 🟢 | 🟨 | ⬜ | 🟥 |
 |---|---|---|---|---|---|
-| **Windows · VIctory** (`--view windows`): what VIctory itself implements | Implemented by VIctory | Borrowed from host Windows | — | — | Unresolved (traps) |
-| **Linux native** (`--view linux`): what a native port still needs | Portable VIctory code | — | VIctory code tied to Windows | Host Windows API to write | Unresolved even on Windows |
+| **Windows · reference layer** (`--view windows`): what the reference layer itself implements | Implemented by the reference layer | Borrowed from host Windows | — | — | Unresolved (traps) |
+| **Linux native** (`--view linux`): what a native port still needs | Portable reference code | — | Reference code tied to Windows | Host Windows API to write | Unresolved even on Windows |
 
 "Tied to Windows" means the module is registered on Windows only, or the function's body
 calls Windows (`host!`, `windows_sys::`, `windows::`). This is a source heuristic, not a
 build check.
 
 ```bash
-# point --victory at your VIctory mirror checkout
-python -I tools/victory_status.py --victory ../VIctory-mirror --view windows --out reports/status-victory-windows.json
-python -I tools/victory_status.py --victory ../VIctory-mirror --view linux   --out reports/status-victory-linux.json
+# point --reference at your reference-layer checkout
+python -I tools/reference_status.py --reference ../reference-layer --view windows --out reports/status-reference-windows.json
+python -I tools/reference_status.py --reference ../reference-layer --view linux   --out reports/status-reference-linux.json
 python -I tools/import_map.py game/*.exe game/*.dll \
-    --status reports/status-victory-windows.json \
-    --status reports/status-victory-linux.json \
+    --status reports/status-reference-windows.json \
+    --status reports/status-reference-linux.json \
     --out reports/import-map.html
 ```
 
-Run it after each mirror sync to follow VIctory's progress. The checked-in cards are
-**historical snapshots**, not current coverage of `main`: VIctory `63bcca4` for the Linux
+Run it after each mirror sync to follow the reference layer's progress. The checked-in cards are
+**historical snapshots**, not current coverage of `main`: a reference-layer snapshot for the Linux
 comparison, nativ64 `ddbb2f7` for the library. Their import inventory contains 962 imported
 functions from the executable and package DLLs (587 from the executable, 351 of them
 imported by it alone):
 
-- Windows view: 115 implemented by VIctory (12.9%, the headline), 773 borrowed from host
+- Windows view: 115 implemented by the reference layer (12.9%, the headline), 773 borrowed from host
   Windows (host), 72 shipped, 2 unresolved (`oleaut32` #4 and #6, they trap). The
-  percentage counts only VIctory's own code. It is not "the game runs": the borrowed functions
+  percentage counts only the reference layer's own code. It is not "the game runs": the borrowed functions
   work only if the host Windows really exports them, and the 2 unresolved ones crash
   if called.
 - Linux view: 46 portable, 69 tied to Windows, 580 host APIs to write (C/C++ runtime 240,
@@ -129,8 +130,8 @@ tab shows how much of the title's import list the library covers, whatever base 
 ```bash
 cargo run -q -p nativ64 --bin nativ64-status > reports/status-nativ64.json
 python -I tools/import_map.py game/*.exe game/*.dll \
-    --status reports/status-victory-windows.json \
-    --status reports/status-victory-linux.json \
+    --status reports/status-reference-windows.json \
+    --status reports/status-reference-linux.json \
     --status reports/status-nativ64.json \
     --out reports/import-map.html
 ```
@@ -160,7 +161,7 @@ Areas follow the module name: besides the console ones, `d3d11`, `opengl32` (Gra
   which also lets us weight cells by how often they are called).
 - The map covers system APIs. Direct3D 12 methods and GPU shader instructions are
   separate maps.
-- Host exports are not verified. VIctory resolves them with `GetProcAddress` at run time,
+- Host exports are not verified. The reference layer resolves them with `GetProcAddress` at run time,
   so the Windows view counts every function of an allowed host DLL as borrowed without
   checking it exists. A borrowed function could still trap if the host does not export it.
 
@@ -174,36 +175,36 @@ default the last tab; `--svg-note TEXT` goes in the footer). It generates both
 The generator parses the title's executable and package DLLs to build the import inventory
 and identify shipped exports. `nativ64-status` can generate the library's registrations
 without them, but cannot tell which registrations the title imports. The Linux comparison
-also requires a VIctory checkout. Do not infer new coverage from registry totals, edit
+also requires a reference-layer checkout. Do not infer new coverage from registry totals, edit
 cells by hand or reuse the historical denominator without checking the input inventory.
 
 A maintainer with their own legally obtained copy must run the following **from the
 nativ64 repository root**. Keep the executable and all package DLLs locally in `game/`
-and the VIctory checkout at `../VIctory-mirror` (or adjust that path):
+and the reference-layer checkout at `../reference-layer` (or adjust that path):
 
 ```bash
 mkdir -p reports
-python3 -I tools/victory_status.py --victory ../VIctory-mirror --view windows \
-    --out reports/status-victory-windows.json
-python3 -I tools/victory_status.py --victory ../VIctory-mirror --view linux \
-    --out reports/status-victory-linux.json
+python3 -I tools/reference_status.py --reference ../reference-layer --view windows \
+    --out reports/status-reference-windows.json
+python3 -I tools/reference_status.py --reference ../reference-layer --view linux \
+    --out reports/status-reference-linux.json
 cargo run -q -p nativ64 --bin nativ64-status > reports/status-nativ64.json
 
 python3 -I tools/import_map.py game/*.exe game/*.dll \
-    --status reports/status-victory-windows.json \
-    --status reports/status-victory-linux.json \
+    --status reports/status-reference-windows.json \
+    --status reports/status-reference-linux.json \
     --status reports/status-nativ64.json \
     --out reports/import-map.html --json reports/import-map.json \
     --svg docs/import-map-nativ64.svg --svg-view nativ64 \
     --svg-note "nativ64 $(git rev-parse --short HEAD)"
 
 python3 -I tools/import_map.py game/*.exe game/*.dll \
-    --status reports/status-victory-windows.json \
-    --status reports/status-victory-linux.json \
+    --status reports/status-reference-windows.json \
+    --status reports/status-reference-linux.json \
     --status reports/status-nativ64.json \
     --out reports/import-map.html --json reports/import-map.json \
     --svg docs/import-map-linux.svg --svg-view "Linux native" \
-    --svg-note "VIctory $(git -C ../VIctory-mirror rev-parse --short HEAD)"
+    --svg-note "reference $(git -C ../reference-layer rev-parse --short HEAD)"
 ```
 
 Check that the local report's `errors` object is empty and that every intended executable

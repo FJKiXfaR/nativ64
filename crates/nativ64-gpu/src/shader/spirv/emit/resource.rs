@@ -579,9 +579,9 @@ fn slot_flow(f: &Func, lanes: &HashMap<usize, LaneUse>) -> HashMap<Val, Vec<Src>
     out
 }
 
-/// Bits backed by the view record, not by the opaque heap tag/index. Layout facts:
-/// VIctory-mirror `emit/mod.rs` documents the console's 16-bit image dimensions;
-/// xcl-mirror `gpu/desc.rs` describes the V# stride and generic GFX10 T# fields.
+/// Bits backed by the view record, not by the opaque heap tag/index. Layout facts
+/// (independent implementations, unverified): the console's 16-bit image dimensions;
+/// the V# stride and generic GFX10 T# fields.
 /// Eight-word table loads use the T# metadata path even for size-only queries,
 /// which need no image operand. The metadata reader checks the view's image kind.
 /// Bound-range counts likewise retain their guarded metadata path without a buffer
@@ -2230,8 +2230,8 @@ impl<'a> Tr<'a> {
     }
 
     /// Format-store selection is a component-swap rule, rather than the inverse of a load
-    /// swizzle. Facts: RDNA2 hardware measurements in AnyPS5's docs/dev/debt/shader.md,
-    /// StoreTexel (commit c8b83bac8b); no implementation code used.
+    /// swizzle. Facts: RDNA2 hardware measurements published by an
+    /// independent project; no implementation code used.
     fn typed_store_channels(&mut self, data: [u32; 4], format: u32, selectors: u32) -> [u32; 4] {
         let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
         let (zero, one, four, five, seven) = (

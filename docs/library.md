@@ -2,7 +2,7 @@
 
 `crates/nativ64` reimplements, natively on Linux x86_64, the Windows host APIs the title's
 binaries import (kernel32, `api-ms-win-core-*`, `api-ms-win-crt-*`, ...). It does not depend on
-the compatibility layer ("base") that loads the game: VIctory today, possibly others later.
+the compatibility layer ("base") that loads the game: one today, possibly others later.
 
 ## Layout
 
