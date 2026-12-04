@@ -3,7 +3,7 @@
 
 use spirv::{Op, StorageClass};
 
-use super::{SpirvError, Tr, R};
+use super::{LaneUse, SpirvError, Tr, R};
 use crate::shader::gfx10::{Enc, Mods};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::spirv::alu::{Backend, IBin, Unsupported};
@@ -1338,7 +1338,18 @@ impl Tr<'_> {
         for (dst, (reg, val)) in i.dsts.iter().enumerate() {
             match self.code_values.kind(Src::Val(*val)) {
                 Some(CodeKind::Low(..)) => {
-                    let value = if matches!(i.instr.name(), "s_add_u32" | "v_add_co_u32") {
+                    let first_lane = i.instr.name() == "v_readfirstlane_b32";
+                    let value = if first_lane {
+                        let x = self.code_read(i.srcs[0][dst])?;
+                        if self.s.cooperative
+                            || self.s.exchange.contains(&i.instr.at)
+                            || self.s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+                        {
+                            self.first_lane_value(b, k, i, x)?
+                        } else {
+                            x
+                        }
+                    } else if matches!(i.instr.name(), "s_add_u32" | "v_add_co_u32") {
                         let (a, b) = (i.srcs[0][0], i.srcs[1][0]);
                         let (base, off) = if self.code_values.has(a) {
                             (a, b)
@@ -1353,8 +1364,13 @@ impl Tr<'_> {
                         self.code_read(i.srcs[0][dst])?
                     };
                     let var = self.code_var(*reg);
-                    // the lanes EXEC leaves out keep their value
-                    let value = match self.exec_pred(b, k, i)? {
+                    // A first-lane read writes a scalar even in lanes EXEC leaves out.
+                    let pred = if first_lane {
+                        None
+                    } else {
+                        self.exec_pred(b, k, i)?
+                    };
+                    let value = match pred {
                         Some(act) => {
                             let tu = self.g.t_u32();
                             let old = self.g.load(tu, var);
@@ -1610,6 +1626,11 @@ impl Tr<'_> {
         let index = self.g.ibin(IBin::Add, base, offset);
         let first = self.g.k((base_lo & !3) / 4 + lo / 4);
         let index = self.g.ibin(IBin::Sub, index, first);
+        // A first-lane address is bounded only when its EXEC has a source lane.
+        // Scalar loads still execute in an empty host half (even for a proved Copy).
+        // Keep the entire load inside the table there; proved addresses are unchanged.
+        let last = self.g.k(count - n);
+        let index = self.g.ibin(IBin::UMin, index, last);
         let ptr = self.g.t_ptr(StorageClass::Private, tu);
         let mut result = Vec::new();
         for j in 0..n {
@@ -1626,6 +1647,26 @@ impl Tr<'_> {
 mod tests {
     use super::*;
     use crate::shader::spirv::tests::{pc_func, PC_LANE_CARRY};
+
+    #[test]
+    fn pc_relative_first_lane_refuses_a_reader_outside_the_source_exec() {
+        let lines = [
+            "[w64] s_mov_b64 exec, 0xffffffff",
+            "[w64] v_mov_b32 v3, 4",
+            "[w64] v_mov_b32 v4, 0",
+            "[w64] v_add_co_u32 v5, vcc, v3, s0",
+            PC_LANE_CARRY,
+            "[w64] s_mov_b64 exec, -1",
+            "[w64] v_readfirstlane_b32 s2, v5",
+            "[w64] v_readfirstlane_b32 s3, v6",
+        ];
+        let f = pc_func(&lines, &["[w64] s_load_dword s4, s[2:3], 0"], 2);
+        let e = match CodeValues::new(&f) {
+            Ok(_) => panic!("a reader in the upper half has no source address"),
+            Err(e) => e,
+        };
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
 
     #[test]
     fn pc_relative_global_loads_refuse_wave64_exec_hi_widening() {

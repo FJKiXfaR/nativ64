@@ -6262,6 +6262,47 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn pixel_pc_relative_first_lane_reads_keep_the_helper_policy() {
+        let program = |policy: &[&str]| {
+            let mut lines = vec![
+                "[w64] s_getpc_b64 s[0:1]",
+                "[w64] s_add_u32 s0, s0, 0x100",
+                "[w64] s_addc_u32 s1, s1, 0",
+            ];
+            lines.extend_from_slice(policy);
+            lines.extend([
+                "[w64] v_med3_i32 v2, v1, 0, 8",
+                "[w64] v_ashrrev_i32 v3, 31, v2",
+                "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
+                "[w64] v_add_co_u32 v5, vcc, v3, s0",
+                super::PC_LANE_CARRY,
+                "[w64] v_readfirstlane_b32 s2, v5",
+                "[w64] v_readfirstlane_b32 s3, v6",
+                "[w64] s_load_dword s4, s[2:3], 0",
+            ]);
+            let mut code = prog(&lines);
+            code.resize(24 + 0x104, 0);
+            for k in 0..9u32 {
+                code.extend((0x80000000 | k).to_le_bytes());
+            }
+            blob(false, &code, sigs(), sigs(), |p, e| {
+                put32(p, e + 0x124, 0);
+                put32(p, e + 0x134, 0x300);
+                put32(p, e + 0x14c, u32::MAX);
+            })
+        };
+        let exact = program(&[]);
+        let w = translate(&exact, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 1);
+        let wqm = program(&["[w64] s_wqm_b64 exec, exec"]);
+        let w = translate(&wqm, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 0);
+        let unknown = program(&["[w64] s_wqm_b64 exec, exec", "[w64] s_not_b64 exec, exec"]);
+        let e = io::translate_stage(&unknown, &[], None, 32).unwrap_err();
+        assert!(e.to_string().contains("WQM"), "{e}");
+    }
+
+    #[test]
     fn pixel_readfirstlane_excludes_helper_invocations() {
         let p = ps_blob(0x100, &["v_readfirstlane_b32 s5, v0"]);
         let w = translate(&p, None);
@@ -6533,7 +6574,7 @@ pub(crate) mod stage {
     }
 
     /// Instructions `op` of a module.
-    fn count_op(w: &[u32], op: u32) -> usize {
+    pub(super) fn count_op(w: &[u32], op: u32) -> usize {
         insts(w).iter().filter(|i| i.0 == op).count()
     }
 
@@ -14288,4 +14329,96 @@ fn pc_relative_scalar_loads_take_first_lane_reads_of_a_bounded_vector_address() 
     );
     let e = translate(&f, &structure(&f).unwrap()).expect_err("unpaired first-lane reads");
     assert!(e.to_string().contains("PC-relative"), "{e}");
+}
+
+#[test]
+fn pc_relative_first_lane_addresses_use_the_wave_read_before_scalar_loads() {
+    let mut lines = PC_LANE_INDEX.to_vec();
+    lines.extend([
+        PC_LANE_CARRY,
+        "[w64] v_readfirstlane_b32 s2, v5",
+        "[w64] v_readfirstlane_b32 s3, v6",
+    ]);
+    let f = pc_func(&lines, &["[w64] s_load_dword s4, s[2:3], 0"], 9);
+    let mut s = structure(&f).unwrap();
+    let p = translate(&f, &s).unwrap();
+    validate(&p.words);
+    assert!(
+        stage::count_op(&p.words, spirv::Op::GroupNonUniformShuffle as u32) > 0,
+        "a varying symbolic address must read the first lane, even though its high half is symbolic"
+    );
+    // Only console lanes 0..8 built the address. The upper host half is empty,
+    // but its scalar load still executes and must have a bounded array index.
+    s.exchange = crate::shader::io::refuse_wave(&f, &s, 32, false).unwrap();
+    let p = translate_wave(&f, &s, 64).unwrap();
+    validate(&p.words);
+    if !gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = Gpu::new().unwrap();
+    let run = g
+        .load_full_wave32(&p.words, 64 * p.inputs.len(), 64 * p.outputs.len())
+        .unwrap();
+    let out = run.go(&vec![0; 64 * p.inputs.len()]).unwrap();
+    let at = p
+        .outputs
+        .iter()
+        .position(|k| *k == (Reg::S(4), false))
+        .unwrap();
+    for lane in 0..64 {
+        assert_eq!(out[lane * p.outputs.len() + at], 0x80000000, "lane {lane}");
+    }
+}
+
+#[test]
+fn pc_relative_scalar_loads_bound_the_index_in_empty_host_halves() {
+    let lines = [
+        "[w64] s_mov_b64 exec, 0xffffffff",
+        "[w64] v_med3_i32 v2, 3, 0, 8",
+        "[w64] v_ashrrev_i32 v3, 31, v2",
+        "[w64] v_lshlrev_b64 v[3:4], 2, v[2:3]",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+        "[w64] v_readfirstlane_b32 s2, v5",
+        "[w64] v_readfirstlane_b32 s3, v6",
+    ];
+    let f = pc_func(&lines, &["s_load_dwordx2 s[4:5], s[2:3], 0x8"], 10);
+    let s = structure(&f).unwrap();
+    assert!(s.masks.lanes.values().any(|u| *u == LaneUse::Copy));
+    let p = translate_wave(&f, &s, 64).unwrap();
+    validate(&p.words);
+    // The address is uniform only under the low-half EXEC. An unconditional scalar
+    // load in the empty upper half must stay inside the table, including its last word.
+    let mut code = &p.words[5..];
+    let mut bounded = false;
+    while !code.is_empty() {
+        let len = (code[0] >> 16) as usize;
+        bounded |= code[0] & 0xffff == spirv::Op::ExtInst as u32
+            && code[4] == spirv::GlslStd450Op::UMin as u32;
+        code = &code[len..];
+    }
+    assert!(
+        bounded,
+        "a scalar table load needs a safe index in empty halves"
+    );
+    if !gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = Gpu::new().unwrap();
+    let run = g
+        .load_full_wave32(&p.words, 64 * p.inputs.len(), 64 * p.outputs.len())
+        .unwrap();
+    let out = run.go(&vec![0; 64 * p.inputs.len()]).unwrap();
+    for (reg, expected) in [(Reg::S(4), 0x80000005), (Reg::S(5), 0x80000006)] {
+        let at = p.outputs.iter().position(|k| *k == (reg, false)).unwrap();
+        for lane in 0..64 {
+            assert_eq!(
+                out[lane * p.outputs.len() + at],
+                expected,
+                "{reg:?}, lane {lane}"
+            );
+        }
+    }
 }

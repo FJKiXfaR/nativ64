@@ -3340,6 +3340,14 @@ have the existing `ANDN2(a, b)` proof when `b` is Wqm too. The intersection
 removes any bits the complement could set outside the proved quad domain.
 A bare complement, or a complemented Exact mask under WQM, remains unproved.
 
+PC-relative vector addresses read back by `v_readfirstlane` use the same subgroup or
+workgroup first-lane exchange as numeric values. The reader EXEC must be included in the
+source's defining EXEC, and the low/high reads must select the same lane. A scalar table
+load still executes in an empty host half, including for a proved `Copy`: its index is
+clamped so the entire load stays in the private constant array. Nonempty proved reads
+keep their exact index. Synthetic tests cover an empty upper half, the first-lane value
+and refusal when the reader EXEC widens beyond the source.
+
 These rules keep a varying `readfirstlane` as a subgroup read with the proved
 helper policy. Even an operand uniform within the current EXEC cannot always
 be copied to every invocation: scalar consumers outside that domain may need

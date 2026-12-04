@@ -1345,73 +1345,12 @@ impl Tr<'_> {
                     self.guarded(pred, |t| t.write(reg, val, Opd::V(r)))?;
                     continue;
                 }
-                // the first lane EXEC lets run: the host's first active invocation, or, where
-                // the instruction runs under a narrower guard, the first one whose guard holds
-                // the host subgroup is half the wave: through workgroup memory
-                Some(LaneUse::FirstLane) if self.s.exchange.contains(&i.instr.at) => {
-                    let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
-                    else {
-                        return bad("a readfirstlane of something that is not a dword");
-                    };
-                    let pred = self.exec_pred(b, k, i)?;
-                    let r = self.wave_first_lane(x, pred)?;
-                    let (reg, val) = i.dsts[0];
-                    self.write(reg, val, Opd::V(r))?;
-                    continue;
-                }
                 Some(LaneUse::FirstLane) => {
                     let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
                     else {
                         return bad("a readfirstlane of something that is not a dword");
                     };
-                    // Inside a subgroup-wide region the host runs invocations the console's
-                    // EXEC leaves out: the first lane is the first whose EXEC bit is set.
-                    let wide = self.s.wide_region.contains(&b);
-                    let mut pred = self.exec_pred_as(b, k, i, wide)?;
-                    // Exact lanes exclude the host helpers; WQM ones keep them (the host
-                    // declares MaximallyReconvergesKHR); unproved state is refused.
-                    let exact = if self.is_pixel() {
-                        let class = i
-                            .imps
-                            .iter()
-                            .find(|(r, _)| *r == Reg::ExecLo)
-                            .map_or(ExecClass::Unknown, |(_, s)| self.s.masks.exec_class_of(s));
-                        if class == ExecClass::Unknown && self.s.masks.has_wqm {
-                            return Err(SpirvError::Unsupported(Unsupported {
-                                chunk: 7,
-                                op: format!(
-                                    "readfirstlane in a pixel program with unproved WQM state \
-                                     (at +{:#x})",
-                                    i.instr.at
-                                ),
-                            }));
-                        }
-                        class != ExecClass::Wqm
-                    } else {
-                        false
-                    };
-                    if exact {
-                        let tb = self.g.t_bool();
-                        let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
-                        let live = self.g.bnot(helper);
-                        pred = Some(match pred {
-                            Some(e) => self.g.band(e, live),
-                            None => live,
-                        });
-                    }
-                    let r = match pred {
-                        Some(e) => {
-                            let any = self.g.any(e);
-                            let lane = self.g.ballot_first(e);
-                            // Select a valid index before Shuffle, even for an empty ballot.
-                            let zero = self.g.k(0);
-                            let lane = self.g.select(any, lane, zero);
-                            let shuffled = self.g.shuffle(x, lane);
-                            let first = self.g.broadcast_first(x);
-                            self.g.select(any, shuffled, first)
-                        }
-                        None => self.g.broadcast_first(x),
-                    };
+                    let r = self.first_lane_value(b, k, i, x)?;
                     let (reg, val) = i.dsts[0];
                     self.write(reg, val, Opd::V(r))?;
                     continue;
@@ -2017,6 +1956,72 @@ impl Tr<'_> {
         // All readers finish before a later exchange reuses the bounded array.
         self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
         Ok(words)
+    }
+
+    /// Read numeric values and symbolic code offsets with the same EXEC and pixel
+    /// helper policy. The latter must not bypass the ordinary first-lane checks.
+    fn first_lane_value(&mut self, b: usize, k: usize, i: &Inst, x: u32) -> R<u32> {
+        if self.s.cooperative {
+            let pred = self.exec_pred(b, k, i)?;
+            return self.cooperative_first(x, pred);
+        }
+        if self.s.exchange.contains(&i.instr.at) {
+            let pred = self.exec_pred(b, k, i)?;
+            return self.wave_first_lane(x, pred);
+        }
+        // Inside a subgroup-wide region the host runs invocations the console's
+        // EXEC leaves out: the first lane is the first whose EXEC bit is set.
+        let wide = self.s.wide_region.contains(&b);
+        let mut pred = self.exec_pred_as(b, k, i, wide)?;
+        // Exact lanes exclude the host helpers; WQM ones keep them (the host
+        // declares MaximallyReconvergesKHR); unproved state is refused.
+        let exact = if self.is_pixel() {
+            let class = i
+                .imps
+                .iter()
+                .find(|(r, _)| *r == Reg::ExecLo)
+                .map_or(ExecClass::Unknown, |(_, s)| self.s.masks.exec_class_of(s));
+            if class == ExecClass::Unknown && self.s.masks.has_wqm {
+                return Err(SpirvError::Unsupported(Unsupported {
+                    chunk: 7,
+                    op: format!(
+                        "readfirstlane in a pixel program with unproved WQM state \
+                         (at +{:#x})",
+                        i.instr.at
+                    ),
+                }));
+            }
+            class != ExecClass::Wqm
+        } else {
+            false
+        };
+        if exact {
+            let tb = self.g.t_bool();
+            let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
+            let live = self.g.bnot(helper);
+            pred = Some(match pred {
+                Some(e) => self.g.band(e, live),
+                None => live,
+            });
+        }
+        Ok(self.subgroup_first(x, pred))
+    }
+
+    /// A first-lane read within one host subgroup. An empty EXEC uses a valid
+    /// shuffle lane; consumers of a bounded address must also bound their load index.
+    fn subgroup_first(&mut self, x: u32, pred: Option<u32>) -> u32 {
+        match pred {
+            Some(e) => {
+                let any = self.g.any(e);
+                let lane = self.g.ballot_first(e);
+                let zero = self.g.k(0);
+                let lane = self.g.select(any, lane, zero);
+                let shuffled = self.g.shuffle(x, lane);
+                let first = self.g.broadcast_first(x);
+                self.g.select(any, shuffled, first)
+            }
+            None => self.g.broadcast_first(x),
+        }
     }
 
     /// The value `x` has in the first lane of this invocation's console wave64 that `pred`
