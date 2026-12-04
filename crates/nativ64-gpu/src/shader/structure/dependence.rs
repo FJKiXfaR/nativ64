@@ -519,8 +519,32 @@ fn same_in_every_lane(f: &Func, values: &[bool]) -> Vec<bool> {
 /// of, in every lane, reads that value whichever lane is first: a copy, which needs no
 /// exchange between the halves of a wave. A source written under a partial EXEC is not one:
 /// the lanes left out keep their old value, which their copy would read. A copy's result is
-/// uniform in turn, so the promotion runs to a fixed point.
+/// uniform in turn, so the promotion runs to a fixed point. A read under an EXEC that holds at
+/// most one lane, by a compare of the one thread id that varies in the workgroup, is a copy
+/// too (`uniform::lone_lane_copy`).
 pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
+    // the thread-id VGPR of the only axis of the group with an extent above 1
+    let axis = s
+        .thread_ids
+        .iter()
+        .map(|&(a, _)| a)
+        .find(|&a| (0..3).all(|k| k == usize::from(a) || s.group[k] == 1));
+    if let Some(axis) = axis {
+        let lone: Vec<usize> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+                    && i.instr.name() == "v_readfirstlane_b32"
+                    && super::uniform::lone_lane_copy(f, &s.masks, i, axis)
+            })
+            .map(|i| i.instr.at)
+            .collect();
+        for at in lone {
+            s.masks.lanes.insert(at, LaneUse::Copy);
+        }
+    }
     loop {
         let (_, values) = workgroup_uniform(f, s);
         let values = same_in_every_lane(f, &values);

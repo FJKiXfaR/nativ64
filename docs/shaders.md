@@ -689,6 +689,18 @@ the pixel `v_readfirstlane` refusals ("unproved WQM state") away.
 - **Corpus** (`--subgroup 32`): translated and validated 13041 -> 13346 (ps 4155 -> 4459,
   cs 1343 -> 1344, mesh and vs unchanged), invalid 0; the 304 refusals of this class are gone
   (274 by the Wqm narrowing, 30 by loop-local uniformity).
+- Uniform carries (`carry_uniform_over`): the carry or borrow mask of a vector add or
+  subtract (`v_add_co`, `v_sub_co`, `v_subrev_co`, their `_co_ci` forms) is the same in every
+  lane of an EXEC its sum is uniform over: each lane's bit comes from the sum's own operands,
+  a carry-in included. A 64-bit address built from uniform halves (`v_add_co` then
+  `v_add_co_ci` on VCC) is thus uniform, and its `v_readfirstlane` a `Copy`.
+- One-lane EXEC (`lone_lane_copy`, in `promote_uniform_first_lanes`): when a compute launch
+  has a single axis of extent above 1, an EXEC narrowed from `v_cmp(x)_eq_{u32,i32}` of that
+  axis's thread-id VGPR (as it enters the program) against a constant or scalar holds at most
+  one lane of the wave. That lane is the first active one on any host subgroup width, so a
+  `v_readfirstlane` under it is a `Copy` when its result is only read by lanes of that EXEC
+  (`read_within`). A second varying axis, a derived id or a per-lane right side keep the read
+  `FirstLane`.
 
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the

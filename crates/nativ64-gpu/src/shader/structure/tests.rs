@@ -513,3 +513,59 @@ fn a_vector_value_written_under_a_partial_exec_hi_is_not_workgroup_uniform() {
     assert!(!barrier_in_flow(&partial, false));
     assert!(barrier_in_flow(&whole, false));
 }
+
+/// The meaning given to the `v_readfirstlane` at byte `at`.
+fn lane_at(words: &[u32], at: usize) -> Option<LaneUse> {
+    type_masks(&func(words)).lanes.get(&at).copied()
+}
+
+#[test]
+fn readfirstlane_of_a_sum_with_a_uniform_carry_is_a_copy() {
+    // v_mov v2, 3; v_mov v3, 0; v_add_co_u32 v2, vcc, v2, s8;
+    // v_add_co_ci_u32 v3, vcc, s9, v3, vcc; v_readfirstlane_b32 s1, v3 (+0x14); s_endpgm
+    let tail = [0x50060609, 0x7e020503, 0xbf810000];
+    let mut words = vec![0x7e040283, 0x7e060280, 0xd70f6a02, 0x02001102];
+    words.extend(tail);
+    assert_eq!(lane_at(&words, 0x14), Some(LaneUse::Copy));
+    // the same carry out of v0 + s8: v0 differs per lane, so does the carry
+    let mut words = vec![0x7e040283, 0x7e060280, 0xd70f6a02, 0x02001100];
+    words.extend(tail);
+    assert_eq!(lane_at(&words, 0x14), Some(LaneUse::FirstLane));
+}
+
+/// The meaning of the `v_readfirstlane` at +0x10 once `promote_uniform_first_lanes` ran for a
+/// compute launch of the given thread ids and group size.
+fn lane_after_promotion(words: &[u32], thread_ids: Vec<(u16, u32)>, group: [u32; 3]) -> LaneUse {
+    let f = func(words);
+    let mut s = structure(&f).unwrap();
+    s.thread_ids = thread_ids;
+    s.group = group;
+    promote_uniform_first_lanes(&f, &mut s);
+    s.masks.lanes[&0x10]
+}
+
+#[test]
+fn readfirstlane_under_one_thread_id_is_a_copy() {
+    // v_cmp_eq_u32 vcc, 0, v0; s_and_saveexec_b64 s[0:1], vcc; ds_read_b32 v5, v2;
+    // v_readfirstlane_b32 s14, v5 (+0x10); v_mov v6, s14; s_mov_b64 exec, s[0:1]; s_endpgm
+    let body = [
+        0xbe80246a, 0xd8d80000, 0x05000002, 0x7e1c0505, 0x7e0c020e, 0xbefe0400, 0xbf810000,
+    ];
+    let with = |cmp: u32| [&[cmp][..], &body].concat();
+    let one = with(0x7d840080);
+    assert_eq!(lane_at(&one, 0x10), Some(LaneUse::FirstLane));
+    assert_eq!(
+        lane_after_promotion(&one, vec![(0, 255)], [256, 1, 1]),
+        LaneUse::Copy
+    );
+    // x == 0 holds in a lane of every row when y varies too
+    assert_eq!(
+        lane_after_promotion(&one, vec![(0, 15), (1, 15)], [16, 16, 1]),
+        LaneUse::FirstLane
+    );
+    // a per-lane right side (v_cmp_eq_u32 vcc, v1, v0) may match in several lanes
+    assert_eq!(
+        lane_after_promotion(&with(0x7d840101), vec![(0, 255)], [256, 1, 1]),
+        LaneUse::FirstLane
+    );
+}

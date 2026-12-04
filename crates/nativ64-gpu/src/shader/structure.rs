@@ -2105,6 +2105,9 @@ pub struct Structured {
     /// Thread-id VGPRs and their largest value (the group size on their axis, minus one);
     /// `io::prepare_stage_wave` fills it. They bound workgroup-memory addresses.
     pub thread_ids: Vec<(u16, u32)>,
+    /// A compute program's workgroup size (x, y, z; zeros for other stages);
+    /// `io::prepare_stage_wave` fills it.
+    pub group: [u32; 3],
     /// The first instruction that kept a lane branch from becoming `BranchKind::Quad`
     /// (`subgroup_branches`): its name, offset and why, for the refusal.
     pub quad_blocker: Option<String>,
@@ -2165,6 +2168,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         cooperative: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),
+        group: [0; 3],
         quad_blocker: None,
         quad_blockers: HashMap::default(),
         wide_region: HashSet::default(),

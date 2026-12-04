@@ -1121,6 +1121,106 @@ fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
     true
 }
 
+/// A `v_readfirstlane` under an EXEC that holds at most one lane of the wave is a copy when its
+/// result is only read by lanes of that EXEC (`read_within`): that lane, if any, is the first
+/// active one on any host subgroup width, and its own copy is the value it reads. `axis` is the
+/// thread-id VGPR that alone tells the invocations of the workgroup apart (every other axis of
+/// the launch has extent 1), so the ids of a wave's lanes are distinct. The EXEC is narrowed
+/// (`exec_narrows`, every dword in wave64) from one written by `v_cmpx_eq`, `s_and_saveexec` or
+/// `s_and` of a `v_cmp_eq` of that thread id, as it enters the program, with a constant or a
+/// scalar (the same in every lane): only the lane whose id it is passes.
+pub(super) fn lone_lane_copy(f: &Func, m: &Masks, inst: &Inst, axis: u16) -> bool {
+    let Some(&(_, res)) = inst.dsts.first() else {
+        return false;
+    };
+    let execs = |i: &Inst| -> Vec<(Reg, Val)> {
+        i.imps
+            .iter()
+            .filter_map(|&(r, s)| match s {
+                Src::Val(v) if is_exec(r) => Some((r, v)),
+                _ => None,
+            })
+            .collect()
+    };
+    let words = if f.wave32 { 1 } else { 2 };
+    let here = execs(inst);
+    if here.len() != words {
+        return false;
+    }
+    // a compare whose bit is set only in the lane of the thread id it names
+    let id_compare = |c: &Inst| {
+        let i = &c.instr;
+        let id = |s: &Src| {
+            matches!(s, Src::Val(v) if matches!(f.vals[v.0 as usize].def, ValDef::Arg)
+                && f.vals[v.0 as usize].reg == Reg::V(axis))
+        };
+        let same = |s: &Src| match s {
+            Src::Const(_) => true,
+            Src::Val(v) => !matches!(f.vals[v.0 as usize].reg, Reg::V(_)) && !m.is_mask(*v),
+            _ => false,
+        };
+        let ops: Vec<&Src> = c.srcs.iter().flatten().collect();
+        matches!(
+            i.name(),
+            "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
+        ) && i.dpp.is_none()
+            && i.sdwa.is_none()
+            && i.mods == Default::default()
+            && ops.len() == 2
+            && ((id(ops[0]) && same(ops[1])) || (id(ops[1]) && same(ops[0])))
+    };
+    // every dword of the operand is written by one such compare
+    let from_compare = |o: Option<&Vec<Src>>| {
+        let Some(o) = o.filter(|o| o.len() == words) else {
+            return false;
+        };
+        let defs: Vec<_> = o
+            .iter()
+            .map(|s| match s {
+                Src::Val(v) => match f.vals[v.0 as usize].def {
+                    ValDef::Inst { block, index } => Some((block, index)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        match defs[0] {
+            Some((b, k)) => {
+                defs.iter().all(|d| *d == Some((b, k))) && id_compare(&f.blocks[b].insts[k])
+            }
+            None => false,
+        }
+    };
+    f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.instr.name();
+        let lone = if n.starts_with("v_cmpx_") {
+            id_compare(i)
+        } else if n.starts_with("s_and_saveexec_b") {
+            from_compare(i.srcs.first())
+        } else if n.starts_with("s_and_b") {
+            from_compare(i.srcs.first()) || from_compare(i.srcs.get(1))
+        } else {
+            false
+        };
+        let written: Vec<(Reg, Val)> = i
+            .dsts
+            .iter()
+            .copied()
+            .filter(|(r, _)| is_exec(*r))
+            .collect();
+        lone && written.len() == words
+            && here.iter().all(|&(r, x)| {
+                written
+                    .iter()
+                    .any(|&(w, o)| w == r && exec_narrows(f, m, x, o))
+            })
+            && written
+                .iter()
+                .find(|(r, _)| *r == Reg::ExecLo)
+                .is_some_and(|&(_, o)| read_within(f, m, res, Dom::Exec(o)))
+    })
+}
+
 /// The mask `s` is the same in every lane of `e`.
 fn mask_uniform_over(f: &Func, m: &Masks, e: Dom, s: &Src) -> bool {
     match s {
@@ -1335,7 +1435,10 @@ fn inst_uniform(
         for d in s {
             let Src::Val(x) = d else { continue };
             if m.masks.contains(x) {
-                if mask_pos != Some(k) || !mask_uniform_over(f, m, e, d) {
+                if mask_pos != Some(k)
+                    || !(mask_uniform_over(f, m, e, d)
+                        || carry_uniform_over(f, m, uni, e, *x, loose))
+                {
                     return None;
                 }
             } else if !uni[x.0 as usize].is_some_and(|d| covers(m, d, e)) {
@@ -1351,12 +1454,56 @@ fn inst_uniform(
     }
     for (r, s) in &inst.imps {
         if let Src::Val(x) = s {
-            if m.masks.contains(x) && !is_exec(*r) && !mask_uniform_over(f, m, e, s) {
+            if m.masks.contains(x)
+                && !is_exec(*r)
+                && !(mask_uniform_over(f, m, e, s) || carry_uniform_over(f, m, uni, e, *x, loose))
+            {
                 return None;
             }
         }
     }
     Some(e)
+}
+
+/// The carry (or borrow) mask `x` a vector add or subtract writes is the same in every lane
+/// of `e`: each lane's bit comes from the same operands as its sum, so it is when the sum
+/// (the VGPR the instruction writes with it, `uni`) is the same over a domain holding `e`.
+/// A lane outside that domain writes no carry of its own, but `e` has none. A carry-in is
+/// one of those operands: the sum's own check (`inst_uniform`) followed it already.
+fn carry_uniform_over(
+    f: &Func,
+    m: &Masks,
+    uni: &[Option<Dom>],
+    e: Dom,
+    x: Val,
+    loose: Option<(&[LoopBlocks], BlockId)>,
+) -> bool {
+    let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+        return false;
+    };
+    let p = &f.blocks[block].insts[index];
+    let n = p.instr.name();
+    let carry = [
+        "v_add_co_",
+        "v_sub_co_",
+        "v_subrev_co_",
+        "v_addc_",
+        "v_subb_",
+        "v_subbrev_",
+    ]
+    .iter()
+    .any(|q| n.starts_with(q));
+    if !carry {
+        return false;
+    }
+    let Some(&(_, sum)) = p.dsts.iter().find(|(r, _)| matches!(r, Reg::V(_))) else {
+        return false;
+    };
+    let visible = match loose {
+        Some((loops, at)) => def_visible(loops, block, at),
+        None => true,
+    };
+    visible && uni[sum.0 as usize].is_some_and(|d| covers(m, d, e))
 }
 
 /// What the writes a `v_readlane` of `lane` can see put in the slot, starting from the VGPR
