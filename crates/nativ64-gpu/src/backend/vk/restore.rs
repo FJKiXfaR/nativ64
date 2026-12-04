@@ -209,6 +209,10 @@ impl VkBackend<'_> {
             t.gpu_owned = true;
             t.uploaded = None;
         });
+        if failure.is_none() && done.is_ok() {
+            // the depth plane now holds the newest data, whatever its colour twin held
+            self.set_behind(res, super::twin::Behind::Colour);
+        }
         if let Some(f) = failure {
             return Err(f);
         }

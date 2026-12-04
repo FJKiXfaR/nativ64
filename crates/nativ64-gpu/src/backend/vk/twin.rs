@@ -269,7 +269,7 @@ impl VkBackend<'_> {
         Some(self.images.get(&res)?.as_ref()?.twin.as_ref()?.behind)
     }
 
-    fn set_behind(&mut self, res: usize, behind: Behind) {
+    pub(super) fn set_behind(&mut self, res: usize, behind: Behind) {
         if let Some(Some(t)) = self.images.get_mut(&res) {
             if let Some(twin) = t.twin.as_mut() {
                 twin.behind = behind;
@@ -293,7 +293,10 @@ impl VkBackend<'_> {
     /// The depth image of `res` is handed to a command that may write it.
     pub(super) fn take_depth(&mut self, d: &Device, cb: vk::CommandBuffer, res: usize) {
         self.update_depth(d, cb, res);
-        self.set_behind(res, Behind::Colour);
+        // a failed copy leaves the twin newer: do not call the depth plane the newest
+        if !self.depth_behind(res) {
+            self.set_behind(res, Behind::Colour);
+        }
     }
 
     /// Brings up to date what the shaders of `pd` reach through the tables of `args` before a
@@ -376,6 +379,7 @@ impl VkBackend<'_> {
             return false;
         };
         let (img, depth, colour) = (t.img(), t.image, twin.image);
+        debug_assert_eq!(img.mips, mip_count(&t.desc), "mips of the depth image");
         let mut size = 0u64;
         let mut regions = Vec::new();
         for mip in 0..img.mips {
@@ -455,6 +459,7 @@ mod tests {
     use crate::d3d12::descriptor::{
         create_unordered_access_view, depth_stencil_view, registry_index_at,
     };
+    use crate::d3d12::resource::info_of_checked;
     use crate::shader::spirv::tests::stage;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -584,6 +589,69 @@ mod tests {
         list.extend(equal_draws(pipe, handle, dhandle, 1.0, 0.75));
         b.execute(&[list]);
         check(&mut b, GREEN, GREEN, "a clear after the dispatch");
+    }
+
+    #[test]
+    fn colour_twin_formats() {
+        use ash::vk::Format as F;
+        assert_eq!(super::colour_of(F::D16_UNORM), Some((F::R16_UNORM, 2)));
+        assert_eq!(
+            super::colour_of(F::D16_UNORM_S8_UINT),
+            Some((F::R16_UNORM, 2))
+        );
+        assert_eq!(super::colour_of(F::D32_SFLOAT), Some((F::R32_SFLOAT, 4)));
+        assert_eq!(super::colour_of(F::D24_UNORM_S8_UINT), None);
+    }
+
+    /// A restored depth plane is the newest data: the twin, newer before, must not overwrite
+    /// it at the next `update_depth`.
+    #[test]
+    fn restored_depth_is_not_overwritten_by_a_newer_twin() {
+        use crate::capture::file::{ImageCapture, ImageHeader, ImageSub};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let depth = texture(16, 2, 19, 6);
+        let dhandle = dsv(depth);
+        let (table, index) = depth_uav(depth, 41);
+        let writer = compute_pipeline(Some(WRITER));
+        let out = title_memory(&[0u8; 64]);
+        let mut list = vec![clear_depth(dhandle, 0.25)];
+        list.extend(dispatch(writer, out, index, table));
+        b.execute(&[list]);
+        assert!(
+            b.depth_behind(depth),
+            "the dispatch left the depth plane behind"
+        );
+        let (desc, address) = info_of_checked(depth as *mut _).expect("live resource");
+        let format = b.images[&depth].as_ref().unwrap().info.format.as_raw();
+        let cap = ImageCapture {
+            header: ImageHeader {
+                obj: depth,
+                address,
+                desc,
+                format,
+            },
+            subs: vec![
+                ImageSub {
+                    aspect: 2,
+                    mip: 0,
+                    layer: 0,
+                    data: vec![0; 16 * 2 * 4],
+                },
+                ImageSub {
+                    aspect: 4,
+                    mip: 0,
+                    layer: 0,
+                    data: vec![0; 16 * 2],
+                },
+            ],
+        };
+        b.restore_image(&cap).unwrap();
+        assert!(
+            !b.depth_behind(depth),
+            "the restored plane must not be overwritten"
+        );
     }
 
     /// A draw samples the depth texture (a shader resource view of its depth plane) after a
