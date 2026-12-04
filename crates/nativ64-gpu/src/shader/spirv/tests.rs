@@ -4825,6 +4825,7 @@ pub(crate) mod stage {
     mod cooperative;
     mod grad_samples;
     mod lds_subword;
+    mod pixel_wqm;
     mod uniform_barrier;
     mod user_data;
     mod vm;

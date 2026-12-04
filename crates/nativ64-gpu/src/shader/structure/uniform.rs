@@ -2006,6 +2006,29 @@ fn join(a: Option<ExecClass>, b: Option<ExecClass>) -> Option<ExecClass> {
     }
 }
 
+/// A mask word negated by NOT or XOR with all ones. This alone proves no EXEC
+/// class: its bits outside the original quad domain may now be set.
+fn complemented_word(f: &Func, s: Src) -> Option<Src> {
+    let Src::Val(v) = s else { return None };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return None;
+    };
+    let i = &f.blocks[block].insts[index];
+    let word = i.dsts.iter().position(|&(_, dst)| dst == v)?;
+    let a = *i.srcs.first()?.get(word)?;
+    match i.instr.name() {
+        "s_not_b32" | "s_not_b64" => Some(a),
+        "s_xor_b32" | "s_xor_b64" => {
+            let b = *i.srcs.get(1)?.get(word)?;
+            match (a, b) {
+                (Src::Const(u32::MAX), s) | (s, Src::Const(u32::MAX)) => Some(s),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The class of every mask dword that is an EXEC value, a copy of one, or a lane compare made
 /// under one. Optimistic fixpoint: a value starts unknown to the pass and only moves up.
 pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
@@ -2083,8 +2106,33 @@ pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
                     Some(match op.bit {
                         super::Bit::Wqm => Wqm,
                         super::Bit::Mov => srcs.iter().fold(None, |a, c| join(a, *c)).unwrap(),
+                        // Selecting zero adds no lanes. A nonzero constant or an undefined
+                        // input cannot inherit the other operand's helper-lane policy.
+                        super::Bit::Cselect
+                            if inst
+                                .srcs
+                                .iter()
+                                .flatten()
+                                .all(|s| matches!(s, Src::Val(_) | Src::Const(0))) =>
+                        {
+                            srcs.iter().fold(None, |a, c| join(a, *c)).unwrap()
+                        }
                         super::Bit::And if any(Exact) => Exact,
                         super::Bit::And if all(Wqm) => Wqm,
+                        // The compiler also spells a & !b as AND(a, XOR(b, -1)) or
+                        // AND(a, NOT(b)), including AND_SAVEEXEC. Both masks have the
+                        // host's helper bits within a's proved quad domain. Intersecting
+                        // with a removes every newly set bit outside that domain.
+                        super::Bit::And
+                            if any(Wqm)
+                                && super::mask_srcs(inst, op).all(|s| {
+                                    class(&out, &s) == Some(Wqm)
+                                        || complemented_word(f, s)
+                                            .is_some_and(|x| class(&out, &x) == Some(Wqm))
+                                }) =>
+                        {
+                            Wqm
+                        }
                         super::Bit::Or if all(Exact) => Exact,
                         super::Bit::Or if !any(Unknown) => Wqm,
                         // `a & !b` narrows `a`; `!a & b` narrows `b` (EXEC, the last source)

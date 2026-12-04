@@ -3301,3 +3301,21 @@ existing width/height metadata. Byte 3 still demands the opaque flags in bits
 stays refused. No native address, format encoding or additional metadata is
 invented. Synthetic tests execute the emitted conversion and constant/image
 joins against view records, with separate opaque-field refusals.
+
+A scalar mask selection preserves a common Exact or Wqm class when it selects
+between masks of that class or literal zero. Nonzero constants, undefined
+inputs and mixed Exact/Wqm policies do not inherit that proof. Within a proved
+Wqm mask, `AND(a, NOT(b))` and `AND(a, XOR(b, -1))`, including `AND_SAVEEXEC`,
+have the existing `ANDN2(a, b)` proof when `b` is Wqm too. The intersection
+removes any bits the complement could set outside the proved quad domain.
+A bare complement, or a complemented Exact mask under WQM, remains unproved.
+
+These rules keep a varying `readfirstlane` as a subgroup read with the proved
+helper policy. Even an operand uniform within the current EXEC cannot always
+be copied to every invocation: scalar consumers outside that domain may need
+the actual first-lane result. Unknown helper policies remain refusals.
+Synthetic wave64 pixel entry points validate on host subgroups of 32 and 64,
+wave32 ones on subgroups of 32 (a wave32 first-lane read stays refused on 64);
+tests distinguish helper inclusion, Exact filtering and rejected mixed or
+unbounded masks. Analysis adds no persistent state or GPU allocation. No GPU
+execution of corpus programs is claimed.

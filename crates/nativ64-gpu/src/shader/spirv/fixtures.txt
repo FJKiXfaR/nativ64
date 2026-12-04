@@ -2331,3 +2331,31 @@ f2020c7e	v_mov_b32 v6, 1.0
 0228087e	v_cvt_f32_ubyte3 v4, s2
 0022087e	v_cvt_f32_ubyte0 v4, s0
 ff0382beff000000	s_mov_b32 s2, 0xff
+7e027e87	s_and_b32 exec_lo, exec_lo, s2
+023c8abe	s_and_saveexec_b32 s10, s2
+807e0a85	s_cselect_b32 s10, 0, exec_lo
+7ec10a85	s_cselect_b32 s10, exec_lo, -1
+7e800a85	s_cselect_b32 s10, exec_lo, 0
+027e0a85	s_cselect_b32 s10, s2, exec_lo
+6a7e0a85	s_cselect_b32 s10, vcc_lo, exec_lo
+7e0382be	s_mov_b32 s2, exec_lo
+7e07febe	s_not_b32 exec_lo, exec_lo
+6a0782be	s_not_b32 s2, vcc_lo
+0a6a0a88	s_or_b32 s10, s10, vcc_lo
+7e09febe	s_wqm_b32 exec_lo, exec_lo
+0ac10289	s_xor_b32 s2, s10, -1
+6ac10289	s_xor_b32 s2, vcc_lo, -1
+8300827d	v_cmp_lt_u32 vcc_lo, 3, v0
+02248abe	[w64] s_and_saveexec_b64 s[10:11], s[2:3]
+807e8a85	[w64] s_cselect_b64 s[10:11], 0, exec
+7ec18a85	[w64] s_cselect_b64 s[10:11], exec, -1
+027e8a85	[w64] s_cselect_b64 s[10:11], s[2:3], exec
+6a7e8a85	[w64] s_cselect_b64 s[10:11], vcc, exec
+0a6a8a88	[w64] s_or_b64 s[10:11], s[10:11], vcc
+0ac18289	[w64] s_xor_b64 s[2:3], s[10:11], -1
+6ac18289	[w64] s_xor_b64 s[2:3], vcc, -1
+0802127e	[w64] v_mov_b32 v9, s8
+0802127e	v_mov_b32 v9, s8
+09050a7e	v_readfirstlane_b32 s5, v9
+058006bf	[w64] s_cmp_eq_u32 s5, 0
+0502067e	v_mov_b32 v3, s5
