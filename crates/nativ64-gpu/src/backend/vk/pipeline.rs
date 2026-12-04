@@ -217,6 +217,15 @@ impl Worker {
                         let grown = resident_kib() - rss;
                         drop(permit);
                         let ms = t0.elapsed().as_millis();
+                        // the owner left while the driver compiled: nobody takes the pipeline
+                        // (the device is kept alive for this, see `Gpu::abandon`)
+                        if halt.load(Ordering::Acquire) {
+                            if let Ok(p) = made {
+                                // SAFETY: made just now on this device, never handed out.
+                                unsafe { job.device.destroy_pipeline(p, None) };
+                            }
+                            return;
+                        }
                         let _ = sent.send(Done {
                             key: job.key,
                             made,
@@ -439,6 +448,14 @@ impl<'g> Pipelines<'g> {
                     done.grown >> 10
                 );
             }
+            if !matches!(self.map.get(&done.key), Some(Outcome::Pending(_))) {
+                // nobody waits for this pipeline: it is ours to destroy
+                if let Ok(p) = done.made {
+                    // SAFETY: made by the worker, in no outcome; the queue never used it.
+                    unsafe { self.gpu.device.destroy_pipeline(p, None) };
+                }
+                continue;
+            }
             let Some(slot) = self.map.get_mut(&done.key) else {
                 continue;
             };
@@ -651,9 +668,16 @@ impl Drop for Pipelines<'_> {
             w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
             w.queue.wake.notify_all();
         }
+        // a driver compile cannot be interrupted (over ten minutes for a giant module): wait a
+        // bounded time for all of them, then leave the rest to end alone. They still use the
+        // device, the pipeline cache and the layouts, so the `Gpu` and the `Bindless` keep them
+        // (`Gpu::abandon`): the process is leaving, the OS reclaims them.
+        let limit = join_limit();
+        let t0 = Instant::now();
         for w in self.worker.iter_mut().flatten() {
-            for t in w.threads.drain(..) {
-                let _ = t.join();
+            if !join_within(&mut w.threads, limit.saturating_sub(t0.elapsed())) {
+                eprintln!("nativ64-gpu: a slow compile is still running, left to end alone");
+                self.gpu.abandon();
             }
         }
         self.drain();
@@ -663,6 +687,35 @@ impl Drop for Pipelines<'_> {
                 unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
             }
         }
+    }
+}
+
+/// How long `Pipelines::drop` waits for the slow compilers (`NATIV64_ASYNC_JOIN_MS`, 3 s).
+fn join_limit() -> Duration {
+    join_limit_of(std::env::var("NATIV64_ASYNC_JOIN_MS").ok().as_deref())
+}
+
+fn join_limit_of(value: Option<&str>) -> Duration {
+    let ms = value.and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+    Duration::from_millis(ms)
+}
+
+/// Joins the threads that end within `limit`; false when some still run (they stay in `threads`).
+fn join_within(threads: &mut Vec<JoinHandle<()>>, limit: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        let (done, running): (Vec<_>, Vec<_>) = threads.drain(..).partition(|t| t.is_finished());
+        *threads = running;
+        for t in done {
+            let _ = t.join();
+        }
+        if threads.is_empty() {
+            return true;
+        }
+        if t0.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -2365,6 +2418,9 @@ mod size_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::{join_limit_of, join_within};
+    use std::time::{Duration, Instant};
+
     #[test]
     fn a_deferred_module_has_the_synchronous_cap_by_default() {
         if std::env::var_os("NATIV64_ASYNC_MODULE_WORDS").is_none() {
@@ -2474,5 +2530,30 @@ mod tests {
         assert_eq!(F::parse(Some("0")), F::Off);
         assert_eq!(F::parse(Some("all")), F::All);
         assert_eq!(F::parse(Some("1")), F::On);
+    }
+
+    #[test]
+    fn running_threads_are_left_after_the_limit_and_finished_ones_joined() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let quick = std::thread::spawn(|| {});
+        let t0 = Instant::now();
+        let mut all = vec![quick, slow];
+        assert!(!join_within(&mut all, Duration::from_millis(50)));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // the finished one was joined, the running one is still ours
+        assert_eq!(all.len(), 1);
+        tx.send(()).unwrap();
+        assert!(join_within(&mut all, Duration::from_secs(5)));
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn the_join_limit_env_parses() {
+        assert_eq!(join_limit_of(None), Duration::from_millis(3000));
+        assert_eq!(join_limit_of(Some(" 250 ")), Duration::from_millis(250));
+        assert_eq!(join_limit_of(Some("x")), Duration::from_millis(3000));
     }
 }

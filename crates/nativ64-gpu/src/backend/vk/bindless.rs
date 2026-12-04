@@ -421,6 +421,10 @@ impl<'g> Bindless<'g> {
 
 impl Drop for Bindless<'_> {
     fn drop(&mut self) {
+        if self.gpu.abandoned() {
+            // a slow compile still uses these layouts
+            return;
+        }
         let d = &self.gpu.device;
         // SAFETY: created by `new` on this device, the queue idle; null handles are no-ops.
         unsafe {

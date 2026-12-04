@@ -792,6 +792,10 @@ for that submission: compiling its misses one after the other can hold it for te
   (`GIANT_WORDS`) and up to four for the others, make the queued ones, the smallest module
   first, and `get` / `prefetch` take in what they finished. A draw or dispatch of a pending
   pipeline is skipped and counted as `compiling`, not as a refusal.
+  At shutdown `Pipelines::drop` waits `NATIV64_ASYNC_JOIN_MS` (default 3000) in total for the
+  compile threads: a driver compile cannot be interrupted and can last over ten minutes. Past
+  the limit the threads are left to end alone and the device, its cache and the layouts are not
+  destroyed (the process is leaving); the thread destroys what it made.
   `NATIV64_PIPELINE_WAIT_MS=<ms>` (default 0: never) lets the replay thread wait that long for
   a pipeline it just sent, 10 s at most over the run (counted as stalled time). Deferred
   modules have the cap of the synchronous ones (8 MiB): the driver's compiler held about

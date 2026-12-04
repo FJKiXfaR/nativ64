@@ -165,6 +165,8 @@ pub struct Gpu {
     pub(super) sparse_ty: std::sync::OnceLock<Option<u32>>,
     /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
     cache: Option<PipelineCache>,
+    /// A thread still uses the device (slow compile): `Drop` keeps it and its cache.
+    abandoned: std::sync::atomic::AtomicBool,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
     submit: Mutex<Option<SubmitState>>,
 }
@@ -400,6 +402,18 @@ impl Gpu {
             .map_or(vk::PipelineCache::null(), PipelineCache::handle)
     }
 
+    /// A thread outlives the backend and still uses the device, its cache and layouts: none of
+    /// them is destroyed (the process is leaving).
+    pub(super) fn abandon(&self) {
+        self.abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `abandon` was called.
+    pub(super) fn abandoned(&self) -> bool {
+        self.abandoned.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Counts a pipeline created with `pipeline_cache`.
     pub(super) fn pipeline_added(&self) {
         if let Some(c) = &self.cache {
@@ -509,6 +523,7 @@ impl Gpu {
                     queue: Mutex::new(queue),
                     queue_family,
                     cache: None,
+                    abandoned: std::sync::atomic::AtomicBool::new(false),
                     submit: Mutex::new(None),
                     mem_props,
                     import_align,
@@ -1010,6 +1025,10 @@ fn budget_of(value: Option<&str>) -> Option<u64> {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if self.abandoned() {
+            std::mem::forget(self.cache.take());
+            return;
+        }
         // saves and destroys the cache while the device lives
         self.cache = None;
         // SAFETY: objects borrowing the Gpu are gone (lifetimes); device before instance.
