@@ -107,16 +107,18 @@ impl Support {
         let located: u64 = locations
             .iter()
             .map(|l| {
-                io.packs.get(l).map_or(4, |p| {
-                    p.iter().filter(|c| c.is_some()).count() as u64
-                })
+                io.packs
+                    .get(l)
+                    .map_or(4, |p| p.iter().filter(|c| c.is_some()).count() as u64)
             })
             .sum();
-        let components = 4 + located + if io.clip {
-            4 * u64::from(io.clip_outputs.clamp(1, 2))
-        } else {
-            0
-        };
+        let components = 4
+            + located
+            + if io.clip {
+                4 * u64::from(io.clip_outputs.clamp(1, 2))
+            } else {
+                0
+            };
         let vertices =
             u64::from(io.max_vertices).next_multiple_of(u64::from(self.vertex_granularity.max(1)));
         let bytes = 4 * components * vertices;

@@ -606,7 +606,9 @@ impl Tr<'_> {
             match slot {
                 Some((at, comp)) => {
                     self.g.m.decorate(var, Decoration::Location, &[at]);
-                    self.g.m.decorate(var, Decoration::Component, &[u32::from(comp)]);
+                    self.g
+                        .m
+                        .decorate(var, Decoration::Component, &[u32::from(comp)]);
                 }
                 None => self.g.m.decorate(var, Decoration::Location, &[loc]),
             }
