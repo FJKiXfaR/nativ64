@@ -72,6 +72,8 @@ use nativ64::api_ms_win_core_memory as table;
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
+/// The console's 16-bit depth with stencil.
+const CONSOLE_D16_S8: u32 = 118;
 
 /// Key of a sampled view of an image: view type, format, first mip, mips, first layer, layers
 /// and the four swizzles (raw `VkComponentSwizzle`).
@@ -641,6 +643,15 @@ fn storage_view_of_format(
     if twin.is_some() && wide {
         return None;
     }
+    // The console's 16-bit depth plane is held in 32-bit floats (`format::lookup`), and so is
+    // its twin: the shaders declare float images without a format, so its `R16_UNORM` views
+    // read and write the same values there.
+    let format = match twin {
+        Some((_, held)) if t.desc.format == CONSOLE_D16_S8 && format == vk::Format::R16_UNORM => {
+            held
+        }
+        _ => format,
+    };
     if twin.is_some_and(|w| w.1 != format) {
         log_once(format!(
             "no {format:?} unordered access view of the depth plane of {:?}",

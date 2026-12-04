@@ -461,10 +461,10 @@ mod tests {
     const GREEN: [u8; 4] = [0, 255, 0, 255];
     const EQUAL: u32 = 3;
 
-    /// An `R32_FLOAT` UAV of `res` in a table of its own: the table and the view's index.
-    fn depth_uav(res: usize) -> (u64, u32) {
+    /// A UAV of `res` in DXGI `format` in a table of its own: the table and the view's index.
+    fn depth_uav(res: usize, format: u32) -> (u64, u32) {
         let table = title_memory(&[0u8; 256]);
-        let vd = [41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let vd = [format, 4, 0, 0, 0, 0, 0, 0, 0, 0];
         // SAFETY: a live resource, a valid UAV description and a slot in title memory.
         let index = unsafe {
             create_unordered_access_view(
@@ -533,13 +533,20 @@ mod tests {
     /// 0.25, through an `R32_FLOAT` unordered access view; the draws then test "equal".
     #[test]
     fn depth_written_through_an_unordered_access_view_passes_an_equal_test() {
+        // D32 with stencil through R32_FLOAT, the console's D16 with stencil through R16_UNORM
+        for (resource, view) in [(19, 41), (118, 56)] {
+            equal_test_after_unordered_writes(resource, view);
+        }
+    }
+
+    fn equal_test_after_unordered_writes(resource: u32, view: u32) {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
         let mut b = VkBackend::new(&g);
-        let depth = texture(16, 2, 19, 6);
+        let depth = texture(16, 2, resource, 6);
         let target = texture(16, 2, 28, 1);
         let (handle, dhandle) = (rtv(target), dsv(depth));
-        let (table, index) = depth_uav(depth);
+        let (table, index) = depth_uav(depth, view);
         let writer = compute_pipeline(Some(WRITER));
         let out = title_memory(&[0u8; 64]);
         let pipe = equal_pipeline();
@@ -584,7 +591,7 @@ mod tests {
         let depth = texture(8, 2, 19, 6);
         let target = texture(8, 2, 28, 1);
         let (handle, dhandle) = (rtv(target), dsv(depth));
-        let (table, index) = depth_uav(depth);
+        let (table, index) = depth_uav(depth, 41);
         let read = title_memory(&[0u8; 256]);
         srv(
             depth,
