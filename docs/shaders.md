@@ -416,6 +416,13 @@ that almost every use has a size-independent reading:
    `max(lane - 32, 0) + x`, where `lane` = the console lane index: in compute and mesh
    `LocalInvocationIndex % 64` (wave64; `% 32` in wave32), never the host's subgroup id. In PS
    and VS the console lane is not observable; lane-index uses there are refused by name.
+   **First-lane pairs next to a lane index.** `s_ff1` of a mask read only as the lane of a
+   `v_readlane` is normally a ballot find-LSB and a shuffle: a host lane number nothing else
+   sees. In a program with `v_mbcnt` the order is observable, so both compare console indices
+   instead (minimum over the subgroup's set bits, then a broadcast from that invocation; an
+   empty mask reads the wave's last lane, 0 when it does not run the read). As for a constant
+   `v_readlane`, the host subgroup stands for the console wave; a wave64 on subgroups of 32
+   takes the cooperative fallback, where both go through the console mask in workgroup memory.
 5. **Whole-wave sections** are raised to one subgroup operation (an independent implementation's approach, no code copied): simulate the section on 64 symbolic lanes; a value it
    leaves that turns out to be the reduction, inclusive or exclusive prefix of one associative
    operation over the lanes' masked inputs becomes `OpGroupNonUniform{IAdd,FAdd,UMin,...}`

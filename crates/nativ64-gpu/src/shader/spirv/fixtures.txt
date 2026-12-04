@@ -2448,3 +2448,11 @@ c12594be	s_or_saveexec_b64 s[20:21], -1
 070001d580005200	v_cndmask_b32_e64 v7, 0, v0, s[20:21]
 1404febe	s_mov_b64 exec, s[20:21]
 1604febe	s_mov_b64 exec, s[22:23]
+7e0399be	s_mov_b32 s25, exec_lo
+197e0087	s_and_b32 s0, s25, exec_lo
+001380be	s_ff1_i32_b32 s0, s0
+070060d700010002	v_readlane_b32 s7, v0, s0
+0702067e	v_mov_b32 v3, s7
+7e04d8be	[w64] s_mov_b64 s[88:89], exec
+587e8487	[w64] s_and_b64 s[4:5], s[88:89], exec
+041486be	[w64] s_ff1_i32_b64 s6, s[4:5]

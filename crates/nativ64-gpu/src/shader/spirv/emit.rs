@@ -1534,6 +1534,9 @@ impl Tr<'_> {
                     } else {
                         match lane_use {
                             Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
+                            Some(LaneUse::FirstSet) if self.observes_console_lanes() => {
+                                self.first_console_key(i.instr.wave32, bit)?
+                            }
                             Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
                             _ => {
                                 // Wave64: the low count sees only the low 32 lanes, the high
@@ -1590,7 +1593,12 @@ impl Tr<'_> {
                     let (Some(x), Some(lane)) = (dword(&srcs, 0), dword(&srcs, 1)) else {
                         return bad("a readlane of something that is not a dword");
                     };
-                    wave = Wave::Result(Opd::V(self.g.shuffle(x, lane)));
+                    let value = if self.observes_console_lanes() {
+                        self.read_console_key(i.instr.wave32, x, lane)?
+                    } else {
+                        self.g.shuffle(x, lane)
+                    };
+                    wave = Wave::Result(Opd::V(value));
                 }
                 // no value: what read it is a `FirstActive` compare
                 Some(LaneUse::Unused) => {
@@ -1905,6 +1913,44 @@ impl Tr<'_> {
         let upper = self.g.select(has_high, upper, absent);
         let has_low = self.g.icmp(ICmp::Ne, lo, zero);
         self.g.select(has_low, low, upper)
+    }
+
+    /// A program with `v_mbcnt` can tell console lanes apart, and Vulkan does not map them
+    /// to subgroup lanes in order: its `s_ff1` / `v_readlane` pairs must elect the lowest
+    /// console lane, not the lowest host lane.
+    fn observes_console_lanes(&self) -> bool {
+        (self.s.masks.lanes.values()).any(|u| matches!(u, LaneUse::LaneIndex { .. }))
+    }
+
+    /// The lowest console index among the subgroup's invocations whose `bit` is set, as a
+    /// key only `read_console_key` reads (-1 when none is). The host subgroup is the console
+    /// wave here, as for a constant `v_readlane`.
+    fn first_console_key(&mut self, wave32: bool, bit: u32) -> R<u32> {
+        if self.lane_index(wave32)?.is_none() {
+            return bad("a first lane read in a vertex or pixel program");
+        }
+        let me = self.console_index();
+        let none = self.g.k(u32::MAX);
+        let mine = self.g.select(bit, me, none);
+        Ok(self.g.group_op(WaveOp::UMin, Scan::Reduce, mine))
+    }
+
+    /// `x` of the invocation `key` elected. The console reads the wave's last lane after an
+    /// empty mask (-1 masked to the lane field).
+    fn read_console_key(&mut self, wave32: bool, x: u32, key: u32) -> R<u32> {
+        if self.lane_index(wave32)?.is_none() {
+            return bad("a first lane read in a vertex or pixel program");
+        }
+        let me = self.console_index();
+        let last = self.g.k(if wave32 { 31 } else { 63 });
+        let own_last = self.g.ibin(IBin::Or, me, last);
+        let none = self.g.k(u32::MAX);
+        let empty = self.g.icmp(ICmp::Eq, key, none);
+        let target = self.g.select(empty, own_last, key);
+        let is = self.g.icmp(ICmp::Eq, me, target);
+        let zero = self.g.k(0);
+        let mine = self.g.select(is, x, zero);
+        Ok(self.g.group_op(WaveOp::Or, Scan::Reduce, mine))
     }
 
     /// Collect a console wave mask through workgroup memory. Vulkan gives no mapping from local

@@ -113,6 +113,102 @@ fn wave64_first_active_compare_refuses_other_shapes() {
     none(more);
 }
 
+/// "Read the value of the first lane that is left" as a compiler writes it next to console
+/// lane indices: the first set bit of the saved entry EXEC and EXEC picks the `v_readlane`.
+const WAVE32_FIRST_SET_READ: [&str; 11] = [
+    "s_mov_b32 s25, exec_lo",
+    "v_mov_b32 v3, 0",
+    "v_cmp_lt_u32 vcc_lo, 3, v0",
+    "s_and_saveexec_b32 s2, vcc_lo",
+    "s_cbranch_execz 7",
+    "v_mbcnt_lo_u32_b32 v1, -1, 0",
+    "s_and_b32 s0, s25, exec_lo",
+    "s_ff1_i32_b32 s0, s0",
+    "v_readlane_b32 s7, v0, s0",
+    "v_mov_b32 v3, s7",
+    "s_mov_b32 exec_lo, s2",
+];
+
+const WAVE64_FIRST_SET_READ: [&str; 12] = [
+    "[w64] s_mov_b64 s[88:89], exec",
+    "v_mov_b32 v3, 0",
+    "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    "[w64] s_and_saveexec_b64 s[2:3], vcc",
+    "s_cbranch_execz 9",
+    "v_mbcnt_lo_u32_b32 v1, -1, 0",
+    "v_mbcnt_hi_u32_b32 v1, -1, v1",
+    "[w64] s_and_b64 s[4:5], s[88:89], exec",
+    "[w64] s_ff1_i32_b64 s6, s[4:5]",
+    "v_readlane_b32 s7, v0, s6",
+    "v_mov_b32 v3, s7",
+    "[w64] s_mov_b64 exec, s[2:3]",
+];
+
+fn uses_of(st: &Structured, want: LaneUse) -> usize {
+    st.masks.lanes.values().filter(|u| **u == want).count()
+}
+
+#[test]
+fn first_set_reads_next_to_console_lane_indices_elect_by_console_lane() {
+    let (f, st) = wave_ok(&WAVE32_FIRST_SET_READ);
+    assert_eq!(uses_of(&st, LaneUse::FirstSet), 1);
+    assert_eq!(uses_of(&st, LaneUse::ReadHostLane), 1);
+    let p = translate(&f, &st).unwrap();
+    validate(&p.words);
+    // no host lane number is formed: the election and the read compare console indices
+    assert!(stage::count_op(&p.words, spirv::Op::GroupNonUniformShuffle as u32) == 0);
+    assert!(stage::count_op(&p.words, spirv::Op::GroupNonUniformBallotFindLSB as u32) == 0);
+    assert!(crate::shader::io::refuse_wave(&f, &st, 32, false).is_ok());
+    assert!(crate::shader::io::refuse_wave(&f, &st, 64, false).is_err());
+
+    // wave64: a wave on 64 elects the same way; two halves of 32 need the whole workgroup
+    let (f, st) = wave_ok(&WAVE64_FIRST_SET_READ);
+    validate(&translate(&f, &st).unwrap().words);
+    assert!(crate::shader::io::refuse_wave(&f, &st, 64, false).is_ok());
+    assert!(crate::shader::io::refuse_wave(&f, &st, 32, false).is_err());
+    let (f, _, s) = cooperative_program(&WAVE64_FIRST_SET_READ);
+    assert!(crate::shader::structure::cooperative_masks_proved(&f, &s));
+    for lanes in [64, 128] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+#[test]
+fn wave32_first_set_reads_elect_the_first_console_lane_on_a_device() {
+    if !super::gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new().unwrap();
+    let (f, st) = wave_ok(&WAVE32_FIRST_SET_READ);
+    let p = translate_wave(&f, &st, 32).unwrap();
+    validate(&p.words);
+    let width = p.outputs.len();
+    let run = gpu.load(&p.words, p.inputs.len() * 32, width * 32).unwrap();
+    for first in [0u32, 4, 17, 31, 32] {
+        let v0 = |l: u32| if l >= first { 100 + l } else { l % 4 };
+        let mut ins = Vec::new();
+        for lane in 0..32 {
+            ins.extend(p.inputs.iter().map(|r| if *r == V0 { v0(lane) } else { 0 }));
+        }
+        let got = run.go(&ins).unwrap();
+        let k = p.outputs.iter().position(|k| k.0 == Reg::V(3)).unwrap();
+        for lane in 0..32u32 {
+            let active = v0(lane) > 3;
+            let want = if active {
+                v0((0..32).find(|&l| v0(l) > 3).unwrap())
+            } else {
+                0
+            };
+            assert_eq!(
+                got[lane as usize * width + k],
+                want,
+                "first {first}, lane {lane}"
+            );
+        }
+    }
+}
+
 #[test]
 fn cooperative_wave64_has_uniform_scalar_flow_and_bounded_console_storage() {
     let lines = [
@@ -211,6 +307,7 @@ fn cooperative_wave64_operations_match_console_waves_on_a_device() {
             "v_mov_b32_e32 v2, s5",
         ],
         WAVE64_FIRST_ACTIVE.to_vec(),
+        WAVE64_FIRST_SET_READ.to_vec(),
         vec![
             "[w64] v_cmp_lt_u32 vcc, 31, v0",
             "s_cmp_eq_u64 vcc, 0",

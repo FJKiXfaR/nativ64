@@ -48,7 +48,8 @@ pub enum LaneUse {
     /// whose bit is set.
     BallotCount,
     /// `s_ff1_i32` of a lane mask: the host lane of the first invocation whose bit is set. A
-    /// host lane number, so it is only ever read as the lane of a `ReadHostLane`.
+    /// host lane number, so it is only ever read as the lane of a `ReadHostLane`. A program
+    /// that also observes console lane indices elects the lowest of those instead.
     FirstSet,
     /// The exact console index of the first set bit, including an empty mask (-1).
     MaskFirst,
@@ -630,12 +631,6 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
     } else if name.starts_with("s_ff1_i32_b") {
         if !canonical_mask(f, m, i) {
             "mask dword provenance is not proved"
-        } else if m
-            .lanes
-            .values()
-            .any(|u| matches!(u, LaneUse::LaneIndex { .. }))
-        {
-            "host ballot index mixed with console lane index"
         } else {
             "mask reconstruction under per-lane control flow is not proved"
         }
@@ -2391,11 +2386,6 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     let (compares, unused) = first_active_compares(f);
     out.extend(compares.into_iter().map(|at| (at, LaneUse::FirstActive)));
     out.extend(unused.into_iter().map(|at| (at, LaneUse::Unused)));
-    // Ordinary ballot indices cannot mix with console indices. Rank stages instead
-    // assign logical IDs in subgroup order, so their two index forms agree.
-    if out.values().any(|u| matches!(u, LaneUse::LaneIndex { .. })) {
-        out.retain(|_, u| !matches!(u, LaneUse::FirstSet | LaneUse::ReadHostLane));
-    }
     out
 }
 
