@@ -647,7 +647,7 @@ fn cooperative_wave64_reductions_and_scans_are_proved_from_isa_sections() {
 /// 16 by DPP row shifts (the old value kept where no source lane exists), row 15's total moved
 /// to the next row by `v_permlanex16` with FI under EXEC 0xffff0000 (its source lanes are
 /// inactive), the lower half's total added to the upper one, minus the lane's own value.
-const WAVE64_PREFIX_SUM: [&str; 18] = [
+pub(super) const WAVE64_PREFIX_SUM: [&str; 18] = [
     "[w64] s_or_saveexec_b64 s[4:5], -1",
     "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]",
     "v_mov_b32_e32 v2, v1",

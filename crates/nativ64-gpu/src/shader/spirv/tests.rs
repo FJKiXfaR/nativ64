@@ -1,4 +1,5 @@
 mod cooperative;
+mod crosslane;
 mod half;
 mod mbcnt;
 
@@ -323,15 +324,27 @@ fn interp_wave(
                         .collect::<Result<_, _>>()?;
                     let (reg, val) = i.dsts[0];
                     for (n, st) in sts.iter_mut().enumerate() {
-                        let g0 = n / host * host;
-                        let end = match scan {
-                            Scan::Reduce => (g0 + host).min(xs.len()),
-                            Scan::Inclusive => n + 1,
-                            Scan::Exclusive => n,
-                        };
-                        let r = xs[g0..end]
+                        let exchange = s.exchange.contains(&i.instr.at);
+                        let position = if exchange { lanes[n] as usize } else { n };
+                        let width = if exchange { 64 } else { host };
+                        let mut sources: Vec<_> = xs
                             .iter()
-                            .fold(identity(op), |a, &b| group_step(op, a, b));
+                            .enumerate()
+                            .filter_map(|(j, &x)| {
+                                let other = if exchange { lanes[j] as usize } else { j };
+                                (other / width == position / width
+                                    && match scan {
+                                        Scan::Reduce => true,
+                                        Scan::Inclusive => other <= position,
+                                        Scan::Exclusive => other < position,
+                                    })
+                                .then_some((other, x))
+                            })
+                            .collect();
+                        sources.sort_by_key(|&(lane, _)| lane);
+                        let r = sources
+                            .iter()
+                            .fold(identity(op), |a, &(_, b)| group_step(op, a, b));
                         st.env.insert(val, Opd::V(r));
                         st.out.insert((reg, false), r);
                     }
@@ -467,7 +480,9 @@ fn interp_wave(
                         lane_inst(f, s, at, st, Some(Swap::Mbcnt(mask, acc)))?;
                     }
                 }
-                Some(u @ (LaneUse::MaskWord { .. } | LaneUse::MaskFirst)) => {
+                Some(
+                    u @ (LaneUse::MaskWord { .. } | LaneUse::MaskFirst | LaneUse::BallotCount),
+                ) if u != LaneUse::BallotCount || s.exchange.contains(&i.instr.at) => {
                     let exchange = s.exchange.contains(&i.instr.at);
                     let width = if exchange {
                         if f.wave32 {
@@ -497,7 +512,7 @@ fn interp_wave(
                                 LaneUse::MaskWord { half: wanted } if half == wanted as usize => {
                                     i.srcs[0].first()
                                 }
-                                LaneUse::MaskFirst => i.srcs[0].get(half),
+                                LaneUse::MaskFirst | LaneUse::BallotCount => i.srcs[0].get(half),
                                 _ => None,
                             };
                             if src.is_some_and(|src| nonzero(rd(&st.env, *src).unwrap())) {
@@ -519,6 +534,7 @@ fn interp_wave(
                         }
                         results.push(match u {
                             LaneUse::MaskWord { half } => words[half as usize],
+                            LaneUse::BallotCount => words[0].count_ones() + words[1].count_ones(),
                             _ => {
                                 let bits = u64::from(words[0]) | (u64::from(words[1]) << 32);
                                 if bits == 0 {
@@ -11227,6 +11243,61 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn crosslane_counts_and_reductions_allow_converged_multiwave_stores() {
+        let reduction = super::crosslane::reduction("v_add_nc_u32", "0");
+        let reduction: Vec<_> = reduction.iter().map(String::as_str).collect();
+        for body in [
+            vec![
+                "[w64] v_cmp_lt_u32 vcc, 31, v0",
+                "[w64] s_bcnt1_i32_b64 s4, vcc",
+                "v_mov_b32_e32 v3, s4",
+            ],
+            reduction.clone(),
+        ] {
+            let mut lines = CS_BUFFER.to_vec();
+            lines.extend(body);
+            lines.push("buffer_store_dword v3, v0, s[12:15], 0 offen");
+            let p = cs_blob(&lines, &CsSpec::new(4 << 1, [128, 1, 1]));
+            let t = io::translate_stage(&p, &[], None, 32).unwrap();
+            validate(&t.words);
+            // A multi-wave store cannot use the read-only cooperative scheduler.
+            assert!(count_op(&t.words, OP_CONTROL_BARRIER) >= 2);
+        }
+        for lanes in [32, 48, 96] {
+            let p = cs_blob(&reduction, &CsSpec::new(4 << 1, [lanes, 1, 1]));
+            assert!(matches!(io::translate_stage(&p, &[], None, 32),
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+                if u.op.contains("partial console wave")));
+        }
+    }
+
+    #[test]
+    fn crosslane_cooperative_rank_stage_keeps_writes_without_native_wave64() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend(super::crosslane::RANK_LOOP);
+        lines.push("buffer_store_dword v1, v0, s[12:15], 0 offen");
+        for group in [[64, 1, 1], [8, 8, 1], [36, 1, 1]] {
+            let p = cs_blob(&lines, &CsSpec::new(4 << 1, group));
+            let rec = p.record().unwrap();
+            let f = build(
+                &io::stage_code(&p, rec),
+                gfx10::ENTRY,
+                false,
+                &EntryRegs::from_stage(rec),
+            )
+            .unwrap();
+            let mut s = structure(&f).unwrap();
+            io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap();
+            assert!(s.cooperative);
+            assert!(!s.masks.lanes.values().any(|u| *u == LaneUse::Rank));
+            validate(&io::translate_stage(&p, &[], None, 32).unwrap().words);
+        }
+        // Different console waves may communicate through these stores: no serialization.
+        let p = cs_blob(&lines, &CsSpec::new(4 << 1, [128, 1, 1]));
+        assert!(io::translate_stage(&p, &[], None, 32).is_err());
+    }
+
+    #[test]
     fn mesh_entry_allocates_once_and_writes_its_vertex_and_primitive() {
         let p = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
         let t = translate_full(&p, None);
@@ -12636,13 +12707,14 @@ fn narrow(fun: &Func, size: u32) -> Option<String> {
 }
 
 #[test]
-fn a_wave_dependent_program_needs_subgroups_as_wide_as_its_wave() {
+fn a_wave_dependent_program_needs_a_full_wave_or_proved_exchange() {
     let wave64 = func(&[
         "[w64] v_cmp_lt_u32_e32 vcc, 3, v0",
         "[w64] s_bcnt1_i32_b64 s4, vcc",
     ]);
-    let e = narrow(&wave64, 32).unwrap();
+    let e = narrow(&wave64, 16).unwrap();
     assert!(e.contains("wave64") && e.contains("lane count"), "{e}");
+    assert_eq!(narrow(&wave64, 32), None);
     assert_eq!(narrow(&wave64, 64), None);
 
     let sum = func(&[&SUM_SECTION[..], &["v_mov_b32_e32 v3, v1"]].concat());
@@ -12687,7 +12759,11 @@ fn the_host_composed_model_treats_32_lanes_as_a_partial_wave() {
     ];
     let (fun, s) = wave_ok(&lines);
     let composed = |fun: &Func, size| crate::shader::io::refuse_wave(fun, &s, size, true).is_ok();
-    assert!(narrow(&func(&lines), 32).is_some());
+    let full = crate::shader::io::refuse_wave(&fun, &s, 32, false).unwrap();
+    assert_eq!(full.len(), 2);
+    assert!(crate::shader::io::refuse_wave(&fun, &s, 32, true)
+        .unwrap()
+        .is_empty());
     assert!(composed(&func(&lines), 32));
     assert!(composed(&func(&lines), 64));
     // other widths stay refused, as does a wave32 program below its wave
@@ -12749,12 +12825,13 @@ fn a_wave64_compute_or_mesh_program_exchanges_first_lanes_between_its_halves() {
             assert_eq!(get(&out[63], Reg::S(5)), ins(base));
         }
     }
-    // Another dependence, an unproved branch or an unproved loop keeps the program refused.
+    // A converged count shares the exchange path. Unproved branches and loops stay refused.
     let beside = [
         "[w64] v_readfirstlane_b32 s5, v0",
         "[w64] v_cmp_lt_u32 vcc, 3, v0",
         "[w64] s_bcnt1_i32_b64 s4, vcc",
     ];
+    assert_eq!(narrow(&func(&beside), 32), None);
     let branch = [
         "s_cmp_eq_u32 s0, 0",
         "s_cbranch_scc1 1",
@@ -12767,7 +12844,6 @@ fn a_wave64_compute_or_mesh_program_exchanges_first_lanes_between_its_halves() {
         "s_cbranch_scc1 -4",
     ];
     for (lines, what) in [
-        (&beside[..], "a lane count"),
         (&branch[..], "first active lane"),
         (&repeated[..], "first active lane"),
     ] {

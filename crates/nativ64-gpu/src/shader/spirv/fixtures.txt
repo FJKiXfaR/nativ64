@@ -2243,3 +2243,52 @@ c1258abe	[w64] s_or_saveexec_b64 s[10:11], -1
 080061d7000a0002	[w64] v_writelane_b32 v8, s0, s5
 020060d7080b0102	v_readlane_b32 s2, v8, 5
 080061d7000a0002	v_writelane_b32 v8, s0, s5
+07020a7e	v_mov_b32_e32 v5, s7
+081086be	[w64] s_bcnt1_i32_b64 s6, s[8:9]
+6a0488be	[w64] s_mov_b64 s[8:9], vcc
+7e1087be	[w64] s_bcnt1_i32_b64 s7, exec
+fa02024a01b104ff	v_add_nc_u32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa02024a014e04ff	v_add_nc_u32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa02024a014105ff	v_add_nc_u32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa02024a014005ff	v_add_nc_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+010001d5c1001200	[w64] v_cndmask_b32_e64 v1, -1, v0, s[4:5]
+fa02022601b104ff	v_min_u32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa020226014e04ff	v_min_u32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa020226014105ff	v_min_u32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa020226014005ff	v_min_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+01050226	v_min_u32_e32 v1, v1, v2
+06020226	v_min_u32_e32 v1, s6, v1
+fa02022801b104ff	v_max_u32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa020228014e04ff	v_max_u32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa020228014105ff	v_max_u32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa020228014005ff	v_max_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+06020228	v_max_u32_e32 v1, s6, v1
+010001d5ff001200ffffff7f	[w64] v_cndmask_b32_e64 v1, 0x7fffffff, v0, s[4:5]
+fa02022201b104ff	v_min_i32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa020222014e04ff	v_min_i32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa020222014105ff	v_min_i32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa020222014005ff	v_min_i32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+01050222	v_min_i32_e32 v1, v1, v2
+06020222	v_min_i32_e32 v1, s6, v1
+010001d5ff00120000000080	[w64] v_cndmask_b32_e64 v1, 0x80000000, v0, s[4:5]
+fa02022401b104ff	v_max_i32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa020224014e04ff	v_max_i32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa020224014105ff	v_max_i32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa020224014005ff	v_max_i32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+01050224	v_max_i32_e32 v1, v1, v2
+06020224	v_max_i32_e32 v1, s6, v1
+fa02023601b104ff	v_and_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa020236014e04ff	v_and_b32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa020236014105ff	v_and_b32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa020236014005ff	v_and_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+01050236	v_and_b32_e32 v1, v1, v2
+06020236	v_and_b32_e32 v1, s6, v1
+fa02023a01b104ff	v_xor_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa02023a014e04ff	v_xor_b32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa02023a014105ff	v_xor_b32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa02023a014005ff	v_xor_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
+0105023a	v_xor_b32_e32 v1, v1, v2
+0602023a	v_xor_b32_e32 v1, s6, v1
+7e1084be	[w64] s_bcnt1_i32_b64 s4, exec
+0402067e	v_mov_b32_e32 v3, s4
+001070e000030380	buffer_store_dword v3, v0, s[12:15], 0 offen

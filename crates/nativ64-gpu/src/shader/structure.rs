@@ -2181,6 +2181,23 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
             *branch = Some(BranchKind::Wave(t.clone()));
         }
     }
+    // Rank was proved to read the current EXEC (or its plain copy), with a
+    // numeric accumulator. Scalar wave-wide flow now brings every invocation
+    // to the exchange, so reconstruct its console word and run exact MBCNT.
+    // No logical subgroup layout or full 64-lane host subgroup is needed.
+    if !f.wave32 {
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::Rank) {
+                let half = u8::from(i.instr.name() == "v_mbcnt_hi_u32_b32");
+                s.masks.lanes.insert(
+                    i.instr.at,
+                    LaneUse::MbcntMask {
+                        halves: [Some(half), None],
+                    },
+                );
+            }
+        }
+    }
     s.guards = guards(f, &s.masks, &s.branches);
     s.cooperative = true;
 }

@@ -46,7 +46,7 @@ fn cooperative_wave64_keeps_unproved_reductions_and_absent_lanes_refused() {
 }
 
 #[test]
-fn cooperative_wave64_stage_policy_preserves_other_widths_and_refuses_communication() {
+fn cooperative_wave64_stage_policy_gates_divergent_communication() {
     let count = [
         "[w64] v_cmp_lt_u32 vcc, 3, v0",
         "[w64] s_bcnt1_i32_b64 s4, vcc",
@@ -57,13 +57,29 @@ fn cooperative_wave64_stage_policy_preserves_other_widths_and_refuses_communicat
         validate(&io::translate_stage(&p, &[], None, 64).unwrap().words);
         assert!(io::translate_stage(&p, &[], None, 16).is_err());
     }
-    // A multi-wave group that writes LDS or device memory cannot be serialized.
+    // Converged counts need no serialization, even beside writes or atomics.
+    // The same exchange in divergent flow cannot serialize inter-wave communication.
     for side_effect in [
         "ds_write_b32 v0, v1",
         "buffer_atomic_add v0, v1, s[0:3], 0 offen",
     ] {
         let mut lines = count.to_vec();
         lines.push(side_effect);
+        let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
+        let rec = p.record().unwrap();
+        let f = build(
+            &io::stage_code(&p, rec),
+            gfx10::ENTRY,
+            false,
+            &EntryRegs::new().with_sgprs(0..16).with_vgprs(0..8),
+        )
+        .unwrap();
+        let mut s = structure(&f).unwrap();
+        io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap();
+        assert!(!s.cooperative);
+        assert!(!s.exchange.is_empty());
+
+        lines.splice(1..1, ["s_cmp_eq_u32 s0, 0", "s_cbranch_scc1 1"]);
         let p = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
         let rec = p.record().unwrap();
         let f = build(

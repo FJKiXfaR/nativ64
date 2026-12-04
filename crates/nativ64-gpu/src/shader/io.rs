@@ -954,6 +954,13 @@ pub fn refuse_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<HashSet<usize>, SpirvError> {
+    // A proved whole-wave section can still read lanes the launch omitted. A
+    // workgroup exchange must not invent their register values or identities.
+    let partial = match &rec.data {
+        StageData::Compute(c) => c.group.iter().product::<u32>() % 64 != 0,
+        StageData::Mesh(m) => u32::from(m.group_lanes) % 64 != 0,
+        _ => false,
+    };
     if st
         .masks
         .lanes
@@ -967,7 +974,25 @@ pub fn refuse_stage_wave(
                 .into(),
         }));
     }
-    refuse_wave(func, st, subgroup_size, host_composes_waves(rec))
+    let exchange = refuse_wave(func, st, subgroup_size, host_composes_waves(rec))?;
+    if partial {
+        if let Some(at) = exchange
+            .iter()
+            .filter(|at| {
+                matches!(
+                    st.masks.lanes.get(at),
+                    Some(structure::LaneUse::WaveOut { .. })
+                )
+            })
+            .min()
+        {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 7,
+                op: format!("a reduction or scan in a partial console wave at +{at:#x}"),
+            }));
+        }
+    }
+    Ok(exchange)
 }
 
 /// Prepare a narrow-subgroup stage, retaining the existing cheap path first.
@@ -1061,16 +1086,10 @@ pub fn prepare_stage_wave(
             && matches!(st.masks.lanes.get(&i.instr.at), Some(structure::LaneUse::Copy))
             && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
     });
-    let rank = st
-        .masks
-        .lanes
-        .values()
-        .any(|u| matches!(u, structure::LaneUse::Rank));
     if unsafe_schedule
         || float_reduce
         || absent_lane
         || absent_copy
-        || rank
         || !structure::cooperative_masks_proved(func, st)
     {
         return Err(original);

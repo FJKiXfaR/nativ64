@@ -7,7 +7,7 @@
 use crate::fx::HashSet;
 
 use super::uniform::{Dom, LaneUse};
-use super::wave::Scan;
+use super::wave::{Scan, WaveOp};
 use super::{post_idoms, takes_lane_mask, BranchKind, Masks, Structured};
 use crate::shader::gfx10::Enc;
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
@@ -545,8 +545,8 @@ pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
 
 /// The operations of `f` that need the whole wave in one subgroup, in block order, each with
 /// whether the two 32-lane halves of a wave64 can exchange it through workgroup memory: a
-/// first active lane, mask word/index or branch vote in workgroup-uniform control flow, so every invocation
-/// meets the same dynamic instances of the exchange's barriers.
+/// first active lane, mask word/count/index, integer reduction/scan or branch vote in
+/// workgroup-uniform control flow, so every invocation meets the same dynamic barriers.
 fn dependences<'a>(
     f: &'a Func,
     s: &'a Structured,
@@ -561,13 +561,18 @@ fn dependences<'a>(
                 continue;
             };
             if let Some(what) = needs_the_wave(f, m, inst, u) {
-                let exchange = matches!(
+                let exchangeable = matches!(
                     u,
                     LaneUse::FirstLane
                         | LaneUse::FirstActive
                         | LaneUse::MaskFirst
                         | LaneUse::MaskWord { .. }
-                ) && flow.is_some_and(|flow| flow[b]);
+                ) || (u == LaneUse::BallotCount
+                    && inst.srcs[0].len() == 2
+                    && super::uniform::canonical_mask_at(f, m, inst, 0))
+                    || matches!(u, LaneUse::WaveOut { op, .. }
+                        if !matches!(op, WaveOp::FAdd | WaveOp::FMin | WaveOp::FMax));
+                let exchange = exchangeable && flow.is_some_and(|flow| flow[b]);
                 let what = if u == LaneUse::MaskFirst && !exchange {
                     "the first lane of a mask without proved workgroup convergence"
                 } else {

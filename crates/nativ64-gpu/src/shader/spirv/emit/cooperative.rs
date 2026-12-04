@@ -3,6 +3,7 @@
 //! dormant until their turn, so every exchange barrier has workgroup-uniform control flow.
 //! Multi-wave callers exclude all memory writes and LDS accesses. Their console barriers
 //! carry no communication and are removed; the mesh epilogue still synchronizes outputs.
+//! Converged direct reductions also reuse the source exchange, with one base per wave.
 
 use spirv::{BuiltIn, Op, StorageClass};
 
@@ -102,12 +103,20 @@ impl Tr<'_> {
         self.exchange_swizzle(x, index, target, None)
     }
 
-    /// Collect every selected source before any reader proceeds. Keep the final barrier:
-    /// the next instruction, or the next wave, reuses this bounded array.
-    pub(super) fn cooperative_group(&mut self, op: WaveOp, scan: Scan, x: u32) -> R<u32> {
+    /// Collect each console wave's sources in converged workgroup flow, or just the
+    /// scheduler's selected wave. Retire readers before reusing the bounded array.
+    pub(super) fn exchange_group(&mut self, op: WaveOp, scan: Scan, x: u32) -> R<u32> {
+        if self.group_lanes()? % 64 != 0 {
+            return bad("a reduction or scan needs complete console waves");
+        }
         let index = self.console_index();
         let (array, ptr) = self.cooperative_sources(x, index)?;
-        let base = self.selected_base();
+        let base = if self.s.cooperative {
+            self.selected_base()
+        } else {
+            let mask = self.g.k(!63);
+            self.g.ibin(IBin::And, index, mask)
+        };
         let count = self.g.k(self.group_lanes()?);
         let mask = self.g.k(63);
         let lane = self.g.ibin(IBin::And, index, mask);

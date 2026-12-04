@@ -712,7 +712,7 @@ struct Tr<'a> {
     exchange_vars: Option<[u32; 2]>,
     /// Two dwords per console wave, reused after the exchange retirement barrier.
     mask_exchange: Option<u32>,
-    /// One source dword per workgroup invocation for DS console-lane addressing.
+    /// One source dword per invocation for console-addressed swizzles and reductions.
     swizzle_exchange: Option<u32>,
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
@@ -1419,8 +1419,8 @@ impl Tr<'_> {
                 Some(LaneUse::WaveOut { op, scan, leaf }) => {
                     let tu = self.g.t_u32();
                     let x = self.g.load(tu, self.leaves[&leaf]);
-                    let r = if self.s.cooperative {
-                        self.cooperative_group(op, scan, x)?
+                    let r = if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
+                        self.exchange_group(op, scan, x)?
                     } else {
                         self.g.group_op(op, scan, x)
                     };
@@ -1533,7 +1533,7 @@ impl Tr<'_> {
                 Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let bit = self.without_helpers(bit, &i.srcs[0]);
-                    let r = if self.s.cooperative {
+                    let r = if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
                         let [lo, hi] = self.mask_words(i)?;
                         match lane_use {
                             Some(LaneUse::FirstSet) => self.first_mask_bit([lo, hi]),

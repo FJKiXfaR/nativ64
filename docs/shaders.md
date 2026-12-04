@@ -3252,3 +3252,25 @@ private corpus programs is claimed here.
 - Bindless limits, `VK_EXT_shader_demote_to_helper_invocation` and `VK_EXT_mesh_shader` on
   lavapipe and the Intel driver: to check with `nativ64-vkcheck` before chunk 10 (mesh is 18%
   of the programs: without the extension those pipelines cannot be built at all).
+
+## Converged wave64 mask counts and integer sections on subgroup32
+
+`structure::wave_exchanges` accepts canonical full-mask `s_bcnt1_i32_b64`
+consumers and proved integer `WaveOut` reductions/scans in workgroup-uniform
+flow. The emitter reconstructs both console mask words for a count; reductions
+and scans reuse the cooperative source array with a base belonging to each
+invocation's own console wave. Neither operation treats a 32-lane host ballot
+as the complete wave64. All participating console waves stay live, allowing
+converged programs with buffer stores or LDS operations to retain their normal
+execution and barriers. Partial-wave reductions, unproved convergence and
+floating point reassociation retain their refusals. See
+[`wave64-cooperation.md`](wave64-cooperation.md#converged-counts-and-integer-reductions)
+for the storage bound and synthetic fixture coverage.
+
+
+In the cooperative fallback, proved current-EXEC `Rank` uses become exact
+`MbcntMask` word reconstructions. The restored scalar path makes their barriers
+converged, so wave64 MBCNT loops can run across two host subgroups of 32 without
+the native rank path's full-subgroup layout requirement. The stage's original
+thread IDs and numeric accumulators are preserved. The fallback's memory,
+floating point and absent-lane restrictions remain in force.
