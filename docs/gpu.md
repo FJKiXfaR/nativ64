@@ -1051,7 +1051,9 @@ What is copied: every read of title memory the backend makes is noted while the 
 and the first note of a granule in an execute copies it then: the whole import range at each
 `GpuMemory` hit, the memory of each texture the sync looks at, the CPU read sites (index
 buffers, buffer to texture copies, indirect arguments), every `committed()` that holds, and the
-whole memory of every live descriptor heap at the start of each execute. Shortcuts: the copy is
+whole memory of every live descriptor heap and the memory behind every buffer record of the view
+table at the start of each execute (a record keeps the device address it was translated to, so
+nothing else reads that memory again: without it a replay reads zeros from such buffers). Shortcuts: the copy is
 made while the execute is recorded, so memory the title changes between two reads in one
 execute is seen at its first read; whole import ranges are copied although a draw reads less (a
 larger file, never a missing byte); at the window start the host-owned images last used in the

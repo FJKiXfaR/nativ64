@@ -641,6 +641,9 @@ impl<'g> VkBackend<'g> {
         let _remaps = crate::xmem::gpu_submission();
         let t0 = std::time::Instant::now();
         super::capture::execute_begin(lists);
+        // a record translated before keeps its device address: nothing else reads that memory
+        // through `GpuMemory` again (records written in this execute note it as they translate)
+        super::capture::note_all(self.draw.view_spans());
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();

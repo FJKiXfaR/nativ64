@@ -455,6 +455,11 @@ impl<'g> DrawState<'g> {
         self.feedback.as_ref().and_then(Option::as_ref)
     }
 
+    /// The title memory the view table's buffer records point into ([`ViewTable::buffer_spans`]).
+    pub(super) fn view_spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.views.iter().flat_map(ViewTable::buffer_spans)
+    }
+
     /// The view table, with the records of the views registered since the last submission.
     pub(super) fn view_table(&mut self) -> Option<u64> {
         if self.views.is_none() {

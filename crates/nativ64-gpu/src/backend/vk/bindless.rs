@@ -766,6 +766,13 @@ impl<'g> ViewTable<'g> {
         self.buf.write(FEEDBACK_AT, &address.to_le_bytes());
     }
 
+    /// The title memory the buffer records point into, as `(address, length)`: what a shader
+    /// can reach through a record without the memory being translated again.
+    pub fn buffer_spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let spans = self.spans.iter().filter(|s| s.0 < s.1);
+        spans.map(|&(a, b)| (a, b - a))
+    }
+
     /// The device address of record 0.
     pub fn address(&self) -> vk::DeviceAddress {
         self.buf.address

@@ -104,6 +104,16 @@ pub(super) fn note(addr: u64, len: u64) {
     }
 }
 
+/// [`note`] for each `(address, length)` of `spans`; the spans are not walked while no window
+/// is open.
+pub(super) fn note_all(spans: impl Iterator<Item = (u64, u64)>) {
+    if ACTIVE.with(Cell::get) {
+        for (addr, len) in spans {
+            note_slow(addr, len);
+        }
+    }
+}
+
 #[cold]
 fn note_slow(addr: u64, len: u64) {
     PHASE.with(|p| {
@@ -702,11 +712,13 @@ impl VkBackend<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::draw::tests::title_memory;
     use super::super::replay::tests::{buffer, rtv, texture};
     use super::super::tests::{gpu_changes_lock, gpu_or_skip};
     use super::super::VkBackend;
     use super::*;
     use crate::capture::file::CaptureReader;
+    use crate::d3d12::descriptor::create_shader_resource_view;
     use crate::d3d12::resource::ResourceDesc;
 
     fn title_page(fill: impl Fn(usize) -> u8) -> u64 {
@@ -824,6 +836,55 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("live.txt")).unwrap();
         assert!(text.contains("plane 0") && text.contains("hash "), "{text}");
         assert!(dir.join("live").read_dir().unwrap().count() >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A buffer a shader reaches only through a view record translated before the window
+    /// (a table view: no command of the window translates its memory).
+    #[test]
+    fn memory_behind_older_view_records_is_captured() {
+        let _changes = gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let dir =
+            std::env::temp_dir().join(format!("nativ64-capture-views-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = title_memory(&[0x5a; 2 * GRANULE]);
+        let behind = base.next_multiple_of(GRANULE as u64);
+        // SAFETY: committed title memory, at least a granule long from `behind`.
+        let res = buffer(unsafe { std::slice::from_raw_parts_mut(behind as *mut u8, 4096) });
+        let slot = Box::leak(Box::new([0u8; 64]));
+        // structured: 16 elements of 16 bytes
+        let desc = [0u32, 1, 0x1688, 0, 0, 0, 16, 16, 0, 0];
+        // SAFETY: a live buffer resource, a valid description and a 64-byte slot.
+        unsafe {
+            create_shader_resource_view(
+                std::ptr::null_mut(),
+                res as *mut _,
+                desc.as_ptr().cast(),
+                slot.as_mut_ptr() as u64,
+            )
+        };
+        let target = texture(16, 8, 28, 1);
+        b.execute(&[vec![]]);
+        assert!(b.draw.view_table().is_some());
+        assert!(b.draw.view_spans().any(|(a, _)| a == behind));
+        arm(dir.clone(), 1);
+        b.present(target, None, None);
+        b.execute(&[vec![]]);
+        b.present(target, None, None);
+        assert!(!ACTIVE.with(Cell::get), "the window is closed");
+
+        let r = CaptureReader::open(&dir).unwrap();
+        let Event::Execute { granules, .. } = r.events().unwrap().next().unwrap().unwrap() else {
+            panic!("an execute first");
+        };
+        let g = granules
+            .iter()
+            .map(|&id| r.granule(id).unwrap())
+            .find(|g| g.addr == behind)
+            .expect("the memory behind the view");
+        assert!(g.data[..256].iter().all(|&v| v == 0x5a));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
