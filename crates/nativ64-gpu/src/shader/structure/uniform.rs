@@ -196,6 +196,16 @@ pub(super) fn rank_use(f: &Func, m: &Masks, inst: &Inst) -> Option<LaneUse> {
 /// closes a loop, while every external input and every operation must still preserve
 /// the same half. Keep successful visits too, bounding shared phi graphs to one visit.
 fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8> {
+    mask_half_with_scc(f, m, v, seen, false)
+}
+
+fn mask_half_with_scc(
+    f: &Func,
+    m: &Masks,
+    v: Val,
+    seen: &mut HashSet<Val>,
+    scalar_scc: bool,
+) -> Option<u8> {
     fn proves(
         f: &Func,
         m: &Masks,
@@ -203,6 +213,7 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
         want: u8,
         seen: &mut HashSet<Val>,
         grounded: &mut bool,
+        scalar_scc: bool,
     ) -> bool {
         if !seen.insert(v) {
             return true;
@@ -218,7 +229,7 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
                 let args = &f.blocks[block].phis[index].args;
                 !args.is_empty()
                     && args.iter().all(|(_, src)| match src {
-                        Src::Val(x) => proves(f, m, *x, want, seen, grounded),
+                        Src::Val(x) => proves(f, m, *x, want, seen, grounded, scalar_scc),
                         _ => false,
                     })
             }
@@ -239,16 +250,17 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
                 if op.copy {
                     return match i.srcs.first().and_then(|d| d.first()) {
                         Some(Src::Val(x)) if m.is_mask(*x) => {
-                            proves(f, m, *x, want, seen, grounded)
+                            proves(f, m, *x, want, seen, grounded, scalar_scc)
                         }
                         _ => false,
                     };
                 }
                 if half != want
                     || i.instr.name().starts_with("s_wqm")
-                    || i.imps.iter().any(|(r, src)| {
-                        *r == Reg::Scc && matches!(src, Src::Val(x) if m.scc_of.contains_key(x))
-                    })
+                    || (!scalar_scc
+                        && i.imps.iter().any(|(r, src)| {
+                            *r == Reg::Scc && matches!(src, Src::Val(x) if m.scc_of.contains_key(x))
+                        }))
                 {
                     return false;
                 }
@@ -263,7 +275,7 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
                                 *grounded = true;
                                 true
                             } else {
-                                proves(f, m, *x, want, seen, grounded)
+                                proves(f, m, *x, want, seen, grounded, scalar_scc)
                             }
                         }
                         _ => false,
@@ -287,7 +299,7 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
                     .filter(|(r, _)| *r == if half == 0 { Reg::ExecLo } else { Reg::ExecHi })
                 {
                     let valid = match src {
-                        Src::Val(x) => proves(f, m, *x, want, seen, grounded),
+                        Src::Val(x) => proves(f, m, *x, want, seen, grounded, scalar_scc),
                         Src::Const(c) if *c == 0 || *c == u32::MAX => {
                             *grounded = true;
                             true
@@ -305,7 +317,7 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
     for half in 0..2 {
         seen.clear();
         let mut grounded = false;
-        if proves(f, m, v, half, seen, &mut grounded) && grounded {
+        if proves(f, m, v, half, seen, &mut grounded, scalar_scc) && grounded {
             return Some(half);
         }
     }
@@ -511,6 +523,16 @@ fn canonical_mask(f: &Func, m: &Masks, inst: &Inst) -> bool {
 }
 
 pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize) -> bool {
+    canonical_mask_at_with_scc(f, m, inst, operand, false)
+}
+
+pub(super) fn canonical_mask_at_with_scc(
+    f: &Func,
+    m: &Masks,
+    inst: &Inst,
+    operand: usize,
+    scalar_scc: bool,
+) -> bool {
     mask_operand(m, inst, operand)
         && inst.srcs[operand]
             .iter()
@@ -519,10 +541,28 @@ pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize
                 Src::Const(0) => true,
                 Src::Val(v) => {
                     m.uniform.get(v) == Some(&None)
-                        || mask_half(f, m, *v, &mut HashSet::default()) == Some(k as u8)
+                        || mask_half_with_scc(f, m, *v, &mut HashSet::default(), scalar_scc)
+                            == Some(k as u8)
                 }
                 _ => false,
             })
+}
+
+/// A wave64 B32 population count consumes one console word, even if it was
+/// copied to another SGPR. A uniform zero/ones word has the same numeric value
+/// in either half, including bits belonging to unlaunched lanes.
+pub fn mask_count_half(f: &Func, m: &Masks, inst: &Inst, scalar_scc: bool) -> Option<u8> {
+    if f.wave32 || m.lanes.get(&inst.instr.at) != Some(&LaneUse::BallotCount) {
+        return None;
+    }
+    let [Src::Val(v)] = inst.srcs.first()?.as_slice() else {
+        return None;
+    };
+    if m.uniform.get(v) == Some(&None) {
+        Some(0)
+    } else {
+        mask_half_with_scc(f, m, *v, &mut HashSet::default(), scalar_scc)
+    }
 }
 
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.

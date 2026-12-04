@@ -1419,7 +1419,12 @@ impl Tr<'_> {
                 Some(LaneUse::WaveOut { op, scan, leaf }) => {
                     let tu = self.g.t_u32();
                     let x = self.g.load(tu, self.leaves[&leaf]);
-                    let r = if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
+                    let ordered = self.s.ordered_reductions.get(&i.instr.at).cloned();
+                    let r = if let Some(tree) =
+                        ordered.filter(|_| self.s.exchange.contains(&i.instr.at))
+                    {
+                        self.exchange_ordered(op, &tree, x)?
+                    } else if self.s.cooperative || self.s.exchange.contains(&i.instr.at) {
                         self.exchange_group(op, scan, x)?
                     } else {
                         self.g.group_op(op, scan, x)
@@ -1858,6 +1863,12 @@ impl Tr<'_> {
     fn mask_words(&mut self, i: &Inst) -> R<[u32; 2]> {
         let half = match self.s.masks.lanes[&i.instr.at] {
             LaneUse::MaskWord { half } => Some(half),
+            LaneUse::BallotCount => crate::shader::structure::mask_count_half(
+                self.f,
+                &self.s.masks,
+                i,
+                self.s.cooperative,
+            ),
             _ => None,
         };
         self.mask_words_at(i, 0, half)

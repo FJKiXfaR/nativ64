@@ -1005,6 +1005,7 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    st.ordered_reductions.clear();
     // `uniform_sgprs` first: `workgroup_flow` proves barriers from it.
     if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
         st.uniform_sgprs = io
@@ -1022,6 +1023,21 @@ pub fn prepare_stage_wave(
         StageData::Mesh(m) => Some(u32::from(m.group_lanes)),
         _ => None,
     };
+    if !func.wave32 && subgroup_size == 32 && group_lanes.is_some_and(|n| n % 64 == 0) {
+        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+            if let Some(structure::LaneUse::WaveOut {
+                op:
+                    op @ (structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax),
+                scan: structure::Scan::Reduce,
+                leaf,
+            }) = st.masks.lanes.get(&i.instr.at)
+            {
+                if let Some(tree) = structure::ordered_reduction(func, i, *op, *leaf) {
+                    st.ordered_reductions.insert(i.instr.at, tree);
+                }
+            }
+        }
+    }
     if group_lanes.is_some() {
         let compute = matches!(rec.data, StageData::Compute(_));
         structure::subgroup_branches(
@@ -1056,43 +1072,69 @@ pub fn prepare_stage_wave(
         StageData::Mesh(m) => u32::from(m.group_lanes),
         _ => return Err(original),
     };
-    let unsafe_schedule = lanes > 64
-        && func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            let n = i.instr.name();
-            n.contains("store")
-                || n.contains("atomic")
-                || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
-        });
+    let unsafe_schedule = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        if lanes <= 64 {
+            return false;
+        }
+        let n = i.instr.name();
+        n.contains("store")
+            || n.contains("atomic")
+            || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
+    });
     // Floating point reductions do not have a proved reassociation here.
-    let float_reduce = st.masks.lanes.values().any(|u| {
-        matches!(
-            u,
-            structure::LaneUse::WaveOut {
-                op: structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax,
-                ..
-            }
-        )
+    let float_reduce = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        !st.ordered_reductions.contains_key(&i.instr.at)
+            && matches!(
+                st.masks.lanes.get(&i.instr.at),
+                Some(structure::LaneUse::WaveOut {
+                    op: structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax,
+                    ..
+                })
+            )
     });
     // Reading a lane that was never launched has no value we can reproduce.
-    let absent_lane = lanes % 64 != 0
-        && st.masks.lanes.values().any(|u| match u {
-            structure::LaneUse::ReadLane { lane } => u32::from(*lane) >= lanes % 64,
-            structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. } => true,
-            structure::LaneUse::Quad { .. } => lanes % 4 != 0,
+    let absent = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        if lanes % 64 == 0 {
+            return false;
+        }
+        match st.masks.lanes.get(&i.instr.at) {
+            Some(structure::LaneUse::ReadLane { lane }) => u32::from(*lane) >= lanes % 64,
+            Some(structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. }) => true,
+            Some(structure::LaneUse::Quad { .. }) => lanes % 4 != 0,
+            Some(structure::LaneUse::Copy) if i.instr.name() == "v_readlane_b32" => {
+                !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
+            }
             _ => false,
-        });
-    let absent_copy = lanes % 64 != 0 && func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        i.instr.name() == "v_readlane_b32"
-            && matches!(st.masks.lanes.get(&i.instr.at), Some(structure::LaneUse::Copy))
-            && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
+        }
     });
-    if unsafe_schedule
-        || float_reduce
-        || absent_lane
-        || absent_copy
-        || !structure::cooperative_masks_proved(func, st)
-    {
-        return Err(original);
+    let refusal = if let Some(i) = absent {
+        Some((
+            i.instr.at,
+            "a lane read or reduction may require unlaunched console lanes",
+        ))
+    } else if let Some(i) = float_reduce {
+        Some((
+            i.instr.at,
+            "floating point reduction reassociation is not proved",
+        ))
+    } else if let Some(i) = unsafe_schedule {
+        Some((
+            i.instr.at,
+            "serializing multiple console waves may reorder memory communication",
+        ))
+    } else {
+        structure::cooperative_mask_refusal(func, st).map(|d| (d.at, d.what))
+    };
+    if let Some((at, reason)) = refusal {
+        return Err(match original {
+            SpirvError::Unsupported(mut u) => {
+                u.op.push_str(&format!(
+                    "; cooperative fallback refused: {reason} (at +{at:#x})"
+                ));
+                SpirvError::Unsupported(u)
+            }
+            e => e,
+        });
     }
     structure::cooperate_waves(func, st);
     // All console-indexed operations use workgroup memory in this mode.

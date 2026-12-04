@@ -11,6 +11,54 @@ use super::{bad, Backend, IBin, ICmp, Scan, Tr, WaveOp, R};
 use crate::shader::io::StageIo;
 
 impl Tr<'_> {
+    /// Evaluate exactly the original scalar expression on the exchanged leaves.
+    /// No algebraic identity or reassociation is used, including for signed zero.
+    pub(super) fn exchange_ordered(
+        &mut self,
+        op: WaveOp,
+        tree: &crate::shader::structure::OrderedReduction,
+        x: u32,
+    ) -> R<u32> {
+        use crate::shader::structure::OrderedNode;
+        if self.group_lanes()? % 64 != 0 {
+            return bad("an ordered reduction needs complete console waves");
+        }
+        let index = self.console_index();
+        let (array, ptr) = self.cooperative_sources(x, index)?;
+        let base = if self.s.cooperative {
+            self.selected_base()
+        } else {
+            let mask = self.g.k(!63);
+            self.g.ibin(IBin::And, index, mask)
+        };
+        let mut values = Vec::with_capacity(tree.nodes.len());
+        for node in &tree.nodes {
+            let value = match *node {
+                OrderedNode::Lane(lane) => {
+                    let lane = self.g.k(u32::from(lane));
+                    let target = self.g.ibin(IBin::Add, base, lane);
+                    let at = self.g.op(Op::AccessChain, ptr, &[array, target]);
+                    let tu = self.g.t_u32();
+                    self.g.load(tu, at)
+                }
+                OrderedNode::Constant(c) => self.g.k(c),
+                OrderedNode::Apply(a, b) => match op {
+                    WaveOp::FAdd => self.g.precise(super::FBin::Add, values[a], values[b]),
+                    WaveOp::FMin | WaveOp::FMax => super::alu::float_minmax(
+                        &mut self.g,
+                        values[a],
+                        values[b],
+                        op == WaveOp::FMax,
+                    ),
+                    _ => return bad("an ordered reduction with an unproved operation"),
+                },
+            };
+            values.push(value);
+        }
+        self.exchange_barrier();
+        Ok(values[tree.root])
+    }
+
     pub(super) fn group_lanes(&self) -> R<u32> {
         match self.stage.as_ref().map(|s| s.io()) {
             Some(StageIo::Compute(c)) => Ok(c.group.iter().product()),

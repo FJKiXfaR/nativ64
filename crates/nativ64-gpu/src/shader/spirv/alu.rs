@@ -1654,23 +1654,7 @@ impl<K: Backend> X<'_, K> {
     /// `v_min_f32` / `v_max_f32` (IEEE mode): a NaN operand gives the other one, and -0 is
     /// below +0.
     fn fminmax(&mut self, a: K::V, b: K::V, max: bool) -> K::V {
-        let (lt, eq) = if max {
-            (self.fc(FCmp::OGt, a, b), self.fc(FCmp::OEq, a, b))
-        } else {
-            (self.fc(FCmp::OLt, a, b), self.fc(FCmp::OEq, a, b))
-        };
-        // equal values: the zero of the right sign wins
-        let sa = self.and_k(a, SIGN);
-        let zero = self.k(0);
-        let a_neg = self.ic(ICmp::Ne, sa, zero);
-        let a_wins_tie = if max { self.b.bnot(a_neg) } else { a_neg };
-        let tie = self.b.band(eq, a_wins_tie);
-        let take_a = self.b.bor(lt, tie);
-        let r = self.sel(take_a, a, b);
-        let na = self.is_nan(a);
-        let nb = self.is_nan(b);
-        let r = self.sel(nb, a, r);
-        self.sel(na, b, r)
+        float_minmax(self.b, a, b, max)
     }
 
     fn fmed3(&mut self, a: K::V, b: K::V, c: K::V) -> K::V {
@@ -2171,6 +2155,24 @@ fn float_result(n: &str) -> bool {
                 | "v_pk_fma_f16"
                 | "v_pk_fmac_f16"
         )
+}
+
+/// Shared bit-preserving min/max semantics for ordinary ALU and ordered wave trees.
+pub(super) fn float_minmax<K: Backend>(b: &mut K, a: K::V, rhs: K::V, max: bool) -> K::V {
+    let lt = b.fcmp(if max { FCmp::OGt } else { FCmp::OLt }, a, rhs);
+    let eq = b.fcmp(FCmp::OEq, a, rhs);
+    let sign = b.k(SIGN);
+    let sa = b.ibin(IBin::And, a, sign);
+    let zero = b.k(0);
+    let negative = b.icmp(ICmp::Ne, sa, zero);
+    let wins = if max { b.bnot(negative) } else { negative };
+    let tie = b.band(eq, wins);
+    let take = b.bor(lt, tie);
+    let r = b.select(take, a, rhs);
+    let na = b.fcmp(FCmp::Uno, a, a);
+    let nb = b.fcmp(FCmp::Uno, rhs, rhs);
+    let r = b.select(nb, a, r);
+    b.select(na, rhs, r)
 }
 
 macro_rules! f1 {

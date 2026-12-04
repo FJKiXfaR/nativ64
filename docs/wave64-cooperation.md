@@ -41,6 +41,7 @@ inter-wave scheduling restriction and retain their console barriers.
 | `v_cmp(x)_eq` of `s_ff1_i32_b64 exec` and `v_mbcnt_hi(-1, v_mbcnt_lo(-1, 0))` | First set EXEC bit in console order compared with the console lane (HLSL `WaveIsFirstLane`); exchanged through workgroup memory on a 32-lane host. |
 | `s_ff1_i32_b64` | First bit in the reconstructed low/high words, or `0xffffffff` for zero. |
 | `s_bcnt1_i32_b64` | Sum of the two reconstructed word popcounts. |
+| `s_bcnt1_i32_b32` of a proved console word | Popcount of that word's 32 bits, preserving its original half through copies. |
 | `v_readlane_b32` | Source at the console address's low six bits, including EXEC-disabled lanes. |
 | Proved integer reduction/scan | Selected wave's 64 source values, with the operation's identity and console prefix bounds. |
 
@@ -192,3 +193,61 @@ The remaining 10 wave reductions and 8 mask-count refusals are unchanged:
 unproved floating point reassociation, mask provenance and workgroup convergence
 remain conservative boundaries. Removing a first wave dependence can expose a
 separate unsupported instruction, so it is not itself a validated-program gain.
+
+## Counts of individual console mask words
+
+A wave64 `s_bcnt1_i32_b32` can count a proved low or high console mask word.
+The word may pass through scalar copies; its register number does not select
+its half. The existing word-provenance proof identifies the original half,
+which is reconstructed in workgroup memory before a numeric 32-bit popcount.
+The other word contributes zero. This also applies on a 64-lane host: equal
+subgroup width does not establish the console half's invocation order.
+
+The exchange must have proved workgroup convergence, or use the existing
+cooperative scheduler with its memory-communication gate. Partial waves are
+allowed: an unlaunched invocation contributes no bit. A separately proved
+all-zero/all-one scalar word retains all 32 numeric bits, including positions
+outside a partial wave. No floating point reduction or half-word branch/SCC
+vote is inferred from this count proof. Scratch storage and reader-retirement
+barriers are unchanged.
+
+Fallback refusals identify the blocking instruction and distinguish floating
+point reassociation, possible inter-wave memory communication, unlaunched
+source lanes and missing mask-word provenance. The first-dependence histogram
+still describes the first wave operation in the program, which can differ
+from the operation that prevents the fallback.
+
+## Ordered scalar floating reductions
+
+A complete console wave may exchange the captured leaf values of a scalar
+floating reduction and evaluate its original expression. This proof follows
+SSA definitions back to the leaf and retains both operand order and each
+constant, DPP permutation, permlane selector and scalar lane read. Constant
+EXEC, row/bank masks, inactive-source selection and old destination values
+must all be proved. The trace is bounded to 4096 nodes and a depth of 128;
+unknown definitions, cycles, unsupported modifiers and oversized graphs refuse.
+
+Only scalar reduction results are accepted. They broadcast one fixed console
+lane's expression, preserving the existing uniformity proof. Vector reductions
+can have different expression orders in different lanes; their set-of-lanes
+proof is insufficient. Partial waves and floating scans also retain their gates.
+The original convergence and inter-wave scheduling checks still apply.
+
+Each addition uses `NoContraction`, which forbids reassociation in the
+[SPIR-V specification](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html).
+Minima and maxima reuse the ordinary scalar ALU's NaN and signed-zero handling.
+No floating subgroup reduction or reordered linear fold is emitted for this
+path. The source array and retirement barriers are the existing ones; expression
+metadata is bounded compiler data, not a persistent CPU cache or GPU allocation.
+
+### Validation
+
+The full subgroup32 corpus check against base `c52a070` validates **14,052
+programs**, up from **14,044** (**+8 compute programs**). Validated stage totals
+are CS 1,564, mesh 6,421, PS 4,931 and VS 1,136: the other stages are unchanged,
+translated and validated totals are equal and no invalid SPIR-V module is
+reported. Corpus shaders were not executed on a GPU.
+
+Synthetic probes run on an NVIDIA GeForce RTX 3060 with required 32-lane
+subgroups. In the `shader::` tests there, three device comparisons (half
+precision sine, format stores and `d16` LDS loads) fail identically on the base.

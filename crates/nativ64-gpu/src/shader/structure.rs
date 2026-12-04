@@ -31,8 +31,8 @@ pub use dependence::{
     workgroup_flow, WaveDependence,
 };
 use uniform::narrows;
-pub use uniform::{Dom, ExecClass, LaneUse};
-pub use wave::{Scan, WaveOp};
+pub use uniform::{mask_count_half, Dom, ExecClass, LaneUse};
+pub use wave::{ordered_reduction, OrderedNode, OrderedReduction, Scan, WaveOp};
 
 use super::gfx10::{Enc, Instr, Operand};
 use super::ir::{dominators, BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
@@ -2095,6 +2095,8 @@ pub struct Structured {
     /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
     /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
+    /// Original ordered expressions for proved scalar floating reductions.
+    pub ordered_reductions: HashMap<usize, OrderedReduction>,
     /// Execute one console wave at a time with the entire workgroup cooperating.
     pub cooperative: bool,
     /// Entry SGPRs the stage sets to the same value in every invocation of the workgroup
@@ -2159,6 +2161,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         demotes,
         tree,
         exchange: HashSet::default(),
+        ordered_reductions: HashMap::default(),
         cooperative: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),
@@ -2205,24 +2208,38 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
 /// Whole-mask scalar consumers must retain the console's low/high dword provenance.
 /// A half-word vote or a relocated mask is not interchangeable with a wave-wide vote.
 pub fn cooperative_masks_proved(f: &Func, s: &Structured) -> bool {
-    f.blocks.iter().flat_map(|b| &b.insts).all(|i| {
+    cooperative_mask_refusal(f, s).is_none()
+}
+
+/// First scalar mask consumer whose console-word provenance the scheduler cannot preserve.
+pub fn cooperative_mask_refusal(f: &Func, s: &Structured) -> Option<WaveDependence> {
+    f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| {
         if i.dsts.iter().any(|(r, v)| {
             *r == Reg::Scc && s.masks.scc_of.get(v).is_some_and(|words| words.len() != 2)
         }) {
-            return false;
+            return Some(WaveDependence {
+                at: i.instr.at,
+                what: "SCC from a single mask word without console-half reconstruction",
+            });
         }
-        match s.masks.lanes.get(&i.instr.at) {
+        let proved = match s.masks.lanes.get(&i.instr.at) {
             Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
-                i.srcs[0].len() == 2 && uniform::canonical_mask_at(f, &s.masks, i, 0)
+                (i.srcs[0].len() == 2
+                    && uniform::canonical_mask_at_with_scc(f, &s.masks, i, 0, true))
+                    || mask_count_half(f, &s.masks, i, true).is_some()
             }
             Some(LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. }) => {
                 i.srcs.iter().enumerate().all(|(k, words)| {
                     words.len() == 2
                         && (words.iter().all(|x| *x == Src::Const(0))
-                            || uniform::canonical_mask_at(f, &s.masks, i, k))
+                            || uniform::canonical_mask_at_with_scc(f, &s.masks, i, k, true))
                 })
             }
             _ => true,
-        }
+        };
+        (!proved).then_some(WaveDependence {
+            at: i.instr.at,
+            what: "a scalar mask consumer without canonical console low/high words",
+        })
     })
 }

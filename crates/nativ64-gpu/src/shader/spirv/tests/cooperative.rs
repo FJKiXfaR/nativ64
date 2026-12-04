@@ -790,25 +790,25 @@ fn wave64_prefix_sum_reads_inactive_lanes_through_permlanex16_fi() {
 
 #[test]
 fn cooperative_wave64_requires_canonical_mask_words() {
-    for lines in [
-        vec![
-            "[w64] v_cmp_lt_u32 vcc, 31, v0",
-            "s_bcnt1_i32_b32 s4, vcc_hi",
-        ],
-        vec![
-            "[w64] v_cmp_lt_u32 vcc, 31, v0",
-            "s_mov_b32 s4, vcc_hi",
-            "s_mov_b32 s5, vcc_lo",
-            "[w64] s_bcnt1_i32_b64 s6, s[4:5]",
-        ],
-    ] {
-        let f = func(&lines);
-        match structure(&f) {
-            Ok(s) => assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s)),
-            Err(e) => assert!(matches!(
-                e,
-                crate::shader::structure::StructError::CrossLane(_)
-            )),
-        }
+    // a count of one word keeps the console half it came from
+    let f = func(&[
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "s_bcnt1_i32_b32 s4, vcc_hi",
+    ]);
+    let s = structure(&f).unwrap();
+    assert!(crate::shader::structure::cooperative_masks_proved(&f, &s));
+    // swapped words are not a console-ordered 64-bit mask
+    let f = func(&[
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "s_mov_b32 s4, vcc_hi",
+        "s_mov_b32 s5, vcc_lo",
+        "[w64] s_bcnt1_i32_b64 s6, s[4:5]",
+    ]);
+    match structure(&f) {
+        Ok(s) => assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s)),
+        Err(e) => assert!(matches!(
+            e,
+            crate::shader::structure::StructError::CrossLane(_)
+        )),
     }
 }

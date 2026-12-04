@@ -10,6 +10,8 @@ FIXTURES = ROOT / "crates/nativ64-gpu/src/shader/spirv/fixtures.txt"
 
 
 def instructions():
+    for half in ["lo", "hi"]:
+        yield f"s_mov_b32 s0, vcc_{half}"
     yield "v_mov_b32_e32 v5, s7"
     yield "v_mov_b32_e32 v3, s4"
     yield "buffer_store_dword v3, v0, s[12:15], 0 offen"
@@ -28,6 +30,9 @@ def instructions():
         ("v_and_b32", "-1"),
         ("v_or_b32", "0"),
         ("v_xor_b32", "0"),
+        ("v_add_f32", "0"),
+        ("v_min_f32", "0x7f800000"),
+        ("v_max_f32", "0xff800000"),
     ]:
         yield f"[w64] v_cndmask_b32_e64 v1, {identity}, v0, s[4:5]"
         for control in [

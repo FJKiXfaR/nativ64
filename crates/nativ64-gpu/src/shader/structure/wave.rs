@@ -16,6 +16,9 @@ use super::uniform::LaneUse;
 use crate::shader::gfx10::{Dpp, DppKind, Enc};
 use crate::shader::ir::{BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
 
+mod ordered;
+pub use ordered::{ordered_reduction, OrderedNode, OrderedReduction};
+
 /// The associative operation of a reduction or scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveOp {

@@ -568,10 +568,12 @@ fn dependences<'a>(
                         | LaneUse::MaskFirst
                         | LaneUse::MaskWord { .. }
                 ) || (u == LaneUse::BallotCount
-                    && inst.srcs[0].len() == 2
-                    && super::uniform::canonical_mask_at(f, m, inst, 0))
+                    && ((inst.srcs[0].len() == 2
+                        && super::uniform::canonical_mask_at(f, m, inst, 0))
+                        || super::uniform::mask_count_half(f, m, inst, false).is_some()))
                     || matches!(u, LaneUse::WaveOut { op, .. }
-                        if !matches!(op, WaveOp::FAdd | WaveOp::FMin | WaveOp::FMax));
+                        if !matches!(op, WaveOp::FAdd | WaveOp::FMin | WaveOp::FMax)
+                            || s.ordered_reductions.contains_key(&at));
                 let exchange = exchangeable && flow.is_some_and(|flow| flow[b]);
                 let what = if u == LaneUse::MaskFirst && !exchange {
                     "the first lane of a mask without proved workgroup convergence"
@@ -618,7 +620,8 @@ pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, Wav
                         | LaneUse::Swizzle { .. }
                         | LaneUse::MbcntMask { .. }
                 )
-            ) {
+            ) || super::uniform::mask_count_half(f, &s.masks, i, false).is_some()
+            {
                 if !flow[b] {
                     return Err(WaveDependence {
                         at: i.instr.at,

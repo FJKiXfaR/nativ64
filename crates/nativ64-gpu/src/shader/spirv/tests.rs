@@ -342,9 +342,42 @@ fn interp_wave(
                             })
                             .collect();
                         sources.sort_by_key(|&(lane, _)| lane);
-                        let r = sources
-                            .iter()
-                            .fold(identity(op), |a, &(_, b)| group_step(op, a, b));
+                        let r = if let Some(tree) =
+                            s.ordered_reductions.get(&i.instr.at).filter(|_| exchange)
+                        {
+                            use crate::shader::structure::OrderedNode;
+                            let mut values = Vec::new();
+                            for node in &tree.nodes {
+                                let value = match *node {
+                                    OrderedNode::Lane(lane) => {
+                                        sources
+                                            .iter()
+                                            .find(|(pos, _)| pos % 64 == usize::from(lane))
+                                            .unwrap()
+                                            .1
+                                    }
+                                    OrderedNode::Constant(c) => c,
+                                    OrderedNode::Apply(a, b) => {
+                                        if matches!(op, WaveOp::FMin | WaveOp::FMax) {
+                                            super::alu::float_minmax(
+                                                &mut Cpu::default(),
+                                                values[a],
+                                                values[b],
+                                                op == WaveOp::FMax,
+                                            )
+                                        } else {
+                                            group_step(op, values[a], values[b])
+                                        }
+                                    }
+                                };
+                                values.push(value);
+                            }
+                            values[tree.root]
+                        } else {
+                            sources
+                                .iter()
+                                .fold(identity(op), |a, &(_, b)| group_step(op, a, b))
+                        };
                         st.env.insert(val, Opd::V(r));
                         st.out.insert((reg, false), r);
                     }
@@ -484,6 +517,8 @@ fn interp_wave(
                     u @ (LaneUse::MaskWord { .. } | LaneUse::MaskFirst | LaneUse::BallotCount),
                 ) if u != LaneUse::BallotCount || s.exchange.contains(&i.instr.at) => {
                     let exchange = s.exchange.contains(&i.instr.at);
+                    let count_half =
+                        crate::shader::structure::mask_count_half(f, &s.masks, i, s.cooperative);
                     let width = if exchange {
                         if f.wave32 {
                             32
@@ -512,6 +547,9 @@ fn interp_wave(
                                 LaneUse::MaskWord { half: wanted } if half == wanted as usize => {
                                     i.srcs[0].first()
                                 }
+                                LaneUse::BallotCount if count_half.is_some() => {
+                                    (count_half == Some(half as u8)).then(|| &i.srcs[0][0])
+                                }
                                 LaneUse::MaskFirst | LaneUse::BallotCount => i.srcs[0].get(half),
                                 _ => None,
                             };
@@ -523,6 +561,7 @@ fn interp_wave(
                             if matches!(src, Src::Val(v) if s.masks.uniform.get(v) == Some(&None)) {
                                 let half = match u {
                                     LaneUse::MaskWord { half } => half as usize,
+                                    LaneUse::BallotCount => count_half.map_or(half, usize::from),
                                     _ => half,
                                 };
                                 words[half] = if nonzero(rd(&sts[n].env, *src)?) {

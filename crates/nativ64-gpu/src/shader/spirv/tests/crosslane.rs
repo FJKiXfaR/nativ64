@@ -190,6 +190,17 @@ fn crosslane_emitted_exchanges_match_full_console_waves_on_subgroup32() {
         "[w64] v_cmp_lt_u32 vcc, 31, v0".into(),
         "[w64] s_bcnt1_i32_b64 s4, vcc".into(),
     ]];
+    for half in ["lo", "hi"] {
+        programs.push(vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0".into(),
+            format!("s_bcnt1_i32_b32 s4, vcc_{half}"),
+        ]);
+        programs.push(vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0".into(),
+            format!("s_mov_b32 s0, vcc_{half}"),
+            "s_bcnt1_i32_b32 s2, s0".into(),
+        ]);
+    }
     for (name, identity) in [
         ("v_add_nc_u32", "0"),
         ("v_min_u32", "-1"),
@@ -359,4 +370,58 @@ fn crosslane_emitted_cooperative_rank_handles_different_waves_on_subgroup32() {
             }
         }
     }
+}
+
+#[test]
+fn crosslane_word_counts_keep_their_console_half_in_partial_and_shuffled_waves() {
+    for half in 0u32..2 {
+        let word = if half == 0 { "lo" } else { "hi" };
+        for copied in [false, true] {
+            let mut lines = vec!["[w64] v_cmp_lt_u32 vcc, 31, v0".to_string()];
+            if copied {
+                lines.push(format!("s_mov_b32 s0, vcc_{word}"));
+                lines.push("s_bcnt1_i32_b32 s2, s0".into());
+            } else {
+                lines.push(format!("s_bcnt1_i32_b32 s4, vcc_{word}"));
+            }
+            let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+            for lanes in [1, 31, 32, 33, 48, 64, 96, 128] {
+                let (f, s) = exchanged(&lines, lanes);
+                let order: Vec<_> = (0..lanes).map(|k| k * 37 % lanes).collect();
+                for first in [0u32, 17, 31, 32, 63, 64] {
+                    let active = |l: u32| l % 64 >= if l < 64 { first } else { (first + 17) % 65 };
+                    let inputs: Vec<_> = order
+                        .iter()
+                        .map(|&l| vec![(V0, if active(l) { 100 } else { 0 })])
+                        .collect();
+                    let outs = interp_wave(&f, &s, &inputs, &order, 32).unwrap();
+                    for (out, &lane) in outs.iter().zip(&order) {
+                        let base = lane / 64 * 64 + half * 32;
+                        let want = (base..(base + 32).min(lanes))
+                            .filter(|&l| active(l))
+                            .count() as u32;
+                        assert_eq!(get(out, Reg::S(if copied { 2 } else { 4 })), want,
+                            "half={half}, copied={copied}, lanes={lanes}, first={first}, lane={lane}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn crosslane_word_count_refuses_a_phi_that_switches_console_halves() {
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "s_cmp_eq_u32 s1, 0",
+        "s_cbranch_scc1 2",
+        "s_mov_b32 s0, vcc_lo",
+        "s_branch 1",
+        "s_mov_b32 s0, vcc_hi",
+        "s_bcnt1_i32_b32 s2, s0",
+    ];
+    let (f, s) = wave_ok(&lines);
+    assert!(crate::shader::io::refuse_wave(&f, &s, 32, false).is_err());
+    let reason = crate::shader::structure::cooperative_mask_refusal(&f, &s).unwrap();
+    assert!(reason.what.contains("canonical console low/high words"));
 }
