@@ -23,7 +23,7 @@ struct Block<'g> {
 pub(super) struct Sanitizer<'g> {
     gpu: &'g Gpu,
     layout: vk::PipelineLayout,
-    pipelines: [vk::Pipeline; 3],
+    pipelines: [vk::Pipeline; 4],
     limits: vk::PhysicalDeviceLimits,
     blocks: Vec<Block<'g>>,
     /// Total scratch allowance after subtracting live images from the device budget.
@@ -47,12 +47,12 @@ impl<'g> Sanitizer<'g> {
             let mut s = Self {
                 gpu,
                 layout,
-                pipelines: [vk::Pipeline::null(); 3],
+                pipelines: [vk::Pipeline::null(); 4],
                 limits: gpu.instance.get_physical_device_properties(gpu.phys).limits,
                 blocks: Vec::new(),
                 budget: gpu.device_budget(),
             };
-            for (i, shape) in [Shape::Draw, Shape::Indexed, Shape::Groups]
+            for (i, shape) in [Shape::Draw, Shape::Indexed, Shape::Groups, Shape::Mesh]
                 .into_iter()
                 .enumerate()
             {
@@ -173,7 +173,8 @@ impl<'g> Sanitizer<'g> {
         let pipeline = self.pipelines[match i.kind {
             Kind::Draw => 0,
             Kind::DrawIndexed => 1,
-            Kind::Dispatch | Kind::Mesh => 2,
+            Kind::Dispatch => 2,
+            Kind::Mesh => 3,
         }];
         let d = &self.gpu.device;
         // SAFETY: all source ranges were translated, the destination is a unique arena
@@ -337,14 +338,16 @@ mod tests {
         let out_mem = AlignedBuf::new(65536, g.import_alignment());
         let src = g.import_host(src_mem.as_ptr(), src_mem.len()).unwrap();
         let out = g.import_host(out_mem.as_ptr(), out_mem.len()).unwrap();
-        let kinds = [
+        // Mesh records run with the device's mesh limits, when it has mesh shaders.
+        let mesh = g.mesh.as_ref().map(|(_, m)| (m.mesh_count, m.mesh_total));
+        let mut kinds = vec![
             Kind::Dispatch,
             Kind::Draw,
             Kind::DrawIndexed,
             Kind::Draw,
             Kind::Draw,
         ];
-        let records = [
+        let mut records = vec![
             vec![
                 [9, 3, 2, 0, 0],
                 [u32::MAX, 2, 1, 0, 0],
@@ -366,7 +369,17 @@ mod tests {
             vec![[6, 1, 0, 0, 0]],
             vec![[6, 1, 0, 0, 0]],
         ];
-        let counts = [None, Some(u32::MAX), Some(u32::MAX), Some(2), Some(0)];
+        let mut counts = vec![None, Some(u32::MAX), Some(u32::MAX), Some(2), Some(0)];
+        if mesh.is_some() {
+            kinds.push(Kind::Mesh);
+            records.push(vec![
+                [5, 0, 0, 0, 0],
+                [0, 3, 4, 0, 0],
+                [7, 9, 9, 0, 0],
+                [u32::MAX, 0, 0, 0, 0],
+            ]);
+            counts.push(None);
+        }
         // 66 records exercises workgroup tails, nonzero offsets and padded source strides.
         let max = 66;
         let mut expected = Vec::new();
@@ -384,10 +397,15 @@ mod tests {
                     let shape = match kind {
                         Kind::Draw => Shape::Draw,
                         Kind::DrawIndexed => Shape::Indexed,
-                        _ => Shape::Groups,
+                        Kind::Mesh => Shape::Mesh,
+                        Kind::Dispatch => Shape::Groups,
+                    };
+                    let (limits, total) = match (kind, mesh) {
+                        (Kind::Mesh, Some(m)) => m,
+                        _ => ([8, 4, 2], u32::MAX),
                     };
                     if k < want[0] as usize {
-                        let r = reference(shape, r, [8, 4, 2], u32::MAX, 10);
+                        let r = reference(shape, r, limits, total, 10);
                         want.extend_from_slice(&r[..kind.bytes() as usize / 4]);
                     }
                 }

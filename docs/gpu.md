@@ -696,6 +696,11 @@ consumer. The source records and padding stay untouched.
   X, then Y, then Z are reduced to fit the total. If the **original** nonzero product exceeds
   `UINT32_MAX`, the entire record is zeroed before any axis clamping can disguise the
   overflow. A zero axis stays a no-op, even when the other axes would overflow.
+- Mesh records are one-dimensional: a record whose first count is nonzero runs as `(x, 1, 1)`
+  whatever its other two words hold, before the clamping above. The console's indirect mesh
+  record is a count followed by reserved words, so titles write `(n, 0, 0)`; multiplied out,
+  those draws ran nothing (empty G-buffer). `(0, y, z)` stays empty. The raw path
+  (`NATIV64_INDIRECT_RAW=1`, sanitizer refusals) passes records through unchanged.
 - Indexed draws are zeroed when `first_index + index_count` exceeds the bound index view's
   element count (view size divided by 2 or 4, passed in push constants). Subtraction checks
   also reject a wrapped sum. Non-indexed vertex ranges and both draw forms' instance
