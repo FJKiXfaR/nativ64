@@ -179,8 +179,10 @@ impl Worker {
                                 g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                         };
+                        let permit = CompileBudget::acquire(job.work.size());
                         let t0 = Instant::now();
                         let made = compile_slow(&job);
+                        drop(permit);
                         let ms = t0.elapsed().as_millis();
                         let _ = sent.send(Done {
                             key: job.key,
@@ -215,6 +217,19 @@ impl Worker {
     }
 }
 
+/// The most threads a prefetch batch may compile on (`NATIV64_PREFETCH_THREADS`, default 2): each
+/// driver compile holds hundreds of MB of host memory, and a batch of the world's first frames
+/// on all cores took the process past its RAM budget.
+fn prefetch_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_PREFETCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(2, |n| n.max(1))
+    })
+}
+
 impl Work {
     /// The module's size in words (graphics: all stages).
     fn size(&self) -> usize {
@@ -227,6 +242,50 @@ impl Work {
                     + g.task.as_ref().map_or(0, Vec::len)
             }
         }
+    }
+}
+
+/// Words of modules the driver may compile at the same time, over every compile thread
+/// (`NATIV64_COMPILE_WORDS`): the driver's compiler holds many times a module's size in host
+/// memory, and the world's first frames queue hundreds of large modules that, on all the
+/// threads at once, took the process past its RAM budget. A module bigger than the budget
+/// runs alone.
+struct CompileBudget;
+
+struct Permit(usize);
+
+impl CompileBudget {
+    fn state() -> &'static (Mutex<usize>, Condvar) {
+        static S: std::sync::OnceLock<(Mutex<usize>, Condvar)> = std::sync::OnceLock::new();
+        S.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    fn limit() -> usize {
+        static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *L.get_or_init(|| {
+            std::env::var("NATIV64_COMPILE_WORDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(512 * 1024)
+        })
+    }
+
+    fn acquire(words: usize) -> Permit {
+        let (lock, wake) = Self::state();
+        let mut inflight = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *inflight != 0 && *inflight + words > Self::limit() {
+            inflight = wake.wait(inflight).unwrap_or_else(|e| e.into_inner());
+        }
+        *inflight += words;
+        Permit(words)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let (lock, wake) = CompileBudget::state();
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        wake.notify_all();
     }
 }
 
@@ -480,7 +539,7 @@ impl<'g> Pipelines<'g> {
         let workers = if trace::enabled() {
             1
         } else {
-            parallel::workers()
+            parallel::workers().min(prefetch_cap())
         };
         let shared = Mutex::new((bindless, samplers));
         let layouts = layouts_of(&shared);
