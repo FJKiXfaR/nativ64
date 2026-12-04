@@ -123,8 +123,8 @@ impl Support {
         if components > u64::from(self.varying_locations) * 4
             || bytes > u64::from(self.output_bytes)
         {
-            return Err(format!("mesh output reservation: {components} components, {bytes} bytes exceed device limits {} components, {} bytes",
-                self.varying_locations * 4, self.output_bytes));
+            return Err(format!("mesh output reservation: {components} components ({located} located in {} locations, {} clip outputs), {vertices} vertices, {bytes} bytes exceed device limits {} components, {} bytes",
+                locations.len(), io.clip_outputs, self.varying_locations * 4, self.output_bytes));
         }
         Ok(())
     }
