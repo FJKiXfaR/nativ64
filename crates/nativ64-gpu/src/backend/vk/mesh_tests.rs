@@ -731,3 +731,44 @@ fn mesh_outputs_link_to_pixel_inputs() {
         "the interpolated TEXCOORD.x increases across the target"
     );
 }
+
+#[test]
+fn mesh_output_reservation_counts_the_linked_widths() {
+    use crate::shader::{
+        io::{self, StageIo},
+        parse,
+    };
+    let parsed = parse(&mesh_blob()).unwrap();
+    let StageIo::Mesh(mut io) = io::stage_io(&parsed, &[], None).unwrap() else {
+        unreachable!()
+    };
+    let s = Support {
+        task: false,
+        mesh_count: [65535; 3],
+        mesh_total: 65535,
+        task_count: [0; 3],
+        task_total: 0,
+        invocations: 128,
+        size: [128, 1, 1],
+        vertices: 128,
+        primitives: 128,
+        shared: 32768,
+        varying_locations: 32,
+        output_bytes: 32768,
+        vertex_granularity: 32,
+    };
+    io.max_vertices = 128;
+    // 16 locations: 68 components, 34816 bytes with every location a vec4
+    io.params = (0..16u8).map(|n| (n, u32::from(n))).collect();
+    io.widths.clear();
+    assert!(s.check_outputs(&io).unwrap_err().contains("68 components"));
+    // six vec3 and one vec2 locations: 60 components, 30720 bytes
+    io.widths = (8..14).map(|l| (l, 3)).chain([(14, 2)]).collect();
+    s.check_outputs(&io).unwrap();
+    // 18 locations: 76 components, 38912 bytes; twelve vec3: 64, exactly 32768 bytes
+    io.params = (0..18u8).map(|n| (n, u32::from(n))).collect();
+    io.widths.clear();
+    assert!(s.check_outputs(&io).unwrap_err().contains("76 components"));
+    io.widths = (0..12).map(|l| (l, 3)).collect();
+    s.check_outputs(&io).unwrap();
+}

@@ -223,6 +223,19 @@ impl<'a> Tr<'a> {
         self.g.m.global(Op::TypeVector, None, &[t, 4])
     }
 
+    pub(super) fn vec_n(&mut self, c: Class, n: u32) -> u32 {
+        let t = self.scalar(c);
+        self.g.m.global(Op::TypeVector, None, &[t, n])
+    }
+
+    /// Components of the interpolated vector at `loc`: the link's narrowing, else four.
+    pub(super) fn input_width(&mut self, loc: u32) -> u32 {
+        match self.io() {
+            StageIo::Pixel(p) => p.widths.get(&loc).map_or(4, |&w| u32::from(w)),
+            _ => 4,
+        }
+    }
+
     pub(super) fn global(&mut self, class: StorageClass, ty: u32) -> u32 {
         let p = self.g.t_ptr(class, ty);
         let v = self.g.m.global_var(p, class, None);
@@ -998,11 +1011,15 @@ impl<'a> Tr<'a> {
         } else {
             Class::Float
         };
+        let width = self.input_width(loc);
+        if u32::from(chan) >= width {
+            return unsupported("a pixel input channel its link left out");
+        }
         let var = match self.st().interps.get(&loc) {
             Some(&(m, v)) if m == mode => v,
             Some(_) => return unsupported("an attribute interpolated in two ways"),
             None => {
-                let ty = self.vec4(class);
+                let ty = self.vec_n(class, width);
                 let v = self.global(StorageClass::Input, ty);
                 self.g.m.decorate(v, Decoration::Location, &[loc]);
                 let (flat, linear, centroid, sample) = mode;
@@ -1024,7 +1041,7 @@ impl<'a> Tr<'a> {
                 v
             }
         };
-        let (tf, v4) = (self.scalar(class), self.vec4(class));
+        let (tf, v4) = (self.scalar(class), self.vec_n(class, width));
         let all = if let Some([x, y]) = offset {
             self.g.m.capability(Capability::InterpolationFunction);
             let v2 = self.g.t_v2();

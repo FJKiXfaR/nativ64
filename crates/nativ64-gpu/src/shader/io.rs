@@ -180,6 +180,8 @@ pub struct PsIo {
     pub whole_heap: bool,
     pub vgprs: BTreeMap<u16, PsVgpr>,
     pub attrs: BTreeMap<u8, PsAttr>,
+    /// Narrowed components per linked location (`Link::widths`).
+    pub widths: BTreeMap<u32, u8>,
     /// Class of each render target (`Float` past the end).
     pub targets: Vec<Class>,
     /// Targets of format A8_UNORM (stored as R8: the exported alpha lands in red, see `a8_target`).
@@ -246,6 +248,8 @@ pub struct MeshIo {
     pub params: BTreeMap<u8, u32>,
     /// Half-float transport at each linked location.
     pub halves: BTreeMap<u32, HalfInput>,
+    /// Narrowed components per linked location (`Link::widths`).
+    pub widths: BTreeMap<u32, u8>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
     /// The stage data lists a per-primitive output (bit 7 of its parameter byte).
@@ -359,6 +363,10 @@ pub struct Link {
     pub halves: BTreeMap<u32, HalfInput>,
     /// PS `attr n` → location, `None` when no VS output has its semantic.
     pub attrs: BTreeMap<u8, Option<u32>>,
+    /// Components (2 or 3) a mesh pair carries at a location whose pixel input reads fewer than
+    /// four; absent means a full vec4. Only plain locations of a mesh pair are narrowed: the
+    /// mesh output reservation counts declared components, and both stages declare the same.
+    pub widths: BTreeMap<u32, u8>,
     /// Ambiguous or incompatible links are refused before either stage is emitted.
     pub refusal: Option<String>,
 }
@@ -547,10 +555,34 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         };
         l.halves.insert(loc, half);
     }
+    if matches!(vs.record().map(|r| &r.data), Some(StageData::Mesh(_))) {
+        l.widths = narrow_widths(&l, &p.inputs);
+    }
     if let Err(e) = l.check_locations(32) {
         l.refusal = Some(e.to_string());
     }
     l
+}
+
+/// The components each plain linked location needs: up to the highest channel any pixel input
+/// of its attribute reads, never below two (a vector type has two to four).
+fn narrow_widths(l: &Link, inputs: &[PsInput]) -> BTreeMap<u32, u8> {
+    let mut widths = BTreeMap::new();
+    for (&attr, loc) in &l.attrs {
+        let Some(loc) = *loc else { continue };
+        if l.halves.contains_key(&loc) {
+            continue;
+        }
+        let mask = inputs
+            .iter()
+            .filter(|i| i.attr == attr)
+            .fold(0u8, |m, i| m | i.mask);
+        let width = (8 - (mask & 0xf).leading_zeros() as u8).max(2);
+        if width < 4 {
+            widths.insert(loc, width);
+        }
+    }
+    widths
 }
 
 /// `exp param n` → location: the link's, or the parameter's own number without one.
@@ -657,6 +689,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
         whole_heap: whole_heap(rec),
         vgprs,
         attrs,
+        widths: link.map(|l| l.widths.clone()).unwrap_or_default(),
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
         hdr: targets
@@ -725,6 +758,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
         topology: d.topology,
         params: param_locations(&d.outputs, link),
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
+        widths: link.map(|l| l.widths.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
         per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
         used: used_rows(rec, MESH_USER_SGPR),

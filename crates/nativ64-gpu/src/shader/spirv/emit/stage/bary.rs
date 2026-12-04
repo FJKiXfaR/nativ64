@@ -586,10 +586,14 @@ impl Tr<'_> {
             }
         }
         self.require_barycentric();
+        let width = self.input_width(loc);
+        if u32::from(chan) >= width {
+            return unsupported("a pixel input channel its link left out");
+        }
         let var = if let Some(&v) = self.st().per_vertex.get(&loc) {
             v
         } else {
-            let v4 = self.vec4(Class::Float);
+            let v4 = self.vec_n(Class::Float, width);
             let three = self.g.k(3);
             let arr = self.g.m.global(Op::TypeArray, None, &[v4, three]);
             let var = self.global(StorageClass::Input, arr);

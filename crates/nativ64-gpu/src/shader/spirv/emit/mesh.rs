@@ -325,10 +325,18 @@ impl<'a> Tr<'a> {
     }
 
     /// `output[i] = private`.
-    fn mesh_copy(&mut self, output: u32, i: u32, ty: u32, private: u32) {
+    fn mesh_copy(&mut self, output: u32, i: u32, ty: u32, private: u32, v4: u32, width: u32) {
         let p = self.g.t_ptr(StorageClass::Output, ty);
         let a = self.g.op(Op::AccessChain, p, &[output, i]);
-        let x = self.g.load(ty, private);
+        let x = if width < 4 {
+            // the private vector is a vec4 of the same scalar class
+            let all = self.g.load(v4, private);
+            let mut ops = vec![all, all];
+            ops.extend(0..width);
+            self.g.op(Op::VectorShuffle, ty, &ops)
+        } else {
+            self.g.load(ty, private)
+        };
         self.g.store(a, x);
     }
 
@@ -380,7 +388,7 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .decorate(position, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
-        let mut copies = vec![(position, v4, private)];
+        let mut copies = vec![(position, v4, private, v4, 4)];
         let locations: BTreeSet<u32> = m
             .params
             .values()
@@ -394,13 +402,15 @@ impl<'a> Tr<'a> {
             let flat = m.halves.get(&loc) == Some(&HalfInput::Flat);
             let class = if flat { Class::Uint } else { Class::Float };
             let private = self.mesh_param(loc, class);
-            let ty = self.vec4(class);
+            let width = m.widths.get(&loc).map_or(4, |&w| u32::from(w));
+            let ty = self.vec_n(class, width);
+            let full = self.vec4(class);
             let out = self.mesh_output(ty, m.max_vertices);
             self.g.m.decorate(out, Decoration::Location, &[loc]);
             if flat {
                 self.g.m.decorate(out, Decoration::Flat, &[]);
             }
-            copies.push((out, ty, private));
+            copies.push((out, ty, private, full, width));
         }
         let clips = self.st().mesh.clips;
         let clip = (clips > 0).then(|| {
@@ -414,8 +424,8 @@ impl<'a> Tr<'a> {
         });
         let has_vertex = self.g.op(Op::ULessThan, tb, &[i, vertices]);
         self.guarded(Some(has_vertex), |t| {
-            for &(out, ty, private) in &copies {
-                t.mesh_copy(out, i, ty, private);
+            for &(out, ty, private, full, width) in &copies {
+                t.mesh_copy(out, i, ty, private, full, width);
             }
             if let Some((out, private)) = clip {
                 let tf = t.g.t_f32();
