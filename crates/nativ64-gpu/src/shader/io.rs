@@ -252,6 +252,8 @@ pub struct MeshIo {
     pub widths: BTreeMap<u32, u8>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
+    /// How many clip distance outputs the stage data lists (each carries up to four distances).
+    pub clip_outputs: u32,
     /// The stage data lists a per-primitive output (bit 7 of its parameter byte).
     pub per_primitive: bool,
     pub used: Vec<CsUsed>,
@@ -760,6 +762,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
         widths: link.map(|l| l.widths.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
+        clip_outputs: d.outputs.iter().filter(|o| o.usage == 7).count() as u32,
         per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
         used: used_rows(rec, MESH_USER_SGPR),
         lds_bytes: rec.lds_bytes,

@@ -771,4 +771,13 @@ fn mesh_output_reservation_counts_the_linked_widths() {
     assert!(s.check_outputs(&io).unwrap_err().contains("76 components"));
     io.widths = (0..12).map(|l| (l, 3)).collect();
     s.check_outputs(&io).unwrap();
+    // one clip distance output adds four components, not eight
+    io.clip = true;
+    io.clip_outputs = 1;
+    io.params = (0..14u8).map(|n| (n, u32::from(n))).collect();
+    io.widths.clear();
+    // 4 + 56 + 4 = 64
+    s.check_outputs(&io).unwrap();
+    io.clip_outputs = 2;
+    assert!(s.check_outputs(&io).unwrap_err().contains("68 components"));
 }
