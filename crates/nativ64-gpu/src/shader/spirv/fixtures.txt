@@ -2403,3 +2403,18 @@ e3ff85bf	[w64] s_cbranch_scc1 -29
 08040c56	[w64] v_fmac_f32 v6, s8, v2
 008030dc05007d05	[w64] global_load_dword v5, v[5:6], off
 0503127e	[w64] v_mov_b32 v9, v5
+# VCC/SCC tests promoted to quad branches on a half-wave subgroup (gfx1013, wave64).
+0a00c2d408000102	[w64] v_cmp_eq_u32_e64 s[10:11], s8, 0
+020087bf	[w64] s_cbranch_vccnz 2
+8800a87d	[w64] v_cmpx_gt_u32_e32 8, v0
+1404febe	[w64] s_mov_b64 exec, s[20:21]
+7e0496be	[w64] s_mov_b64 s[22:23], exec
+f2040406	[w64] v_add_f32_e32 v2, 1.0, v2
+f604227c	[w64] v_cmpx_lt_f32_e32 4.0, v2
+167e968a	[w64] s_andn2_b64 s[22:23], s[22:23], exec
+1416fe87	[w64] s_and_b64 exec, s[20:21], s[22:23]
+f8ff82bf	[w64] s_branch -8
+140498be	[w64] s_mov_b64 s[24:25], s[20:21]
+187e968a	[w64] s_andn2_b64 s[22:23], s[24:25], exec
+f7ff82bf	[w64] s_branch -9
+f6ff82bf	[w64] s_branch -10

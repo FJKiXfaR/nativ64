@@ -2816,12 +2816,38 @@ invocation of the host subgroup takes it on `any(bit)`, which is exactly the
 console's EXEC branch semantics, so every member of a quad reaches the sample
 while the result write stays under `active`. Each host subgroup decides alone, so
 no exchange between the halves of a wave64 is needed. When a region has such an
-instruction, the branch stays a lane branch and the sample is refused. Only an
-EXEC test (`s_cbranch_execz/execnz`) is promoted on any host subgroup: the
+instruction, the branch stays a lane branch and the sample is refused. An EXEC
+test (`s_cbranch_execz/execnz`) is promoted on any host subgroup: the
 invocations it leaves out have no console EXEC bit and run nothing in the region.
-A VCC or SCC test reads `any(bit)` of the whole console wave, so it is promoted
-only when the host subgroup is the console wave (`s_cbranch_vccz on a host
-subgroup that is not the console wave` otherwise). Bounded inexactness: quads
+A VCC or SCC test reads `any(bit)` of the whole console wave, so on a host
+subgroup smaller than the wave it is promoted only with one of two proofs
+(`s_cbranch_vccz on a host subgroup that is not the console wave` otherwise):
+
+- **The bit is the same in every active lane** (`structure::uniform_test`): each
+  dword of the tested mask is, at the branch, built by copies and `and` from the
+  branch's EXEC, the constants and `v_cmp` of operands that are the same in every
+  lane (`uniform_vals` full), the comparison run under an EXEC the branch's EXEC
+  narrows (VOPC writes 0 in the lanes its EXEC leaves out). The mask is then that
+  bit in the active lanes and zero elsewhere, so every host subgroup holding an
+  active lane takes the console wave's decision; one without an active lane
+  follows its own bit, as the lane branch already did (typically `vcc = exec &
+  (s7 == 0)` with `s_cbranch_vccnz` over a sample).
+- **A lane without the bit runs no vector work in the region**
+  (`structure::region_exec_within`): from the end of the branch block, where the
+  tested registers hold the mask, a forward must-analysis tracks which registers
+  are within the tested dword of the same index (`s_mov`, `s_and` of either
+  operand, `s_andn2` of its first, `s_and_saveexec`, `v_cmpx` keep it; any other
+  write drops it; paths meet by intersection), and every vector instruction of the
+  region must run under an EXEC within it. When the region loops back to the
+  branch block (a loop exit), that block is checked too, since later iterations
+  run it again. A subgroup with no set bit then skips only work the console runs
+  with EXEC off in it, as for an EXEC test. Typical form: a loop with per-lane
+  breaks, `s_andn2 remaining, remaining, exec; s_cbranch_scc0 <exit>; s_and exec,
+  saved, remaining`. Following registers rather than SSA values keeps loop
+  instances apart: a mask recomputed from the saved EXEC at each iteration (lanes
+  that left come back) or an EXEC restored from the saved one is not within.
+
+Bounded inexactness: quads
 that straddle an EXEC boundary (typically the edge of a bounds test) take the
 inactive members' current register values, as the hardware's quad does, while
 complete quads are exact; there is no LOD substitution and there are no helper

@@ -1321,6 +1321,274 @@ fn exec_reset(f: &Func, s: &Structured, region: &[BlockId], tested: &[Val]) -> O
         .map(|i| format!("{} at +{:#x}", i.instr.name(), i.instr.at))
 }
 
+/// Every vector instruction of `region` runs under an EXEC within the mask the branch of
+/// block `d` tests (`tested`): a lane whose bit is clear runs no vector work in the region on
+/// the console, whether its wave enters it or not.
+///
+/// A forward must-analysis over the region from its entry (the end of `d`, where the tested
+/// registers hold the mask): per register, whether its content is within the tested dword of
+/// the same index. `s_mov`, `s_and` (either operand), `s_andn2` (its first), `s_and_saveexec`
+/// and `v_cmpx` (the new EXEC narrows the old one) keep it; any other write drops it; paths
+/// meet by intersection. Following registers rather than SSA values sorts out the instances
+/// of a loop: a loop phi holds the remaining-lanes mask of the later iterations only when
+/// every path back to it keeps it within. When the region loops back to `d`, the later
+/// iterations run `d` again, so its instructions are checked too.
+fn region_exec_within(f: &Func, d: BlockId, region: &[BlockId], tested: &[Val]) -> bool {
+    type State = HashMap<Reg, usize>;
+    let reg = |v: Val| f.vals[v.0 as usize].reg;
+    // the tested dwords must still be in their registers when the block branches
+    let blk = &f.blocks[d];
+    let mut entry = State::default();
+    for (k, &t) in tested.iter().enumerate() {
+        let ValDef::Inst { block, index } = f.vals[t.0 as usize].def else {
+            return false;
+        };
+        let r = reg(t);
+        if block != d
+            || blk.insts[index + 1..]
+                .iter()
+                .any(|i| i.dsts.iter().any(|&(x, _)| x == r))
+        {
+            return false;
+        }
+        entry.insert(r, k);
+    }
+    let cyclic = region.iter().any(|&b| f.blocks[b].succs().contains(&d));
+    let mut blocks = region.to_vec();
+    if cyclic {
+        blocks.push(d);
+    }
+    let inr: HashSet<BlockId> = blocks.iter().copied().collect();
+    let look = |st: &State, s: Option<&Src>, k: usize| match s {
+        Some(Src::Const(0)) => Some(k),
+        Some(Src::Val(u)) => st.get(&reg(*u)).copied(),
+        _ => None,
+    };
+    // the state after `inst`
+    let step = |st: &mut State, inst: &Inst| {
+        let execs: Vec<&Src> = inst
+            .imps
+            .iter()
+            .filter(|(r, _)| is_exec(*r))
+            .map(|(_, s)| s)
+            .collect();
+        let word = |o: usize, k: usize| inst.srcs.get(o).and_then(|w| w.get(k));
+        let n = inst.instr.name();
+        let mut out: Vec<(Reg, Option<usize>)> = vec![];
+        let nexec = inst.dsts.iter().filter(|(r, _)| is_exec(*r)).count();
+        for (k, &(r, _)) in inst.dsts.iter().enumerate() {
+            let within = match n {
+                "s_mov_b32" | "s_mov_b64" | "s_andn2_b32" | "s_andn2_b64" => {
+                    look(st, word(0, k), k)
+                }
+                "s_and_b32" | "s_and_b64" => {
+                    look(st, word(0, k), k).or_else(|| look(st, word(1, k), k))
+                }
+                "s_and_saveexec_b32" | "s_and_saveexec_b64" => {
+                    // the saved words first, then the new EXEC
+                    let saved = inst.dsts.len() - nexec;
+                    if is_exec(r) {
+                        let w = k - saved;
+                        look(st, execs.get(w).copied(), w).or_else(|| look(st, word(0, w), w))
+                    } else {
+                        look(st, execs.get(k).copied(), k)
+                    }
+                }
+                _ if n.starts_with("v_cmpx") && is_exec(r) => {
+                    let w = inst.dsts[..k].iter().filter(|(x, _)| is_exec(*x)).count();
+                    look(st, execs.get(w).copied(), w)
+                }
+                _ => None,
+            };
+            out.push((r, within));
+        }
+        for (r, w) in out {
+            match w {
+                Some(w) => st.insert(r, w),
+                None => st.remove(&r),
+            };
+        }
+    };
+    let meet = |a: &State, b: &State| -> State {
+        a.iter()
+            .filter(|(r, w)| b.get(r) == Some(w))
+            .map(|(&r, &w)| (r, w))
+            .collect()
+    };
+    let mut outs: HashMap<BlockId, State> = HashMap::default();
+    let state_in = |b: BlockId, outs: &HashMap<BlockId, State>| -> Option<State> {
+        let mut acc: Option<State> = None;
+        for &p in &f.blocks[b].preds {
+            let o = if p == d {
+                // the region starts at the end of `d`; a later iteration's `d` meets it
+                Some(match outs.get(&d) {
+                    Some(o) if cyclic => meet(&entry, o),
+                    _ => entry.clone(),
+                })
+            } else if inr.contains(&p) {
+                outs.get(&p).cloned()
+            } else {
+                None
+            };
+            if let Some(o) = o {
+                acc = Some(match acc {
+                    Some(a) => meet(&a, &o),
+                    None => o,
+                });
+            }
+        }
+        acc
+    };
+    loop {
+        let mut changed = false;
+        for &b in &blocks {
+            let Some(mut st) = state_in(b, &outs) else {
+                continue;
+            };
+            for inst in &f.blocks[b].insts {
+                step(&mut st, inst);
+            }
+            if outs.get(&b) != Some(&st) {
+                outs.insert(b, st);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    blocks.iter().all(|&b| {
+        let Some(mut st) = state_in(b, &outs) else {
+            // never reached from the region's entry
+            return true;
+        };
+        f.blocks[b].insts.iter().all(|inst| {
+            let ok = !is_vector(&inst.instr)
+                || inst
+                    .imps
+                    .iter()
+                    .filter(|(r, _)| is_exec(*r))
+                    .enumerate()
+                    .all(|(w, (_, e))| look(&st, Some(e), w) == Some(w));
+            step(&mut st, inst);
+            ok
+        })
+    })
+}
+
+/// The mask dword `v` is the same bit in every lane of the EXEC value `e` and holds no lane
+/// outside it: `.0` (same bit over `e`), `.1` (zero outside `e`). Built from `e` itself, the
+/// constants, `v_cmp` of operands that are the same in every lane (run under an EXEC `e`
+/// narrows: VOPC writes 0 in the lanes its EXEC leaves out), copies and `and`.
+fn uniform_over(f: &Func, s: &Structured, v: Src, e: Val, depth: u8) -> (bool, bool) {
+    let Src::Val(v) = v else {
+        return match v {
+            Src::Const(0) => (true, true),
+            Src::Const(u32::MAX) => (true, false),
+            _ => (false, false),
+        };
+    };
+    if v == e {
+        return (true, true);
+    }
+    if depth == 0 {
+        return (false, false);
+    }
+    let Some(inst) = def_inst(f, v) else {
+        return (false, false);
+    };
+    let Some(k) = inst.dsts.iter().position(|&(_, d)| d == v) else {
+        return (false, false);
+    };
+    let word = |o: usize| {
+        inst.srcs
+            .get(o)
+            .and_then(|w| w.get(k))
+            .map_or((false, false), |x| uniform_over(f, s, *x, e, depth - 1))
+    };
+    let n = inst.instr.name();
+    match n {
+        "s_mov_b32" | "s_mov_b64" => word(0),
+        "s_and_b32" | "s_and_b64" => {
+            let (a, b) = (word(0), word(1));
+            (a.0 && b.0, a.1 || b.1)
+        }
+        _ if n.starts_with("v_cmp_")
+            && is_vector(&inst.instr)
+            && inst.instr.dpp.is_none()
+            && !is_exec(inst.dsts[k].0) =>
+        {
+            let same = inst.srcs.iter().flatten().all(|x| match x {
+                Src::Const(_) => true,
+                Src::Val(u) => {
+                    !s.masks.masks.contains(u)
+                        && s.masks.uniform_vals.get(u.0 as usize) == Some(&Some(Dom::Full))
+                }
+                _ => false,
+            });
+            // the EXEC the comparison ran under, for this dword
+            let Some(Src::Val(ex)) = inst
+                .imps
+                .iter()
+                .filter(|(r, _)| is_exec(*r))
+                .map(|(_, x)| *x)
+                .nth(k)
+            else {
+                return (false, false);
+            };
+            (
+                same && narrows(&s.masks, e, ex),
+                same && narrows(&s.masks, ex, e),
+            )
+        }
+        _ => (false, false),
+    }
+}
+
+/// The EXEC dwords at the end of block `b` (when an instruction of it reads or writes EXEC).
+fn exec_at_end(b: &crate::shader::ir::Block) -> Option<Vec<Val>> {
+    let mut cur = None;
+    for i in &b.insts {
+        let w: Vec<Val> = i
+            .dsts
+            .iter()
+            .filter(|(r, _)| is_exec(*r))
+            .map(|&(_, v)| v)
+            .collect();
+        if !w.is_empty() {
+            cur = Some(w);
+            continue;
+        }
+        let r: Vec<Val> = i
+            .imps
+            .iter()
+            .filter(|(r, _)| is_exec(*r))
+            .filter_map(|(_, x)| match x {
+                Src::Val(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        if !r.is_empty() {
+            cur = Some(r);
+        }
+    }
+    cur
+}
+
+/// The mask a branch tests is the same bit in every lane active at the branch and zero in the
+/// others: every host subgroup holding an active lane takes the console wave's decision.
+fn uniform_test(f: &Func, s: &Structured, d: BlockId, tested: &[Val]) -> bool {
+    let Some(execs) = exec_at_end(&f.blocks[d]) else {
+        return false;
+    };
+    // dword by dword: a wave64 test reads both halves of the EXEC pair
+    execs.len() == tested.len()
+        && tested.iter().zip(&execs).all(|(&t, &e)| {
+            let (same, bounded) = uniform_over(f, s, Src::Val(t), e, 8);
+            same && bounded
+        })
+}
+
 /// The first scalar memory read of `region` whose address depends on a cross-lane read
 /// (`v_readfirstlane`, a waterfall, a first set bit), as `name at +offset`.
 ///
@@ -1430,12 +1698,21 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
                 _ => "",
             };
             let exec_test = matches!(op, "s_cbranch_execz" | "s_cbranch_execnz");
+            // A VCC or SCC test on a smaller subgroup still decides as the console wave for
+            // every invocation that matters when the mask is the same bit in all active lanes
+            // (`uniform_test`), or when a lane without the bit runs no vector work in the region
+            // (`region_exec_within`): a subgroup without a set bit then skips only what the
+            // console runs with EXEC off in it, as an EXEC test does.
+            let wave_decides = exec_test
+                || exact
+                || uniform_test(f, s, d, &t.vals)
+                || region_exec_within(f, d, &region, &t.vals);
             let swizzle_whole = if exact {
                 whole_blocks(f, s, &pdom, &region)
             } else {
                 none.clone()
             };
-            let mut why = if exec_test || exact {
+            let mut why = if wave_decides {
                 wide_blocker(
                     f,
                     s,

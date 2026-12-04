@@ -8959,6 +8959,97 @@ pub(crate) mod stage {
         assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
     }
 
+    /// Translates `body` around a compute sample on a 32-wide subgroup (half the console wave):
+    /// `Ok` with its implicit samples counted, or the refusal.
+    fn half_wave_sample(body: &[&str]) -> Result<usize, String> {
+        let p = cs_implicit_sample([8, 8, 1], body);
+        match io::translate_stage_on(&p, &[], None, 32, crate::shader::spirv::Host::default()) {
+            Ok(t) => {
+                validate(&t.words);
+                Ok(count_op(&t.words, OP_SAMPLE_IMPLICIT))
+            }
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => Err(u.op),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vcc_test_of_a_uniform_comparison_decides_like_the_console_wave() {
+        // vcc = exec & (s8 == 0): the bit is the same in every active lane, so any host
+        // subgroup holding an active lane decides as the whole console wave
+        let uniform = [
+            "[w64] v_cmp_eq_u32_e64 s[10:11], s8, 0",
+            "[w64] s_and_b64 vcc, exec, s[10:11]",
+            "[w64] s_cbranch_vccnz 2",
+            SAMPLE_2D,
+        ];
+        assert_eq!(half_wave_sample(&uniform), Ok(1));
+        // compared under a narrower EXEC: the active lanes outside it read 0, so a half
+        // holding only those would decide differently from the console wave
+        let narrower = [
+            "[w64] s_mov_b64 s[20:21], exec",
+            "[w64] v_cmpx_gt_u32_e32 8, v0",
+            "[w64] v_cmp_eq_u32_e64 s[10:11], s8, 0",
+            "[w64] s_mov_b64 exec, s[20:21]",
+            "[w64] s_and_b64 vcc, exec, s[10:11]",
+            "[w64] s_cbranch_vccnz 2",
+            SAMPLE_2D,
+        ];
+        let why = half_wave_sample(&narrower).unwrap_err();
+        assert!(
+            why.contains("s_cbranch_vccnz on a host subgroup that is not the console wave"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn an_scc_loop_exit_whose_lanes_only_leave_becomes_subgroup_wide() {
+        // a loop with per-lane breaks: SCC = any lane remains; the loop runs under
+        // EXEC = saved & remaining, so a lane that left runs nothing more on the console
+        let leave = [
+            "[w64] s_mov_b64 s[20:21], exec",
+            "[w64] s_mov_b64 s[22:23], exec",
+            SAMPLE_2D,
+            "[w64] v_add_f32_e32 v2, 1.0, v2",
+            "[w64] v_cmpx_lt_f32_e32 4.0, v2",
+            // runs under the narrowed EXEC of a loop phi (no `Masks::within` link)
+            "[w64] v_add_f32_e32 v2, 1.0, v2",
+            "[w64] s_andn2_b64 s[22:23], s[22:23], exec",
+            "[w64] s_cbranch_scc0 2",
+            "[w64] s_and_b64 exec, s[20:21], s[22:23]",
+            "[w64] s_branch -9",
+            "[w64] s_mov_b64 exec, s[20:21]",
+        ];
+        assert_eq!(half_wave_sample(&leave), Ok(1));
+        let refused = |body: &[&str]| {
+            let why = half_wave_sample(body).unwrap_err();
+            assert!(
+                why.contains("s_cbranch_scc0 on a host subgroup that is not the console wave"),
+                "{why}"
+            );
+        };
+        // the loop goes on under the saved EXEC: lanes that left run again on the console
+        let mut reset = leave;
+        reset[8] = "[w64] s_mov_b64 exec, s[20:21]";
+        refused(&reset);
+        // the remaining lanes are rebuilt from the saved EXEC every iteration: a lane that
+        // left comes back, so the next iteration's mask is not within the tested one
+        refused(&[
+            "[w64] s_mov_b64 s[20:21], exec",
+            "[w64] s_mov_b64 s[22:23], exec",
+            "[w64] s_mov_b64 s[24:25], s[20:21]",
+            SAMPLE_2D,
+            "[w64] v_add_f32_e32 v2, 1.0, v2",
+            "[w64] v_cmpx_lt_f32_e32 4.0, v2",
+            "[w64] v_add_f32_e32 v2, 1.0, v2",
+            "[w64] s_andn2_b64 s[22:23], s[24:25], exec",
+            "[w64] s_cbranch_scc0 2",
+            "[w64] s_and_b64 exec, s[20:21], s[22:23]",
+            "[w64] s_branch -10",
+            "[w64] s_mov_b64 exec, s[20:21]",
+        ]);
+    }
+
     #[test]
     fn compute_samples_refuse_an_s_wqm_of_a_mask_that_is_not_the_entry_exec() {
         use crate::shader::spirv::Host;
