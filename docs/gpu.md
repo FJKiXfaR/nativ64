@@ -772,22 +772,35 @@ for that submission: compiling its misses one after the other can hold it for te
 
 - **Together** (`draw.rs` `prefetch_pipelines`, `pipeline.rs` `Pipelines::prefetch`): before
   recording, the lists are scanned for the (pipeline, rectangle variant) pairs with no outcome,
-  which are translated and compiled on all the process's processors but two (`parallel.rs`,
+  which are translated and compiled on all the process's processors but two, at most
+  `NATIV64_PREFETCH_THREADS` (`parallel.rs`,
   whose threads undo the affinity the title gave the replay thread; one thread under
   `NATIV64_PIPELINE_TRACE`). Only the pipeline layouts are made under a lock. A variant for
   another target format is only known at its draw and is built there. The longest single
   pipeline of a batch still bounds the wait.
-- **Slow compiles** (`pipeline.rs` `Worker`): opt in with `NATIV64_ASYNC_COMPILE=1` to compile
-  compute modules of more than 1 MiB of SPIR-V (`ASYNC_WORDS`) off the replay thread.
-  Unset or `=0`, compilation stays on the replay thread with the 8 MiB cap. Any other value
-  enables the option. The pipeline is `Outcome::Pending`; two
-  threads (`nativ64-slow-compile`, unpinned, lowest priority), one for the modules above 4 MiB
-  (`GIANT_WORDS`) and one for the others, make the queued ones one at a time, the smallest
-  module first, and `get` / `prefetch` take in what it finished. A dispatch of a pending pipeline is skipped at
-  once and counted as `compiling`, not as a refusal; nothing waits. Such modules may be up to
-  12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the queue and waits only for the
-  compile in flight. Measured on NVIDIA (RTX 2070, no cache, title run of 2026-12-03): 26 of
-  27 deferred modules ready within the run, 3 to 56 s each up to 1M words, 35 to 96 s for
+- **Slow compiles** (`pipeline.rs` `Worker`): by default every pipeline, graphics ones
+  included, is compiled off the replay thread: the replay thread only translates.
+  `NATIV64_ASYNC_COMPILE=0` keeps the compile on the replay thread under the 8 MiB cap
+  (`MAX_MODULE_WORDS`); any value other than `0` and `1` defers only the modules of more than
+  1 MiB of SPIR-V (`ASYNC_WORDS`). The pipeline is `Outcome::Pending`; two lanes of threads
+  (`nativ64-compile-<n>`, unpinned, lowest priority), one thread for the modules above 4 MiB
+  (`GIANT_WORDS`) and up to four for the others, make the queued ones, the smallest module
+  first, and `get` / `prefetch` take in what they finished. A draw or dispatch of a pending
+  pipeline is skipped and counted as `compiling`, not as a refusal.
+  `NATIV64_PIPELINE_WAIT_MS=<ms>` (default 0: never) lets the replay thread wait that long for
+  a pipeline it just sent, 10 s at most over the run (counted as stalled time). Deferred
+  modules may be up to 12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the
+  queue and waits only for the compiles in flight.
+- **Compile memory budget**: the driver's compiler holds many times a module's size in host
+  memory, so every compile thread first takes a permit from one budget of SPIR-V words in
+  flight, `NATIV64_COMPILE_WORDS` (default 524288, i.e. 2 MiB). A module bigger than the
+  budget runs alone; permits are granted in arrival order, so a big module is not overtaken
+  by a stream of small ones. A prefetch batch (above) uses at most
+  `NATIV64_PREFETCH_THREADS` threads (default 2). Without both, title runs were killed by the
+  10 GB cap around frame 3400; with them a run passed frame 4094 at a 9.8 GB peak. Measured on
+  NVIDIA (RTX 2070, no cache, title run of 2026-12-03, before graphics pipelines were
+  deferred): 26 of 27 deferred modules ready within the run, 3 to 56 s each up to 1M words, 35
+  to 96 s for
   1.2M to 1.8M words; the 2.3M-word one was still compiling after 4 min. The title kept
   presenting meanwhile.
 - **Kept** (`pipecache.rs`): one `VkPipelineCache` per device, in
@@ -985,6 +998,9 @@ in the title run (pool peak, frame time).
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
+- `NATIV64_MEM_REPORT=<seconds>` prints the memory line (heap blocks, staging, imports, view
+  registry, texture entries, pipelines, image views, host memory) at most once in that period,
+  from each submission rather than from presents: scene loads present nothing for minutes.
 - `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch (at most
   4096 per submission) and at each end of the replay's command buffer, and prints every 60
   presented frames, per frame: the time of the submissions, of all dispatches, and of the `n`
