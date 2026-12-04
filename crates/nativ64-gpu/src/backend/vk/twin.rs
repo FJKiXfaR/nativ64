@@ -564,6 +564,12 @@ mod tests {
         b.execute(&[list]);
         assert_eq!((b.stats.dispatched, b.stats.drawn), (1, 2), "{:?}", b.stats);
         check(&mut b, RED, GREEN, "one submission");
+        // the write and the test in submissions of their own, another write between them
+        b.execute(&[vec![clear_depth(dhandle, 0.25)]]);
+        b.execute(&[dispatch(writer, out, index, table)]);
+        b.execute(&[dispatch(writer, out, index, table)]);
+        b.execute(&[equal_draws(pipe, handle, dhandle, 1.0, 0.25)]);
+        check(&mut b, RED, GREEN, "separate submissions");
         // depth writes after the views' last use reach the next dispatch: cleared to 0.5,
         // written again on the left, so the right half is 0.5 and no longer 0.25
         b.execute(&[vec![clear_depth(dhandle, 0.5)]]);
