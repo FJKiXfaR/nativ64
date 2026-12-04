@@ -1,18 +1,20 @@
-//! Optional GPU timing of the compute dispatches (`NATIV64_GPU_TIMES=<n>`): a timestamp
-//! before and after each dispatch of a replayed submission, and one at each end of the command
-//! buffer. Every 60 presented frames the `n` programs with the most GPU time are printed to
-//! stderr (per frame: milliseconds, dispatches, groups), with the total of the dispatches and
-//! of the submissions, then reset. A submission times at most `MAX_TIMED` dispatches; the
-//! rest are counted as untimed.
+//! Optional GPU timing of the replayed commands (`NATIV64_GPU_TIMES=<n>`): a timestamp before
+//! and after each compute dispatch, indirect execution, draw and mesh dispatch of a replayed
+//! submission, and one at each end of the command buffer. Every 60 presented frames, and when
+//! the backend ends (a replayed capture presents only a few), the `n` programs with the most
+//! GPU time are printed to stderr (per frame: milliseconds, commands, groups), by pipeline and
+//! kind of command, with the total of the timed commands and of the submissions, then reset. A submission times at most `MAX_TIMED` commands; the rest are
+//! counted as untimed. Draws of one rendering instance overlap on the GPU: their times are the
+//! span between two bottom-of-pipe stamps, so they share the overlap rather than add up.
 
 use super::Gpu;
 use crate::fx::HashMap;
 use ash::{vk, Device};
 use std::sync::OnceLock;
 
-/// The dispatches timed in one submission.
-const MAX_TIMED: u32 = 4096;
-/// Two per dispatch, and the two of the command buffer.
+/// The commands timed in one submission.
+const MAX_TIMED: u32 = 16384;
+/// Two per command, and the two of the command buffer.
 const QUERIES: u32 = 2 * MAX_TIMED + 2;
 
 /// How many programs a report lists: None when timing is off.
@@ -39,16 +41,16 @@ struct Program {
 /// The sums since the last report.
 #[derive(Default)]
 struct Totals {
-    /// By pipeline serial.
-    programs: HashMap<u64, Program>,
+    /// By pipeline serial and kind of command (`cs`, `cs-indirect`, `draw`, `mesh`, ...).
+    programs: HashMap<(u64, &'static str), Program>,
     submissions: u64,
     submission_ticks: u64,
     untimed: u64,
 }
 
 impl Totals {
-    fn add(&mut self, serial: u64, groups: [u32; 3], ticks: u64) {
-        let p = self.programs.entry(serial).or_default();
+    fn add(&mut self, key: (u64, &'static str), groups: [u32; 3], ticks: u64) {
+        let p = self.programs.entry(key).or_default();
         p.ticks += ticks;
         p.dispatches += 1;
         if ticks >= p.longest.1 {
@@ -71,7 +73,7 @@ impl Totals {
         let count: u64 = all.iter().map(|p| p.1.dispatches).sum();
         let mut out = vec![format!(
             "nativ64-gputime: per frame over {frames}: submissions {:.2} ms ({:.1}), \
-             dispatches {:.2} ms ({:.1}), programs {}, untimed {}",
+             commands {:.2} ms ({:.1}), programs {}, untimed {}",
             ms(self.submission_ticks),
             self.submissions as f64 / frames.max(1) as f64,
             ms(dispatch),
@@ -79,9 +81,9 @@ impl Totals {
             all.len(),
             self.untimed,
         )];
-        for (serial, p) in all.into_iter().take(n) {
+        for ((serial, kind), p) in all.into_iter().take(n) {
             out.push(format!(
-                "nativ64-gputime:   {:9.3} ms {:7.2}x longest {:?} {:.3} ms pipeline {serial} {}",
+                "nativ64-gputime:   {:9.3} ms {:7.2}x longest {:?} {:.3} ms pipeline {serial} {kind} {}",
                 ms(p.ticks),
                 p.dispatches as f64 / frames.max(1) as f64,
                 p.longest.0,
@@ -99,11 +101,14 @@ pub(super) struct GpuTimes {
     period: f64,
     mask: u64,
     listed: usize,
-    /// The dispatches of the submission being recorded: serial and groups.
-    pending: Vec<(u64, [u32; 3])>,
+    /// The commands of the submission being recorded: pipeline serial, kind and groups (zero
+    /// when unknown on the CPU).
+    pending: Vec<((u64, &'static str), [u32; 3])>,
     /// What each pipeline serial timed so far is.
     names: HashMap<u64, String>,
     totals: Totals,
+    /// Frames presented since the last report.
+    frames: u64,
 }
 
 impl GpuTimes {
@@ -131,6 +136,7 @@ impl GpuTimes {
             pending: Vec::new(),
             names: HashMap::default(),
             totals: Totals::default(),
+            frames: 0,
         })
     }
 
@@ -156,12 +162,15 @@ impl GpuTimes {
         self.stamp(d, cb, 1);
     }
 
-    /// Before a dispatch of the pipeline `serial`; true when `after` must follow it.
+    /// Before a command of the pipeline `serial` (`kind`: `cs`, `draw`, `mesh`, ...); true when
+    /// `after` must follow it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn before(
         &mut self,
         d: &Device,
         cb: vk::CommandBuffer,
         serial: u64,
+        kind: &'static str,
         groups: [u32; 3],
         name: impl FnOnce() -> String,
     ) -> bool {
@@ -171,7 +180,7 @@ impl GpuTimes {
             return false;
         }
         self.names.entry(serial).or_insert_with(name);
-        self.pending.push((serial, groups));
+        self.pending.push(((serial, kind), groups));
         self.stamp(d, cb, 2 + 2 * i);
         true
     }
@@ -199,13 +208,23 @@ impl GpuTimes {
         let span = |a: usize| times[a + 1].wrapping_sub(times[a]) & self.mask;
         self.totals.submissions += 1;
         self.totals.submission_ticks += span(0);
-        for (i, (serial, groups)) in self.pending.drain(..).enumerate() {
-            self.totals.add(serial, groups, span(2 + 2 * i));
+        for (i, (key, groups)) in self.pending.drain(..).enumerate() {
+            self.totals.add(key, groups, span(2 + 2 * i));
         }
     }
 
-    pub(super) fn report(&mut self, frames: u64) {
+    /// At each present.
+    pub(super) fn presented(&mut self) {
+        self.frames += 1;
+    }
+
+    /// Prints the times of the frames presented since the last report, if any was timed.
+    pub(super) fn report(&mut self) {
         let totals = std::mem::take(&mut self.totals);
+        let frames = std::mem::take(&mut self.frames);
+        if totals.submissions == 0 {
+            return;
+        }
         for l in totals.lines(frames, self.period, self.listed, &self.names) {
             eprintln!("{l}");
         }
@@ -225,21 +244,21 @@ mod tests {
     #[test]
     fn the_report_ranks_the_programs_by_their_time_per_frame() {
         let mut t = Totals::default();
-        t.add(1, [1, 1, 1], 1_000_000);
-        t.add(2, [8, 8, 1], 4_000_000);
-        t.add(2, [16, 8, 1], 6_000_000);
+        t.add((1, "cs"), [1, 1, 1], 1_000_000);
+        t.add((2, "draw"), [8, 8, 1], 4_000_000);
+        t.add((2, "draw"), [16, 8, 1], 6_000_000);
         t.submissions = 4;
         t.submission_ticks = 20_000_000;
         let names = [(2, "cs b".to_string())].into_iter().collect();
         let l = t.lines(2, 1.0, 1, &names);
         assert_eq!(l.len(), 2, "{l:?}");
         assert!(
-            l[0].contains("submissions 10.00 ms (2.0), dispatches 5.50 ms (1.5)"),
+            l[0].contains("submissions 10.00 ms (2.0), commands 5.50 ms (1.5)"),
             "{}",
             l[0]
         );
         assert!(
-            l[1].contains("5.000 ms    1.00x longest [16, 8, 1] 6.000 ms pipeline 2 cs b"),
+            l[1].contains("5.000 ms    1.00x longest [16, 8, 1] 6.000 ms pipeline 2 draw cs b"),
             "{}",
             l[1]
         );
@@ -254,17 +273,18 @@ mod tests {
         for _ in 0..2 {
             g.submit_once(|d, cb| {
                 t.begin(d, cb);
-                assert!(t.before(d, cb, 7, [1, 2, 3], || "cs".into()));
+                assert!(t.before(d, cb, 7, "cs", [1, 2, 3], || "cs".into()));
                 t.after(d, cb);
                 t.end(d, cb);
             })
             .unwrap();
             t.collect(&g.device);
         }
-        let p = &t.totals.programs[&7];
+        let p = &t.totals.programs[&(7, "cs")];
         assert_eq!((t.totals.submissions, p.dispatches), (2, 2));
         assert_eq!(t.names[&7], "cs");
-        t.report(1);
+        t.presented();
+        t.report();
         assert!(t.totals.programs.is_empty());
         t.destroy(&g.device);
     }

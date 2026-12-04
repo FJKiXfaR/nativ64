@@ -2450,7 +2450,9 @@ impl Drop for VkBackend<'_> {
             }
             self.twins.destroy(&self.gpu.device);
             self.heap.destroy(&self.gpu.device);
-            if let Some(t) = self.times.take() {
+            if let Some(mut t) = self.times.take() {
+                // The frames since the last report (a replayed capture presents a few).
+                t.report();
                 t.destroy(&self.gpu.device);
             }
             self.tex.ring.destroy(self.gpu);

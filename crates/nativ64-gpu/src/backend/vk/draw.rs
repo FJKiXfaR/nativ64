@@ -62,6 +62,16 @@ pub struct DrawSkips {
     pub compiling: u64,
 }
 
+/// A graphics program for the `NATIV64_GPU_TIMES` report: its stages' blob hashes.
+fn graphics_name(pd: &PipelineData) -> String {
+    let stages: Vec<String> = pd
+        .stages
+        .iter()
+        .map(|s| format!("{}={:016x}", s.name, crate::shader::fnv1a64(&s.bytes)))
+        .collect();
+    stages.join(" ")
+}
+
 impl DrawSkips {
     pub fn total(&self) -> u64 {
         self.pipeline + self.memory + self.target + self.state + self.compiling
@@ -1311,6 +1321,17 @@ impl<'g> VkBackend<'g> {
                     vb.join(" ")
                 )
             });
+            let timed = self.times.as_mut().is_some_and(|t| {
+                let kind = match (indirect.is_some(), mesh) {
+                    (false, false) => "draw",
+                    (false, true) => "mesh",
+                    (true, false) => "draw-indirect",
+                    (true, true) => "mesh-indirect",
+                };
+                t.before(d, cb, pd.serial, kind, groups.unwrap_or([0; 3]), || {
+                    graphics_name(pd)
+                })
+            });
             match (c, index) {
                 (_, _) if indirect.is_some() => {
                     let i = indirect.expect("checked");
@@ -1386,6 +1407,9 @@ impl<'g> VkBackend<'g> {
                     );
                 }
                 _ => unreachable!("draw_command is called for draws"),
+            }
+            if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                t.after(d, cb);
             }
         }
         Ok(())

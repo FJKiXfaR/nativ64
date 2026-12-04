@@ -1005,10 +1005,14 @@ in the title run (pool peak, frame time).
 - `NATIV64_MEM_REPORT=<seconds>` prints the memory line (heap blocks, staging, imports, view
   registry, texture entries, pipelines, image views, host memory) at most once in that period,
   from each submission rather than from presents: scene loads present nothing for minutes.
-- `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch (at most
-  4096 per submission) and at each end of the replay's command buffer, and prints every 60
-  presented frames, per frame: the time of the submissions, of all dispatches, and of the `n`
-  programs with the most (pipeline serial, blob hash, size, group counts of the longest).
+- `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch, indirect
+  execution (dispatch, draw or mesh, timed as a whole), draw and mesh dispatch (at most 16384 per
+  submission) and at each end of the replay's command buffer, and prints every 60 presented
+  frames and when the backend ends (a replayed capture), per frame of that period: the time of
+  the submissions, of all timed commands, and of the `n` programs with the most, by pipeline
+  and kind (`cs`, `cs-indirect`, `draw`, `mesh`, `draw-indirect`, `mesh-indirect`; serial,
+  blob hashes, group counts of the longest). Draws of one rendering instance overlap on the
+  GPU, so each one's time is only the span between its stamps.
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size
   of the view registry (`descriptor.rs`), the records and new entries per second, and the time
   spent recording views (lock wait and whole call, total and max over the period), then the

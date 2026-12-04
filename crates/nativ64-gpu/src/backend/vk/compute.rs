@@ -73,7 +73,7 @@ fn program_name(pd: &PipelineData) -> String {
             ""
         };
         format!(
-            "cs {:016x} ({} bytes{kind})",
+            "compute={:016x} ({} bytes{kind})",
             crate::shader::fnv1a64(&s.bytes),
             s.bytes.len()
         )
@@ -213,17 +213,23 @@ impl VkBackend<'_> {
                     let timed = self
                         .times
                         .as_mut()
-                        .is_some_and(|t| t.before(d, cb, pd.serial, g, || program_name(pd)));
+                        .is_some_and(|t| t.before(d, cb, pd.serial, "cs", g, || program_name(pd)));
                     d.cmd_dispatch(cb, g[0], g[1], g[2]);
                     if let Some(t) = self.times.as_ref().filter(|_| timed) {
                         t.after(d, cb);
                     }
                 }
-                // D3D12 puts no barrier between the records of one execution; indirect dispatches
-                // are not timed (their group counts live in GPU memory).
+                // D3D12 puts no barrier between the records of one execution; an indirect
+                // execution is timed as a whole (its group counts live in GPU memory).
                 Groups::Indirect(i) => {
+                    let timed = self.times.as_mut().is_some_and(|t| {
+                        t.before(d, cb, pd.serial, "cs-indirect", [0; 3], || program_name(pd))
+                    });
                     for k in 0..u64::from(i.max) {
                         d.cmd_dispatch_indirect(cb, i.buffer, i.offset + k * u64::from(i.stride));
+                    }
+                    if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                        t.after(d, cb);
                     }
                 }
             }
