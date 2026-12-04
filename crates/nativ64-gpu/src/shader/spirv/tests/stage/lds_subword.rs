@@ -339,8 +339,24 @@ fn d16_preserved_lane_data_is_not_mistaken_for_a_uniform_load() {
             "buffer_store_dword v6, v4, s[12:15], 0 offen".into(),
         ];
         let p = program(&lines, false, 256);
-        if let Some(out) = output(&p, false) {
-            assert_eq!(out, vec![expected; 64], "{name}");
+        // Everything runs on every host: translation with the console wave of 64
+        // (`translate_full`), the no-64-bit-atomics host validation and spirv-val
+        // (both inside `output`), and the 64-lane device execution. Only the
+        // cross-half comparison is width-dependent: `run_stage` lets the driver pick
+        // its default subgroup size (32 on NVIDIA), where the first-lane read is
+        // subgroup-local, so past the first subgroup each lane reads its own
+        // subgroup's first lane, not lane 0's. The first subgroup's lanes always
+        // read lane 0's value, and on a host whose subgroup covers the wave (64 or
+        // more) that is the whole 64-lane result.
+        if let (Some(g), Some(out)) = (device(), output(&p, false)) {
+            let s = (g.subgroups.size as usize).min(64);
+            assert!(
+                out[..s].iter().all(|&v| v == expected),
+                "{name}: first subgroup of {s} lanes, got {out:?}"
+            );
+            if g.subgroups.size >= 64 {
+                assert_eq!(out, vec![expected; 64], "{name}");
+            }
         }
     }
 }
