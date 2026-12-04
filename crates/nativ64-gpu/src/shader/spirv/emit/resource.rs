@@ -3133,12 +3133,23 @@ impl<'a> Tr<'a> {
     /// face coordinates are `sc / |ma| / 2 + 1.5` and `tc / |ma| / 2 + 1.5`, so the face
     /// plane coordinates in [-1, 1] are `2 * (x - 1.5)`; the face order is +X, -X, +Y, -Y,
     /// +Z, -Z with the usual `sc`, `tc` and `ma` of each.
-    fn cube_direction(&mut self, s: u32, t: u32, face: u32) -> u32 {
+    ///
+    /// With `delta` the arguments are a *change* of the face coordinates (a gradient) on `face`
+    /// and the result the change of the direction it stands for, with the major axis fixed:
+    /// `2 * d` along the face's `sc` and `tc` axes, nothing along `ma`. Vulkan's cube gradients
+    /// are direction derivatives and it projects them on the face with `1 / (2 |ma|)` as the
+    /// hardware does; the direction above has `|ma| = 1`, so the face derivatives come out
+    /// equal to the console's.
+    fn cube_direction(&mut self, s: u32, t: u32, face: u32, delta: bool) -> u32 {
         let (tf, tb) = (self.g.t_f32(), self.g.t_bool());
         let (c15, c2) = (self.g.fconst(1.5), self.g.fconst(2.0));
-        let one = self.g.fconst(1.0);
+        let one = self.g.fconst(if delta { 0.0 } else { 1.0 });
         let plane = |t: &mut Self, x: u32| {
-            let d = t.g.op(Op::FSub, tf, &[x, c15]);
+            let d = if delta {
+                x
+            } else {
+                t.g.op(Op::FSub, tf, &[x, c15])
+            };
             t.g.op(Op::FMul, tf, &[d, c2])
         };
         let (a, b) = (plane(self, s), plane(self, t));
@@ -3447,7 +3458,8 @@ impl<'a> Tr<'a> {
             (true, 0) => 1,
             (true, 1 | 5) => 2,
             (true, 2) => 3,
-            // a cube's gradients are in face space, which is not decoded
+            // a cube's gradients are in face space: ds and dt of its face
+            (true, 3) => 2,
             (true, d) => return refuse(&format!("{name} on dimension {d}")),
         };
         // RDNA2 8.2.5 / gfx10::img_naddr: offset, bias, compare, dx, dy, coordinates,
@@ -3602,7 +3614,7 @@ impl<'a> Tr<'a> {
             cs.pop();
         }
         let coord = if m.dim == 3 {
-            self.cube_direction(cs[0], cs[1], cs[2])
+            self.cube_direction(cs[0], cs[1], cs[2], false)
         } else if cs.len() == 1 {
             cs[0]
         } else {
@@ -3662,7 +3674,9 @@ impl<'a> Tr<'a> {
                 }
                 let fzero = self.g.fconst(0.0);
                 Self::pad_1d(m.dim, &mut comps, fzero);
-                *v = if comps.len() == 1 {
+                *v = if m.dim == 3 {
+                    self.cube_direction(comps[0], comps[1], cs[2], true)
+                } else if comps.len() == 1 {
                     comps[0]
                 } else {
                     let tv = self

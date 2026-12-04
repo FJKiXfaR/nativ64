@@ -2316,3 +2316,10 @@ fa020220014105ff	v_max_f32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask
 fa020220014005ff	v_max_f32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1
 01050220	v_max_f32_e32 v1, v1, v2
 06020220	v_max_f32_e32 v1, s6, v1
+# Cube gradients and a masked write over an undefined old register (LLVM gfx1030, wavefrontsize64).
+f2020c7e	v_mov_b32 v6, 1.0
+180f88f001046000	image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+1801a8f000046000	image_sample_c_d v4, v[0:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+180fc8f000046000	image_sample_d_o v[4:7], v[0:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+060d0a06	v_add_f32 v5, v6, v6
+040b0c7e	v_cvt_f32_i32 v6, v4

@@ -7237,6 +7237,34 @@ pub(crate) mod stage {
         }
     }
 
+    #[test]
+    fn image_sample_d_on_a_cube_takes_face_space_gradients() {
+        // dsdx, dtdx, dsdy, dtdy, then s, t, face
+        for (sample, dref) in [
+            ("image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE", false),
+            ("image_sample_c_d v4, v[0:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE", true),
+        ] {
+            let mut pre = TEX_CONST_SAMPLER.to_vec();
+            pre.push("v_mov_b32 v0, 0");
+            let w = translate(&ps_tables(&ps_after(&pre, &[sample])), None);
+            assert_eq!(count_op(&w, OP_SAMPLE_IMPLICIT), 0, "{sample}");
+            let at = insts(&w)
+                .into_iter()
+                .filter(|(op, _)| *op == if dref { 90 } else { OP_SAMPLE_EXPLICIT })
+                .collect::<Vec<_>>();
+            assert_eq!(at.len(), 1, "{sample}");
+            // result type, result, image, coordinate, [reference,] Grad, dx, dy
+            assert_eq!(at[0].1.len(), 7 + usize::from(dref), "{sample}");
+            assert_eq!(at[0].1[4 + usize::from(dref)], 4, "{sample}");
+        }
+        // an offset needs a 3D image's third component the hardware does not have
+        let (_, op) = refused(&ps_tables(&ps_after(
+            &[&TEX_CONST_SAMPLER[..], &["v_mov_b32 v0, 0"]].concat(),
+            &["image_sample_d_o v[4:7], v[0:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE"],
+        )));
+        assert!(op.contains("on dimension 3"), "{op}");
+    }
+
     const OP_SAMPLE_DREF_EXPLICIT: u32 = 90;
 
     /// `OpExtInst`s of GLSL.std.450 instruction `n`.
