@@ -77,6 +77,28 @@ const BUFFER: u32 = 1;
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
+
+/// Check the depth/array field before any image allocation. A volume has one array
+/// layer; its depth is limited independently of maxImageArrayLayers.
+fn image_depth(desc: &ResourceDesc, limits: &vk::PhysicalDeviceLimits) -> Result<u32> {
+    let n = u32::from(desc.depth_or_array_size).max(1);
+    let (dimension, device_max) = if desc.dimension == TEXTURE3D {
+        ("3D depth", limits.max_image_dimension3_d)
+    } else {
+        ("array layers", limits.max_image_array_layers)
+    };
+    // D3D12 bounds both array size and 3D depth at 2048.
+    let max = device_max.min(2048);
+    if n > max {
+        return Err(VkError::ImageLimit {
+            dimension,
+            requested: n,
+            max,
+        });
+    }
+    Ok(n)
+}
+
 /// The most evicted addresses `VkBackend::evicted_at` remembers.
 const EVICTED_CAP: usize = 1 << 16;
 /// How long a submission's recording runs before it counts as holding the title up.
@@ -986,7 +1008,20 @@ impl<'g> VkBackend<'g> {
             // (`image_dim`), and a 1D view in a 2D descriptor slot is invalid
             vk::ImageType::TYPE_2D
         };
-        let n = u32::from(desc.depth_or_array_size).max(1);
+        // SAFETY: a query on a physical device of this instance.
+        let limits = unsafe {
+            self.gpu
+                .instance
+                .get_physical_device_properties(self.gpu.phys)
+        }
+        .limits;
+        let n = match image_depth(&desc, &limits) {
+            Ok(n) => n,
+            Err(e) => {
+                log_once(format!("no image: {e}: {desc:?}"));
+                return None;
+            }
+        };
         // Keep the query and creation flags identical, including cube compatibility.
         if !volume && !line && n % 6 == 0 && u64::from(h) == desc.width {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
@@ -3425,6 +3460,56 @@ pub(super) mod tests {
             },
             source_box: None,
             flags: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod image_limit_tests {
+    use super::*;
+
+    #[test]
+    fn image_depth_checks_d3d12_and_device_limits() {
+        for dimension in [TEXTURE1D, TEXTURE2D, TEXTURE3D] {
+            for device_max in [16, 2048, 4096] {
+                let limits = vk::PhysicalDeviceLimits {
+                    max_image_array_layers: if dimension == TEXTURE3D {
+                        1
+                    } else {
+                        device_max
+                    },
+                    max_image_dimension3_d: if dimension == TEXTURE3D {
+                        device_max
+                    } else {
+                        1
+                    },
+                    ..Default::default()
+                };
+                let max = device_max.min(2048);
+                let mut desc = ResourceDesc {
+                    dimension,
+                    depth_or_array_size: max as u16,
+                    ..Default::default()
+                };
+                assert_eq!(image_depth(&desc, &limits).unwrap(), max);
+                desc.depth_or_array_size += 1;
+                let error = image_depth(&desc, &limits).unwrap_err();
+                let expected_dimension = if dimension == TEXTURE3D {
+                    "3D depth"
+                } else {
+                    "array layers"
+                };
+                assert!(matches!(error, VkError::ImageLimit {
+                    dimension: d, requested, max: m
+                } if d == expected_dimension && requested == max + 1 && m == max));
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "image {expected_dimension} {} exceeds the limit {max}",
+                        max + 1
+                    )
+                );
+            }
         }
     }
 }

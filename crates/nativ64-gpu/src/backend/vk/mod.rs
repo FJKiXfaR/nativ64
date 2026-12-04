@@ -84,6 +84,12 @@ pub enum VkError {
     Misaligned { value: usize, align: usize },
     /// No memory type satisfies the request.
     NoMemoryType,
+    /// An image exceeds a D3D12 or physical-device limit.
+    ImageLimit {
+        dimension: &'static str,
+        requested: u32,
+        max: u32,
+    },
     /// A caller mistake (zero size, ...).
     Invalid(&'static str),
 }
@@ -98,6 +104,13 @@ impl fmt::Display for VkError {
                 write!(f, "{value:#x} is not a multiple of {align:#x}")
             }
             VkError::NoMemoryType => write!(f, "no suitable memory type"),
+            VkError::ImageLimit {
+                dimension,
+                requested,
+                max,
+            } => {
+                write!(f, "image {dimension} {requested} exceeds the limit {max}")
+            }
             VkError::Invalid(e) => write!(f, "invalid argument: {e}"),
         }
     }
