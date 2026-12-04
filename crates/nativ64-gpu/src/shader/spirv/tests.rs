@@ -7241,8 +7241,14 @@ pub(crate) mod stage {
     fn image_sample_d_on_a_cube_takes_face_space_gradients() {
         // dsdx, dtdx, dsdy, dtdy, then s, t, face
         for (sample, dref) in [
-            ("image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE", false),
-            ("image_sample_c_d v4, v[0:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE", true),
+            (
+                "image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE",
+                false,
+            ),
+            (
+                "image_sample_c_d v4, v[0:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
+                true,
+            ),
         ] {
             let mut pre = TEX_CONST_SAMPLER.to_vec();
             pre.push("v_mov_b32 v0, 0");
