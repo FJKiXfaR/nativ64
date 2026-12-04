@@ -2021,6 +2021,89 @@ fn loose(asm: &[&str]) -> bool {
     })
 }
 
+/// The f16 trigonometric opcodes too: their result lives in the low half of the
+/// destination dword, and the host's `OpSin`/`OpCos` only bound the absolute error
+/// (NVIDIA's sin.approx: 2^-20.9 = 2^3.1 ~ 8.6 ulps of the 2^-24 denormal quantum).
+/// That bound can move a denormal-range result, never a normal one.
+fn loose16(asm: &[&str]) -> bool {
+    asm.iter()
+        .any(|a| a.contains("v_sin_f16") || a.contains("v_cos_f16"))
+}
+
+/// The low half of `x` read as an f16.
+fn half_lo(x: u32) -> f32 {
+    let h = x & 0xffff;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x3ff) as f32;
+    let v = match exp {
+        0 => frac * 2f32.powi(-24),
+        31 if frac == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    };
+    if h & 0x8000 == 0 {
+        v
+    } else {
+        -v
+    }
+}
+
+/// Whether the half `h`, read in turns, is an exact quarter turn (a multiple of 0.25):
+/// an f16 is exact in f64, and so is 4x of one.
+fn is_quarter_turn(h: u32) -> bool {
+    (4.0 * f64::from(half_lo(h))).fract() == 0.0
+}
+
+/// The register an operand token names (`v0`, `-v1`, `|s2|`), if any.
+fn reg_of(token: &str) -> Option<Reg> {
+    let t = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let mut chars = t.chars();
+    let kind = chars.next()?;
+    let n = chars.as_str().parse().ok()?;
+    match kind {
+        'v' => Some(Reg::V(n)),
+        's' => Some(Reg::S(n)),
+        _ => None,
+    }
+}
+
+/// Whether the source of a `v_sin_f16`/`v_cos_f16` line is an exact quarter turn, where
+/// the console result is exactly 0 or +-1 and the device must match bit for bit.
+fn trig16_quarter(asm: &[&str], ins: &[(Reg, u32)]) -> bool {
+    asm.iter().any(|a| {
+        let mut t = a.split_whitespace();
+        if !matches!(t.next(), Some("v_sin_f16") | Some("v_cos_f16")) {
+            return false;
+        }
+        // operands: destination, source
+        let Some(src) = t.nth(1).and_then(reg_of) else {
+            return false;
+        };
+        ins.iter()
+            .find(|(r, _)| *r == src)
+            .is_some_and(|(_, v)| is_quarter_turn(*v))
+    })
+}
+
+/// Whether the low halves of `a` (device) and `b` (evaluator) agree while their high
+/// halves, preserved from the destination's old value, agree exactly. A normal (or
+/// infinite) expected result, or any result at an exact quarter turn, must be equal
+/// bit for bit; only a denormal-range result may differ, by at most the host
+/// sin/cos absolute error bound 2^-20.9 ~ 5.11e-7 (2^3.1 ~ 8.6 ulps of 2^-24).
+fn half_near(a: u32, b: u32, quarter: bool) -> bool {
+    if a & 0xffff_0000 != b & 0xffff_0000 {
+        return false;
+    }
+    let (va, vb) = (half_lo(a), half_lo(b));
+    if va.is_nan() || vb.is_nan() {
+        return va.is_nan() && vb.is_nan();
+    }
+    if ((b >> 10) & 0x1f) != 0 || quarter {
+        return a & 0xffff == b & 0xffff;
+    }
+    (va - vb).abs() <= (-20.9f32).exp2()
+}
+
 fn on_gpu(run: &Option<Run<'static>>, p: &Probe, asm: &[&str], ins: &[(Reg, u32)], want: &Out) {
     let Some(run) = run else {
         return;
@@ -2034,6 +2117,7 @@ fn on_gpu(run: &Option<Run<'static>>, p: &Probe, asm: &[&str], ins: &[(Reg, u32)
         let _l = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run.go(&words).unwrap_or_else(|e| panic!("{e}"))
     };
+    let quarter = trig16_quarter(asm, ins);
     for (k, key) in p.outputs.iter().enumerate() {
         let Some(&w) = want.get(key) else {
             continue;
@@ -2042,7 +2126,8 @@ fn on_gpu(run: &Option<Run<'static>>, p: &Probe, asm: &[&str], ins: &[(Reg, u32)
         let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
         let ok = a == b
             || (fa.is_nan() && fb.is_nan())
-            || (loose(asm) && (fa - fb).abs() <= 1e-5 * fa.abs().max(fb.abs()).max(1e-30));
+            || (loose(asm) && (fa - fb).abs() <= 1e-5 * fa.abs().max(fb.abs()).max(1e-30))
+            || (loose16(asm) && half_near(a, b, quarter));
         assert!(
             ok,
             "{asm:?} {ins:x?}: {} on the device {a:#010x} ({fa}), evaluator {b:#010x} ({fb})",
