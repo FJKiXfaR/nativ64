@@ -51,7 +51,7 @@ use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -124,12 +124,36 @@ struct Done {
     key: Key,
     made: Result<vk::Pipeline, String>,
     ms: u128,
+    /// Words of the module(s) and the process's resident memory growth while it compiled
+    /// (KiB; other compiles in flight share it).
+    words: usize,
+    grown: i64,
+}
+
+/// The process's `VmRSS` in KiB (zero where unreadable).
+fn resident_kib() -> i64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<i64>().ok())
+        .map_or(0, |pages| pages * 4)
 }
 
 /// What the compile threads of a lane share: the queue (smallest module first) and the signal.
 struct Queue {
     jobs: Mutex<(Vec<Slow>, bool)>,
     wake: Condvar,
+}
+
+/// Words and jobs waiting in every queue (not yet taken by a compile thread), for the memory
+/// line.
+static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// `(jobs, words)` waiting for a compile thread.
+pub fn queued() -> (usize, usize) {
+    (
+        QUEUED[0].load(Ordering::Relaxed),
+        QUEUED[1].load(Ordering::Relaxed),
+    )
 }
 
 /// The threads that make the pipelines, the smallest module first: a 2M-word one takes RADV
@@ -174,7 +198,10 @@ impl Worker {
                                 }
                                 let at = (0..g.0.len()).min_by_key(|&i| g.0[i].work.size());
                                 if let Some(at) = at {
-                                    break g.0.swap_remove(at);
+                                    let job = g.0.swap_remove(at);
+                                    QUEUED[0].fetch_sub(1, Ordering::Relaxed);
+                                    QUEUED[1].fetch_sub(job.work.size(), Ordering::Relaxed);
+                                    break job;
                                 }
                                 g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
@@ -185,13 +212,17 @@ impl Worker {
                             return;
                         }
                         let t0 = Instant::now();
+                        let rss = resident_kib();
                         let made = compile_slow(&job);
+                        let grown = resident_kib() - rss;
                         drop(permit);
                         let ms = t0.elapsed().as_millis();
                         let _ = sent.send(Done {
                             key: job.key,
                             made,
                             ms,
+                            words: job.work.size(),
+                            grown,
                         });
                     }
                 })
@@ -212,9 +243,12 @@ impl Worker {
     /// Queues a job; false when no thread is left to take it.
     fn send(&self, job: Slow) -> bool {
         let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let words = job.work.size();
         if g.1 {
             return false;
         }
+        QUEUED[0].fetch_add(1, Ordering::Relaxed);
+        QUEUED[1].fetch_add(words, Ordering::Relaxed);
         g.0.push(job);
         self.queue.wake.notify_one();
         true
@@ -397,10 +431,12 @@ impl<'g> Pipelines<'g> {
                 .find_map(|w| w.done.try_recv().ok());
             let Some(done) = done else { return };
             let serial = done.key.0;
-            if done.ms >= 1000 {
+            if done.ms >= 1000 || done.words >= ASYNC_WORDS {
                 eprintln!(
-                    "nativ64-gpu: slow pipeline {serial} compiled in {} ms",
-                    done.ms
+                    "nativ64-gpu: slow pipeline {serial} compiled in {} ms ({} words, resident {:+} MiB)",
+                    done.ms,
+                    done.words,
+                    done.grown >> 10
                 );
             }
             let Some(slot) = self.map.get_mut(&done.key) else {
@@ -839,9 +875,24 @@ const ASYNC_WORDS: usize = 256 * 1024;
 /// RADV took 7 min for one of 1.74M words.
 const GIANT_WORDS: usize = 1 << 20;
 
-/// The largest compute module given to the slow compiler, in words (12 MiB): it holds no
-/// title thread, only a core.
+/// The largest compute module the slow compiler may be given on request, in words (12 MiB).
+/// It is not the default: the driver's compiler held about 10 GB of host memory for each
+/// module between 2M and 3M words (a replay of the world's frame went from 0.9 to 11.7 GB
+/// and the title runs were killed for lack of memory), so by default a deferred module has
+/// the cap of a synchronous one (`MAX_MODULE_WORDS`).
 const MAX_ASYNC_MODULE_WORDS: usize = 3 << 20;
+
+/// The largest module given to the slow compiler: `MAX_MODULE_WORDS`, or what
+/// `NATIV64_ASYNC_MODULE_WORDS` says (up to `MAX_ASYNC_MODULE_WORDS`).
+fn max_async_words() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_ASYNC_MODULE_WORDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(MAX_MODULE_WORDS, |n| n.min(MAX_ASYNC_MODULE_WORDS))
+    })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2060,7 +2111,7 @@ fn build_compute(
     fits(
         &[("compute", &words)],
         if deferred {
-            MAX_ASYNC_MODULE_WORDS
+            max_async_words()
         } else {
             MAX_MODULE_WORDS
         },
@@ -2314,6 +2365,13 @@ mod size_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deferred_module_has_the_synchronous_cap_by_default() {
+        if std::env::var_os("NATIV64_ASYNC_MODULE_WORDS").is_none() {
+            assert_eq!(super::max_async_words(), super::MAX_MODULE_WORDS);
+        }
+    }
+
     #[test]
     fn a_module_over_the_budget_runs_alone_and_the_others_fit() {
         assert!(super::CompileBudget::fits(0, 4 << 20, 512 * 1024));

@@ -789,7 +789,11 @@ for that submission: compiling its misses one after the other can hold it for te
   pipeline is skipped and counted as `compiling`, not as a refusal.
   `NATIV64_PIPELINE_WAIT_MS=<ms>` (default 0: never) lets the replay thread wait that long for
   a pipeline it just sent, 10 s at most over the run (counted as stalled time). Deferred
-  modules may be up to 12 MiB (`MAX_ASYNC_MODULE_WORDS`) instead of 8. Leaving drops the
+  modules have the cap of the synchronous ones (8 MiB): the driver's compiler held about
+  10 GB of host memory for each module of 8 to 12 MiB (the world's frame, replayed, went from
+  0.9 to 11.7 GB of heap with them), which killed title runs near frame 3500.
+  `NATIV64_ASYNC_MODULE_WORDS` raises the cap up to 12 MiB. The memory line counts the
+  queued compiles. Leaving drops the
   queue and waits only for the compiles in flight.
 - **Compile memory budget**: the driver's compiler holds many times a module's size in host
   memory, so every compile thread first takes a permit from one budget of SPIR-V words in

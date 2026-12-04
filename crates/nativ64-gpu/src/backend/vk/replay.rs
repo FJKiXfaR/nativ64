@@ -1316,7 +1316,7 @@ impl<'g> VkBackend<'g> {
         let ours = format!(
             "heap blocks {blocks} ({} MiB), staging {} MiB, imports {} ({} MiB, retired {}), \
              view registry {} (~{} MiB), tex entries {}, bound {}+{}, evicted addresses {}, \
-             pipelines {}, image views {}",
+             pipelines {}, queued compiles {} ({} MiB), image views {}",
             block_bytes >> 20,
             self.tex.ring.cap() >> 20,
             self.draw.mem.imports(),
@@ -1331,6 +1331,8 @@ impl<'g> VkBackend<'g> {
             self.tex.bound_len().1,
             self.evicted_at.len(),
             self.draw.pipelines.len(),
+            super::pipeline::queued().0,
+            super::pipeline::queued().1 >> 18,
             self.draw.image_view_count(),
         );
         let absent = format!(
