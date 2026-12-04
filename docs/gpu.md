@@ -6,8 +6,8 @@ APIs only (libc as its only dependency).
 
 ## Reported run status
 
-Not playable yet. On an RTX 2070 the run reaches the legal screens and intro, then the
-first 3D scene, which renders black. A crash ends long runs: the title's own hang watchdog
+Not playable yet. On an RTX 2070 the run boots and reaches its first 3D frames, whose final
+image is not correct yet. A crash ends long runs: the title's own hang watchdog
 fires when its main thread stalls for 30 s (under investigation). Speed is a blocker.
 `spirv-val` validity of the shaders is not proof of correct rendering.
 

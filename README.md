@@ -71,10 +71,8 @@ control.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**. The main test title reaches its in-world scene with the HUD drawn. **3D geometry
-reaches the G-buffer** (depth and normals are filled), but the final image is still black:
-colour/albedo and the final composite are being fixed. Runs are stopped around a memory
-blow-up that is being fixed. Continuing a save in a second test title plays in-game with 3D.
+Early, and **not playable yet**. Titles boot and reach their first 3D frames; geometry now
+reaches the renderer, but the final image is not correct yet.
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and

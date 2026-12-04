@@ -49,6 +49,6 @@
 <path d="M393.0 726H407.0L400.0 737Z" class="arrow"/>
 <rect x="24" y="744" width="752" height="70" rx="8" class="box"/>
 <text x="40" y="770" class="fg" font-size="15" font-weight="700">On screen</text>
-<text x="40" y="798" class="fg" font-size="13">Setup and legal screens, intro video, first 3D scene reached (renders black)</text>
+<text x="40" y="798" class="fg" font-size="13">Boots and reaches its first 3D frames (final image not correct yet)</text>
 <text x="24" y="840" class="mute" font-size="11">2026-12-04 · revision 5174a09 · figures: docs/status.json</text>
 </svg>
