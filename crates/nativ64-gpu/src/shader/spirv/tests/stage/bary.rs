@@ -551,6 +551,34 @@ fn bary_phi_with_an_undefined_entry_coordinate_is_refused() {
 }
 
 #[test]
+fn bary_coordinate_with_an_undefined_old_destination_only_is_translated() {
+    // v6 is written under a branch, so after the join it is `phi(undef, 1.0)`; the second masked
+    // write of v6 keeps that old value for its skipped lanes but the coordinate reads only the
+    // value it computes: the undefined entry is not a data dependency.
+    let ps = pixel_attr(
+        0x1022,
+        &[
+            "v_cmp_ne_u32 vcc_lo, 0, v4",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "s_cbranch_execz 1",
+            "v_mov_b32 v6, 1.0",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "s_cbranch_execz 4",
+            "v_cvt_f32_i32 v6, v4",
+            "v_add_f32 v5, v6, v6",
+            "v_interp_p1_f32 v4, v5, attr0.x",
+            "v_interp_p2_f32 v4, v3, attr0.x",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "exp mrt0, v4, v4, v4, v4 done",
+        ],
+        0,
+        |p| put32(p, PS_AT + 0x14, 0x20),
+    );
+    assert!(on(&ps, None, true).is_ok());
+}
+
+#[test]
 fn bary_preserved_entry_weights_can_be_exported_without_interpolation() {
     for flow in 0..3 {
         let mut lines = Vec::new();

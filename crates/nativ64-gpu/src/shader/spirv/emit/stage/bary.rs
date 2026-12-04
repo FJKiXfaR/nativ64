@@ -51,7 +51,7 @@ struct Offset {
 
 impl Tr<'_> {
     /// Reads of old VGPRs can be data operands as well as EXEC preservation.
-    fn bary_imps(&self, block: usize, index: usize) -> impl Iterator<Item = &Src> {
+    fn bary_imps(&self, block: usize, index: usize) -> impl Iterator<Item = (&Src, bool)> {
         let i = &self.f.blocks[block].insts[index];
         let name = i.instr.name();
         let old_is_data = name.contains("_mac")
@@ -87,7 +87,7 @@ impl Tr<'_> {
             .filter(move |(r, _)| {
                 reads_old || !matches!(r, Reg::V(_)) || !i.dsts.iter().any(|(dst, _)| dst == r)
             })
-            .map(|(_, s)| s)
+            .map(move |(r, s)| (s, old_is_data || !matches!(r, Reg::V(_))))
     }
 
     fn definition(&self, s: Src) -> Option<(Val, &Inst)> {
@@ -310,17 +310,35 @@ impl Tr<'_> {
                 }
                 // Backward slice of coordinate computation. The ordinary ALU
                 // emitter still validates every operation; no opcode is guessed here.
-                let mut todo = vec![s];
-                while let Some(s) = todo.pop() {
+                //
+                // `kept` marks a value reached only through the old contents a masked
+                // write leaves in its destination for the lanes it skips (not read as
+                // data): such a lane's register is stale on the console as well, and a
+                // register no instruction wrote there (an undefined phi entry) cannot
+                // reach a defined coordinate that way, so only data dependencies on an
+                // undefined value are refused.
+                let mut todo = vec![(s, false)];
+                let mut seen_data = BTreeSet::new();
+                let mut seen_kept = BTreeSet::new();
+                while let Some((s, kept)) = todo.pop() {
                     if s == Src::Undef {
+                        if kept {
+                            continue;
+                        }
                         return unsupported(
                             "computed interpolation depends on an undefined SSA value",
                         );
                     }
                     let Src::Val(v) = s else { continue };
-                    if !allowed.insert(v) {
+                    // a data visit subsumes a kept one
+                    if if kept {
+                        seen_data.contains(&v) || !seen_kept.insert(v)
+                    } else {
+                        !seen_data.insert(v)
+                    } {
                         continue;
                     }
+                    allowed.insert(v);
                     match self.f.vals[v.0 as usize].def {
                         ValDef::Inst { block, index } => {
                             let producer = &self.f.blocks[block].insts[index];
@@ -353,18 +371,18 @@ impl Tr<'_> {
                             {
                                 return unsupported("computed interpolation has undefined preserved coordinate bits");
                             }
-                            todo.extend(producer.srcs.iter().flatten().copied());
+                            todo.extend(producer.srcs.iter().flatten().map(|s| (*s, kept)));
                             todo.extend(
                                 self.bary_imps(block, index)
-                                    .copied()
-                                    .filter(|s| *s != Src::Undef),
+                                    .filter(|(s, _)| **s != Src::Undef)
+                                    .map(|(s, data)| (*s, kept || !data)),
                             );
                         }
                         ValDef::Phi { block, index } => todo.extend(
                             self.f.blocks[block].phis[index]
                                 .args
                                 .iter()
-                                .map(|(_, s)| *s),
+                                .map(|(_, s)| (*s, kept)),
                         ),
                         ValDef::Arg => {}
                     }
@@ -418,7 +436,7 @@ impl Tr<'_> {
                     i.srcs
                         .iter()
                         .flatten()
-                        .chain(self.bary_imps(block, index))
+                        .chain(self.bary_imps(block, index).map(|(s, _)| s))
                         .all(|s| !matches!(s, Src::Val(v) if a.skipped.contains(v)))
                         || i.dsts.first().is_some_and(|(_, v)| {
                             a.skipped.contains(v) || a.offsets.contains_key(v)
@@ -453,7 +471,7 @@ impl Tr<'_> {
                     reads.push(s);
                 }
             }
-            reads.extend(self.bary_imps(block, index).copied());
+            reads.extend(self.bary_imps(block, index).map(|(s, _)| *s));
         }
         // Follow mixed phis only from actual reads. A loop's phi may exist solely
         // for an old VGPR operand that a full-EXEC overwrite never observes.
