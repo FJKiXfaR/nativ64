@@ -342,6 +342,7 @@ impl<'g> Pipelines<'g> {
         if each == 0 || !matches!(self.map.get(key), Some(Outcome::Pending(_))) {
             return;
         }
+        let _busy = nativ64::stall::busy();
         let t0 = Instant::now();
         while matches!(self.map.get(key), Some(Outcome::Pending(_)))
             && t0.elapsed().as_millis() < each
