@@ -109,3 +109,44 @@ fn bary_device_paths_match_analytic_varyings() {
     )
     .unwrap();
 }
+
+/// Writes the README example images: the synthetic triangle above at a larger size, one PNG per
+/// interpolation path, into `NATIV64_EXAMPLE_IMG_DIR`. Does nothing when the variable is unset.
+#[test]
+fn write_example_images() {
+    let Some(dir) = std::env::var_os("NATIV64_EXAMPLE_IMG_DIR") else {
+        return;
+    };
+    let _changes = gpu_changes_lock();
+    let Some(g) = gpu_or_skip() else { return };
+    for (path, name) in [
+        (DrawPath::Offset, "synthetic-triangle-offset.png"),
+        (DrawPath::Manual, "synthetic-triangle-manual.png"),
+    ] {
+        let mut b = VkBackend::new(&g);
+        let (width, height) = (320, 320);
+        let target = texture(width, height, 28, 1);
+        let handle = rtv(target);
+        let verts = title_memory(&floats(&TRIANGLE));
+        let pipe = pipeline(
+            stage::draw_vs_pulling_with_outputs(),
+            bary::draw_ps(path),
+            None,
+        );
+        let mut list = clear(handle, [0.05, 0.05, 0.08, 1.0]);
+        list.extend(state(pipe, handle));
+        list.extend([
+            Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address: verts,
+            },
+            draw(3),
+        ]);
+        b.execute(&[list]);
+        let image = b.read_back(target).unwrap();
+        let out = std::path::Path::new(&dir).join(name);
+        super::present::write_png(&out, image.width, image.height, &image.bytes).unwrap();
+    }
+}
