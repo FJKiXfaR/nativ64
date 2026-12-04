@@ -337,7 +337,11 @@ fn unsupported_gradient_sample_operands_stay_refused_by_name() {
             continue;
         }
         let (cube, _) = sample(form, ("CUBE", 3, 2), false, false);
-        let mut cases = vec![(cube, "dimension 3")];
+        // a cube's gradients are translated; a texel offset needs a third component it lacks
+        let mut cases = Vec::new();
+        if offset {
+            cases.push((cube, "dimension 3"));
+        }
         if cmp {
             let (line, _) = sample(form, DIMS[2], false, false);
             cases.push((line, "dimension 2"));
