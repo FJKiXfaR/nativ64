@@ -1,7 +1,7 @@
 {
   "title": "nativ64 pipeline status",
-  "date": "2026-12-01",
-  "revision": "647bbed",
+  "date": "2026-12-04",
+  "revision": "5174a09",
   "stages": [
     {
       "title": "Game code",
@@ -19,12 +19,12 @@
     {
       "title": "Shaders (RDNA2 to SPIR-V, validated by spirv-val)",
       "bars": [
-        {"label": "compute", "done": 1228, "total": 2718},
-        {"label": "mesh", "done": 5877, "total": 6681},
-        {"label": "pixel", "done": 4143, "total": 8517},
-        {"label": "vertex", "done": 1117, "total": 1150}
+        {"label": "compute", "done": 1549, "total": 2734},
+        {"label": "mesh", "done": 6421, "total": 6685},
+        {"label": "pixel", "done": 4931, "total": 8520},
+        {"label": "vertex", "done": 1136, "total": 1162}
       ],
-      "total": {"label": "all programs", "done": 12365, "total": 19066}
+      "total": {"label": "all programs", "done": 14037, "total": 19101}
     },
     {
       "title": "Rendering verified against a reference",
