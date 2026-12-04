@@ -11066,7 +11066,7 @@ pub(crate) mod stage {
             (62, 0xfac, vec![17, 68]),
             (62, 0x22c, vec![17, 34]),
             (75, 0x977, vec![68, 51, 34, 17]), // W,Z,Y,X
-            (75, 0x20c, vec![1, 0, 0, 68]),    // X,0,0,1
+            (75, 0x204, vec![1, 0, 0, 68]),    // X,0,0,1
             (20, 0xfad, vec![68]),             // a one-channel store whose DST_SEL_X is not X
         ] {
             let t = translate_full(
