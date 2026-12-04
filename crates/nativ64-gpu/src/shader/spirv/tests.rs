@@ -7263,6 +7263,32 @@ pub(crate) mod stage {
             assert_eq!(at[0].1.len(), 7 + usize::from(dref), "{sample}");
             assert_eq!(at[0].1[4 + usize::from(dref)], 4, "{sample}");
         }
+        // The values: a cube direction is built from the face coordinates; a gradient's version
+        // is built the same way without the 1.5 offset (it is a change, not a position). So
+        // against a plain cube sample, the gradient sample adds two directions of 2 FMul each
+        // and no FSub (a wrong offset adds some), and mirrors the face selection per direction
+        // (a wrong sign or a missing delta changes these counts).
+        let ops = |sample: &'static str| {
+            let mut pre = TEX_CONST_SAMPLER.to_vec();
+            pre.push("v_mov_b32 v0, 0");
+            let w = translate(&ps_tables(&ps_after(&pre, &[sample])), None);
+            [131, 133, 127, 169, 129].map(|op| count_op(&w, op))
+        };
+        let plain =
+            ops("image_sample_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE");
+        let grad =
+            ops("image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE");
+        // two delta directions: 2 FMul, 3 FNegate and 15 Select each, no FSub, no FAdd
+        assert_eq!(
+            grad,
+            [
+                plain[0],
+                plain[1] + 4,
+                plain[2] + 6,
+                plain[3] + 30,
+                plain[4]
+            ]
+        );
         // an offset needs a 3D image's third component the hardware does not have
         let (_, op) = refused(&ps_tables(&ps_after(
             &[&TEX_CONST_SAMPLER[..], &["v_mov_b32 v0, 0"]].concat(),
