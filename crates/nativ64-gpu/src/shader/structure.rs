@@ -24,12 +24,14 @@ use std::fmt;
 
 mod dependence;
 mod lds;
+mod quad_lane;
 mod uniform;
 mod wave;
 pub use dependence::{
     console_exchanges, promote_uniform_first_lanes, wave_dependence, wave_exchanges,
     workgroup_flow, WaveDependence,
 };
+pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
 pub use uniform::{mask_count_half, Dom, ExecClass, LaneUse};
 pub use wave::{ordered_reduction, OrderedNode, OrderedReduction, Scan, WaveOp};

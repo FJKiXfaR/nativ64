@@ -8022,6 +8022,72 @@ pub(crate) mod stage {
         }
     }
 
+    /// A pixel stage of either console wave size on either host width, or its refusal.
+    fn ps_lane(wave32: bool, body: &[&'static str], host: u32) -> Result<Vec<u32>, String> {
+        let lo: &'static str = if wave32 {
+            "v_mbcnt_lo_u32_b32 v9, -1, 0"
+        } else {
+            "[w64] v_mbcnt_lo_u32_b32 v9, -1, 0"
+        };
+        let mut then = vec![lo];
+        then.extend(body);
+        let flags = if wave32 { 0xa0020 } else { 0xa0000 };
+        let p = ps_blob_with(0, &ps_after(&[], &then), |p| put32(p, PS_AT + 0x14, flags));
+        match io::translate_stage(&p, &[], None, host) {
+            Ok(t) => {
+                validate(&t.words);
+                Ok(t.words)
+            }
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => Err(u.op),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    const LANE_HI: &str = "[w64] v_mbcnt_hi_u32_b32 v9, -1, v9";
+
+    #[test]
+    fn pixel_lane_index_read_for_its_quad_place_comes_from_the_position() {
+        // the 2x2 dither of a filter tap: (constant + lane), then bit 0 and bit 1
+        let tap = [
+            "v_add_nc_u32 v9, 5, v9",
+            "v_and_b32 v4, 1, v9",
+            "v_lshrrev_b32 v5, 1, v9",
+            "v_and_b32 v5, 1, v5",
+            "v_bfe_u32 v6, v9, 1, 1",
+        ];
+        for wave32 in [true, false] {
+            let mut body = if wave32 { vec![] } else { vec![LANE_HI] };
+            body.extend(tap);
+            for host in [32, 64] {
+                let w = ps_lane(wave32, &body, host).unwrap();
+                // FragCoord (15) and no host lane number (41)
+                assert_eq!(count(&w, BUILT_IN, &[15]), 1);
+                assert_eq!(count(&w, BUILT_IN, &[41]), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pixel_lane_index_read_for_more_than_its_quad_place_stays_refused() {
+        let wider: [&[&'static str]; 4] = [
+            &["v_and_b32 v4, 7, v9"],
+            &["v_lshrrev_b32 v5, 2, v9"],
+            &["v_bfe_u32 v6, v9, 1, 2"],
+            &["v_mov_b32 v7, v9"],
+        ];
+        for wave32 in [true, false] {
+            for read in wider {
+                let mut body = if wave32 { vec![] } else { vec![LANE_HI] };
+                body.extend(read);
+                let op = ps_lane(wave32, &body, 64).unwrap_err();
+                assert!(op.contains("lane index"), "{read:?}: {op}");
+            }
+        }
+        // a wave64 low half alone stops at 32
+        let op = ps_lane(false, &["v_and_b32 v4, 1, v9"], 64).unwrap_err();
+        assert!(op.contains("lane index"), "{op}");
+    }
+
     #[test]
     fn pixel_discard_demotes_the_lane() {
         // the structure test's discard: v_cmpx ; s_andn2 live, live, exec ; branch to an
@@ -8782,7 +8848,7 @@ pub(crate) mod stage {
     #[test]
     fn mbcnt_graphics_stays_refused_without_a_console_lane_index() {
         for lines in [
-            vec!["[w64] v_mbcnt_lo_u32_b32 v9, -1, 0"],
+            vec!["[w64] v_mbcnt_lo_u32_b32 v9, -1, 0", "v_and_b32 v4, 7, v9"],
             vec![
                 "[w64] v_cmp_lt_u32 vcc, 3, v0",
                 "[w64] v_mbcnt_hi_u32_b32 v2, vcc_hi, 0",

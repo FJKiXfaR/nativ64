@@ -2363,3 +2363,13 @@ ff0382beff000000	s_mov_b32 s2, 0xff
 0505047e	[w64] v_readfirstlane_b32 s2, v5
 0605067e	[w64] v_readfirstlane_b32 s3, v6
 000080bf	[w64] s_nop 0
+090065d7c1000102	v_mbcnt_lo_u32_b32 v9, -1, 0
+8512124a	v_add_nc_u32 v9, 5, v9
+81120836	v_and_b32 v4, 1, v9
+87120836	v_and_b32 v4, 7, v9
+81120a2c	v_lshrrev_b32 v5, 1, v9
+82120a2c	v_lshrrev_b32 v5, 2, v9
+810a0a36	v_and_b32 v5, 1, v5
+060048d509030502	v_bfe_u32 v6, v9, 1, 1
+060048d509030902	v_bfe_u32 v6, v9, 1, 2
+09030e7e	v_mov_b32 v7, v9

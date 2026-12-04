@@ -314,6 +314,22 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// A pixel's place in its 2x2 quad, `(x & 1) | (y & 1) << 1`: the low two bits of its console
+    /// lane (`quad_lane_suffices`). From `FragCoord`, which helper invocations have too.
+    pub(super) fn pixel_quad_lane(&mut self) -> u32 {
+        let (tu, tf) = (self.g.t_u32(), self.g.t_f32());
+        let v4 = self.vec4(Class::Float);
+        let pos = self.load_builtin(BuiltIn::FragCoord, v4);
+        let one = self.g.k(1);
+        let [x, y] = [0, 1].map(|c| {
+            let f = self.g.op(Op::CompositeExtract, tf, &[pos, c]);
+            let n = self.g.op(Op::ConvertFToU, tu, &[f]);
+            self.g.op(Op::BitwiseAnd, tu, &[n, one])
+        });
+        let y = self.g.op(Op::ShiftLeftLogical, tu, &[y, one]);
+        self.g.op(Op::BitwiseOr, tu, &[x, y])
+    }
+
     /// `LocalInvocationIndex` of a wave probe, which has no stage to hold it.
     pub(super) fn local_index(&mut self) -> u32 {
         let tu = self.g.t_u32();

@@ -30,7 +30,8 @@ use crate::shader::io::StageIo;
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val};
 use crate::shader::resource::{SamplerDesc, Translated};
 use crate::shader::structure::{
-    BrKind, BranchKind, ExecClass, Guard, LaneUse, Node, Scan, Structured, Target, WaveOp,
+    quad_lane_suffices, BrKind, BranchKind, ExecClass, Guard, LaneUse, Node, Scan, Structured,
+    Target, WaveOp,
 };
 
 /// Why a program does not translate.
@@ -1436,9 +1437,13 @@ impl Tr<'_> {
                 _ => {}
             }
             let lane = match lane_use {
-                Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. }) => {
-                    self.lane_index(i.instr.wave32)?
-                }
+                Some(LaneUse::LaneIndex { .. }) => match self.lane_index(i.instr.wave32)? {
+                    None if self.is_pixel() && quad_lane_suffices(self.f, i) => {
+                        Some(self.pixel_quad_lane())
+                    }
+                    lane => lane,
+                },
+                Some(LaneUse::MbcntMask { .. }) => self.lane_index(i.instr.wave32)?,
                 _ => None,
             };
             let mut srcs = Vec::new();
