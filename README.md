@@ -62,6 +62,21 @@ control.
 - **Measured.** The import map reads the title's import tables and shows, cell by cell,
   what is done and what is left, in one tab per base and one for this library.
 
+## Scope
+
+nativ64 is a generic native Linux layer for console executables: Windows and Xbox host
+APIs, a PE loader, and a GPU translation path to Vulkan. It is built and tested against
+documented behaviour and synthetic inputs, not against one program.
+
+- The repository contains no game data, assets, keys, decrypted executables or files
+  derived from them. Tests and images here come from synthetic data written for this
+  project.
+- Users supply copies they own and dump themselves; nothing is downloaded or bundled.
+- No title is supported, named or promised. A program runs only as far as the functions
+  it imports are implemented, and that is tracked by the import map, not by a list of
+  games.
+- The contributing rules are in [Legal and contributions](#legal-and-contributions).
+
 ## Status
 
 ![nativ64 pipeline status](docs/status-pipeline.svg)
@@ -104,6 +119,18 @@ executable and package DLLs, which are not in this repository
 ![Historical Linux-native coverage of another compatibility layer](docs/import-map-linux.svg)
 
 </details>
+
+### What the renderer draws on synthetic data
+
+Both images come from a test in this repository (`write_example_images` in
+`crates/nativ64-gpu/src/backend/vk/bary_tests.rs`): a full-screen triangle and a small
+hand-written pixel program go through the production translator and the Vulkan backend,
+and the result is read back from the GPU. No title is involved. Regenerate them with
+`NATIV64_EXAMPLE_IMG_DIR=docs/img cargo test -p nativ64-gpu --lib write_example_images`.
+
+| ![Red-green gradient over a blue base, from a 320x320 render target](docs/img/synthetic-triangle-offset.png) | ![The same triangle with the manual interpolation path: a shifted gradient](docs/img/synthetic-triangle-manual.png) |
+| --- | --- |
+| Interpolated varyings, offset-based path: red follows x, green follows y, blue is constant. | Same triangle, manual-coordinate path: the gradient is shifted and compressed on the y axis. |
 
 ## Requirements
 
