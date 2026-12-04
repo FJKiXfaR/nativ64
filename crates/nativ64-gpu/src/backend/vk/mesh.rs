@@ -92,7 +92,7 @@ impl Support {
     }
 
     /// A conservative reservation for the linked interface emitted by this translator:
-    /// parameters of their linked width, vec4 unless narrowed (including split half transports), Position, four clip distances per listed clip output (at most eight).
+    /// parameters of the channels their link packs, vec4 unless packed (including split half transports), Position, four clip distances per listed clip output (at most eight).
     /// Primitive indices do not consume mesh output memory (Vulkan mesh output formula).
     pub fn check_outputs(&self, io: &MeshIo) -> Result<(), String> {
         let locations: std::collections::BTreeSet<u32> = io
@@ -106,7 +106,11 @@ impl Support {
             .collect();
         let located: u64 = locations
             .iter()
-            .map(|l| io.widths.get(l).map_or(4, |&w| u64::from(w)))
+            .map(|l| {
+                io.packs.get(l).map_or(4, |p| {
+                    p.iter().filter(|c| c.is_some()).count() as u64
+                })
+            })
             .sum();
         let components = 4 + located + if io.clip {
             4 * u64::from(io.clip_outputs.clamp(1, 2))

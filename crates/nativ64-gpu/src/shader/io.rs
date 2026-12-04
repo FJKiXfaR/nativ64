@@ -180,8 +180,8 @@ pub struct PsIo {
     pub whole_heap: bool,
     pub vgprs: BTreeMap<u16, PsVgpr>,
     pub attrs: BTreeMap<u8, PsAttr>,
-    /// Narrowed components per linked location (`Link::widths`).
-    pub widths: BTreeMap<u32, u8>,
+    /// Packed channels per linked location (`Link::packs`).
+    pub packs: BTreeMap<u32, Packed>,
     /// Class of each render target (`Float` past the end).
     pub targets: Vec<Class>,
     /// Targets of format A8_UNORM (stored as R8: the exported alpha lands in red, see `a8_target`).
@@ -248,8 +248,8 @@ pub struct MeshIo {
     pub params: BTreeMap<u8, u32>,
     /// Half-float transport at each linked location.
     pub halves: BTreeMap<u32, HalfInput>,
-    /// Narrowed components per linked location (`Link::widths`).
-    pub widths: BTreeMap<u32, u8>,
+    /// Packed channels per linked location (`Link::packs`).
+    pub packs: BTreeMap<u32, Packed>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
     /// How many clip distance outputs the stage data lists (each carries up to four distances).
@@ -357,6 +357,10 @@ fn whole_heap(rec: &Record) -> bool {
 }
 
 /// The locations a VS+PS pair shares.
+/// Where each of a location's four channels is carried: `(location, component)`, `None` when
+/// no pixel input reads the channel.
+pub type Packed = [Option<(u32, u8)>; 4];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     /// VS `exp param n` → location.
@@ -365,10 +369,11 @@ pub struct Link {
     pub halves: BTreeMap<u32, HalfInput>,
     /// PS `attr n` → location, `None` when no VS output has its semantic.
     pub attrs: BTreeMap<u8, Option<u32>>,
-    /// Components (2 or 3) a mesh pair carries at a location whose pixel input reads fewer than
-    /// four; absent means a full vec4. Only plain locations of a mesh pair are narrowed: the
-    /// mesh output reservation counts declared components, and both stages declare the same.
-    pub widths: BTreeMap<u32, u8>,
+    /// Where a mesh pair carries each channel of a plain location whose pixel inputs read fewer
+    /// than four: `(location, component)` of a scalar both stages declare, the read channels of
+    /// several such locations packed together. Absent means a full vec4 at the location itself.
+    /// The mesh output reservation counts declared components, and both stages declare the same.
+    pub packs: BTreeMap<u32, Packed>,
     /// Ambiguous or incompatible links are refused before either stage is emitted.
     pub refusal: Option<String>,
 }
@@ -558,7 +563,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         l.halves.insert(loc, half);
     }
     if matches!(vs.record().map(|r| &r.data), Some(StageData::Mesh(_))) {
-        l.widths = narrow_widths(&l, &p.inputs);
+        l.packs = pack_channels(&l, &p.inputs);
     }
     if let Err(e) = l.check_locations(32) {
         l.refusal = Some(e.to_string());
@@ -566,10 +571,11 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
     l
 }
 
-/// The components each plain linked location needs: up to the highest channel any pixel input
-/// of its attribute reads, never below two (a vector type has two to four).
-fn narrow_widths(l: &Link, inputs: &[PsInput]) -> BTreeMap<u32, u8> {
-    let mut widths = BTreeMap::new();
+/// The channels each plain linked location needs (those some pixel input of its attribute
+/// reads), packed one after another into the locations of the narrowed ones: every channel
+/// becomes a scalar at its own `(location, component)`. Four-channel locations stay as they are.
+pub fn pack_channels(l: &Link, inputs: &[PsInput]) -> BTreeMap<u32, Packed> {
+    let mut masks = BTreeMap::new();
     for (&attr, loc) in &l.attrs {
         let Some(loc) = *loc else { continue };
         if l.halves.contains_key(&loc) {
@@ -578,13 +584,28 @@ fn narrow_widths(l: &Link, inputs: &[PsInput]) -> BTreeMap<u32, u8> {
         let mask = inputs
             .iter()
             .filter(|i| i.attr == attr)
-            .fold(0u8, |m, i| m | i.mask);
-        let width = (8 - (mask & 0xf).leading_zeros() as u8).max(2);
-        if width < 4 {
-            widths.insert(loc, width);
+            .fold(0u8, |m, i| m | i.mask)
+            & 0xf;
+        if mask != 0xf {
+            *masks.entry(loc).or_insert(0u8) |= mask;
         }
     }
-    widths
+    // the slots are the narrowed locations' own numbers: at most four channels each, so the
+    // slots needed are no more numerous than the locations
+    let slots: Vec<u32> = masks.keys().copied().collect();
+    let mut next = 0usize;
+    let mut packs = BTreeMap::new();
+    for (&loc, &mask) in &masks {
+        let mut packed: Packed = [None; 4];
+        for (c, p) in packed.iter_mut().enumerate() {
+            if mask >> c & 1 != 0 {
+                *p = Some((slots[next / 4], (next % 4) as u8));
+                next += 1;
+            }
+        }
+        packs.insert(loc, packed);
+    }
+    packs
 }
 
 /// `exp param n` → location: the link's, or the parameter's own number without one.
@@ -691,7 +712,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
         whole_heap: whole_heap(rec),
         vgprs,
         attrs,
-        widths: link.map(|l| l.widths.clone()).unwrap_or_default(),
+        packs: link.map(|l| l.packs.clone()).unwrap_or_default(),
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
         hdr: targets
@@ -760,7 +781,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
         topology: d.topology,
         params: param_locations(&d.outputs, link),
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
-        widths: link.map(|l| l.widths.clone()).unwrap_or_default(),
+        packs: link.map(|l| l.packs.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
         clip_outputs: d.outputs.iter().filter(|o| o.usage == 7).count() as u32,
         per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
@@ -1403,5 +1424,63 @@ fn renumber_static_samplers(words: &mut [u32], map: &[u32]) {
                 words[at + 3] = k;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    fn input(attr: u8, mask: u8) -> PsInput {
+        PsInput {
+            usage: 0,
+            row: 0,
+            mask,
+            attr,
+            default: 0,
+            row2: 0,
+            param_slot: 0,
+            flags: 0,
+        }
+    }
+
+    fn link(n: u8) -> Link {
+        let mut l = Link::default();
+        for a in 0..n {
+            l.attrs.insert(a, Some(u32::from(a)));
+        }
+        l
+    }
+
+    #[test]
+    fn disjoint_channels_share_locations_and_full_ones_stay() {
+        // 20 attributes: eight read only z, six read xy, four read all four, two read xz
+        let masks: Vec<u8> = [vec![4; 8], vec![3; 6], vec![15; 4], vec![5; 2]].concat();
+        let inputs: Vec<PsInput> = masks
+            .iter()
+            .enumerate()
+            .map(|(a, &m)| input(a as u8, m))
+            .collect();
+        let l = link(20);
+        let packs = pack_channels(&l, &inputs);
+        // full vec4 locations are not packed
+        assert!((14..18).all(|a| !packs.contains_key(&a)));
+        // 8 + 12 + 4 = 24 channels in six locations, numbers from the narrowed ones
+        let mut used = BTreeSet::new();
+        let mut channels = 0;
+        for (&loc, p) in &packs {
+            for (c, slot) in p.iter().enumerate() {
+                let want = masks[loc as usize] >> c & 1 != 0;
+                assert_eq!(slot.is_some(), want, "location {loc} channel {c}");
+                if let Some((at, comp)) = *slot {
+                    assert!(comp < 4);
+                    assert!(packs.contains_key(&at), "slot numbers are narrowed locations");
+                    assert!(used.insert((at, comp)), "no two channels share a component");
+                    channels += 1;
+                }
+            }
+        }
+        assert_eq!(channels, 24);
+        assert_eq!(used.iter().map(|&(l, _)| l).collect::<BTreeSet<_>>().len(), 6);
     }
 }

@@ -733,7 +733,7 @@ fn mesh_outputs_link_to_pixel_inputs() {
 }
 
 #[test]
-fn mesh_output_reservation_counts_the_linked_widths() {
+fn mesh_output_reservation_counts_the_packed_channels() {
     use crate::shader::{
         io::{self, StageIo},
         parse,
@@ -760,24 +760,40 @@ fn mesh_output_reservation_counts_the_linked_widths() {
     io.max_vertices = 128;
     // 16 locations: 68 components, 34816 bytes with every location a vec4
     io.params = (0..16u8).map(|n| (n, u32::from(n))).collect();
-    io.widths.clear();
+    let pack = |chans: &[usize]| -> crate::shader::io::Packed {
+        let mut p = [None; 4];
+        for &c in chans {
+            p[c] = Some((0, 0));
+        }
+        p
+    };
+    io.packs.clear();
     assert!(s.check_outputs(&io).unwrap_err().contains("68 components"));
-    // six vec3 and one vec2 locations: 60 components, 30720 bytes
-    io.widths = (8..14).map(|l| (l, 3)).chain([(14, 2)]).collect();
+    // six three-channel and one two-channel locations: 60 components, 30720 bytes
+    io.packs = (8..14)
+        .map(|l| (l, pack(&[0, 1, 2])))
+        .chain([(14, pack(&[0, 1]))])
+        .collect();
     s.check_outputs(&io).unwrap();
-    // 18 locations: 76 components, 38912 bytes; twelve vec3: 64, exactly 32768 bytes
+    // 18 locations: 76 components, 38912 bytes; twelve three-channel: 64, exactly 32768 bytes
     io.params = (0..18u8).map(|n| (n, u32::from(n))).collect();
-    io.widths.clear();
+    io.packs.clear();
     assert!(s.check_outputs(&io).unwrap_err().contains("76 components"));
-    io.widths = (0..12).map(|l| (l, 3)).collect();
+    io.packs = (0..12).map(|l| (l, pack(&[0, 1, 2]))).collect();
+    s.check_outputs(&io).unwrap();
+    // disjoint channels count as the channels alone: twelve single-channel locations
+    io.packs = (0..18).map(|l| (l, pack(&[3]))).collect();
+    // 4 + 18 = 22 components
     s.check_outputs(&io).unwrap();
     // one clip distance output adds four components, not eight
     io.clip = true;
     io.clip_outputs = 1;
     io.params = (0..14u8).map(|n| (n, u32::from(n))).collect();
-    io.widths.clear();
-    // 4 + 56 + 4 = 64
+    io.packs = (0..12).map(|l| (l, pack(&[0, 1, 2]))).collect();
+    // 4 + 36 + 8 + 4 = 52
     s.check_outputs(&io).unwrap();
     io.clip_outputs = 2;
+    io.packs.clear();
+    // 4 + 56 + 8 = 68
     assert!(s.check_outputs(&io).unwrap_err().contains("68 components"));
 }
