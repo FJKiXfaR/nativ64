@@ -180,6 +180,10 @@ impl Worker {
                             }
                         };
                         let permit = CompileBudget::acquire(job.work.size());
+                        // the owner left while this thread waited for the budget
+                        if halt.load(Ordering::Acquire) {
+                            return;
+                        }
                         let t0 = Instant::now();
                         let made = compile_slow(&job);
                         drop(permit);
@@ -249,15 +253,29 @@ impl Work {
 /// (`NATIV64_COMPILE_WORDS`): the driver's compiler holds many times a module's size in host
 /// memory, and the world's first frames queue hundreds of large modules that, on all the
 /// threads at once, took the process past its RAM budget. A module bigger than the budget
-/// runs alone.
-struct CompileBudget;
+/// runs alone. Permits are granted in arrival order, so a big module waiting for the others
+/// to end is not overtaken by a stream of small ones.
+struct CompileBudget {
+    /// Words in flight.
+    inflight: usize,
+    /// The next ticket to hand out and the one served next.
+    next: u64,
+    serving: u64,
+}
 
 struct Permit(usize);
 
 impl CompileBudget {
-    fn state() -> &'static (Mutex<usize>, Condvar) {
-        static S: std::sync::OnceLock<(Mutex<usize>, Condvar)> = std::sync::OnceLock::new();
-        S.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    fn state() -> &'static (Mutex<CompileBudget>, Condvar) {
+        static S: std::sync::OnceLock<(Mutex<CompileBudget>, Condvar)> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            let budget = CompileBudget {
+                inflight: 0,
+                next: 0,
+                serving: 0,
+            };
+            (Mutex::new(budget), Condvar::new())
+        })
     }
 
     fn limit() -> usize {
@@ -265,18 +283,28 @@ impl CompileBudget {
         *L.get_or_init(|| {
             std::env::var("NATIV64_COMPILE_WORDS")
                 .ok()
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(512 * 1024)
         })
     }
 
+    /// Whether `words` more may start now, `inflight` being in flight (always when none is).
+    fn fits(inflight: usize, words: usize, limit: usize) -> bool {
+        inflight == 0 || inflight.saturating_add(words) <= limit
+    }
+
     fn acquire(words: usize) -> Permit {
         let (lock, wake) = Self::state();
-        let mut inflight = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *inflight != 0 && *inflight + words > Self::limit() {
-            inflight = wake.wait(inflight).unwrap_or_else(|e| e.into_inner());
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = g.next;
+        g.next += 1;
+        while g.serving != ticket || !Self::fits(g.inflight, words, Self::limit()) {
+            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        *inflight += words;
+        g.serving += 1;
+        g.inflight += words;
+        // the next ticket may fit too
+        wake.notify_all();
         Permit(words)
     }
 }
@@ -284,7 +312,7 @@ impl CompileBudget {
 impl Drop for Permit {
     fn drop(&mut self) {
         let (lock, wake) = CompileBudget::state();
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).inflight -= self.0;
         wake.notify_all();
     }
 }
@@ -2286,6 +2314,14 @@ mod size_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_module_over_the_budget_runs_alone_and_the_others_fit() {
+        assert!(super::CompileBudget::fits(0, 4 << 20, 512 * 1024));
+        assert!(super::CompileBudget::fits(100, 1000, 2000));
+        assert!(!super::CompileBudget::fits(1500, 1000, 2000));
+        assert!(!super::CompileBudget::fits(1, usize::MAX, 2000));
+    }
+
     use super::constant_bias;
     use std::sync::atomic::Ordering;
 
