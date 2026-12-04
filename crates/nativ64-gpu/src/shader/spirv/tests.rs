@@ -13932,3 +13932,60 @@ fn nested_runaway_loops_share_one_trip_limit() {
     assert_eq!(got[at(Reg::S(2))], super::emit::LOOP_LIMIT);
     assert_eq!(got[at(Reg::S(4))], 0);
 }
+
+#[test]
+fn dynamic_writelane_in_whole_wave_sections_has_a_precise_refusal() {
+    for wave64 in [false, true] {
+        for spill_before in [false, true] {
+            let mut lines = Vec::new();
+            if spill_before {
+                lines.push("v_writelane_b32 v8, s0, 5");
+            }
+            lines.extend(if wave64 {
+                vec![
+                    "[w64] s_or_saveexec_b64 s[10:11], -1",
+                    "[w64] v_writelane_b32 v8, s0, s5",
+                    "[w64] s_mov_b64 exec, s[10:11]",
+                    "[w64] v_readlane_b32 s2, v8, 5",
+                ]
+            } else {
+                vec![
+                    "s_or_saveexec_b32 s4, -1",
+                    "v_writelane_b32 v8, s0, s5",
+                    "s_mov_b32 exec_lo, s4",
+                    "v_readlane_b32 s2, v8, 5",
+                ]
+            });
+            let f = func(&lines);
+            let write = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| {
+                    i.instr.name() == "v_writelane_b32" && matches!(i.srcs[1][0], Src::Val(_))
+                })
+                .unwrap();
+            let masks = crate::shader::structure::type_masks(&f);
+            let refusal = masks
+                .cross_lane
+                .iter()
+                .find(|c| c.at == write.instr.at)
+                .unwrap();
+            assert!(
+                refusal
+                    .name
+                    .contains("v_writelane_b32 (dynamic console-lane writes are not modeled"),
+                "{refusal:?}"
+            );
+            assert!(!masks.lanes.contains_key(&write.instr.at));
+            let error = structure(&f).unwrap_err();
+            let crate::shader::structure::StructError::CrossLane(c) = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(c, *refusal);
+            assert!(c
+                .name
+                .contains("preserving the other VGPR lanes is not proved"));
+        }
+    }
+}

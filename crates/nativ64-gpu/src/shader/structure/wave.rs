@@ -495,6 +495,9 @@ fn section(
                 };
             }
         } else if name.starts_with("v_writelane") {
+            // Even under full EXEC this writes only the selected console lane.
+            // A dynamic index cannot be a spill slot or a lane-local overwrite;
+            // leave it cross-lane until the simulation can preserve every other lane.
             return None;
         } else {
             // a VALU: DPP on source 0, or a combination of lane-crossing values

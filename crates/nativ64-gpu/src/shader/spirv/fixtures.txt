@@ -2238,3 +2238,8 @@ ff02047eaddeefbe	v_mov_b32 v2, 0xbeefdead
 ff02047eefbeadde	v_mov_b32 v2, 0xdeadbeef
 ff02067e5566ff80	v_mov_b32 v3, 0x80ff6655
 ff02067e55667788	v_mov_b32 v3, 0x88776655
+c1258abe	[w64] s_or_saveexec_b64 s[10:11], -1
+020060d7080b0102	[w64] v_readlane_b32 s2, v8, 5
+080061d7000a0002	[w64] v_writelane_b32 v8, s0, s5
+020060d7080b0102	v_readlane_b32 s2, v8, 5
+080061d7000a0002	v_writelane_b32 v8, s0, s5

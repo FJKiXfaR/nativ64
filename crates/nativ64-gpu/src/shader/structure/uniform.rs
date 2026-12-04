@@ -528,6 +528,13 @@ pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.
 pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> {
     let name = i.instr.name();
+    if name == "v_writelane_b32"
+        && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(Src::Const(_)))
+    {
+        return Some(format!(
+            "{name} (dynamic console-lane writes are not modeled; preserving the other VGPR lanes is not proved)"
+        ));
+    }
     if name.starts_with("v_mbcnt") && i.instr.dpp.is_none() {
         let reason = if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
             "modifiers are not supported"
