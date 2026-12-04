@@ -180,6 +180,7 @@ impl VkBackend<'_> {
         if matches!(groups, Groups::Direct(g) if g.contains(&0)) {
             return Ok(());
         }
+        self.twins_for_shaders(d, cb, pd, false, None);
         let bind = vk::PipelineBindPoint::COMPUTE;
         let layout = built.layouts.layout;
         // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); every
@@ -233,7 +234,7 @@ impl VkBackend<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::draw::tests::title_memory;
     use super::super::indirect::tests::{arguments, signature};
     use super::super::pipeline::{COMPUTE_MODULES, TEST_ASYNC_WORDS};
@@ -267,7 +268,7 @@ mod tests {
     ///                vec4(1.0, 0.5, 0.0, 1.0));
     /// }
     /// ```
-    const WRITER: &[u32] = &[
+    pub(in crate::backend::vk) const WRITER: &[u32] = &[
         0x07230203, 0x00010500, 0x0008000b, 0x00000066, 0x00000000, 0x00020011, 0x00000001,
         0x00020011, 0x00000038, 0x00020011, 0x000014b5, 0x00020011, 0x000014b6, 0x00020011,
         0x000014bd, 0x00020011, 0x000014e3, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e,
@@ -484,7 +485,7 @@ mod tests {
 
     /// A compute pipeline object whose translation is `module` (None: the blob is garbage and
     /// the real translator decides).
-    fn compute_pipeline(module: Option<&[u32]>) -> usize {
+    pub(in crate::backend::vk) fn compute_pipeline(module: Option<&[u32]>) -> usize {
         let blob: &'static [u8] = Vec::leak(vec![0u8; 16]);
         let mut desc = [0u8; 24];
         desc[8..16].copy_from_slice(&(blob.as_ptr() as u64).to_le_bytes());
@@ -512,7 +513,12 @@ mod tests {
 
     /// The commands of a dispatch of two groups: the output buffer `out` (root parameter 0),
     /// the registry index of the storage image (parameter 1), the table that holds its view.
-    fn dispatch(pipe: usize, out: u64, index: u32, table: u64) -> Vec<Command> {
+    pub(in crate::backend::vk) fn dispatch(
+        pipe: usize,
+        out: u64,
+        index: u32,
+        table: u64,
+    ) -> Vec<Command> {
         vec![
             Command::SetPipeline { pipeline: pipe },
             Command::RootView {

@@ -2330,6 +2330,12 @@ it says otherwise.
      subresource, then a global barrier; the image stays in `GENERAL`. A format or layout
      `texture/` does not handle (planar, depth planes, MSAA) is refused with a log and the
      view stays empty.
+   * **Unordered access to depth** (`twin.rs`): a depth resource the title also asks
+     unordered access for has no storage view of its own in Vulkan. Once a submission can read
+     one of its views it gets a colour twin of its depth plane (`R32_SFLOAT` or `R16_UNORM`),
+     which the storage descriptors name; the planes are copied through a buffer, into the twin
+     before a draw or dispatch that reaches such a view, back before the depth image is used or
+     sampled. The stencil plane has no twin.
    * **Texture views into `textures[]`** (set 0 binding 0, `bindless.rs`): at the same point
      as buffer records, an SRV (`View::Shader`) of a texture gets a `VkImageView` written at its
      registry index: view type from the description's dimension (2D, 2D array, cube, cube

@@ -146,6 +146,8 @@ pub(super) struct TitleImage {
     pub(super) views: HashMap<super::textures::TexKey, vk::ImageView>,
     /// The image has `STORAGE` usage (unordered access, chunk 10c).
     pub(super) storage: bool,
+    /// The colour image that stands for a depth plane in unordered access (`twin.rs`).
+    pub(super) twin: Option<super::twin::Twin>,
     /// An image at the same address was evicted before this one was made (upload counters).
     pub(super) reborn: bool,
 }
@@ -360,6 +362,7 @@ pub struct VkBackend<'g> {
     no_staging: bool,
     /// The device memory of `images` and `placed`.
     heap: ImageHeap,
+    pub(super) twins: super::twin::Twins,
     pub(super) tex: TexState,
     pub(super) draw: super::draw::DrawState<'g>,
     pub stats: ReplayStats,
@@ -625,6 +628,7 @@ impl<'g> VkBackend<'g> {
             #[cfg(test)]
             budget: None,
             heap: ImageHeap::default(),
+            twins: Default::default(),
             #[cfg(test)]
             trim_budget: None,
         }
@@ -642,6 +646,8 @@ impl<'g> VkBackend<'g> {
         let mut staging = Vec::new();
         let t = super::profile::exec_timer(super::profile::Exec::ReapNs);
         self.reap();
+        // SAFETY: the GPU is idle between submissions.
+        unsafe { self.twins.reap(&self.gpu.device) };
         drop(t);
         // draws and dispatches: each needs a root block, and the resources they read
         let draws = lists
@@ -888,7 +894,11 @@ impl<'g> VkBackend<'g> {
         if let Some(Some(t)) = self.images.get_mut(&res) {
             if t.desc == desc {
                 (t.touched, t.frame) = (submission, frames);
-                return Some(t.img());
+                let img = t.img();
+                if t.twin.is_some() {
+                    self.take_depth(d, cb, res);
+                }
+                return Some(img);
             }
         }
         if let Some(Some(old)) = self.images.remove(&res) {
@@ -1202,16 +1212,34 @@ impl<'g> VkBackend<'g> {
                 watched: Default::default(),
                 views: HashMap::default(),
                 storage,
+                twin: None,
                 reborn: self.evicted_at.remove(&address),
             })
         }
     }
 
     pub(super) fn scratch_bytes(&self) -> u64 {
-        self.sanitizer
-            .as_ref()
-            .and_then(|s| s.as_ref().ok())
-            .map_or(0, |s| s.bytes())
+        self.twins.bytes()
+            + self
+                .sanitizer
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .map_or(0, |s| s.bytes())
+    }
+
+    /// Memory for an image the GPU writes: within the device budget.
+    pub(super) fn allocate_written_memory(
+        &mut self,
+        d: &Device,
+        req: &vk::MemoryRequirements,
+    ) -> Option<ImageMem> {
+        self.allocate_image_memory(d, req, self.hard_budget)
+    }
+
+    /// # Safety
+    /// No image bound to `m` is in use.
+    pub(super) unsafe fn free_image_memory(&mut self, d: &Device, m: ImageMem) {
+        self.heap.free(d, m);
     }
 
     pub(super) fn scratch_budget(&self) -> u64 {
@@ -1410,6 +1438,11 @@ impl<'g> VkBackend<'g> {
     pub(super) unsafe fn destroy(&mut self, t: TitleImage) {
         for v in t.views.values() {
             self.gpu.device.destroy_image_view(*v, None);
+        }
+        if let Some(twin) = t.twin {
+            self.gpu.device.destroy_image(twin.image, None);
+            self.heap.free(&self.gpu.device, twin.memory);
+            self.twins.live = self.twins.live.saturating_sub(1);
         }
         self.gpu.device.destroy_image(t.image, None);
         self.image_live = self.image_live.saturating_sub(t.size);
@@ -2415,6 +2448,7 @@ impl Drop for VkBackend<'_> {
                     self.destroy(t);
                 }
             }
+            self.twins.destroy(&self.gpu.device);
             self.heap.destroy(&self.gpu.device);
             if let Some(t) = self.times.take() {
                 t.destroy(&self.gpu.device);

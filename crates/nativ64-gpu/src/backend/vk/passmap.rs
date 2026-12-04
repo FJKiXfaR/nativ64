@@ -759,6 +759,13 @@ impl VkBackend<'_> {
             Place::Image { key, mip, layer } => (key, mip, layer),
         };
         let name = self.pm.name(key);
+        if let ImageKey::Resource(r) = key {
+            // what was written through an unordered access view of a depth plane
+            if self.depth_behind(r) {
+                self.end_rendering(d, cb);
+                self.update_depth(d, cb, r);
+            }
+        }
         let found = match key {
             ImageKey::Resource(r) => self.images.get(&r),
             ImageKey::Placed(k) => self.placed.get(&k),

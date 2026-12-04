@@ -183,7 +183,7 @@ fn reads_of(ptr: usize, cache: &mut HashMap<u64, HeapReads>) -> HeapReads {
 }
 
 /// The view heaps among `heaps` (objects the list recorded).
-fn heaps_of(heaps: &[usize]) -> Vec<Heap> {
+pub(super) fn heaps_of(heaps: &[usize]) -> Vec<Heap> {
     let mut v = Vec::new();
     for &h in heaps {
         if h == 0 {

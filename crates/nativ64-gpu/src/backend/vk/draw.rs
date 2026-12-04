@@ -84,6 +84,10 @@ pub(super) struct ListState {
     pub(super) root: RootArgs,
     /// The arguments of the compute root signature (dispatches).
     pub(super) croot: RootArgs,
+    /// The root signatures (graphics, compute) and the view heaps bound, for what a draw or
+    /// dispatch reaches (`twin.rs`).
+    pub(super) signatures: [usize; 2],
+    pub(super) heaps: Vec<super::residency::Heap>,
 }
 
 impl Default for ListState {
@@ -101,6 +105,8 @@ impl Default for ListState {
             depth: None,
             root: RootArgs::default(),
             croot: super::compute::new_args(),
+            signatures: [0; 2],
+            heaps: Vec::new(),
         }
     }
 }
@@ -152,6 +158,13 @@ impl ListState {
                 self.depth = *depth_view;
             }
             _ => {
+                match c {
+                    Command::RootSignature { compute, signature } => {
+                        self.signatures[usize::from(*compute)] = *signature;
+                    }
+                    Command::Heaps(h) => self.heaps = super::residency::heaps_of(h),
+                    _ => {}
+                }
                 self.root.apply(c);
                 self.croot.apply(c);
             }
@@ -739,7 +752,7 @@ impl<'g> VkBackend<'g> {
         let Some((desc, _)) = (unsafe { crate::d3d12::resource::info_of(res as *mut _) }) else {
             return false;
         };
-        self.image_desc(res) == Some(desc)
+        self.image_desc(res) == Some(desc) && !self.depth_behind(res)
     }
 
     /// Records a `Draw` or `DrawIndexed`.
@@ -1181,6 +1194,7 @@ impl<'g> VkBackend<'g> {
         if self.skipped_by_filter() {
             return Ok(());
         }
+        self.twins_for_shaders(d, cb, pd, true, depth_view.map(|v| v.resource));
 
         // Rendering.
         let want = Open {
@@ -1452,6 +1466,18 @@ pub(super) mod tests {
         input: Option<u32>,
         depth: bool,
     ) -> Vec<u8> {
+        // test LESS against D32_FLOAT
+        stream_depth(vs, ps, input, depth.then_some((2, 40)))
+    }
+
+    /// As [`stream`], `depth` being the comparison function (`D3D12_COMPARISON_FUNC`) and the
+    /// format of the depth target.
+    pub(in crate::backend::vk) fn stream_depth(
+        vs: &[u8],
+        ps: &[u8],
+        input: Option<u32>,
+        depth: Option<(u32, u32)>,
+    ) -> Vec<u8> {
         let mut s = Vec::new();
         let mut sub = |kind: u32, len: usize| {
             let at = s.len();
@@ -1474,10 +1500,10 @@ pub(super) mod tests {
         puts.push((at + 8, 1u32.to_le_bytes().to_vec())); // cull none
         puts.push((at + 28, 1u32.to_le_bytes().to_vec())); // depth clip
         let at = sub(11, 56);
-        if depth {
+        if let Some((func, _)) = depth {
             puts.push((at + 4, 1u32.to_le_bytes().to_vec())); // test on
             puts.push((at + 8, 1u32.to_le_bytes().to_vec())); // write all
-            puts.push((at + 12, 2u32.to_le_bytes().to_vec())); // LESS
+            puts.push((at + 12, func.to_le_bytes().to_vec()));
         }
         if let Some(format) = input {
             let el: &'static mut [u8; 32] = Box::leak(Box::new([0u8; 32]));
@@ -1492,9 +1518,9 @@ pub(super) mod tests {
         let at = sub(15, 40);
         puts.push((at + 4, 28u32.to_le_bytes().to_vec()));
         puts.push((at + 36, 1u32.to_le_bytes().to_vec()));
-        if depth {
+        if let Some((_, format)) = depth {
             let at = sub(16, 8);
-            puts.push((at + 4, 40u32.to_le_bytes().to_vec())); // D32_FLOAT
+            puts.push((at + 4, format.to_le_bytes().to_vec()));
         }
         for (at, b) in puts {
             s[at..at + b.len()].copy_from_slice(&b);
@@ -1516,6 +1542,23 @@ pub(super) mod tests {
     ) -> usize {
         let (vs, ps): (&'static [u8], &'static [u8]) = (Vec::leak(vs), Vec::leak(ps));
         let s = Vec::leak(stream(vs, ps, input, depth));
+        let desc = [s.len(), s.as_ptr() as usize];
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a valid stream and out pointer.
+        let hr = unsafe { create_stream(std::ptr::null_mut(), &desc, &PIPELINE_IIDS[0], &mut out) };
+        assert_eq!(hr, 0);
+        out as usize
+    }
+
+    /// As [`pipeline`], testing `func` against a depth target of DXGI `format`.
+    pub(in crate::backend::vk) fn pipeline_depth(
+        vs: Vec<u8>,
+        ps: Vec<u8>,
+        func: u32,
+        format: u32,
+    ) -> usize {
+        let (vs, ps): (&'static [u8], &'static [u8]) = (Vec::leak(vs), Vec::leak(ps));
+        let s = Vec::leak(stream_depth(vs, ps, None, Some((func, format))));
         let desc = [s.len(), s.as_ptr() as usize];
         let mut out = std::ptr::null_mut();
         // SAFETY: a valid stream and out pointer.

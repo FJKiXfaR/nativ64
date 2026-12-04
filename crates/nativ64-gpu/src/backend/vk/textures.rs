@@ -41,7 +41,9 @@
 //! the image changes). Binding 0 holds the hole at such an index. The resource of a storage
 //! entry a dispatch can read is made resident like a texture, then marked GPU-owned: its host
 //! memory is never uploaded again. A storage view is one mip of the image, in the view's
-//! format (an sRGB one takes its UNORM twin), when that format supports storage images.
+//! format (an sRGB one takes its UNORM twin), when that format supports storage images. A
+//! depth image has no storage view of its own: those of its depth plane name its colour twin
+//! (`twin.rs`).
 //!
 //! Copies from a host-owned image upload it first (`host_to_image`).
 //!
@@ -187,6 +189,24 @@ const NEUTRAL: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 const FRAME_SUBMISSIONS: u64 = 256;
 
 impl TexState {
+    /// The resources that the views of registry `indices` read (shader resource views) and
+    /// have unordered access to, once each.
+    pub(super) fn views_of_resources(&self, indices: &HashSet<u32>) -> (Vec<usize>, Vec<usize>) {
+        let (mut sampled, mut unordered) = (Vec::new(), Vec::new());
+        for &i in indices {
+            match self.entries.get(i as usize) {
+                Some(Entry::Texture { res, .. }) => sampled.push(*res),
+                Some(Entry::Storage { res, .. }) => unordered.push(*res),
+                _ => {}
+            }
+        }
+        for v in [&mut sampled, &mut unordered] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        (sampled, unordered)
+    }
+
     /// Entries classified so far (one per registry index seen).
     pub(super) fn entries_len(&self) -> usize {
         self.entries.len()
@@ -501,7 +521,12 @@ fn storage_view_of_format(
     desc: Option<[u32; 10]>,
     wide: bool,
 ) -> Option<vk::ImageView> {
-    if !t.storage {
+    let twin = t.twin.as_ref().map(|w| (w.image, w.format));
+    if twin.is_none() && super::twin::wants_twin(t.info.aspect, t.desc.flags) {
+        // made once a submission can read the view (`VkBackend::ensure_twin`)
+        return None;
+    }
+    if !t.storage && twin.is_none() {
         let reason = if t.desc.flags & super::format::FLAG_UNORDERED == 0 {
             "the resource does not allow unordered access"
         } else if t.info.aspect != vk::ImageAspectFlags::COLOR {
@@ -555,7 +580,20 @@ fn storage_view_of_format(
         ));
         return None;
     }
-    if t.info.aspect != vk::ImageAspectFlags::COLOR {
+    if t.info.aspect != vk::ImageAspectFlags::COLOR && twin.is_none() {
+        return None;
+    }
+    // the twin stands for the depth plane alone
+    let plane = match desc {
+        Some(w) if w[1] == 4 => w[3],
+        Some(w) if w[1] == 5 => w[5],
+        _ => 0,
+    };
+    if twin.is_some() && plane != 0 {
+        log_once(format!(
+            "no unordered access to plane {plane} of {:?}",
+            t.desc
+        ));
         return None;
     }
     let dxgi = match dxgi {
@@ -570,6 +608,7 @@ fn storage_view_of_format(
     };
     // images are MUTABLE_FORMAT: an sRGB view takes its UNORM twin (no storage in sRGB)
     let format = match dxgi {
+        0 if twin.is_some() => twin.map_or(t.info.format, |w| w.1),
         0 => match super::pipeline::srgb_twin(t.desc.format).filter(|_| {
             matches!(
                 t.info.format,
@@ -597,6 +636,16 @@ fn storage_view_of_format(
     };
     if super::format::is_integer(format) && !(wide && format == vk::Format::R32G32_UINT) {
         log_once("an integer storage view needs an integer shader image type".into());
+        return None;
+    }
+    if twin.is_some() && wide {
+        return None;
+    }
+    if twin.is_some_and(|w| w.1 != format) {
+        log_once(format!(
+            "no {format:?} unordered access view of the depth plane of {:?}",
+            t.desc
+        ));
         return None;
     }
     let format = if wide {
@@ -632,7 +681,7 @@ fn storage_view_of_format(
     let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
     let ci = vk::ImageViewCreateInfo::default()
         .push_next(&mut usage)
-        .image(t.image)
+        .image(twin.map_or(t.image, |w| w.0))
         .view_type(ty)
         .format(format)
         .subresource_range(vk::ImageSubresourceRange {
@@ -866,6 +915,11 @@ impl<'g> VkBackend<'g> {
     fn host_upload(&mut self, d: &Device, cb: vk::CommandBuffer, res: usize) -> bool {
         // a view of a resource the title released stays in the registry
         profile::count(Count::Visited, 1);
+        // a depth image with a twin is the GPU's: nothing to upload, and taking it here would
+        // copy its planes in every submission
+        if self.has_twin(res) {
+            return false;
+        }
         let ti = profile::start();
         let ready = info_of_checked(res as *mut _).is_some() && self.image(d, cb, res).is_some();
         profile::stop(Phase::Image, ti);
@@ -1606,6 +1660,7 @@ impl<'g> VkBackend<'g> {
         storage.dedup();
         for res in storage {
             self.own(res);
+            self.ensure_twin(d, cb, res);
         }
         {
             let _t = profile::exec_timer(Exec::EvictNs);
@@ -1805,7 +1860,7 @@ impl<'g> VkBackend<'g> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::draw::tests::{
         clear, draw, floats, pipeline, pixel, state, title_memory, TRIANGLE,
     };
@@ -1954,7 +2009,7 @@ mod tests {
     }
 
     /// Registers a view at `slot`.
-    fn srv(res: usize, view: Option<[u32; 10]>, slot: u64) {
+    pub(in crate::backend::vk) fn srv(res: usize, view: Option<[u32; 10]>, slot: u64) {
         let p = view.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         // SAFETY: a live resource, a valid description or NULL, and a slot in title memory.
         unsafe { create_shader_resource_view(std::ptr::null_mut(), res as *mut _, p.cast(), slot) };
@@ -1985,7 +2040,11 @@ mod tests {
     }
 
     /// The commands of one draw of the full-screen triangle with `table` as root parameter 1.
-    fn textured_draw(pipe: usize, target: u64, table: u64) -> Vec<Command> {
+    pub(in crate::backend::vk) fn textured_draw(
+        pipe: usize,
+        target: u64,
+        table: u64,
+    ) -> Vec<Command> {
         let verts = title_memory(&floats(&TRIANGLE));
         let mut l = state(pipe, target);
         l.extend([
@@ -2007,7 +2066,7 @@ mod tests {
 
     const SAMPLING: fn() -> Vec<u8> = stage::draw_ps_sampling_a_texture;
 
-    fn sampling_pipeline(ps: Vec<u8>) -> usize {
+    pub(in crate::backend::vk) fn sampling_pipeline(ps: Vec<u8>) -> usize {
         pipeline(stage::draw_vs_pulling_from_a_root_buffer(), ps, None)
     }
 
