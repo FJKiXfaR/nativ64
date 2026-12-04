@@ -984,8 +984,7 @@ rotates inside each group of 32, preserving the bits selected by offset[4:0]; di
 is bit 10 and amount is bits 9:5. `0xe000..0xffff` is FFT mode. Higher unused bits in
 these modes do not select a quad permutation (AMD RDNA2 ISA, §12.13.1). Rotations
 follow the pseudocode rather than the contradictory mask=1 worked examples, supported
-by [published RDNA2 measurements](https://github.com/Marvisak/VIctory/pull/606#issuecomment-7123795961)
-(facts only, no reference implementation copied).
+by published RDNA2 hardware measurements.
 
 New non-quad swizzles require subgroups of at least 32 and converged per-lane flow.
 Quad-local swizzles retain their support under per-lane flow, including at a branch's
@@ -2032,9 +2031,8 @@ it says otherwise.
    using the descriptor's unified or legacy data/numeric format for MUBUF and the
    instruction's format for MTBUF. Float, normalized and integer values are converted
    and saturated to the component width; normalized stores round to nearest even.
-   MUBUF stores apply the component-swap rules measured on desktop RDNA2 (facts only:
-   [AnyPS5, StoreTexel](https://github.com/boykopovar/AnyPS5/blob/c8b83bac8b/docs/dev/debt/shader.md),
-   not measured here on gfx1013). MTBUF accesses use identity selectors. Aligned dword
+   MUBUF stores apply the component-swap rules measured on desktop RDNA2 (published
+   desktop measurements, not measured here on gfx1013). MTBUF accesses use identity selectors. Aligned dword
    stores use the existing device-address path; subword and 10:10:10:2 writes use a
    relaxed device-scope compare-exchange loop to preserve neighboring components even
    when different invocations update the same dword. Bounds and EXEC guard each write.

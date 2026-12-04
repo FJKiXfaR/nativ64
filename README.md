@@ -186,15 +186,7 @@ The crates are listed under [Architecture](#architecture).
 
 Other projects run Xbox Series (GDK) titles on a PC. They target Windows and translate
 the console's graphics to the host's Direct3D 12; nativ64 targets Linux, with its own
-host APIs and a Vulkan path, and is meant to sit under any of them.
-
-| Project | Host | Approach | License |
-|---|---|---|---|
-| [XCL](https://github.com/xcl-dev/xcl) | Windows | Compatibility layer in the spirit of Wine/Proton: own console libraries, RDNA2 shaders recompiled through HLSL to DXIL | GPL-2.0 |
-| **nativ64** | **Linux** | Windows host APIs rewritten natively, a PE loader, Xbox Direct3D 12 on Vulkan (in progress) | MIT OR Apache-2.0 |
-
-nativ64 contains no code from these projects; they are read as references for how the
-console's interfaces behave.
+host APIs and a Vulkan path. nativ64 contains no code from any other project.
 
 ## Official repository, forks and legal
 
