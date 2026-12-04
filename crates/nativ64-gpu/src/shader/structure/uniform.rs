@@ -1734,6 +1734,9 @@ fn inst_uniform(
 /// (the VGPR the instruction writes with it, `uni`) is the same over a domain holding `e`.
 /// A lane outside that domain writes no carry of its own, but `e` has none. A carry-in is
 /// one of those operands: the sum's own check (`inst_uniform`) followed it already.
+/// This is a structural operand proof, not an inference from equal sum values:
+/// `inst_uniform` has no value-equality shortcuts, and carry-producing ALU instructions
+/// cannot be reduction `WaveOut`s (the other uniform-result rule).
 fn carry_uniform_over(
     f: &Func,
     m: &Masks,

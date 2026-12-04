@@ -692,7 +692,9 @@ the pixel `v_readfirstlane` refusals ("unproved WQM state") away.
 - Uniform carries (`carry_uniform_over`): the carry or borrow mask of a vector add or
   subtract (`v_add_co`, `v_sub_co`, `v_subrev_co`, their `_co_ci` forms) is the same in every
   lane of an EXEC its sum is uniform over: each lane's bit comes from the sum's own operands,
-  a carry-in included. A 64-bit address built from uniform halves (`v_add_co` then
+  a carry-in included. `inst_uniform` proves each operand uniform; it has no shortcut
+  from equal result values, and carry-producing operations cannot be reduction `WaveOut`s.
+  A 64-bit address built from uniform halves (`v_add_co` then
   `v_add_co_ci` on VCC) is thus uniform, and its `v_readfirstlane` a `Copy`.
 - One-lane EXEC (`lone_lane_copy`, in `promote_uniform_first_lanes`): when a compute launch
   has a single axis of extent above 1, an EXEC narrowed from `v_cmp(x)_eq_{u32,i32}` of that

@@ -654,3 +654,38 @@ fn a_branch_on_a_lone_copy_inside_its_skipped_region_keeps_it_a_copy() {
     // without it (s_nop) every invocation tests a read that may have had no lane
     assert_eq!(run(&with(0xbf800000)), LaneUse::FirstLane);
 }
+
+#[test]
+fn a_third_varying_axis_keeps_a_flattened_id_read_first_lane() {
+    // (y << 4) + x, then mark the matching thread with -1 and read under that flag.
+    let words = [
+        0xd7460002, 0x04010901, 0x7e000280, 0xbe80047e, 0x7da40480, 0xbf880001, 0x7e0002c1,
+        0xbefe0400, 0x7da400c1, 0xbf880004, 0xd8d80000, 0x05000003, 0x7e1c0505, 0x7e0c020e,
+        0xbf810000,
+    ];
+    assert_eq!(
+        lane_after_promotion_in(&words, 0x30, vec![(0, 15), (1, 15)], [16, 16, 1]),
+        LaneUse::Copy
+    );
+    // The same x/y pair names one thread in each z slice.
+    assert_eq!(
+        lane_after_promotion_in(&words, 0x30, vec![(0, 15), (1, 15), (2, 1)], [16, 16, 2]),
+        LaneUse::FirstLane
+    );
+}
+
+#[test]
+fn another_derived_id_keeps_a_read_first_lane() {
+    // v_add_nc_u32 v2, v1, v1; v_cmp_eq_u32 vcc, 0, v2;
+    // s_and_saveexec_b64 s[0:1], vcc; ds_read_b32 v5, v3;
+    // v_readfirstlane_b32 s14, v5 (+0x14); v_mov v6, s14; restore EXEC; end.
+    // 2*y still identifies every x of the matching row, not a single thread.
+    let words = [
+        0x4a040301, 0x7d840480, 0xbe80246a, 0xd8d80000, 0x05000003, 0x7e1c0505, 0x7e0c020e,
+        0xbefe0400, 0xbf810000,
+    ];
+    assert_eq!(
+        lane_after_promotion_in(&words, 0x14, vec![(0, 15), (1, 15)], [16, 16, 1]),
+        LaneUse::FirstLane
+    );
+}
