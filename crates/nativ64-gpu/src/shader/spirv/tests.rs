@@ -11958,7 +11958,7 @@ pub(crate) mod stage {
                 .any(|(op, o)| *op == 16 && o[1] == m && o[2..] == *args)
         };
         assert!(mode(17, &[128, 1, 1])); // LocalSize
-        assert!(mode(26, &[64])); // OutputVertices
+        assert!(mode(26, &[3])); // OutputVertices: the 3 vertices m0 requests, below the 64 declared
         assert!(mode(5270, &[64])); // OutputPrimitivesEXT
         assert!(mode(5298, &[])); // OutputTrianglesEXT
         assert_eq!(count_op(w, OP_SET_MESH_OUTPUTS), 1);
@@ -11976,7 +11976,7 @@ pub(crate) mod stage {
 
     #[test]
     fn mesh_output_counts_are_the_declared_maxima_unless_the_host_asks_for_m0() {
-        // m0 asks for 3 vertices and 1 primitive; the record declares 64 and 64
+        // m0 asks for 3 vertices and 1 primitive; the record declares 64 and 64, and the vertex maximum drops to the 3 m0 requests
         let p = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
         let counts = |host: super::super::Host| {
             let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
@@ -11997,7 +11997,7 @@ pub(crate) mod stage {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(counts(super::super::Host::default()), [Some(64), Some(64)]);
+        assert_eq!(counts(super::super::Host::default()), [Some(3), Some(64)]); // vertices bounded by the m0 constant
         let m0 = super::super::Host {
             mesh_alloc_counts: true,
             ..super::super::Host::default()

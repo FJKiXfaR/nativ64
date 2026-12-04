@@ -532,6 +532,32 @@ fn mesh_group_limits_check_each_dimension_and_total_without_overflow() {
 }
 
 #[test]
+fn declared_vertices_drop_to_the_constant_the_allocation_requests() {
+    use crate::shader::{
+        io::{self, StageIo},
+        parse,
+    };
+    let vertices = |shape: Shape| {
+        let parsed = parse(&mesh_blob_shaped(false, &shape)).unwrap();
+        let Some(StageIo::Mesh(io)) = io::stage_io(&parsed, &[], None) else {
+            unreachable!()
+        };
+        io.max_vertices
+    };
+    // a request for 6 of 100 declared vertices lowers the declaration to 6
+    let shape = |m0, vertices| Shape {
+        vertices,
+        m0,
+        ..Shape::default()
+    };
+    assert_eq!(vertices(shape(0x1006, 100)), 6);
+    // a request above the declaration, or none, keeps the declaration
+    assert_eq!(vertices(shape(0x1064, 100)), 100);
+    assert_eq!(vertices(shape(0x1100, 100)), 100);
+    assert_eq!(vertices(shape(0, 100)), 100);
+}
+
+#[test]
 fn mesh_output_and_workgroup_limits_refuse_unsupported_shapes() {
     use crate::shader::{
         io::{self, StageIo},

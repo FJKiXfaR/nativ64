@@ -764,7 +764,47 @@ fn used_rows(rec: &Record, first: u16) -> Vec<CsUsed> {
         .collect()
 }
 
-fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
+/// The declared vertex maximum, lowered to the most the program can allocate when every write
+/// to `m0` in its code is a constant (`s_mov_b32 m0, imm`; the allocation request reads the
+/// vertex count from `m0` bits 0..12). A smaller `OutputVertices` shrinks the output memory
+/// the driver reserves per group. Any other write to `m0`, an undecodable instruction or a bound
+/// of zero keeps the declared maximum.
+fn bounded_vertices(p: &ParsedShader, rec: &Record, declared: u32) -> u32 {
+    const M0: u16 = 124;
+    let code = p.native.code(rec);
+    let (mut at, mut most) = (gfx10::ENTRY, 0u32);
+    while at < code.len() {
+        let Ok(i) = gfx10::decode_wave(code, at, rec.wave32()) else {
+            return declared;
+        };
+        at += i.len.max(4);
+        if !matches!(
+            i.operands.first(),
+            Some(gfx10::Operand::Reg { code: M0, .. })
+        ) {
+            continue;
+        }
+        let value = match (i.name(), i.operands.get(1)) {
+            ("s_mov_b32", Some(gfx10::Operand::Literal(v))) => *v,
+            (
+                "s_mov_b32",
+                Some(gfx10::Operand::Reg {
+                    code: c @ 128..=192,
+                    ..
+                }),
+            ) => u32::from(*c - 128),
+            _ => return declared,
+        };
+        most = most.max(value & 0xfff);
+    }
+    if most == 0 {
+        declared
+    } else {
+        declared.min(most)
+    }
+}
+
+fn mesh_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
     let StageData::Mesh(d) = &rec.data else {
         return None;
     };
@@ -776,7 +816,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
             .collect(),
         whole_heap: whole_heap(rec),
         group_lanes: u32::from(d.group_lanes),
-        max_vertices: u32::from(d.max_vertices),
+        max_vertices: bounded_vertices(p, rec, u32::from(d.max_vertices)),
         max_primitives: u32::from(d.max_primitives),
         topology: d.topology,
         params: param_locations(&d.outputs, link),
@@ -798,7 +838,7 @@ pub fn stage_io(p: &ParsedShader, targets: &[u32], link: Option<&Link>) -> Optio
         StageData::Vertex(_) => vs_io(p, rec, link).map(StageIo::Vertex),
         StageData::Pixel(_) => ps_io(rec, targets, link).map(StageIo::Pixel),
         StageData::Compute(_) => cs_io(rec).map(StageIo::Compute),
-        StageData::Mesh(_) => mesh_io(rec, link).map(StageIo::Mesh),
+        StageData::Mesh(_) => mesh_io(p, rec, link).map(StageIo::Mesh),
     }
 }
 
@@ -1474,13 +1514,19 @@ mod pack_tests {
                 assert_eq!(slot.is_some(), want, "location {loc} channel {c}");
                 if let Some((at, comp)) = *slot {
                     assert!(comp < 4);
-                    assert!(packs.contains_key(&at), "slot numbers are narrowed locations");
+                    assert!(
+                        packs.contains_key(&at),
+                        "slot numbers are narrowed locations"
+                    );
                     assert!(used.insert((at, comp)), "no two channels share a component");
                     channels += 1;
                 }
             }
         }
         assert_eq!(channels, 24);
-        assert_eq!(used.iter().map(|&(l, _)| l).collect::<BTreeSet<_>>().len(), 6);
+        assert_eq!(
+            used.iter().map(|&(l, _)| l).collect::<BTreeSet<_>>().len(),
+            6
+        );
     }
 }
