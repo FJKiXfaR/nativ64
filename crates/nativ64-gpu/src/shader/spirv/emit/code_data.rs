@@ -91,7 +91,9 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
 }
 
 /// The bounds of a loop counter, when `v` is a phi on a cycle (`None` when it is on none).
-/// The cycle's values are phis, `s_mov_b32` copies and `+1` adds (`s_add_i32`/`s_add_u32`);
+/// The cycle's values are phis, `s_mov_b32` copies and `+d` adds (`s_add_i32`/`s_add_u32`, one
+/// constant `d`; for `d > 1` the only outside input is one constant `c` with `n - c` a multiple
+/// of `d`);
 /// whatever else feeds them is bounded on its own. A copy or phi may read an add only past a
 /// `s_cmp_eq_u32`/`s_cmp_lg_u32` of that add against a constant `n`, on the branch side where
 /// they differ (a phi on that edge, a copy in a block whose only predecessor branches so), the
@@ -100,7 +102,7 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
 /// an add exceeds the copies by one, and the only value it can exceed `n - 1` with is `n`, which
 /// the guard keeps from them.
 fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
-    let add_of = |x: Val| -> Option<Src> {
+    let add_of = |x: Val| -> Option<(Src, u32)> {
         let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
             return None;
         };
@@ -109,7 +111,7 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
             return None;
         }
         match (*i.srcs.first()?.first()?, *i.srcs.get(1)?.first()?) {
-            (Src::Const(1), y) | (y, Src::Const(1)) => Some(y),
+            (Src::Const(d @ 1..=0xffff), y) | (y, Src::Const(d @ 1..=0xffff)) => Some((y, d)),
             _ => None,
         }
     };
@@ -168,6 +170,7 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
     let mut leaves = Vec::new();
     let mut limit: Option<u32> = None;
     let mut adds = false;
+    let mut step: Option<u32> = None;
     let mut k = 0;
     while let Some(&x) = nodes.get(k) {
         k += 1;
@@ -190,7 +193,12 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
             vec![(s, edge)]
         } else {
             adds = true;
-            vec![(add_of(x)?, None)]
+            let (src, d) = add_of(x)?;
+            if step.is_some_and(|t| t != d) {
+                return Some(None);
+            }
+            step = Some(d);
+            vec![(src, None)]
         };
         for (s, edge) in ins {
             let Src::Val(y) = s else {
@@ -232,9 +240,12 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
     let Some((lo, hi)) = range else {
         return Some(None);
     };
-    Some(match (adds, limit) {
-        (false, _) => Some((lo, hi)),
-        (true, Some(n)) if hi < n => Some((lo, n - 1)),
+    Some(match (adds, limit, step) {
+        (false, _, _) => Some((lo, hi)),
+        (true, Some(n), Some(1)) if hi < n => Some((lo, n - 1)),
+        // a larger step cannot skip the guard's `n` when it starts from one constant `c < n` and
+        // `n - c` is a multiple of the step: the values are `c + j * d`, below `n` until `n`
+        (true, Some(n), Some(d)) if lo == hi && hi < n && (n - lo) % d == 0 => Some((lo, n - d)),
         _ => None,
     })
 }

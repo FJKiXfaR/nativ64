@@ -1364,6 +1364,12 @@ const PC_COUNTED_LOOP: [&str; 13] = [
     "[w64] s_branch 1",
 ];
 
+fn edit_step(d: u32) -> Vec<&'static str> {
+    let mut lines = PC_COUNTED_LOOP[..12].to_vec();
+    lines[9] = Box::leak(format!("[w64] s_add_i32 s9, s9, {d}").into_boxed_str());
+    lines
+}
+
 #[test]
 fn pc_relative_counted_loops_read_their_table() {
     let rotated = [
@@ -1385,6 +1391,17 @@ fn pc_relative_counted_loops_read_their_table() {
         let want = [((Reg::S(4), false), 6)].into();
         on_gpu(&runner(&p), &p, &[], &[(Reg::S(8), 0)], &want);
     }
+    // a step of 2 from 0 meets the limit 4 exactly: it reads words 0 and 2
+    let f = pc_func(&edit_step(2), &[], 4);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 0)],
+        &[((Reg::S(4), false), 2)].into(),
+    );
     let edit = |k: usize, line: &'static str| {
         let mut lines = PC_COUNTED_LOOP[..12].to_vec();
         lines[k] = line;
@@ -1395,8 +1412,17 @@ fn pc_relative_counted_loops_read_their_table() {
         (PC_COUNTED_LOOP[..12].to_vec(), 3),
         // back to the loop when the counter reaches the limit: nothing bounds it
         (edit(11, "[w64] s_cbranch_scc1 -11"), 4),
-        // a step of 2 jumps over the limit
-        (edit(9, "[w64] s_add_i32 s9, s9, 2"), 4),
+        // a step of 3 jumps over the limit
+        (edit_step(3), 4),
+        // a step of 2 from 1 never meets the limit 4
+        (
+            {
+                let mut l = edit_step(2);
+                l[0] = "[w64] s_mov_b32 s9, 1";
+                l
+            },
+            8,
+        ),
         // a start at the limit or at an unknown value
         (edit(0, "[w64] s_mov_b32 s9, 4"), 8),
         (edit(0, "[w64] s_mov_b32 s9, s8"), 8),

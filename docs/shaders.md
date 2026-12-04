@@ -1284,6 +1284,16 @@ The IR's existing constant, aligned, in-slice `s_setpc_b64` targets remain direc
 including copies and literal add/subtract pairs. Runtime-indexed jump tables and unproved
 indirect targets remain refused; this extension does not add dynamic indirect branches.
 
+A counted loop may index the table: a scalar counter with one constant start `c`, a constant
+step `d` and an exit test for equality with a constant `n` is accepted when `n - c` is a
+multiple of `d` (the counter then meets `n` exactly and every read stays bounded). A step that
+skips the limit or a start that never reaches it stays refused.
+
+Kept refusals, because the index has no static bound: an index read from a root constant at
+run time (seen at byte offset 0x268 of the shader), and an index produced by
+`v_cvt_i32_f32` then `v_readfirstlane_b32` (offsets 0x608, 0x620 and 0x624). Bounding either
+would need the value range of data, which the translator does not have.
+
 Low halves are emitted into a separate bank of Private byte-offset variables. High halves
 and carries remain symbolic; none is replaced by a device address or an arbitrary numeric
 zero; code-only registers are omitted from numeric probe results. Proven constant-data
