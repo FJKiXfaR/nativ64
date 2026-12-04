@@ -218,6 +218,10 @@ impl Vm {
                     let v = val[&o[2]] & w(o[0]);
                     val.insert(o[1], v);
                 }
+                112 => {
+                    let v = (val[&o[2]] as u32 as f32).to_bits();
+                    val.insert(o[1], u64::from(v));
+                }
                 128 => bin(&|a, b| a.wrapping_add(b), &mut val),
                 130 => bin(&|a, b| a.wrapping_sub(b), &mut val),
                 132 => bin(&|a, b| a.wrapping_mul(b), &mut val),

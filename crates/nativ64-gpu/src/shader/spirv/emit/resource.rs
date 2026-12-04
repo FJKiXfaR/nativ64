@@ -655,6 +655,12 @@ fn bit_inputs(i: &Inst, result: u32) -> Option<Vec<u32>> {
         return Some(vec![result; i.srcs.len()]);
     }
     let pair = match name {
+        "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+            // The conversion observes one byte, irrespective of which float result bits
+            // are read. In particular bytes 0..2 of T# word 2 never read its opaque flags.
+            let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
+            return Some(vec![if result == 0 { 0 } else { 0xff << (8 * byte) }]);
+        }
         "s_and_b32" | "v_and_b32" => [
             result & constant(1).unwrap_or(u32::MAX),
             result & constant(0).unwrap_or(u32::MAX),

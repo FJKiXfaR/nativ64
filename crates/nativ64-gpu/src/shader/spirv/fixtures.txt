@@ -2325,3 +2325,9 @@ f2020c7e	v_mov_b32 v6, 1.0
 040b0c7e	v_cvt_f32_i32 v6, v4
 060d0c06	v_add_f32 v6, v6, v6
 8008847d	v_cmp_eq_u32 vcc_lo, 0, v4
+0222087e	v_cvt_f32_ubyte0 v4, s2
+0224087e	v_cvt_f32_ubyte1 v4, s2
+0226087e	v_cvt_f32_ubyte2 v4, s2
+0228087e	v_cvt_f32_ubyte3 v4, s2
+0022087e	v_cvt_f32_ubyte0 v4, s0
+ff0382beff000000	s_mov_b32 s2, 0xff

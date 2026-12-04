@@ -3290,3 +3290,14 @@ coordinate follows the old contents a masked write leaves in its destination onl
 preservation: an undefined entry (a register nothing wrote, merged by a phi) reached solely that
 way is skipped, since the lane's stale value is not read as data. Undefined values reached
 through data operands, accumulators or preserved f16 halves still refuse.
+
+## Byte reads and pixel mask provenance
+
+`v_cvt_f32_ubyte0/1/2/3` observes only its selected byte. Numeric descriptor
+analysis therefore demands that byte, including through copies and phis, instead
+of demanding the whole source word. Bytes 0 through 2 of T# word 2 come from the
+existing width/height metadata. Byte 3 still demands the opaque flags in bits
+30..31 and refuses them precisely; a byte read of an image base address also
+stays refused. No native address, format encoding or additional metadata is
+invented. Synthetic tests execute the emitted conversion and constant/image
+joins against view records, with separate opaque-field refusals.

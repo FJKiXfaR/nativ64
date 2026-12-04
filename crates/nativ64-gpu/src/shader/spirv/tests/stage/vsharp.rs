@@ -354,6 +354,80 @@ fn the_numeric_t_sharp_words_one_to_four_are_the_words_of_the_record() {
 }
 
 #[test]
+fn numeric_descriptor_byte_conversions_only_observe_the_selected_byte() {
+    // A scalar register is reused for a packed color on one edge and still holds an
+    // image descriptor word on the other. The conversion reads no byte outside its own.
+    for (byte, convert) in [
+        "v_cvt_f32_ubyte0 v4, s2",
+        "v_cvt_f32_ubyte1 v4, s2",
+        "v_cvt_f32_ubyte2 v4, s2",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let w = translate_words(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x0",
+            "s_cmp_eq_u32 s8, 0",
+            "s_cbranch_scc0 2",
+            "s_mov_b32 s2, 0xff",
+            convert,
+            "exp pos0, v4, v4, v4, v4 done",
+        ]);
+        for kind in [2, 3] {
+            for value in [0, 0x1234_5678, 0x3fff_ffff] {
+                let record = Record {
+                    kind,
+                    format: 28,
+                    lo: 0,
+                    hi: value,
+                    size: 0,
+                    stride: 0,
+                    selectors: 0,
+                };
+                for s8 in [0, 1] {
+                    let vm = machine(s8, &[(0, 1)], &[(1, record.clone())]);
+                    let packed: u32 = if s8 == 0 { 0xff } else { value };
+                    let want = f32::from(packed.to_le_bytes()[byte]).to_bits();
+                    assert_eq!(vm.run(&w)[0], want, "byte {byte}, kind {kind}, s8 {s8}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn numeric_byte_conversions_still_refuse_opaque_image_fields() {
+    for (convert, field, bits) in [
+        (
+            "v_cvt_f32_ubyte3 v4, s2",
+            "word 2 (resource flags or reserved bits)",
+            "bits 0xc0000000",
+        ),
+        (
+            "v_cvt_f32_ubyte0 v4, s0",
+            "word 0 (BASE_ADDRESS)",
+            "bits 0x000000ff",
+        ),
+    ] {
+        let p = vs_with(
+            &[
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx8 s[0:7], s[8:9], 0x0",
+                convert,
+                "exp pos0, v4, v4, v4, v4 done",
+            ],
+            one_table,
+        );
+        let (chunk, op) = refused(&p);
+        assert_eq!(chunk, 9);
+        for text in [field, bits, "table s8+0x0", "s_load_dwordx8 at +"] {
+            assert!(op.contains(text), "{op}");
+        }
+    }
+}
+
+#[test]
 fn a_raw_scalar_load_sign_extends_its_48_bit_base() {
     // RADV addresses are canonical upper-half ones (0xffff_8001_...): the pair holds the
     // 48-bit form (high dword 0x8001), and the load goes to the sign-extended address.
