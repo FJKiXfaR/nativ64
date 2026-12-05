@@ -687,4 +687,70 @@ mod tests {
         let r = b.read_back(target).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == RED), "{:?}", &r.bytes[..16]);
     }
+
+    /// A twin made only after the depth image already served as a depth target starts from
+    /// that content: the dispatch below writes the left half to 1.0, the right half must
+    /// still equal the 0.5 the earlier submission left.
+    #[test]
+    fn a_twin_made_after_a_depth_target_use_keeps_the_earlier_depth() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let depth = texture(16, 2, 19, 6);
+        let target = texture(16, 2, 28, 1);
+        let (handle, dhandle) = (rtv(target), dsv(depth));
+        let pipe = equal_pipeline();
+        // the depth image is a depth target in a submission of its own: no view, no twin yet
+        let mut first = vec![clear_depth(dhandle, 0.5)];
+        first.extend(equal_draws(pipe, handle, dhandle, 0.5, 0.5));
+        b.execute(&[first]);
+        // the first unordered access view is in the next submission: the twin is made now
+        let (table, index) = depth_uav(depth, 41);
+        let writer = compute_pipeline(Some(WRITER));
+        let out = title_memory(&[0u8; 64]);
+        let mut list = dispatch(writer, out, index, table);
+        list.extend(equal_draws(pipe, handle, dhandle, 1.0, 0.5));
+        b.execute(&[list]);
+        // two draws in the first submission (depth target only), two in the second
+        assert_eq!((b.stats.dispatched, b.stats.drawn), (1, 4), "{:?}", b.stats);
+        let r = b.read_back(target).unwrap();
+        for (i, p) in r.bytes.chunks(4).enumerate() {
+            let want = if i % 16 < 8 { RED } else { GREEN };
+            assert_eq!(p, want, "pixel {i}");
+        }
+    }
+
+    /// A dispatch writes the depth through the unordered access view in one submission; a
+    /// draw sampling that depth in the next submission sees the written values.
+    #[test]
+    fn depth_written_through_a_uav_in_one_submission_is_sampled_in_the_next() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let depth = texture(8, 2, 19, 6);
+        let target = texture(8, 2, 28, 1);
+        let (handle, dhandle) = (rtv(target), dsv(depth));
+        let (table, index) = depth_uav(depth, 41);
+        let read = title_memory(&[0u8; 256]);
+        srv(
+            depth,
+            Some([41, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]),
+            read + 0x20,
+        );
+        let writer = compute_pipeline(Some(WRITER));
+        let out = title_memory(&[0u8; 64]);
+        let mut first = vec![clear_depth(dhandle, 0.0)];
+        first.extend(dispatch(writer, out, index, table));
+        b.execute(&[first]);
+        let mut second = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        second.extend(textured_draw(
+            sampling_pipeline(stage::draw_ps_sampling_a_texture()),
+            handle,
+            read,
+        ));
+        b.execute(&[second]);
+        assert_eq!((b.stats.dispatched, b.stats.drawn), (1, 1), "{:?}", b.stats);
+        let r = b.read_back(target).unwrap();
+        assert!(r.bytes.chunks(4).all(|p| p == RED), "{:?}", &r.bytes[..16]);
+    }
 }
