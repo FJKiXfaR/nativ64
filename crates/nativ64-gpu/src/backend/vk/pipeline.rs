@@ -148,6 +148,10 @@ struct Queue {
 /// line.
 static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+/// Pipelines destroyed on the halt/drain abandon paths (tests).
+#[cfg(test)]
+static TEST_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+
 /// `(jobs, words)` waiting for a compile thread.
 pub fn queued() -> (usize, usize) {
     (
@@ -221,6 +225,10 @@ impl Worker {
                         // (the device is kept alive for this, see `Gpu::abandon`)
                         if halt.load(Ordering::Acquire) {
                             if let Ok(p) = made {
+                                #[cfg(test)]
+                                {
+                                    TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                                }
                                 // SAFETY: made just now on this device, never handed out.
                                 unsafe { job.device.destroy_pipeline(p, None) };
                             }
@@ -451,6 +459,10 @@ impl<'g> Pipelines<'g> {
             if !matches!(self.map.get(&done.key), Some(Outcome::Pending(_))) {
                 // nobody waits for this pipeline: it is ours to destroy
                 if let Ok(p) = done.made {
+                    #[cfg(test)]
+                    {
+                        TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                    }
                     // SAFETY: made by the worker, in no outcome; the queue never used it.
                     unsafe { self.gpu.device.destroy_pipeline(p, None) };
                 }
@@ -2555,5 +2567,159 @@ mod tests {
         assert_eq!(join_limit_of(None), Duration::from_millis(3000));
         assert_eq!(join_limit_of(Some(" 250 ")), Duration::from_millis(250));
         assert_eq!(join_limit_of(Some("x")), Duration::from_millis(3000));
+    }
+
+    use super::super::tests::{gpu_changes_lock, gpu_or_skip};
+    use super::{CompileBudget, Key, Pipelines, Slow, Worker, Work, TEST_DESTROYS, QUEUED};
+    use crate::backend::vk::compute::tests::WRITER;
+    use ash::vk;
+
+    /// Queues one compute job in the worker and wakes it.
+    fn enqueue(w: &Worker, job: Slow) {
+        QUEUED[0].fetch_add(1, Ordering::Relaxed);
+        QUEUED[1].fetch_add(job.work.size(), Ordering::Relaxed);
+        w.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push(job);
+        w.queue.wake.notify_all();
+    }
+
+    /// Waits until the worker took its job (it is then in flight).
+    fn until_taken(w: &Worker) {
+        let t0 = Instant::now();
+        while !w
+            .queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .is_empty()
+        {
+            assert!(t0.elapsed() < Duration::from_secs(10), "never taken");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn test_layout(gpu: &super::Gpu) -> vk::PipelineLayout {
+        // SAFETY: a plain empty layout, destroyed by the test.
+        unsafe {
+            gpu.device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+                .expect("a pipeline layout")
+        }
+    }
+
+    fn compute_job(gpu: &super::Gpu, layout: vk::PipelineLayout, key: Key, words: Vec<u32>) -> Slow {
+        Slow {
+            key,
+            work: Work::Compute {
+                words,
+                required: 0,
+                full: false,
+            },
+            layout,
+            device: gpu.device.clone(),
+            cache: gpu.pipeline_cache(),
+        }
+    }
+
+    /// A compile still running when `Pipelines::drop` runs out of join budget leaves the
+    /// device `abandoned` (kept, not destroyed) instead of joining the thread.
+    #[test]
+    fn drop_past_the_join_budget_abandons_the_device() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut p = Pipelines::new(&gpu);
+        let w = Worker::spawn(1).expect("a compile thread");
+        let key: Key = (0xA8A8, false, Vec::new(), 0);
+        enqueue(&w, compute_job(&gpu, vk::PipelineLayout::null(), key, WRITER.to_vec()));
+        // the whole budget is in flight, so the thread that took the job never starts compiling
+        let permit = CompileBudget::acquire(CompileBudget::limit());
+        until_taken(&w);
+        std::thread::sleep(Duration::from_millis(50));
+        p.worker[0] = Some(w);
+        assert!(!gpu.abandoned());
+        drop(p); // joins up to the limit; the thread is still in flight
+        assert!(
+            gpu.abandoned(),
+            "the device must be left abandoned (kept alive), not destroyed"
+        );
+        drop(permit); // the thread now sees the halt and ends without touching the device
+    }
+
+    /// `drain` destroys a built pipeline whose key is no longer `Pending` (nobody waits for it).
+    #[test]
+    fn drain_destroys_a_built_result_nobody_waits_for() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let layout = test_layout(&gpu);
+        let key: Key = (0xB0B0, false, Vec::new(), 0);
+        let w = Worker::spawn(1).expect("a compile thread");
+        enqueue(&w, compute_job(&gpu, layout, key.clone(), WRITER.to_vec()));
+        let before = TEST_DESTROYS.load(Ordering::Relaxed);
+        let mut p = Pipelines::new(&gpu);
+        p.worker[0] = Some(w);
+        // drain until the worker's answer is taken in (the key is in no outcome: destroyed)
+        let t0 = Instant::now();
+        while TEST_DESTROYS.load(Ordering::Relaxed) == before {
+            assert!(t0.elapsed() < Duration::from_secs(30), "never built");
+            p.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            TEST_DESTROYS.load(Ordering::Relaxed),
+            before + 1,
+            "the orphaned pipeline must be destroyed"
+        );
+        assert!(
+            !p.map.contains_key(&key),
+            "nothing is inserted for a key that is not pending"
+        );
+        drop(p); // stops and joins the idle worker
+        unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
+    }
+
+    /// A compile that finishes after the halt destroys its own pipeline and hands out nothing.
+    #[test]
+    fn a_compile_finishing_after_the_halt_destroys_its_own_pipeline() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let layout = test_layout(&gpu);
+        // OpNop padding: a module the driver takes a while to compile
+        let mut words = WRITER.to_vec();
+        words.resize(words.len() + (1 << 22), 0x0001_0000);
+        let key: Key = (0xC0C0, false, Vec::new(), 0);
+        let mut w = Worker::spawn(1).expect("a compile thread");
+        enqueue(&w, compute_job(&gpu, layout, key, words));
+        until_taken(&w);
+        // the 4 MiB module cannot be compiled this fast: the halt lands mid-compile
+        std::thread::sleep(Duration::from_millis(20));
+        let before = TEST_DESTROYS.load(Ordering::Relaxed);
+        w.stop.store(true, Ordering::Release);
+        // like `Pipelines::drop`: close the queue and wake the worker so it sees the halt
+        // even if it already went back to sleep after its compile
+        w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        w.queue.wake.notify_all();
+        let t0 = Instant::now();
+        while !w.threads.iter().all(|t| t.is_finished()) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the thread never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for t in w.threads.drain(..) {
+            t.join().expect("the compile thread panicked");
+        }
+        assert_eq!(
+            TEST_DESTROYS.load(Ordering::Relaxed),
+            before + 1,
+            "the pipeline made after the halt must be destroyed by its own thread"
+        );
+        assert!(
+            w.done.try_recv().is_err(),
+            "nothing is handed out after the halt"
+        );
+        unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
     }
 }
