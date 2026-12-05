@@ -2570,7 +2570,7 @@ mod tests {
     }
 
     use super::super::tests::{gpu_changes_lock, gpu_or_skip};
-    use super::{CompileBudget, Key, Pipelines, Slow, Worker, Work, TEST_DESTROYS, QUEUED};
+    use super::{CompileBudget, Key, Pipelines, Slow, Work, Worker, QUEUED, TEST_DESTROYS};
     use crate::backend::vk::compute::tests::WRITER;
     use ash::vk;
 
@@ -2612,7 +2612,12 @@ mod tests {
         }
     }
 
-    fn compute_job(gpu: &super::Gpu, layout: vk::PipelineLayout, key: Key, words: Vec<u32>) -> Slow {
+    fn compute_job(
+        gpu: &super::Gpu,
+        layout: vk::PipelineLayout,
+        key: Key,
+        words: Vec<u32>,
+    ) -> Slow {
         Slow {
             key,
             work: Work::Compute {
@@ -2635,7 +2640,10 @@ mod tests {
         let mut p = Pipelines::new(&gpu);
         let w = Worker::spawn(1).expect("a compile thread");
         let key: Key = (0xA8A8, false, Vec::new(), 0);
-        enqueue(&w, compute_job(&gpu, vk::PipelineLayout::null(), key, WRITER.to_vec()));
+        enqueue(
+            &w,
+            compute_job(&gpu, vk::PipelineLayout::null(), key, WRITER.to_vec()),
+        );
         // the whole budget is in flight, so the thread that took the job never starts compiling
         let permit = CompileBudget::acquire(CompileBudget::limit());
         until_taken(&w);
@@ -2705,7 +2713,10 @@ mod tests {
         w.queue.wake.notify_all();
         let t0 = Instant::now();
         while !w.threads.iter().all(|t| t.is_finished()) {
-            assert!(t0.elapsed() < Duration::from_secs(60), "the thread never ended");
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the thread never ended"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         for t in w.threads.drain(..) {
