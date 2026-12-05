@@ -589,7 +589,9 @@ bounded ones. Steps, each measured on a title run before the next:
 
 Success at ~7800 (1080p, RTX 2070): VRAM <= 4 GiB, RAM (RSS + pins) <= 10 GB, no eviction of
 a surface used in the last 2 frames, < 50 evictions and < 32 MB re-uploaded per frame, < 100
-imports per frame, frame < 33 ms.
+imports per frame, and frame time well under 16 ms (60 fps) with the 33 ms (30 fps) line held by
+every frame except the slowest 1% (the 1% low is allowed past it). `NATIV64_FRAME_TIMES` prints
+the p50/p90/p99 and the share of frames over 16 and 33 ms.
 
 ### Reclaiming view registry indices
 
@@ -1198,7 +1200,26 @@ only: no title run and no memory dump are needed while it works.
   description it builds there (one file per serial, only ever added to), so later prewarm runs
   need no fresh dump. `NATIV64_DUMP_PIPELINES=<dir>` does the same for one run without the
   library's deduplication.
+- `nativ64-precompile seed <game-dir> --to <catalog>` is that scan with the catalogue made
+  explicit: every compute program becomes `<serial>.pbin` in `catalog`, so `pipelines <catalog>`
+  builds the same set with no dump and no title run. `--max-file-mb` is the only gate on the
+  archives (default 2048): a file is read in 64 MiB chunks with an 8 MiB overlap, so a 72 GiB
+  `levels.rpf` costs the same memory as a DLL and is scanned once the limit is raised. The scan
+  reports every 200 ms, inside one archive too, and ends with a one-line tally.
+- Ledgers in the catalogue directory: `done.txt` (built), `refused.txt` (`<serial> <reason>`, the
+  next run tries it again), `crashed.txt` (the driver's compiler died on it: skipped, and tried
+  once alone before being written there) and `.current` (the serial being built now).
+  `NATIV64_WARM_CHUNK` (default 16) is the batch one child takes, `NATIV64_WARM_LIMIT` (default
+  600 s) the silence taken for a hang.
+- The console's own cache is not a second source. `DeserializePipelineStateX` receives a table of
+  records, `0x60` bytes each (`{u64 pointer into the image, (u64 pointer, u64 length) x 4, u64,
+  u64, u64 hash}`), whose four sections are 28, 20 and then two variable blocks (384-768 and
+  280-472 bytes) of console-side data: no `DXBC` magic, no stage hash, no serial, so nothing in
+  them names a description this backend can build. `NATIV64_DUMP_PSO_BLOB=<dir>` writes the table
+  of the first four calls (`<n>.pso`: count, then per record `{hash, count, (length, bytes) x
+  count}`) for that study; the record type word is a pointer into the image, so it changes per
+  run and the walk takes it from the first record instead of matching a constant.
 
-Order: run once with `NATIV64_SHADER_CACHE=1 NATIV64_PIPELINE_LIBRARY=<dir>`; then any time after,
-`nativ64-precompile shaders <game-dir>` and `nativ64-precompile pipelines <dir>` warm both caches
-offline. The run then starts with the translations and host pipelines already made.
+Order: run once with `NATIV64_SHADER_CACHE=1 NATIV64_DUMP_PIPELINES=<dir>` (or `..._PIPELINE_LIBRARY`); then any
+time after, `nativ64-precompile seed <game-dir> --to <dir>` and `nativ64-precompile pipelines <dir>` warm both
+caches offline. The run then starts with the translations and host pipelines already made.
