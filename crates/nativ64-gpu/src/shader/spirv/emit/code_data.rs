@@ -1189,9 +1189,13 @@ impl CodeValues {
                     continue;
                 }
                 if i.dsts.is_empty()
-                    || i.dsts
-                        .iter()
-                        .any(|(_, v)| this.has(Src::Val(*v)) && this.kind(Src::Val(*v)).is_none())
+                    || i.dsts.iter().any(|(r, v)| {
+                        // A lane mask is not an address: `s_mov_b32 exec_lo, sN` restores a
+                        // saved EXEC from a register the code also used for an address half.
+                        !matches!(r, Reg::ExecLo | Reg::ExecHi)
+                            && this.has(Src::Val(*v))
+                            && this.kind(Src::Val(*v)).is_none()
+                    })
                 {
                     return Err(refusal(i.instr.name(), i.instr.at,
                         "the program's own address outside a proven PC-relative construction; missing bounded scalar address proof"));
