@@ -133,6 +133,24 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
         _ => None,
     };
     let internal = |x: Val| phi_of(x).is_some() || copy_of(x).is_some() || add_of(x).is_some();
+    // A chain of `+d` adds (the compiler splits one increment into several, `s_add_i32 t, c, 1`
+    // then `s_add_i32 c, t, 1`): the steps add up, and the chain ends at the value it reads.
+    let add_chain = |x: Val| -> Option<(Src, u32)> {
+        let (mut src, mut total) = add_of(x)?;
+        for _ in 0..8 {
+            let Src::Val(y) = src else {
+                return Some((src, total));
+            };
+            match add_of(y) {
+                Some((next, d)) => {
+                    total = total.checked_add(d)?;
+                    src = next;
+                }
+                None => return Some((src, total)),
+            }
+        }
+        None
+    };
     // the limit `n` when `pred` reaches `succ` only where `add != n`
     let guard = |add: Val, pred: usize, succ: usize| -> Option<u32> {
         let ValDef::Inst { block, .. } = f.vals[add.0 as usize].def else {
@@ -214,13 +232,33 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
             }
             cyclic |= y == v;
             if add_of(y).is_some() {
-                // an add reads no add, and a copy or phi reads one only past its guard
+                // a copy or phi reads an add chain only past its guard; the chain's steps are
+                // the counter's step and its end is what the cycle reads
                 let n = edge.and_then(|(p, b)| guard(y, p, b));
                 let Some(n) = n.filter(|n| limit.is_none_or(|l| l == *n)) else {
                     limit = Some(0);
                     continue;
                 };
                 limit = Some(n);
+                let Some((end, d)) = add_chain(y) else {
+                    limit = Some(0);
+                    continue;
+                };
+                if step.is_some_and(|t| t != d) {
+                    return Some(None);
+                }
+                step = Some(d);
+                adds = true;
+                match end {
+                    Src::Val(z) if internal(z) => {
+                        cyclic |= z == v;
+                        if !nodes.contains(&z) {
+                            nodes.push(z);
+                        }
+                    }
+                    other => leaves.push(other),
+                }
+                continue;
             }
             if !nodes.contains(&y) {
                 nodes.push(y);

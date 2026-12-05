@@ -1469,6 +1469,33 @@ fn pc_relative_counted_loops_read_their_table() {
         &[(Reg::S(8), 0)],
         &[((Reg::S(4), false), 2)].into(),
     );
+    // the increment split into two adds (`s_add_i32 t, c, 1` then `s_add_i32 c, t, 1`): the
+    // steps add up, so a pair of ones reads words 0 and 2 and a pair of one and two jumps over
+    let chained = |d1: u32, d2: u32| {
+        let mut lines = PC_COUNTED_LOOP[..9].to_vec();
+        lines.push(Box::leak(
+            format!("[w64] s_add_i32 s10, s9, {d1}").into_boxed_str(),
+        ));
+        lines.push(Box::leak(
+            format!("[w64] s_add_i32 s9, s10, {d2}").into_boxed_str(),
+        ));
+        lines.push("[w64] s_cmp_eq_u32 s9, 4");
+        lines.push("[w64] s_cbranch_scc0 -12");
+        lines
+    };
+    let f = pc_func(&chained(1, 1), &[], 4);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 0)],
+        &[((Reg::S(4), false), 2)].into(),
+    );
+    let f = pc_func(&chained(1, 2), &[], 4);
+    let e = module_of(&f).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
     let edit = |k: usize, line: &'static str| {
         let mut lines = PC_COUNTED_LOOP[..12].to_vec();
         lines[k] = line;
