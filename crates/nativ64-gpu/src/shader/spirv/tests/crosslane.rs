@@ -425,3 +425,85 @@ fn crosslane_word_count_refuses_a_phi_that_switches_console_halves() {
     let reason = crate::shader::structure::cooperative_mask_refusal(&f, &s).unwrap();
     assert!(reason.what.contains("canonical console low/high words"));
 }
+
+/// A wave64 reduction as the compiler writes it with DPP8 instead of `quad_perm`: rows of 16
+/// combine by `dpp8` and `row_mirror`, the two rows of each half by `v_permlanex16`, then the
+/// upper half's total read at lane 32 joins every lane and lane 0 gives the wave's.
+fn dpp8_reduction(op: &str, identity: &str) -> Vec<String> {
+    let mut lines = vec![
+        "[w64] s_or_saveexec_b64 s[4:5], -1".into(),
+        format!("[w64] v_cndmask_b32_e64 v1, {identity}, v0, s[4:5]"),
+    ];
+    for control in [
+        "dpp8:[1,0,3,2,5,4,7,6]",
+        "dpp8:[2,2,0,0,6,6,4,4]",
+        "dpp8:[4,4,4,4,0,0,0,0]",
+        "row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1",
+    ] {
+        lines.push(format!("{op}_dpp v1, v1, v1 {control}"));
+    }
+    lines.extend([
+        "v_permlanex16_b32 v2, v1, 0, 0".into(),
+        format!("{op}_e32 v1, v2, v1"),
+        "[w64] v_readlane_b32 s6, v1, 32".into(),
+        format!("{op}_e32 v1, s6, v1"),
+        "[w64] v_readlane_b32 s7, v1, 0".into(),
+        "[w64] s_mov_b64 exec, s[4:5]".into(),
+        "v_mov_b32_e32 v3, s7".into(),
+    ]);
+    lines
+}
+
+#[test]
+fn crosslane_dpp8_reduction_read_at_lane_zero_is_the_wave_total() {
+    for (name, identity, op) in [
+        ("v_min_u32", "-1", WaveOp::UMin),
+        ("v_max_u32", "0", WaveOp::UMax),
+        ("v_or_b32", "0", WaveOp::Or),
+        ("v_add_nc_u32", "0", WaveOp::IAdd),
+    ] {
+        let mut lines = vec![
+            "[w64] v_cmp_lt_u32 vcc, 3, v0".to_string(),
+            "[w64] s_and_saveexec_b64 s[2:3], vcc".into(),
+        ];
+        lines.extend(dpp8_reduction(name, identity));
+        let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+        let (f, s) = exchanged(&lines, 128);
+        let order: Vec<_> = (0..128).map(|k| k * 37 % 128).collect();
+        let value = |l: u32| [0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 7, l][l as usize % 7];
+        let inputs: Vec<_> = order.iter().map(|&l| vec![(V0, value(l))]).collect();
+        let outs = interp_wave(&f, &s, &inputs, &order, 32).unwrap();
+        for (out, &lane) in outs.iter().zip(&order) {
+            let base = lane / 64 * 64;
+            let want = (base..base + 64)
+                .filter(|&l| value(l) > 3)
+                .map(value)
+                .fold(super::identity(op), |a, b| group_step(op, a, b));
+            assert_eq!(get(out, Reg::S(7)), want, "{name}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn crosslane_back_to_back_prefix_sums_reuse_their_temporary() {
+    // the second section's `v_permlanex16` keeps the first one's v3 in the lanes EXEC skips:
+    // an old value nothing reads, not an output of the first section
+    let mut lines = cooperative::WAVE64_PREFIX_SUM.to_vec();
+    lines.push("v_mov_b32_e32 v4, v2");
+    lines.push("v_mov_b32_e32 v0, v4");
+    lines.extend(cooperative::WAVE64_PREFIX_SUM);
+    lines.push("v_mov_b32_e32 v5, v2");
+    let (f, s) = exchanged(&lines, 128);
+    let value = |l: u32| u32::MAX - l;
+    for (lane, out) in lock(&f, &s, 128, 32, |l| vec![(V0, value(l))])
+        .iter()
+        .enumerate()
+    {
+        let lane = lane as u32;
+        let base = lane / 64 * 64;
+        let first = |l: u32| (base..l).map(value).fold(0u32, u32::wrapping_add);
+        let want = (base..lane).map(first).fold(0u32, u32::wrapping_add);
+        assert_eq!(get(out, Reg::V(4)), first(lane));
+        assert_eq!(get(out, Reg::V(5)), want, "lane {lane}");
+    }
+}

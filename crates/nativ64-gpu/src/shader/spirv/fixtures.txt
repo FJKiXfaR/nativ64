@@ -2495,3 +2495,26 @@ ff00887d64000000	[w64] v_cmp_gt_u32 vcc, 100, v0
 8902087e	v_mov_b32 v4, 9
 1004febe	[w64] s_mov_b64 exec, s[16:17]
 090088bf	s_cbranch_execz 9
+e902022601c154de	v_min_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902022601126093	v_min_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902022601240900	v_min_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020226014009ff	v_min_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030226	v_min_u32_e32 v1, v2, v1
+e902022801c154de	v_max_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902022801126093	v_max_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902022801240900	v_max_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020228014009ff	v_max_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030228	v_max_u32_e32 v1, v2, v1
+e902023801c154de	v_or_b32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902023801126093	v_or_b32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902023801240900	v_or_b32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020238014009ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030238	v_or_b32_e32 v1, v2, v1
+e902024a01c154de	v_add_nc_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902024a01126093	v_add_nc_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902024a01240900	v_add_nc_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa02024a014009ff	v_add_nc_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+0203024a	v_add_nc_u32_e32 v1, v2, v1
+060060d701410102	[w64] v_readlane_b32 s6, v1, 32
+070060d701010102	[w64] v_readlane_b32 s7, v1, 0
+0403007e	v_mov_b32_e32 v0, v4
