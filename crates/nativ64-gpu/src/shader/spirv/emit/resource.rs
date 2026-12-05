@@ -2629,6 +2629,19 @@ impl<'a> Tr<'a> {
         self.g.op(Op::ULessThanEqual, tb, &[end, buf.size])
     }
 
+    /// A byte offset split for a narrow access: the byte in its dword (the low dword is enough
+    /// for that: 4 divides 2^32), and the offset rounded down to its dword. The rounded address
+    /// keeps the offset's 64-bit width: it is added to a device address, never narrowed.
+    fn dword_fold(&mut self, off: u32) -> (u32, u32) {
+        let (tu, t64) = (self.g.t_u32(), self.t64());
+        let low = self.g.op(Op::UConvert, tu, &[off]);
+        let three = self.g.k(3);
+        let within = self.g.op(Op::BitwiseAnd, tu, &[low, three]);
+        let not3 = self.k64(!3);
+        let aligned = self.g.op(Op::BitwiseAnd, t64, &[off, not3]);
+        (within, aligned)
+    }
+
     /// The SMEM address operands: the immediate plus the optional SGPR offset, as a `u64`.
     fn smem_offset(&mut self, c: &Ctx<Gen>) -> u32 {
         let imm = i64::from(c.inst.instr.mem.offset) as u64;
@@ -3178,9 +3191,7 @@ impl<'a> Tr<'a> {
             let dat = self.bits_of(dat);
             let (tu, t64) = (self.g.t_u32(), self.t64());
             let three = self.g.k(3);
-            let not3 = self.g.k(!3u32);
-            let within = self.g.op(Op::BitwiseAnd, tu, &[off, three]);
-            let aligned = self.g.op(Op::BitwiseAnd, tu, &[off, not3]);
+            let (within, aligned) = self.dword_fold(off);
             let base_al = self.add64(buf.base, aligned);
             let d0_valid = self.in_range(&buf, aligned, 0);
             let d0_valid = self.and(d0_valid, c.active);
@@ -3241,10 +3252,7 @@ impl<'a> Tr<'a> {
             // guarded) and take the element's bits out of the 64 of them.
             let tu = self.g.t_u32();
             let t64 = self.t64();
-            let three = self.g.k(3);
-            let not3 = self.g.k(!3u32);
-            let within = self.g.op(Op::BitwiseAnd, tu, &[off, three]);
-            let aligned = self.g.op(Op::BitwiseAnd, tu, &[off, not3]);
+            let (within, aligned) = self.dword_fold(off);
             let base_al = self.add64(buf.base, aligned);
             let d0_valid = self.in_range(&buf, aligned, 0);
             let d0_valid = self.and(d0_valid, c.active);
