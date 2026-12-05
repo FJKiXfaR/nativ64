@@ -3543,3 +3543,33 @@ and the fallback for those is the split form, which is still unimplemented.
 
 A translated program still has to validate with `spirv-val` and the stage's own entry point
 has to link; the corpus check is `nativ64-precompile pipelines` over the serials in question.
+
+## What the title still refuses, by class and by group size
+
+After the clamp, the same run's refusal list is 46 serials. They are not one shape; the classes
+and what each one needs are:
+
+| count | refusal | what it needs |
+|---|---|---|
+| 20 | wave64 cooperation (lane count, first active lane, reduction over the wave) | the two halves of a console wave exchanged on a 32-lane host |
+| 5 | a mask dword copied under per-lane control flow | provenance proof for the mask |
+| 3 | `ds_swizzle` under per-lane control flow | the swizzle's source lanes proved |
+| 3 | `global_atomic_fmax` and the float atomics | `OpAtomicFMaxEXT`, a capability and feature the device must enable |
+| 2 | a table address with a non-zero high dword | per-program: where the high dword comes from |
+| 12 | one each (dpp, s_not, s_ff1, image_sample_l, module over 2M words, ...) | per program |
+
+The workgroup sizes decide which of the wave64 cases are cheap and which are not:
+
+    50809  32x1x1     50819  32x1x1     43     32x1x1     51046  32x1x1
+    51035  32x1x1     50616  32x1x1     51120  4x4x2 = 32
+    50567  64x1x1     50688  16x16x1 = 256        50696  16x16x1 = 256
+    50672  16x16x1    50679  1024           29     512          21  512
+    50780  256        50565  256
+
+A workgroup of 32 invocations runs one console wave with its upper half absent: lanes 32 to 63
+are not launched, so a reduction whose masked-out lanes carry the operation's identity is the
+reduction over the host subgroup's active invocations, and a read of lane 32 is 0. That is the
+partial-wave model, and it is what six of these need. The 64-lane and 256-lane groups need the
+halves to exchange values, which needs a workgroup-uniform point (a barrier the two host
+subgroups reach together) or the split form that runs each console wave in turn; neither is
+implemented, and the serialized form is refused today because it may reorder stores and atomics.
