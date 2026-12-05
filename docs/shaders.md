@@ -3519,11 +3519,10 @@ address and wrong for a clamped index. An `Any` value therefore needs its own re
 the constant offset, added to the runtime offset, and only then clamped. Materialising the
 device address and clamping *it* would compare a heap pointer against a small range.
 
-Costs, stated before the change: a pipeline that needs `Any` cannot be built by a probe
-translation, which has no root block to name the code buffer, so precompiling those 88 into
-the offline cache would refuse unless the probe path grows a stand-in base. They would then be
-translated on device at first use, which is the 2 s stall the same run logged
-(`slow pipeline 52692: 2140 ms`). The alternative order is to fix the probe first.
+Because the clamped form is built from `k(o)` alone, it needs no root block and a probe
+translation can build it too: the 88 stay inside the offline precompile rather than becoming
+2 s stalls on device at first use (the same run logged `slow pipeline 52692: 2140 ms`). That
+is the whole reason to keep the offset symbolic instead of materialising the address.
 
 Tests: the corpus's own 28 PC-relative serials, the synthetic suite, and the live title's
 131 refusals are the measurement; a translated program still has to validate with `spirv-val`

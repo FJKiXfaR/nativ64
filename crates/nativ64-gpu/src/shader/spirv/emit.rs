@@ -755,6 +755,10 @@ struct Tr<'a> {
     stage: Option<stage::Stage<'a>>,
     /// Which `code_base` dword of the root block `s_getpc` reads (the stage's slot).
     code_slot: u32,
+    /// While set, `Src::CodeLo/CodeHi` read as the offset the console would have computed
+    /// rather than as the device address of the stage's code buffer. Set for one instruction
+    /// whose result is a number the program computed from that address.
+    numeric: bool,
     /// `Src::CodeLo/CodeHi` values materialized so far; a program that computes hundreds of
     /// addresses into its own code makes a huge module (one corpus compute shader translated to
     /// 22 MB of SPIR-V and the driver spent minutes compiling it), so past a limit the stage is
@@ -1105,6 +1109,7 @@ fn build<'a>(
         extra_iface: Vec::new(),
         code_arrays: HashMap::default(),
         code_slot,
+        numeric: false,
         code_reads: 0,
         code_values,
         code_vars: HashMap::default(),
@@ -1318,6 +1323,8 @@ impl Tr<'_> {
             }
             Src::Const(c) => Opd::V(self.g.k(c)),
             Src::Undef => Opd::V(self.g.k(0)),
+            Src::CodeLo(o) if self.numeric => Opd::V(self.g.k(o)),
+            Src::CodeHi if self.numeric => Opd::V(self.g.k(0)),
             Src::CodeLo(o) => {
                 self.count_code_read()?;
                 // the backend puts the device address of this stage's code buffer in the root

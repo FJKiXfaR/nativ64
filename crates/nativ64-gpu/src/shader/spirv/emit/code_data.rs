@@ -1685,23 +1685,33 @@ impl CodeValues {
                             return None;
                         };
                         let ex = lineage(f, exec_src(f, i));
-                        let (a, b) = if vector {
+                        let bounded = if vector {
                             self.vector_over(f, i, &base, v)?;
-                            vbounds(f, offset, &ex, 0)?
+                            vbounds(f, offset, &ex, 0)
                         } else {
-                            bounds(f, offset, 0)?
+                            bounds(f, offset, 0)
                         };
-                        let (lo, hi) = (lo.checked_add(a)?, hi.checked_add(b)?);
-                        let data = f.code_data.as_ref()?;
-                        let end = u64::from(data.at) + 4 * data.words.len() as u64;
-                        if u64::from(hi) >= end {
-                            return None;
-                        }
-                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0))
-                        {
-                            CodeKind::Carry
-                        } else {
-                            CodeKind::Low(lo, hi)
+                        // An offset nothing bounds, a carry out of the sum and a sum that
+                        // leaves the retained data all leave a number the program computed
+                        // from its own address: a read that takes it for an address clamps
+                        // its index into those bytes (see code_load). The answer stays a
+                        // value this arm returns, so the caller's memo of it is written.
+                        let proven = bounded.and_then(|(a, b)| {
+                            let lo = lo.checked_add(a)?;
+                            let hi = hi.checked_add(b)?;
+                            let data = f.code_data.as_ref()?;
+                            let end = u64::from(data.at) + 4 * data.words.len() as u64;
+                            (u64::from(hi) < end).then_some((lo, hi))
+                        });
+                        match proven {
+                            None => CodeKind::Any,
+                            Some(_)
+                                if i.dsts[dst].0 == Reg::Scc
+                                    || (vector && dst > 0 && is_vcc(i.dsts[dst].0)) =>
+                            {
+                                CodeKind::Carry
+                            }
+                            Some((lo, hi)) => CodeKind::Low(lo, hi),
                         }
                     }
                     "s_addc_u32" | "v_add_co_ci_u32" => {
@@ -1768,17 +1778,6 @@ impl CodeValues {
             return None;
         };
         let i = &f.blocks[block].insts[index];
-        // An arithmetic on the symbolic address itself has no number in this translation: the
-        // value it would compute is a device address, which only the address forms know how to
-        // make. A number computed from a value that already holds the offset does.
-        if i
-            .srcs
-            .iter()
-            .flatten()
-            .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi))
-        {
-            return None;
-        }
         if alu_number(i) {
             let k = CodeKind::Any;
             self.kinds[v.0 as usize] = Some(k);
@@ -1985,6 +1984,10 @@ impl Tr<'_> {
         // then skipped. A destination that is only a number the program computed is written by
         // the instruction itself, so that emission still runs.
         let mut handled = false;
+        // Cleared unless a destination below is a number the program computed from the
+        // address: its own instruction then emits it, reading the address as the offset the
+        // console would have written, never as the device address of the code buffer.
+        self.numeric = false;
         for (dst, (reg, val)) in i.dsts.iter().enumerate() {
             match self.code_values.kind(Src::Val(*val)) {
                 Some(CodeKind::Low(..)) => {
@@ -2036,10 +2039,10 @@ impl Tr<'_> {
                 Some(CodeKind::High | CodeKind::Carry) => handled = true,
                 // a number the program computed from the address: the instruction writes its
                 // own register, and a reader reads that
-                // A number the program computed from the address, or a value with no proof
-                // at all: the instruction is its own emission, which runs because nothing
-                // here answered for it.
-                Some(CodeKind::Any) | None => {}
+                // A number the program computed from the address: its own instruction emits
+                // it, under the numeric read.
+                Some(CodeKind::Any) => self.numeric = true,
+                None => {}
             }
         }
         Ok(handled)
@@ -2244,7 +2247,7 @@ impl Tr<'_> {
                 op: format!("PC-relative {name} at +{:#x}: {reason}", i.instr.at),
             })
         };
-        let (proven, base_lo, base_hi) = match self.code_values.kind(*base) {
+        let (mut proven, base_lo, base_hi) = match self.code_values.kind(*base) {
             Some(CodeKind::Low(lo, hi)) => (true, lo, hi),
             // An offset nothing bounds stays a number: the read below covers the whole
             // retained constant data with the same clamp.
@@ -2274,8 +2277,15 @@ impl Tr<'_> {
             .copied()
             .unwrap_or(Src::Const(0));
         let (lo, hi) = if proven {
-            bounds(self.f, off, 0)
-                .ok_or_else(|| refuse("the scalar offset has no proven unsigned bounds"))?
+            match bounds(self.f, off, 0) {
+                Some(b) => b,
+                // An offset nothing bounds reads through the same clamp as an unbounded
+                // address: the whole retained data, index kept inside it.
+                None => {
+                    proven = false;
+                    (0, 0)
+                }
+            }
         } else {
             (0, 0)
         };
@@ -2369,7 +2379,7 @@ mod tests {
     }
 
     #[test]
-    fn pc_relative_global_loads_refuse_wave64_exec_hi_widening() {
+    fn pc_relative_global_loads_clamp_a_wave64_exec_hi_widening() {
         // Test the production address guard independently of the earlier structural
         // mask-pair check: neither analysis may treat a full low half as a full wave.
         for (narrow, widen) in [
@@ -2424,11 +2434,10 @@ mod tests {
                 PC_LANE_CARRY,
             ];
             let f = pc_func(&lines, &["[w64] global_load_dword v7, v[5:6], off"], 2);
-            let e = match CodeValues::new(&f) {
-                Ok(_) => panic!("REFUSED: upper lanes have no proven offset bounds"),
-                Err(e) => e,
-            };
-            assert!(e.to_string().contains("PC-relative"), "{narrow}: {e}");
+            // The widened half has no proved offset, so the address is a number and the read
+            // clamps its index; the pair check above still refuses the lanes that never built
+            // the address.
+            CodeValues::new(&f).expect("the widened half's offset is a number");
         }
     }
 }

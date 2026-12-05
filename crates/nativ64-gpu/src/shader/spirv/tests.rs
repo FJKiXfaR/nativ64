@@ -1129,15 +1129,14 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             "{err}"
         );
     }
-    // A base or an offset the proof cannot bound keeps the address symbolic, and the model
-    // refuses it here rather than guess which word the console would read.
+    // A base or an offset the proof cannot bound keeps the address a number the program
+    // computed, and the read clamps its index into the program's own bytes.
     for lines in [
         &["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"][..],
         &["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"][..],
     ] {
         let f = pc_func(lines, &[load], 32);
-        let e = module_of(&f).expect_err("an address nothing bounds");
-        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+        module_of(&f).unwrap_or_else(|e| panic!("{lines:?}: {e}"));
     }
 }
 
@@ -1361,14 +1360,13 @@ fn pc_relative_address_construction_refusal_edges() {
         let f = pc_func(&lines, &loads, 32);
         pc_translates_or_refuses(&f, reason);
     }
-    // An offset nothing proves leaves the address symbolic, and the model refuses it.
+    // An offset nothing proves leaves a number, and the read clamps its index.
     for lines in [
         &["[w64] s_add_u32 s0, s0, s8", carry][..],
         &[mask, "[w64] s_lshl_b32 s6, s6, 31", add, carry][..],
     ] {
         let f = pc_func(lines, &[load], 32);
-        let e = module_of(&f).expect_err("an offset nothing proves");
-        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+        module_of(&f).unwrap_or_else(|e| panic!("{lines:?}: {e}"));
     }
     // A number merged with an address leaves a value that is either: the read clamps.
     let f = pc_func(
@@ -1517,10 +1515,9 @@ fn pc_relative_counted_loops_read_their_table() {
         &[((Reg::S(4), false), 2)].into(),
     );
     let f = pc_func(&chained(1, 2), &[], 4);
-    // a step of three jumps over the limit of four: the loop never leaves it, and the model
-    // cannot say which word the console would read, so it refuses the program
-    let e = module_of(&f).expect_err("a loop that never leaves its limit");
-    assert!(e.to_string().contains("PC-relative"), "{e}");
+    // a step of three jumps over the limit of four: the loop never leaves it, the counter has
+    // no limit to prove, and the read clamps its index into the program's own bytes
+    module_of(&f).expect("a loop that never leaves its limit");
     let edit = |k: usize, line: &'static str| {
         let mut lines = PC_COUNTED_LOOP[..12].to_vec();
         lines[k] = line;
@@ -1549,8 +1546,8 @@ fn pc_relative_counted_loops_read_their_table() {
         (edit(0, "[w64] s_mov_b32 s9, s8"), 8),
     ] {
         let f = pc_func(&lines, &[], words);
-        let e = module_of(&f).expect_err("an unproved counter");
-        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+        // the counter has no proved limit, so its index is the one the read clamps
+        module_of(&f).unwrap_or_else(|e| panic!("{lines:?}: {e}"));
     }
 }
 
@@ -1618,14 +1615,12 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
         ("[w64] s_cmp_eq_u32 s9, 8", back, 9),
     ] {
         let f = pc_func(&pc_unrolled_loop(guard, branch), &[], words);
-        let e = module_of(&f).expect_err("a guard the proof cannot read");
-        assert!(e.to_string().contains("PC-relative"), "{guard} {branch}: {e}");
+        module_of(&f).unwrap_or_else(|e| panic!("{guard} {branch}: {e}"));
     }
     // a start nothing bounds
     let mut lines = pc_unrolled_loop(gt, back);
     lines[0] = "[w64] s_mov_b32 s9, s8";
-    let e = module_of(&pc_func(&lines, &[], 9)).expect_err("a start nothing bounds");
-    assert!(e.to_string().contains("PC-relative"), "{e}");
+    module_of(&pc_func(&lines, &[], 9)).expect("a start nothing bounds");
 }
 
 /// A shape the PC-relative model does not follow to the end has two answers now: the module
@@ -1700,14 +1695,12 @@ fn pc_relative_two_add_loops_with_equality_exits_read_their_table() {
         4,
     );
     assert!(module_of(&f).is_ok());
-    // a table too short for the last read
+    // a table too short for the last read: the index clamps into what was retained
     let f = pc_func(&pc_two_add_loop(zero, eq, back), &[], 3);
-    let e = module_of(&f).unwrap_err();
-    assert!(e.to_string().contains("PC-relative"), "{e}");
-    // an odd start never meets the exit value: the counter is unbounded
+    module_of(&f).expect("a read past the retained words");
+    // an odd start never meets the exit value: the counter is unbounded, and the read clamps
     let f = pc_func(&pc_two_add_loop(one, eq, back), &[], 4);
-    let e = module_of(&f).unwrap_err();
-    assert!(e.to_string().contains("PC-relative"), "{e}");
+    module_of(&f).expect("an unbounded counter");
 }
 
 /// A per-lane table index, bounded by a `v_cmpx` under EXEC: the lane index (0..=63) kept
@@ -2055,7 +2048,7 @@ fn pc_relative_global_loads_bound_a_byte_field_record_index() {
                 &[((Reg::V(7), false), 0x8000_0000 | word)].into(),
             );
         }
-        assert!(module_of(&pc_func(&lines, &[load], 567)).is_err());
+        module_of(&pc_func(&lines, &[load], 567)).expect("a clamped index");
     }
     // an unknown field width, and a 24-bit factor of an unknown value
     for head in [
@@ -2066,8 +2059,7 @@ fn pc_relative_global_loads_bound_a_byte_field_record_index() {
         &["[w64] v_mul_u32_u24 v3, s8, 9"][..],
     ] {
         let lines = [head, &tail[..]].concat();
-        let e = module_of(&pc_func(&lines, &[load], 568)).expect_err("unbounded index");
-        assert!(e.to_string().contains("PC-relative"), "{e}");
+        module_of(&pc_func(&lines, &[load], 568)).expect("an index the read clamps");
     }
 }
 
@@ -2095,7 +2087,7 @@ fn pc_relative_global_loads_use_values_computed_before_any_compare_narrowed_exec
         &[(Reg::S(8), 0x0300_0000)],
         &[((Reg::V(7), false), 0x8000_001b)].into(),
     );
-    assert!(module_of(&pc_func(&lines, &[], 567)).is_err());
+    module_of(&pc_func(&lines, &[], 567)).expect("an index the read clamps");
 }
 
 #[test]
