@@ -6,6 +6,7 @@
 //! `NATIV64_DUMP_SHADERS=<dir>` writes every distinct blob a pipeline is created with, with a
 //! text summary; `nativ64-shader <blob>` prints the same summary for a file.
 
+pub mod bvh;
 pub mod cache;
 pub mod container;
 pub mod gfx10;
