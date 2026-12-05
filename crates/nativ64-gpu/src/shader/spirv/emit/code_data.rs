@@ -1375,12 +1375,21 @@ impl CodeValues {
                     "s_add_u32" | "v_add_co_u32" => {
                         let vector = i.instr.name() == "v_add_co_u32";
                         let (a, b) = (*i.srcs.first()?.first()?, *i.srcs.get(1)?.first()?);
-                        let (base, offset) = if self.has(a) && !self.has(b) {
-                            (a, b)
-                        } else if self.has(b) && !self.has(a) {
-                            (b, a)
-                        } else {
-                            return None;
+                        let (base, offset) = match (self.has(a), self.has(b)) {
+                            (true, false) => (a, b),
+                            (false, true) => (b, a),
+                            // A symbolic half summed with a tainted value: the symbolic one is
+                            // the base and the tainted one the offset, and both count as code.
+                            (true, true) => {
+                                let sym =
+                                    |s: Src| matches!(s, Src::CodeLo(_) | Src::CodeHi);
+                                match (sym(a), sym(b)) {
+                                    (true, false) => (a, b),
+                                    (false, true) => (b, a),
+                                    _ => return None,
+                                }
+                            }
+                            _ => return None,
                         };
                         let is_carry = i.dsts[dst].0 == Reg::Scc
                             || (vector && dst > 0 && is_vcc(i.dsts[dst].0));
@@ -1440,8 +1449,28 @@ impl CodeValues {
                         if carries.is_empty() {
                             return None;
                         }
-                        // the other addend is the high half of an offset proved below 2^32
-                        let (high, zero) = high_and_zero(&i.srcs, |s| self.has(s))?;
+                        // The base's high half is the addend that is still a code high half; the
+                        // other one is the offset's, which pairs with the low add. Taint alone
+                        // cannot tell them apart when the offset's own high half is tainted too.
+                        let (a, b) = match (
+                            i.srcs.first().and_then(|d| d.first()).copied(),
+                            i.srcs.get(1).and_then(|d| d.first()).copied(),
+                        ) {
+                            (Some(a), Some(b)) => (a, b),
+                            _ => return None,
+                        };
+                        let is_high = |k: Option<CodeKind>| {
+                            matches!(k, Some(CodeKind::High | CodeKind::Any))
+                        };
+                        let (high, zero) = {
+                            let ka = self.prove(f, a, depth + 1);
+                            let kb = self.prove(f, b, depth + 1);
+                            match (is_high(ka), is_high(kb)) {
+                                (true, false) => (a, b),
+                                (false, true) => (b, a),
+                                _ => return None,
+                            }
+                        };
                         let zero_ok = if vector {
                             vbounds(f, zero, &ex, 0) == Some((0, 0))
                         } else {
