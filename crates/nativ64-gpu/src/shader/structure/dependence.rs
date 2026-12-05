@@ -350,10 +350,9 @@ pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
                         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
                     ) && !cross_lane
                         && !lane_const;
-                    let lds_read =
-                        lds_clean.contains(&(block, index))
-                            || read_only.contains(&(block, index))
-                            || super::uniform::is_sampled_load(i);
+                    let lds_read = lds_clean.contains(&(block, index))
+                        || read_only.contains(&(block, index))
+                        || super::uniform::is_sampled_load(i);
                     // A scalar operation writing a lane mask (VCC / EXEC, or a bitwise one on 64
                     // bits, a plain copy excepted: a pair of uniform dwords, a 64-bit address,
                     // stays uniform, and an operation that takes it as a mask checks it itself)
@@ -551,6 +550,27 @@ pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
         .map(|i| i.instr.at)
         .collect();
     for at in lone {
+        s.masks.lanes.insert(at, LaneUse::Copy);
+    }
+    let held: Vec<usize> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| {
+            s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+                && i.instr.name() == "v_readfirstlane_b32"
+                && super::uniform::exec_lane_copy(
+                    f,
+                    &s.masks,
+                    i,
+                    &s.thread_ids,
+                    s.group,
+                    &s.branches,
+                )
+        })
+        .map(|i| i.instr.at)
+        .collect();
+    for at in held {
         s.masks.lanes.insert(at, LaneUse::Copy);
     }
     let mut assumed: Vec<&Inst> = f

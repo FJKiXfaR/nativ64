@@ -2485,3 +2485,12 @@ c12594be	s_or_saveexec_b64 s[20:21], -1
 8100064a	v_add_nc_u32 v3, 1, v0
 ff0606367f000000	v_and_b32 v3, 127, v3
 8004847d	[w64] v_cmp_eq_u32 vcc, 0, v2
+8702087e	v_mov_b32 v4, 7
+ff00887d64000000	[w64] v_cmp_gt_u32 vcc, 100, v0
+6a2490be	[w64] s_and_saveexec_b64 s[16:17], vcc
+001030e006050280	buffer_load_dword v5, v6, s[8:11], 0 offen
+0505247e	[w64] v_readfirstlane_b32 s18, v5
+128006bf	s_cmp_eq_u32 s18, 0
+8902087e	v_mov_b32 v4, 9
+1004febe	[w64] s_mov_b64 exec, s[16:17]
+090088bf	s_cbranch_execz 9

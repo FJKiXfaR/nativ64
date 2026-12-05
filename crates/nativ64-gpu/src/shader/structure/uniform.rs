@@ -1250,6 +1250,48 @@ pub(super) fn lone_lane_copy(
     read_within_blocks(f, m, res, Dom::Exec(lo), &lone.regions(branches, &written))
 }
 
+/// A `v_readfirstlane` of a value every lane of an EXEC `d` holds the same of (`uniform_vals`),
+/// run under an EXEC narrowed from `d`, is a copy when its result is only read by lanes of `d`
+/// (`read_within`) or by branches inside the region of a lane-wise skip on its own EXEC: no
+/// invocation outside that EXEC runs the branch, so none tests a first-lane read made with no
+/// lane. The first active lane is one of `d`, and its own copy is the value every other active
+/// lane holds.
+pub(super) fn exec_lane_copy(
+    f: &Func,
+    m: &Masks,
+    inst: &Inst,
+    ids: &[(u16, u32)],
+    group: [u32; 3],
+    branches: &[Option<BranchKind>],
+) -> bool {
+    let (Some(&(_, res)), Some(Some(Src::Val(v)))) =
+        (inst.dsts.first(), inst.srcs.first().map(|s| s.first()))
+    else {
+        return false;
+    };
+    let (Some(Dom::Exec(d)), Some(Dom::Exec(e))) =
+        (m.uniform_vals[v.0 as usize], exec_dom(f, inst))
+    else {
+        return false;
+    };
+    if !exec_narrows(f, m, e, d) {
+        return false;
+    }
+    let full = super::dependence::full_values(f);
+    let lone = Lone {
+        f,
+        m,
+        ids,
+        group,
+        full: &full,
+    };
+    let here = lone.execs(inst);
+    if here.len() != if f.wave32 { 1 } else { 2 } {
+        return false;
+    }
+    read_within_blocks(f, m, res, Dom::Exec(d), &lone.regions(branches, &here))
+}
+
 /// How many definitions `Lone` follows back from a read.
 const LONE_DEPTH: u8 = 6;
 
