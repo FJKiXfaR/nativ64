@@ -3483,3 +3483,48 @@ wave32 ones on subgroups of 32 (a wave32 first-lane read stays refused on 64);
 tests distinguish helper inclusion, Exact filtering and rejected mixed or
 unbounded masks. Analysis adds no persistent state or GPU allocation. No GPU
 execution of corpus programs is claimed.
+
+
+## An address the proof cannot bound, measured in the running title
+
+The first run of the title that reached its front end (`ACCOUNT PICKER`, 1920x1080, 23 fps)
+refused 131 distinct pipelines. Grouped by the first refusal they hit: 70 `PC-relative
+s_add_u32`, 12 `v_add_co_u32`, 6 `PC-relative phi`, 25 wave64 cooperation, 6 sampler, 12 other.
+Eighty-eight of the 131 are one shape, and the shape is narrower than the name suggests. A
+debug dump of the sweep on the serial that started this (`51102`, `v_add_co_u32 at +0x1e64`)
+shows:
+
+    srcs [[Val(1424) has=false], [CodeLo(14364) has=true kind=Low(14364,14364)]]
+    dst  Val(1426) has=true kind=None
+
+The base is the program's own address and it is proved exactly; the offset is an ordinary
+value with no unsigned bounds, so the sum has no proved range and the program is refused.
+Nothing is wrong with the address construction itself: `bounds` simply has no answer for a
+value the title reads from memory.
+
+Two answers are possible and they differ in what a wrong value costs.
+
+- Refuse (today). The pipeline is never replayed; the pass it belongs to draws nothing. Safe,
+  and it is why the front end renders its background with an empty UI layer.
+- Clamp (this design). A base proved as `Low(o, o)` plus an unbounded offset is a *number*
+  the program computed from its own address: `o + offset`. A read that takes it for an address
+  clamps the index into the program's own retained bytes, so the load can only return words
+  the title itself shipped. A store through it, the address used as a store operand, a carry
+  out of the sum, and an escape into a loop-carried value stay refusals: those would write or
+  persist, and a wrong read cannot.
+
+The distinction that made the first attempt at this unsound is the read form. `Src::CodeLo(o)`
+today materialises the *device* address (root block base plus `o`), which is right for a real
+address and wrong for a clamped index. An `Any` value therefore needs its own read: `k(o)`,
+the constant offset, added to the runtime offset, and only then clamped. Materialising the
+device address and clamping *it* would compare a heap pointer against a small range.
+
+Costs, stated before the change: a pipeline that needs `Any` cannot be built by a probe
+translation, which has no root block to name the code buffer, so precompiling those 88 into
+the offline cache would refuse unless the probe path grows a stand-in base. They would then be
+translated on device at first use, which is the 2 s stall the same run logged
+(`slow pipeline 52692: 2140 ms`). The alternative order is to fix the probe first.
+
+Tests: the corpus's own 28 PC-relative serials, the synthetic suite, and the live title's
+131 refusals are the measurement; a translated program still has to validate with `spirv-val`
+and the stage's own entry point has to link.

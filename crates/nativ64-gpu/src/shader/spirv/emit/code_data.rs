@@ -1462,6 +1462,29 @@ impl CodeValues {
                         .iter()
                         .any(|(_, v)| this.has(Src::Val(*v)) && this.kind(Src::Val(*v)).is_none())
                 {
+                    if std::env::var_os("NATIV64_DEBUG_PROOF").is_some() {
+                        eprintln!(
+                            "PROOF {}({}) at {:#x} srcs {:?}",
+                            i.instr.name(),
+                            i.instr.enc as u8,
+                            i.instr.at,
+                            i.srcs
+                                .iter()
+                                .map(|d| d
+                                    .iter()
+                                    .map(|s| format!(
+                                        "{s:?} has={} kind={:?} bounds={:?}",
+                                        this.has(*s),
+                                        this.kind(*s),
+                                        bounds(f, *s, 0)
+                                    ))
+                                    .collect::<Vec<_>>())
+                                .collect::<Vec<_>>()
+                        );
+                        for (_, v) in &i.dsts {
+                            eprintln!("PROOF   dst {v:?} has={} kind={:?}", this.has(Src::Val(*v)), this.kind(Src::Val(*v)));
+                        }
+                    }
                     return Err(refusal(i.instr.name(), i.instr.at,
                         "the program's own address outside a proven PC-relative construction; missing bounded scalar address proof"));
                 }
