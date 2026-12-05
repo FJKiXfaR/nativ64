@@ -2583,3 +2583,13 @@ f6ff84bf	[w64] s_cbranch_scc0 -10
 0203107e	[w64] v_mov_b32 v8, v2
 080c0a7e	[w64] v_cvt_f32_u32 v5, s8
 070085bf	[w64] s_cbranch_scc1 7
+# A barrier region entered by every invocation.
+000034d801050000	ds_write_b32 v1, v5
+ff02047ee8030000	v_mov_b32 v2, 0x3e8
+a000a87d	[w64] v_cmpx_gt_u32 32, v0
+ff02047ed0070000	v_mov_b32 v2, 0x7d0
+050085bf	s_cbranch_scc1 5
+0201044a	v_add_nc_u32 v2, v2, v0
+a000063a	v_xor_b32 v3, 32, v0
+0e0088bf	s_cbranch_execz 14
+190088bf	s_cbranch_execz 25

@@ -1244,9 +1244,9 @@ fn enter_blocker(f: &Func, d: BlockId, j: Option<BlockId>) -> Option<String> {
 }
 
 /// `v` holds no lane outside the EXEC dwords `tested`: it is one of them, narrows one
-/// (`Masks::within`), or is built from them by `s_mov`, `s_and`, `s_andn2` (its first operand)
-/// or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the region
-/// does.
+/// (`Masks::within`), or is built from them by `s_mov`, `s_and`, `s_andn2` (its first operand),
+/// `v_cmpx` or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the region
+/// does, or is a join of such values, as a scalar if around one makes of EXEC.
 fn within_tested(f: &Func, s: &Structured, v: Val, tested: &[Val], depth: u8) -> bool {
     if tested.iter().any(|&t| narrows(&s.masks, v, t)) {
         return true;
@@ -1260,8 +1260,20 @@ fn within_tested(f: &Func, s: &Structured, v: Val, tested: &[Val], depth: u8) ->
             return true;
         }
     }
-    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
-        return false;
+    let (block, index) = match f.vals[v.0 as usize].def {
+        ValDef::Inst { block, index } => (block, index),
+        // every way in must be empty where the tested mask is; a loop runs out of depth
+        ValDef::Phi { block, index } => {
+            return f.blocks[block].phis[index]
+                .args
+                .iter()
+                .all(|(_, a)| match a {
+                    Src::Const(c) => *c == 0,
+                    Src::Val(u) => within_tested(f, s, *u, tested, depth - 1),
+                    _ => false,
+                });
+        }
+        ValDef::Arg => return false,
     };
     let inst = &f.blocks[block].insts[index];
     let n = inst.instr.name();
@@ -1289,6 +1301,17 @@ fn within_tested(f: &Func, s: &Structured, v: Val, tested: &[Val], depth: u8) ->
             };
             // the saved EXEC is the old one; the new one is its AND with the source
             under(old.get(w).copied()) || (is_exec(inst.dsts[k].0) && under(word(0, w)))
+        }
+        // the new EXEC keeps only lanes of the old one
+        _ if n.starts_with("v_cmpx") && is_exec(inst.dsts[k].0) => {
+            let w = inst.dsts[..k].iter().filter(|(r, _)| is_exec(*r)).count();
+            under(
+                inst.imps
+                    .iter()
+                    .filter(|(r, _)| is_exec(*r))
+                    .map(|(_, s)| s)
+                    .nth(w),
+            )
         }
         _ => false,
     }
@@ -1650,7 +1673,7 @@ fn cross_lane_address(f: &Func, s: &Structured, region: &[BlockId]) -> Option<St
 ///   wave and one host subgroup: `any(bit)` over the subgroup is the whole group, so the
 ///   barrier is in uniform flow.
 /// - `BranchKind::Enter` for such a region of a compute program in a group of several
-///   subgroups, when the branch skips to its join and nothing after the join writes or waits
+///   subgroups, of any size against the wave, when the branch skips to its join and nothing after the join writes or waits
 ///   (`enter_blocker`).
 ///
 /// A branch stays `Lane` when its region has a scalar side effect or a cross-lane operation
@@ -1676,9 +1699,6 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
     }
     let single = l.group_lanes.is_some_and(|n| n <= l.wave.min(l.subgroup));
     let exact = l.subgroup == l.wave;
-    // a host subgroup of whole console waves: an entered region needs no console wave to
-    // decide anything, only its cross-lane reads beyond the quad see the wider subgroup
-    let whole_waves = l.subgroup >= l.wave && l.subgroup.is_multiple_of(l.wave);
     let none = HashSet::default();
     let pdom = post_idoms(f);
     let mut any = false;
@@ -1742,7 +1762,10 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
             // the console wave skipped, which an EXEC test alone guarantees
             if kind.is_none() && barrier && l.compute && exact && !exec_test {
                 why = why.map(|w| format!("{w}; cannot enter everywhere: the test is not of EXEC"));
-            } else if kind.is_none() && barrier && l.compute && exec_test && whole_waves {
+            } else if kind.is_none() && barrier && l.compute && exec_test {
+                // Entering decides nothing per console wave, so the subgroup may hold part of
+                // a wave or several: only cross-lane reads beyond the quad depend on that, and
+                // `exact` refuses them elsewhere.
                 let whole = whole_blocks(f, s, &pdom, &region);
                 why = wide_blocker(f, s, &region, true, exact, true, &whole, &whole)
                 .or_else(|| enter_blocker(f, d, j))

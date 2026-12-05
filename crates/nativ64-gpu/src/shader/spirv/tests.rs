@@ -5425,6 +5425,7 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 pub(crate) mod stage {
     pub(crate) mod bary;
     mod cooperative;
+    mod entered_barrier;
     mod grad_samples;
     mod lds_subword;
     mod pixel_wave32;
@@ -11409,8 +11410,13 @@ pub(crate) mod stage {
         let first = ["v_readfirstlane_b32 s5, v1", "v_mov_b32 v1, s5"];
         let p = cs_checked_barrier(true, 256, &first, &[STORE_V1]);
         assert!(translate_on(&p, 64).is_err());
-        // a wave64 on subgroups of 32 is split across them
+        // a wave64 split across subgroups of 32 enters the same way
         let p = cs_checked_barrier(false, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+        let t = translate_on(&p, 32).unwrap();
+        assert_eq!(count_op(&t.words, 335), 0);
+        // but its first-lane read would see half the wave
+        let first = ["[w64] v_readfirstlane_b32 s5, v1", "v_mov_b32 v1, s5"];
+        let p = cs_checked_barrier(false, 256, &first, &[STORE_V1]);
         assert!(translate_on(&p, 32).is_err());
     }
 
