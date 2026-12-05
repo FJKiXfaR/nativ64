@@ -79,12 +79,13 @@ impl Backend for VulkanBackend {
         self.1 = now;
         let (a, b) = (now.draw_skips, before.draw_skips);
         trace::present(Some(format!(
-            "drawn={} skips=pipe:{},mem:{},target:{},state:{}",
+            "drawn={} skips=pipe:{},mem:{},target:{},state:{},compiling:{}",
             now.drawn - before.drawn,
             a.pipeline - b.pipeline,
             a.memory - b.memory,
             a.target - b.target,
-            a.state - b.state
+            a.state - b.state,
+            a.compiling - b.compiling
         )));
         vk::skiptally::present();
         self.0.present_planes(planes, window);
@@ -105,19 +106,51 @@ fn dump_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The device is never dropped: a title that leaves through `exit` writes its pipeline cache
-/// from here (`_exit` and crashes keep the saver thread's last write).
-fn save_at_exit(gpu: &'static vk::Gpu) {
+/// The device is never dropped: a title that leaves through `exit`, `ExitProcess` or
+/// `TerminateProcess` writes its pipeline cache from here (crashes keep the saver's last write).
+pub(crate) fn save_at_exit(gpu: &'static vk::Gpu) {
     static GPU: OnceLock<&vk::Gpu> = OnceLock::new();
+    fn save_once() {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| {
+            if let Some(gpu) = GPU.get() {
+                gpu.save_pipeline_cache();
+            }
+        });
+    }
     extern "C" fn save() {
-        if let Some(gpu) = GPU.get() {
-            gpu.save_pipeline_cache();
-        }
+        save_once();
     }
     if GPU.set(gpu).is_ok() {
+        // `ExitProcess` / `TerminateProcess` use `_exit`: they run the exit hooks instead.
+        nativ64::api_ms_win_core_processthreads::add_exit_hook(save_once);
         // SAFETY: `save` is a plain function of this library, which is never unloaded.
         unsafe { libc::atexit(save) };
     }
+}
+
+/// Whether this run may use the Vulkan backend: only the null backend, forced, rules it out
+/// (a window may not exist yet, and the backend is chosen again when it does).
+pub(crate) fn vulkan_possible() -> bool {
+    std::env::var("NATIV64_GPU_BACKEND").as_deref() != Ok("null")
+}
+
+/// The run's Vulkan device, opened on first use (by the backend or by the xmem pool, which
+/// needs it before the backend does) and never dropped.
+pub(crate) fn shared_gpu() -> Option<&'static vk::Gpu> {
+    static GPU: OnceLock<Option<&'static vk::Gpu>> = OnceLock::new();
+    *GPU.get_or_init(|| match vk::Gpu::open() {
+        Ok(mut gpu) => {
+            gpu.persist_pipelines();
+            let gpu: &'static vk::Gpu = Box::leak(Box::new(gpu));
+            save_at_exit(gpu);
+            Some(gpu)
+        }
+        Err(e) => {
+            eprintln!("nativ64-gpu: no Vulkan ({e})");
+            None
+        }
+    })
 }
 
 /// The backend for this run, and whether to choose again at the next call.
@@ -133,8 +166,8 @@ fn select() -> (Box<dyn Backend>, bool) {
     if !has_window && dump.is_none() && !forced {
         return null(true);
     }
-    match vk::Gpu::open() {
-        Ok(mut gpu) => {
+    match shared_gpu() {
+        Some(gpu) => {
             eprintln!(
                 "nativ64-gpu: Vulkan backend on {} ({})",
                 gpu.name(),
@@ -146,17 +179,14 @@ fn select() -> (Box<dyn Backend>, bool) {
                     "headless"
                 }
             );
-            gpu.persist_pipelines();
-            let gpu: &'static vk::Gpu = Box::leak(Box::new(gpu));
-            save_at_exit(gpu);
             let mut b = vk::VkBackend::new(gpu);
             if let Some(d) = dump {
                 b.set_dump_dir(d);
             }
             (Box::new(VulkanBackend(b, Default::default())), false)
         }
-        Err(e) => {
-            eprintln!("nativ64-gpu: no Vulkan ({e}); null backend");
+        None => {
+            eprintln!("nativ64-gpu: null backend");
             null(false)
         }
     }

@@ -43,6 +43,18 @@ pub fn a8_target(format: u32) -> bool {
     format == 65
 }
 
+/// The largest colour a render target of this format holds on the console, for the unsigned
+/// HDR formats a host half float would overflow: R9G9B9E5 (67, held in R16G16B16A16_SFLOAT,
+/// `docs/gpu.md` Texture and view formats) clamps at 65408, R11G11B10_FLOAT (26) at 65024. A
+/// host half float stores a larger value as infinity, which a tonemap turns into black.
+pub fn hdr_max(format: u32) -> Option<f32> {
+    match format {
+        67 => Some(65408.0),
+        26 => Some(65024.0),
+        _ => None,
+    }
+}
+
 fn sig_class(e: Option<&SigElement>) -> Class {
     match e.map(|e| e.component_type) {
         Some(1) => Class::Uint,
@@ -102,6 +114,9 @@ pub struct VsIo {
     pub user: Range<u16>,
     /// The user SGPRs the layout marks as tables or heaps (root types 3, 5, 6).
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     pub attrs: Vec<VsAttr>,
     /// `exp param n` → location (an output nothing reads has none and is dropped).
     pub params: BTreeMap<u8, u32>,
@@ -160,12 +175,18 @@ pub struct PsAttr {
 pub struct PsIo {
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     pub vgprs: BTreeMap<u16, PsVgpr>,
     pub attrs: BTreeMap<u8, PsAttr>,
     /// Class of each render target (`Float` past the end).
     pub targets: Vec<Class>,
     /// Targets of format A8_UNORM (stored as R8: the exported alpha lands in red, see `a8_target`).
     pub a8: Vec<bool>,
+    /// Per target, the bits of the largest red, green and blue an unsigned HDR target holds
+    /// (`hdr_max`): exports are held to [0, it], a NaN written as it is.
+    pub hdr: Vec<Option<u32>>,
     /// MRT1 is the second source for target 0, rather than a separate render target.
     pub dual_source: bool,
 }
@@ -177,6 +198,8 @@ pub struct CsUsed {
     pub sgpr: u16,
     pub offset: u32,
     pub kind: u8,
+    /// Descriptor width from the used-resource row.
+    pub dwords: u8,
 }
 
 /// A compute program's entry (`docs/shaders.md`, chunk 10c): the user SGPRs from s0, the
@@ -185,6 +208,9 @@ pub struct CsUsed {
 pub struct CsIo {
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     /// Thread-group size (`LocalSize`).
     pub group: [u32; 3],
     /// The SGPR of each enabled thread-group id and its axis (0 x, 1 y, 2 z).
@@ -207,6 +233,9 @@ pub struct MeshIo {
     /// The user SGPRs: s8 is user dword 0 (`MESH_USER_SGPR`).
     pub user: Range<u16>,
     pub tables: BTreeSet<u16>,
+    /// The layout has a heap row (root type 5): the program indexes the resource heap with
+    /// numbers it computes, so which textures it samples is known only to the GPU.
+    pub whole_heap: bool,
     /// Thread-group size in lanes (`LocalSize` x).
     pub group_lanes: u32,
     pub max_vertices: u32,
@@ -250,6 +279,16 @@ impl StageIo {
     /// A compute program that reads its user data past 16 through user dwords 0-1.
     pub fn spill(&self) -> bool {
         matches!(self, Self::Compute(c) if c.spill)
+    }
+
+    /// Whether the program can sample any descriptor of the resource heap (`VsIo::whole_heap`).
+    pub fn whole_heap(&self) -> bool {
+        match self {
+            Self::Vertex(v) => v.whole_heap,
+            Self::Pixel(p) => p.whole_heap,
+            Self::Compute(c) => c.whole_heap,
+            Self::Mesh(m) => m.whole_heap,
+        }
     }
 
     pub fn tables(&self) -> &BTreeSet<u16> {
@@ -304,6 +343,11 @@ fn table_sgprs(rec: &Record) -> BTreeSet<u16> {
         .filter(|l| matches!(l.root_type, 3 | 5 | 6) && l.user_sgprs > 0)
         .map(|l| u16::from(l.first_user_dword))
         .collect()
+}
+
+/// Whether the layout has a row of the resource heap itself (type 5).
+fn whole_heap(rec: &Record) -> bool {
+    rec.layout.iter().any(|l| l.root_type == 5)
 }
 
 /// The locations a VS+PS pair shares.
@@ -544,6 +588,7 @@ fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
     Some(VsIo {
         user: ir::user_range(rec),
         tables: table_sgprs(rec),
+        whole_heap: whole_heap(rec),
         attrs,
         params,
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
@@ -609,10 +654,15 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
     Some(PsIo {
         user: ir::user_range(rec),
         tables: table_sgprs(rec),
+        whole_heap: whole_heap(rec),
         vgprs,
         attrs,
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
+        hdr: targets
+            .iter()
+            .map(|&f| hdr_max(f).map(f32::to_bits))
+            .collect(),
         dual_source: false,
     })
 }
@@ -629,6 +679,7 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
     Some(CsIo {
         user: 0..d.user_sgprs(),
         tables: table_sgprs(rec),
+        whole_heap: whole_heap(rec),
         group: d.group,
         group_ids,
         thread_ids: d.thread_id_vgprs(),
@@ -652,6 +703,7 @@ fn used_rows(rec: &Record, first: u16) -> Vec<CsUsed> {
             sgpr: first + u16::from(u.first_user_dword),
             offset: u.table_offset.wrapping_mul(4),
             kind: u.kind,
+            dwords: u.descriptor_dwords,
         })
         .collect()
 }
@@ -666,6 +718,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
             .into_iter()
             .map(|n| MESH_USER_SGPR + n)
             .collect(),
+        whole_heap: whole_heap(rec),
         group_lanes: u32::from(d.group_lanes),
         max_vertices: u32::from(d.max_vertices),
         max_primitives: u32::from(d.max_primitives),
@@ -711,7 +764,45 @@ pub fn stage_code(p: &ParsedShader, rec: &Record) -> Vec<u8> {
             }
         }
     }
+    if let Some(spec) = std::env::var_os("NATIV64_CODE_POKE") {
+        poke_code(&mut code, &spec.to_string_lossy());
+    }
     code
+}
+
+/// Debug probe (`NATIV64_CODE_POKE=<byte offset>:<old word>=<new word>,...`, hex): replaces code
+/// words before translation, only in a program whose words at every listed offset all equal the
+/// old ones (so other shaders stay intact). Run with `NATIV64_TRANSLATE_CACHE=0`.
+fn poke_code(code: &mut [u8], spec: &str) {
+    let parse = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let mut pokes = Vec::new();
+    for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
+        let Some((at, words)) = item.split_once(':') else {
+            return;
+        };
+        let Some((old, new)) = words.split_once('=') else {
+            return;
+        };
+        let (Some(at), Some(old), Some(new)) = (parse(at), parse(old), parse(new)) else {
+            return;
+        };
+        pokes.push((at as usize, old, new));
+    }
+    let word = |code: &[u8], at: usize| {
+        code.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if pokes.is_empty()
+        || !pokes
+            .iter()
+            .all(|&(at, old, _)| word(code, at) == Some(old))
+    {
+        return;
+    }
+    for &(at, _, new) in &pokes {
+        code[at..at + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    eprintln!("nativ64: NATIV64_CODE_POKE applied {} words", pokes.len());
 }
 
 /// Why a stage does not translate.
@@ -802,6 +893,21 @@ pub fn refuse_wave(
             op: format!("ds_swizzle_b32 across quads needs subgroups of at least 32 lanes, got {subgroup_size}"),
         }));
     }
+    if st
+        .masks
+        .lanes
+        .values()
+        .any(|u| *u == structure::LaneUse::Rank)
+        && (host_composed || subgroup_size != if func.wave32 { 32 } else { 64 })
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: format!(
+                "a wave{} program with a rank in a mask requires full compute subgroups of {0}",
+                if func.wave32 { 32 } else { 64 }
+            ),
+        }));
+    }
     let console = if host_composed {
         HashSet::default()
     } else {
@@ -848,7 +954,45 @@ pub fn refuse_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<HashSet<usize>, SpirvError> {
-    refuse_wave(func, st, subgroup_size, host_composes_waves(rec))
+    // A proved whole-wave section can still read lanes the launch omitted. A
+    // workgroup exchange must not invent their register values or identities.
+    let partial = match &rec.data {
+        StageData::Compute(c) => c.group.iter().product::<u32>() % 64 != 0,
+        StageData::Mesh(m) => u32::from(m.group_lanes) % 64 != 0,
+        _ => false,
+    };
+    if st
+        .masks
+        .lanes
+        .values()
+        .any(|u| *u == structure::LaneUse::Rank)
+        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % if func.wave32 { 32 } else { 64 } == 0)
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: "a rank needs full compute subgroups with local size X divisible by the wave"
+                .into(),
+        }));
+    }
+    let exchange = refuse_wave(func, st, subgroup_size, host_composes_waves(rec))?;
+    if partial {
+        if let Some(at) = exchange
+            .iter()
+            .filter(|at| {
+                matches!(
+                    st.masks.lanes.get(at),
+                    Some(structure::LaneUse::WaveOut { .. })
+                )
+            })
+            .min()
+        {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 7,
+                op: format!("a reduction or scan in a partial console wave at +{at:#x}"),
+            }));
+        }
+    }
+    Ok(exchange)
 }
 
 /// Prepare a narrow-subgroup stage, retaining the existing cheap path first.
@@ -861,12 +1005,77 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    // `s_wqm` is emitted as a lane-wise copy. Even the entry EXEC can gain lanes
+    // on the console when the compute launch ends in a partial quad. Check before
+    // either wave path: the cooperative fallback cannot create unlaunched lanes.
+    if matches!(&rec.data, StageData::Compute(c) if c.group.iter().product::<u32>() % 4 != 0) {
+        if let Some(i) = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.instr.name().starts_with("s_wqm"))
+        {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 7,
+                op: format!(
+                    "{} at +{:#x} requires whole quads: compute workgroup size must be divisible by four",
+                    i.instr.name(), i.instr.at
+                ),
+            }));
+        }
+    }
+    st.ordered_reductions.clear();
+    // `uniform_sgprs` first: `workgroup_flow` proves barriers from it.
     if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
         st.uniform_sgprs = io
             .user
             .clone()
             .chain(io.group_ids.iter().map(|&(s, _)| s))
             .collect();
+        st.thread_ids = (0..io.thread_ids.min(3))
+            .map(|a| (a, io.group[a as usize].saturating_sub(1)))
+            .collect();
+        st.group = io.group;
+        structure::promote_uniform_first_lanes(func, st);
+    }
+    let group_lanes = match &rec.data {
+        StageData::Compute(c) => Some(c.group.iter().product()),
+        StageData::Mesh(m) => Some(u32::from(m.group_lanes)),
+        _ => None,
+    };
+    if !func.wave32 && subgroup_size == 32 && group_lanes.is_some_and(|n| n % 64 == 0) {
+        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+            if let Some(structure::LaneUse::WaveOut {
+                op:
+                    op @ (structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax),
+                scan: structure::Scan::Reduce,
+                leaf,
+            }) = st.masks.lanes.get(&i.instr.at)
+            {
+                if let Some(tree) = structure::ordered_reduction(func, i, *op, *leaf) {
+                    st.ordered_reductions.insert(i.instr.at, tree);
+                }
+            }
+        }
+    }
+    if group_lanes.is_some() {
+        let compute = matches!(rec.data, StageData::Compute(_));
+        structure::subgroup_branches(
+            func,
+            st,
+            &structure::WideLaunch {
+                wave: if func.wave32 { 32 } else { 64 },
+                subgroup: subgroup_size,
+                group_lanes,
+                compute,
+                derivatives: compute
+                    && func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .any(|i| structure::implicit_derivatives(i.instr.name())),
+            },
+        );
     }
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {
@@ -883,49 +1092,69 @@ pub fn prepare_stage_wave(
         StageData::Mesh(m) => u32::from(m.group_lanes),
         _ => return Err(original),
     };
-    let unsafe_schedule = lanes > 64
-        && func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            let n = i.instr.name();
-            n.contains("store")
-                || n.contains("atomic")
-                || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
-        });
+    let unsafe_schedule = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        if lanes <= 64 {
+            return false;
+        }
+        let n = i.instr.name();
+        n.contains("store")
+            || n.contains("atomic")
+            || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
+    });
     // Floating point reductions do not have a proved reassociation here.
-    let float_reduce = st.masks.lanes.values().any(|u| {
-        matches!(
-            u,
-            structure::LaneUse::WaveOut {
-                op: structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax,
-                ..
-            }
-        )
+    let float_reduce = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        !st.ordered_reductions.contains_key(&i.instr.at)
+            && matches!(
+                st.masks.lanes.get(&i.instr.at),
+                Some(structure::LaneUse::WaveOut {
+                    op: structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax,
+                    ..
+                })
+            )
     });
     // Reading a lane that was never launched has no value we can reproduce.
-    let absent_lane = lanes % 64 != 0
-        && st.masks.lanes.values().any(|u| match u {
-            structure::LaneUse::ReadLane { lane } => u32::from(*lane) >= lanes % 64,
-            structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. } => true,
-            structure::LaneUse::Quad { .. } => lanes % 4 != 0,
+    let absent = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        if lanes % 64 == 0 {
+            return false;
+        }
+        match st.masks.lanes.get(&i.instr.at) {
+            Some(structure::LaneUse::ReadLane { lane }) => u32::from(*lane) >= lanes % 64,
+            Some(structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. }) => true,
+            Some(structure::LaneUse::Quad { .. }) => lanes % 4 != 0,
+            Some(structure::LaneUse::Copy) if i.instr.name() == "v_readlane_b32" => {
+                !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
+            }
             _ => false,
-        });
-    let absent_copy = lanes % 64 != 0 && func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        i.instr.name() == "v_readlane_b32"
-            && matches!(st.masks.lanes.get(&i.instr.at), Some(structure::LaneUse::Copy))
-            && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
+        }
     });
-    let rank = st
-        .masks
-        .lanes
-        .values()
-        .any(|u| matches!(u, structure::LaneUse::Rank { .. }));
-    if unsafe_schedule
-        || float_reduce
-        || absent_lane
-        || absent_copy
-        || rank
-        || !structure::cooperative_masks_proved(func, st)
-    {
-        return Err(original);
+    let refusal = if let Some(i) = absent {
+        Some((
+            i.instr.at,
+            "a lane read or reduction may require unlaunched console lanes",
+        ))
+    } else if let Some(i) = float_reduce {
+        Some((
+            i.instr.at,
+            "floating point reduction reassociation is not proved",
+        ))
+    } else if let Some(i) = unsafe_schedule {
+        Some((
+            i.instr.at,
+            "serializing multiple console waves may reorder memory communication",
+        ))
+    } else {
+        structure::cooperative_mask_refusal(func, st).map(|d| (d.at, d.what))
+    };
+    if let Some((at, reason)) = refusal {
+        return Err(match original {
+            SpirvError::Unsupported(mut u) => {
+                u.op.push_str(&format!(
+                    "; cooperative fallback refused: {reason} (at +{at:#x})"
+                ));
+                SpirvError::Unsupported(u)
+            }
+            e => e,
+        });
     }
     structure::cooperate_waves(func, st);
     // All console-indexed operations use workgroup memory in this mode.
@@ -1027,8 +1256,30 @@ pub fn translate_pair_on(
     host: Host,
     dual_source: bool,
 ) -> Result<(Translated, Translated), StageError> {
+    translate_pair_sized_on(
+        vs,
+        ps,
+        targets,
+        subgroup_size,
+        subgroup_size,
+        host,
+        dual_source,
+    )
+}
+
+/// `translate_pair_on` with a subgroup size of its own for the first stage (a mesh stage can
+/// be asked to run on 32 where the pixel stage cannot).
+pub fn translate_pair_sized_on(
+    vs: &ParsedShader,
+    ps: &ParsedShader,
+    targets: &[u32],
+    vs_size: u32,
+    subgroup_size: u32,
+    host: Host,
+    dual_source: bool,
+) -> Result<(Translated, Translated), StageError> {
     let l = link(vs, ps);
-    let mut v = translate_stage_on(vs, targets, Some(&l), subgroup_size, host)?;
+    let mut v = translate_stage_on(vs, targets, Some(&l), vs_size, host)?;
     let mut p = translate_stage_blend_on(ps, targets, Some(&l), subgroup_size, host, dual_source)?;
     let mut shared = v.samplers.clone();
     let renumber: Vec<u32> = p

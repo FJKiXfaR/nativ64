@@ -19,6 +19,48 @@ use ash::{
 };
 use std::sync::Mutex;
 
+/// Whether pipelines can ask for robust buffer and image access on their own
+/// (`VK_EXT_pipeline_robustness`, with `robustBufferAccess2` and `robustImageAccess2` of
+/// `VK_EXT_robustness2`). The D3D11 renderer does, so out-of-range accesses read 0 and drop
+/// writes as Direct3D 11 defines them; every other pipeline keeps the device default (the
+/// robustness2 features themselves stay off).
+fn pipeline_robustness(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    let has = |n: &std::ffi::CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+    if !has(vk::EXT_PIPELINE_ROBUSTNESS_NAME) || !has(vk::EXT_ROBUSTNESS2_NAME) {
+        return false;
+    }
+    let mut pr = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
+    let mut r2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut pr)
+        .push_next(&mut r2);
+    // SAFETY: a query on a physical device of this instance.
+    unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+    pr.pipeline_robustness != 0 && r2.robust_buffer_access2 != 0 && r2.robust_image_access2 != 0
+}
+
+fn fragment_barycentric(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    if !have
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(khr::fragment_shader_barycentric::NAME))
+    {
+        return false;
+    }
+    let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bary);
+    // SAFETY: the physical device belongs to this instance and offers the extension.
+    unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+    bary.fragment_shader_barycentric != 0
+}
+
 /// Whether `VK_EXT_shader_image_atomic_int64` is offered with `shaderImageInt64Atomics` and
 /// `R64_UINT` takes storage and atomics (the 64-bit image atomics of D3D12 run on
 /// `R32G32_UINT` resources, seen through `R64_UINT` views).
@@ -76,6 +118,14 @@ fn compute_derivatives(
     (derivatives.compute_derivative_group_linear != 0).then_some(kind)
 }
 
+/// What `Gpu::adapter_info` reports.
+#[derive(Clone, Copy, Debug)]
+pub struct AdapterInfo {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub vram: u64,
+}
+
 pub struct Gpu {
     pub(super) device: Device,
     pub(super) ext_host: external_memory_host::Device,
@@ -99,6 +149,20 @@ pub struct Gpu {
     pub(super) subgroups: Subgroups,
     /// `VK_EXT_memory_budget` is enabled on the device.
     memory_budget: bool,
+    /// Mesh programs take their output counts from the allocation request
+    /// (`Host::mesh_alloc_counts`); tests set it, runs read `NATIV64_MESH_ALLOC_COUNTS`.
+    pub(super) mesh_alloc_counts: bool,
+    /// `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf` are enabled: device
+    /// memory can be exported as a dma-buf (the xmem pool on drivers that refuse host imports
+    /// of shared memory, see `pool`).
+    pub(super) dma_buf: Option<khr::external_memory_fd::Device>,
+    /// Sparse buffers can be bound on the queue (`sparseBinding`, `sparseResidencyBuffer`, the
+    /// queue family flag): a pool range over scattered slots is then one device range.
+    pub(super) sparse: bool,
+    /// The queue sparse binds go to when the main family cannot bind (its own family).
+    pub(super) sparse_queue: Option<Mutex<vk::Queue>>,
+    /// The chunk memory type sparse buffers bind to (None: they cannot), found on first use.
+    pub(super) sparse_ty: std::sync::OnceLock<Option<u32>>,
     /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
     cache: Option<PipelineCache>,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
@@ -114,6 +178,8 @@ struct SubmitState {
 /// Optional features the images and samplers of the replay use when they are there.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Caps {
+    pub fragment_barycentric: bool,
+    pub sample_rate_shading: bool,
     /// `samplerAnisotropy`: the largest ratio the device filters with (None: off).
     pub max_anisotropy: Option<f32>,
     /// `samplerMirrorClampToEdge` (core 1.2).
@@ -131,15 +197,25 @@ pub(super) struct Caps {
     /// `VK_EXT_conservative_rasterization` is enabled: D3D12's conservative rasterization
     /// becomes overestimation.
     pub conservative: bool,
+    /// `VK_EXT_pipeline_robustness` with robust buffer and image access 2 is enabled: a
+    /// pipeline may ask for them (`pipeline_robustness`).
+    pub robust_pipelines: bool,
     /// `VK_EXT_shader_image_atomic_int64` is enabled and `R64_UINT` is an atomic storage
     /// image: 64-bit image atomics go through binding 3 of the bindless set.
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
+    pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
     pub multi_draw_indirect: bool,
+    /// Maximum records in one Vulkan indirect draw call.
+    pub max_draw_indirect_count: u32,
     /// `drawIndirectCount` (core 1.2): indirect draws whose count a buffer holds.
     pub draw_indirect_count: bool,
+    /// `shaderOutputLayer` and `shaderOutputViewportIndex` (core 1.2): a vertex or domain
+    /// shader picks the target layer and viewport (D3D11 `VPAndRTArrayIndexFromAnyShader...`).
+    pub layer_from_vertex: bool,
     pub compute_derivatives: Option<crate::shader::spirv::ComputeDerivatives>,
 }
 
@@ -268,9 +344,13 @@ impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
+            fragment_barycentric: self.caps.fragment_barycentric,
+            sample_rate_shading: self.caps.sample_rate_shading,
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
+            resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
+            mesh_alloc_counts: self.mesh_alloc_counts,
         }
     }
 
@@ -291,6 +371,9 @@ impl Gpu {
             log_once("no pipeline cache: neither XDG_CACHE_HOME nor HOME".into());
             return;
         };
+        if let Some(dir) = super::tcache::dir_for(&file) {
+            super::tcache::open(dir);
+        }
         // SAFETY: a query on our physical device.
         let props = unsafe { self.instance.get_physical_device_properties(self.phys) };
         match PipelineCache::open(&self.device, &props, file) {
@@ -301,6 +384,7 @@ impl Gpu {
 
     /// The process is leaving: stops the cache's saver and writes its file now.
     pub fn save_pipeline_cache(&self) {
+        super::tcache::flush();
         if let Some(c) = &self.cache {
             c.save_and_stop();
         }
@@ -356,6 +440,8 @@ impl Gpu {
                     )
                 };
                 let mut caps = Caps {
+                    fragment_barycentric: false,
+                    sample_rate_shading: have.core.sample_rate_shading != 0,
                     max_anisotropy: (have.core.sampler_anisotropy != 0)
                         .then_some(limits.max_sampler_anisotropy),
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
@@ -369,9 +455,14 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
+                    max_draw_indirect_count: limits.max_draw_indirect_count,
                     draw_indirect_count: have.f12.draw_indirect_count != 0,
+                    layer_from_vertex: have.f12.shader_output_layer != 0
+                        && have.f12.shader_output_viewport_index != 0,
                     compute_derivatives: None,
+                    robust_pipelines: false,
                 };
                 // SAFETY: a valid device of this instance.
                 let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -379,19 +470,36 @@ impl Gpu {
                 let memory_budget = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
+                let sparse_family = Self::sparse_family(&instance, phys, queue_family);
+                let sparse = have.core.sparse_binding != 0
+                    && have.core.sparse_residency_buffer != 0
+                    && sparse_family.is_some();
+                // SAFETY: the family was asked for at device creation.
+                let sparse_queue = sparse_family
+                    .filter(|&f| sparse && f != queue_family)
+                    .map(|f| Mutex::new(unsafe { device.get_device_queue(f, 0) }));
+                let dma_buf = super::pool::dma_buf_offered(&have_exts)
+                    .then(|| khr::external_memory_fd::Device::new(&instance, &device));
                 caps.conservative = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
+                caps.fragment_barycentric = fragment_barycentric(&instance, phys, &have_exts);
                 caps.compute_derivatives = compute_derivatives(&instance, phys, &have_exts);
+                caps.robust_pipelines = pipeline_robustness(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
                 let mesh = super::mesh::Support::query(&instance, phys)
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
                 Ok(Gpu {
                     mesh,
+                    mesh_alloc_counts: crate::shader::spirv::emit::mesh_alloc_counts_env(),
                     caps,
                     subgroups,
                     memory_budget,
+                    dma_buf,
+                    sparse,
+                    sparse_queue,
+                    sparse_ty: std::sync::OnceLock::new(),
                     device,
                     ext_host,
                     queue: Mutex::new(queue),
@@ -470,21 +578,45 @@ impl Gpu {
     }
 
     /// The device and whether `VK_KHR_swapchain` was enabled on it.
+    /// A queue family that binds sparse memory: `family` when it does, else one of its own.
+    fn sparse_family(instance: &Instance, phys: vk::PhysicalDevice, family: u32) -> Option<u32> {
+        // SAFETY: a query on a physical device of this instance.
+        let qs = unsafe { instance.get_physical_device_queue_family_properties(phys) };
+        let can = |i: usize| {
+            qs.get(i)
+                .is_some_and(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING))
+        };
+        if can(family as usize) {
+            Some(family)
+        } else {
+            (0..qs.len()).find(|&i| can(i)).map(|i| i as u32)
+        }
+    }
+
     fn create_device(
         instance: &Instance,
         phys: vk::PhysicalDevice,
         family: u32,
     ) -> Result<(Device, bool)> {
         let prio = [1.0f32];
-        let qi = [vk::DeviceQueueCreateInfo::default()
+        let mut qi = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&prio)];
+        // a family of its own for sparse binding (RADV): one queue of it to bind on
+        if let Some(sf) = Self::sparse_family(instance, phys, family).filter(|&f| f != family) {
+            qi.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(sf)
+                    .queue_priorities(&prio),
+            );
+        }
         // Everything `missing` checked, plus the optional features the pipelines use when they
         // are there (clip distances, sample shading, wireframe, depth bounds, anisotropy,
         // geometry shaders, vertex and fragment stores and atomics).
         let have_f = Features::query(instance, phys);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(true)
+            .shader_resource_min_lod(have_f.core.shader_resource_min_lod != 0)
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)
             .depth_clamp(true)
@@ -497,9 +629,13 @@ impl Gpu {
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
             .geometry_shader(have_f.core.geometry_shader != 0)
+            .tessellation_shader(have_f.core.tessellation_shader != 0)
             .multi_draw_indirect(have_f.core.multi_draw_indirect != 0)
             .draw_indirect_first_instance(have_f.core.draw_indirect_first_instance != 0);
+        let sparse_ok = have_f.core.sparse_binding != 0 && have_f.core.sparse_residency_buffer != 0;
         let core = core
+            .sparse_binding(sparse_ok)
+            .sparse_residency_buffer(sparse_ok)
             .vertex_pipeline_stores_and_atomics(have_f.core.vertex_pipeline_stores_and_atomics != 0)
             .fragment_stores_and_atomics(have_f.core.fragment_stores_and_atomics != 0);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
@@ -516,11 +652,15 @@ impl Gpu {
             .shader_sampled_image_array_non_uniform_indexing(true)
             .shader_storage_image_array_non_uniform_indexing(true)
             .sampler_mirror_clamp_to_edge(have_f.f12.sampler_mirror_clamp_to_edge != 0)
-            .draw_indirect_count(have_f.f12.draw_indirect_count != 0);
+            .draw_indirect_count(have_f.f12.draw_indirect_count != 0)
+            .shader_output_layer(have_f.f12.shader_output_layer != 0)
+            .shader_output_viewport_index(have_f.f12.shader_output_viewport_index != 0);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .shader_demote_to_helper_invocation(true);
+            .shader_demote_to_helper_invocation(true)
+            .subgroup_size_control(have_f.f13.subgroup_size_control != 0)
+            .compute_full_subgroups(have_f.f13.compute_full_subgroups != 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core);
         // SAFETY: query on a physical device of this instance.
         let have =
@@ -557,6 +697,10 @@ impl Gpu {
         {
             exts.push(conservative_rasterization::NAME.as_ptr());
         }
+        if super::pool::dma_buf_offered(&have) {
+            exts.push(khr::external_memory_fd::NAME.as_ptr());
+            exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+        }
         let reconverge = Subgroups::query(instance, phys).max_reconvergence;
         if reconverge {
             exts.push(khr::shader_maximal_reconvergence::NAME.as_ptr());
@@ -571,6 +715,12 @@ impl Gpu {
         }
         let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
             .shader_image_int64_atomics(true);
+        let barycentric = fragment_barycentric(instance, phys, &have);
+        let mut bary_features = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
+        if barycentric {
+            exts.push(khr::fragment_shader_barycentric::NAME.as_ptr());
+        }
         let derivatives = compute_derivatives(instance, phys, &have);
         if let Some(kind) = derivatives {
             exts.push(derivative_extension(kind).as_ptr());
@@ -579,6 +729,13 @@ impl Gpu {
             vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default()
                 .compute_derivative_group_linear(true);
         let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        let robust = pipeline_robustness(instance, phys, &have);
+        if robust {
+            exts.push(vk::EXT_PIPELINE_ROBUSTNESS_NAME.as_ptr());
+            exts.push(vk::EXT_ROBUSTNESS2_NAME.as_ptr());
+        }
+        let mut prf =
+            vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default().pipeline_robustness(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
             .enabled_extension_names(&exts)
@@ -598,8 +755,14 @@ impl Gpu {
         if int64 {
             info = info.push_next(&mut ia64);
         }
+        if barycentric {
+            info = info.push_next(&mut bary_features);
+        }
         if derivatives.is_some() {
             info = info.push_next(&mut derivative_features);
+        }
+        if robust {
+            info = info.push_next(&mut prf);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {
@@ -609,6 +772,25 @@ impl Gpu {
             super::fault::install(instance, &device, family, device_fault);
         }
         Ok((device, swapchain))
+    }
+
+    /// Vendor and device ids, and the bytes of the largest device-local heap (what a DXGI
+    /// adapter reports).
+    pub fn adapter_info(&self) -> AdapterInfo {
+        // SAFETY: `phys` belongs to the live instance.
+        let props = unsafe { self.instance.get_physical_device_properties(self.phys) };
+        let m = &self.mem_props;
+        let vram = m.memory_heaps[..m.memory_heap_count as usize]
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0);
+        AdapterInfo {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            vram,
+        }
     }
 
     /// Name of the chosen physical device.
@@ -626,6 +808,11 @@ impl Gpu {
             }
         }
         stages
+    }
+
+    /// Whether a vertex or domain shader may choose the render target layer and viewport.
+    pub fn layer_from_vertex(&self) -> bool {
+        self.caps.layer_from_vertex
     }
 
     /// `minImportedHostPointerAlignment`: required alignment of imported pointers and lengths.
@@ -733,7 +920,7 @@ impl Gpu {
         s.as_ref().map(|s| (s.pool, s.cb, s.fence))
     }
 
-    /// How many bytes of images the textures may fill: `IMAGE_BUDGET`, or what
+    /// How many bytes images and indirect scratch may fill: `IMAGE_BUDGET`, or what
     /// `NATIV64_VRAM_BUDGET=<MiB>` says, never more than `device_budget`.
     pub(super) fn image_budget(&self) -> u64 {
         static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -742,7 +929,7 @@ impl Gpu {
         asked.unwrap_or(IMAGE_BUDGET).min(self.device_budget())
     }
 
-    /// How many bytes of images the device can hold: 80% of the device-local heap budget
+    /// How many bytes images and indirect scratch may hold: 80% of the device-local heap budget
     /// `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
     /// device-local heap.
     pub(super) fn device_budget(&self) -> u64 {
@@ -857,6 +1044,10 @@ pub(crate) fn entry() -> Result<Entry> {
 /// How long a fence wait lasts before it logs that the fence is still unsignalled.
 const FENCE_PATIENCE_NS: u64 = 2_000_000_000;
 
+/// Steps of `wait_fence` that ended with the fence unsignalled, in all.
+pub(super) static PATIENCE_RAN_OUT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Waits for `fence` as `wait_for_fences(u64::MAX)` would, but in steps of
 /// `FENCE_PATIENCE_NS`, logging each step the fence is still unsignalled (a hung GPU or a
 /// deadlock shows in the log instead of a silent stall); the time goes to the execute totals.
@@ -872,10 +1063,13 @@ pub(super) unsafe fn wait_fence(
     let _step = super::profile::step(super::profile::Step::Wait);
     let r = loop {
         match d.wait_for_fences(&[fence], true, FENCE_PATIENCE_NS) {
-            Err(vk::Result::TIMEOUT) => eprintln!(
-                "nativ64-gpu: still waiting for the fence of {what} after {:.1} s",
-                t0.elapsed().as_secs_f64()
-            ),
+            Err(vk::Result::TIMEOUT) => {
+                PATIENCE_RAN_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "nativ64-gpu: still waiting for the fence of {what} after {:.1} s",
+                    t0.elapsed().as_secs_f64()
+                )
+            }
             r => break r,
         }
     };

@@ -19,9 +19,6 @@ host (`kernel32`, `ntdll`, the C runtime, threads, files, sockets...). nativ64 r
 those APIs natively on Linux, as a standalone library that any of these projects can
 load through a thin adapter.
 
-> **On Windows?** See [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows), which
-> recompiles titles for Windows. nativ64 targets Linux only.
-
 The library is not tied to one game: the functions it implements are the same for every
 title. Priorities come from the import map, which reads a game's import tables and shows
 what is done and what is left. Titles are added to the map one at a time, and functions
@@ -65,15 +62,29 @@ control.
 - **Measured.** The import map reads the title's import tables and shows, cell by cell,
   what is done and what is left, in one tab per base and one for this library.
 
+## Scope
+
+nativ64 is a generic native Linux layer for console executables: Windows and Xbox host
+APIs, a PE loader, and a GPU translation path to Vulkan. It is built and tested against
+documented behaviour and synthetic inputs, not against one program.
+
+- The repository contains no game data, assets, keys, decrypted executables or files
+  derived from them. Tests and images here come from synthetic data written for this
+  project.
+- Users supply copies they own and dump themselves; nothing is downloaded or bundled.
+- No title is supported, named or promised. A program runs only as far as the functions
+  it imports are implemented, and that is tracked by the import map, not by a list of
+  games.
+- The contributing rules are in [Legal and contributions](#legal-and-contributions).
+
 ## Status
 
 ![nativ64 pipeline status](docs/status-pipeline.svg)
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**. Measured on an **RTX 2070**: a test title boots and
-reaches its first 3D frames, which do not render correctly yet; long runs are not stable,
-and speed is a blocker. See [the run status](docs/gpu.md#reported-run-status).
+Early, and **not playable yet**. Titles boot and reach their first 3D frames; geometry now
+reaches the renderer, but the final image is not correct yet.
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and
@@ -108,6 +119,18 @@ executable and package DLLs, which are not in this repository
 ![Historical Linux-native coverage of another compatibility layer](docs/import-map-linux.svg)
 
 </details>
+
+### What the renderer draws on synthetic data
+
+Both images come from a test in this repository (`write_example_images` in
+`crates/nativ64-gpu/src/backend/vk/bary_tests.rs`): a full-screen triangle and a small
+hand-written pixel program go through the production translator and the Vulkan backend,
+and the result is read back from the GPU. No title is involved. Regenerate them with
+`NATIV64_EXAMPLE_IMG_DIR=docs/img cargo test -p nativ64-gpu --lib write_example_images`.
+
+| ![Red-green gradient over a blue base, from a 320x320 render target](docs/img/synthetic-triangle-offset.png) | ![The same triangle with the manual interpolation path: a shifted gradient](docs/img/synthetic-triangle-manual.png) |
+| --- | --- |
+| Interpolated varyings, offset-based path: red follows x, green follows y, blue is constant. | Same triangle, manual-coordinate path: the gradient is shifted and compressed on the y axis. |
 
 ## Requirements
 
@@ -190,15 +213,7 @@ The crates are listed under [Architecture](#architecture).
 
 Other projects run Xbox Series (GDK) titles on a PC. They target Windows and translate
 the console's graphics to the host's Direct3D 12; nativ64 targets Linux, with its own
-host APIs and a Vulkan path, and is meant to sit under any of them.
-
-| Project | Host | Approach | License |
-|---|---|---|---|
-| [XCL](https://github.com/xcl-dev/xcl) | Windows | Compatibility layer in the spirit of Wine/Proton: own console libraries, RDNA2 shaders recompiled through HLSL to DXIL | GPL-2.0 |
-| **nativ64** | **Linux** | Windows host APIs rewritten natively, a PE loader, Xbox Direct3D 12 on Vulkan (in progress) | MIT OR Apache-2.0 |
-
-nativ64 contains no code from these projects; they are read as references for how the
-console's interfaces behave.
+host APIs and a Vulkan path. nativ64 contains no code from any other project.
 
 ## Official repository, forks and legal
 

@@ -22,6 +22,8 @@ const UNW_FLAG_CHAININFO: u8 = 4;
 
 pub const CONTEXT_SIZE: usize = 0x4d0;
 pub const CONTEXT_FLAGS_OFF: usize = 0x30;
+/// `CONTEXT.ContextFlags` bit set on a context that `RtlVirtualUnwind` moved to a caller.
+pub const CONTEXT_UNWOUND_TO_CALL: u32 = 0x2000_0000;
 pub const CONTEXT_MXCSR_OFF: usize = 0x34;
 pub const CONTEXT_SEGCS_OFF: usize = 0x38;
 pub const CONTEXT_EFLAGS_OFF: usize = 0x44;
@@ -543,6 +545,10 @@ unsafe extern "win64" {
 pub const STATUS_NONCONTINUABLE_EXCEPTION: u32 = 0xc000_0025;
 pub const STATUS_INVALID_DISPOSITION: u32 = 0xc000_0026;
 pub const STATUS_UNWIND: u32 = 0xc000_0027;
+/// `RtlUnwindEx` / `RtlRestoreContext` with this record: `info[0]` is a callback
+/// `fn(*mut ExceptionRecord) -> continuation` (the C++ runtime's catch-block runner), whose
+/// result is the address execution resumes at instead of the target.
+pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 pub const STATUS_INVALID_UNWIND_TARGET: u32 = 0xc000_0029;
 
 pub const EXCEPTION_NONCONTINUABLE: u32 = 1;
@@ -635,6 +641,64 @@ thread_local! {
 
 fn active_top() -> Option<usize> {
     ACTIVE.with(|a| a.borrow().last().copied())
+}
+
+thread_local! {
+    /// The consolidate callbacks being called (innermost last): the address of a local of the
+    /// caller (a stack position) and the context the callback returns to. A walk that comes out
+    /// of the callback's frame (an exception raised by the catch block it runs) lands in a
+    /// Rust frame no unwind info describes: it continues from that context, as the frame
+    /// that called the callback.
+    static CONSOLIDATING: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The context to continue a walk from when it reached the Rust frame at `rsp` that is
+/// calling a consolidate callback: the nearest such call above `rsp`.
+fn consolidate_bridge(rsp: usize) -> Option<usize> {
+    CONSOLIDATING.with(|c| {
+        c.borrow()
+            .iter()
+            .filter(|&&(marker, _)| marker >= rsp)
+            .min_by_key(|&&(marker, _)| marker)
+            .map(|&(_, ctx)| ctx)
+    })
+}
+
+/// Drops what an unwind that resumes at stack pointer `sp` abandons.
+fn forget_below(sp: usize) {
+    ACTIVE.with(|a| a.borrow_mut().retain(|&p| p >= sp));
+    CONSOLIDATING.with(|c| c.borrow_mut().retain(|&(m, _)| m >= sp));
+}
+
+/// A consolidate record: runs its callback, and the context continues at what it returns.
+///
+/// # Safety
+/// `rec` is null or an `EXCEPTION_RECORD`, `ctx` a CONTEXT that outlives the call.
+unsafe fn consolidate(rec: *const ExceptionRecord, ctx: *mut u8) {
+    if rec.is_null() || (*rec).code != STATUS_UNWIND_CONSOLIDATE || (*rec).nparams < 1 {
+        return;
+    }
+    let marker = 0u8;
+    let marker = &marker as *const u8 as usize;
+    CONSOLIDATING.with(|c| c.borrow_mut().push((marker, ctx as usize)));
+    let cb: unsafe extern "win64" fn(*const ExceptionRecord) -> usize =
+        std::mem::transmute((*rec).info[0]);
+    let rip = cb(rec);
+    CONSOLIDATING.with(|c| {
+        c.borrow_mut().pop();
+    });
+    Ctx(ctx).set(CONTEXT_RIP_OFF, rip as u64);
+}
+
+/// `RtlRestoreContext`: with a consolidate record, the callback picks the resume address.
+///
+/// # Safety
+/// `ctx` is a CONTEXT, `rec` null or an `EXCEPTION_RECORD`.
+pub unsafe extern "win64" fn rtl_restore_context(ctx: *const u8, rec: *const u8) -> ! {
+    let mut c = CtxBuf::from(ctx);
+    consolidate(rec as *const ExceptionRecord, c.ptr());
+    forget_below(Ctx(c.ptr()).rsp() as usize);
+    nativ64_rtl_restore_context(c.ptr(), std::ptr::null())
 }
 
 /// Tests that install a top-level filter hold this, so that they do not step on each other.
@@ -957,7 +1021,11 @@ struct Frame {
 unsafe fn step(c: *mut u8, handler_type: u32) -> Option<Frame> {
     let pc = Ctx(c).get(CONTEXT_RIP_OFF) as usize;
     let rsp = Ctx(c).rsp();
-    let (base, entry) = lookup_function_entry(pc);
+    // A context unwound to a call holds the return address: the function is the one that made
+    // the call, which a call ending the function (a throw that never returns) would miss.
+    let flags_at = c.add(CONTEXT_FLAGS_OFF).cast::<u32>();
+    let unwound = flags_at.read_unaligned() & CONTEXT_UNWOUND_TO_CALL != 0;
+    let (base, entry) = lookup_function_entry(if unwound { pc - 1 } else { pc });
     if base == 0 || (entry == 0 && !mapped(rsp as usize, 8)) {
         return None;
     }
@@ -973,6 +1041,10 @@ unsafe fn step(c: *mut u8, handler_type: u32) -> Option<Frame> {
     if Ctx(c).rsp() <= rsp {
         return None;
     }
+    // Like RtlVirtualUnwind: the caller's context is flagged, so that a language handler (the
+    // C++ one reads it) looks up the call (`pc - 1`) and not the instruction after it, which
+    // can be outside the `try` the call ends.
+    flags_at.write_unaligned(flags_at.read_unaligned() | CONTEXT_UNWOUND_TO_CALL);
     Some(Frame { pc, base, entry, u })
 }
 
@@ -1030,6 +1102,131 @@ fn log_exception(rec: *const ExceptionRecord, ctx: *const u8) {
         r.info[0],
         r.info[1]
     );
+    if !ctx.is_null() {
+        // SAFETY: a non-NULL context is a valid CONTEXT; the walk works on a copy.
+        eprintln!("nativ64:   callers {}", unsafe {
+            callers_line(ctx as *mut u8, 24)
+        });
+    }
+    if r.code == 0xe06d_7363 {
+        if let Some(text) = managed_exception_text(r.info[1]) {
+            eprintln!("nativ64:   managed exception {text}");
+            // SAFETY: only reached when `managed_exception_text` read the pointer.
+            let ex = unsafe { (r.info[1] as *const usize).read_unaligned() };
+            for line in managed_exception_report(ex) {
+                eprintln!("nativ64:     at {line}");
+            }
+        }
+    }
+}
+
+thread_local! {
+    static IN_MANAGED_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The managed frames recorded in a managed exception's `trace_ips` (an array of `MethodInfo*`
+/// as the IL2CPP runtime fills it when it raises), as `Class.Method`, through the runtime's C
+/// API exported by `gameassembly.dll`. Empty when the module or an export is missing, the array
+/// holds nothing that reads as a method, or when called again from inside itself.
+fn managed_exception_report(ex: usize) -> Vec<String> {
+    use crate::process::{registered_module, ExportRef};
+    use std::ffi::{c_char, CStr};
+    type ToPtr = unsafe extern "win64" fn(usize) -> *const c_char;
+    type ToClass = unsafe extern "win64" fn(usize) -> usize;
+    if IN_MANAGED_STACK.with(|f| f.replace(true)) {
+        return Vec::new();
+    }
+    let out = (|| {
+        let m = registered_module("gameassembly.dll")?;
+        let method_name = m.export(ExportRef::Name("il2cpp_method_get_name"))?;
+        let method_class = m.export(ExportRef::Name("il2cpp_method_get_class"))?;
+        let class_name = m.export(ExportRef::Name("il2cpp_class_get_name"))?;
+        let word = |a: usize| -> Option<usize> {
+            (a != 0 && mapped(a, 8)).then(|| unsafe { (a as *const usize).read_unaligned() })
+        };
+        // Il2CppException: header (16), trace_ips at 0x10. Il2CppArray: header (16), bounds,
+        // max_length at 0x18, elements at 0x20.
+        let arr = word(ex + 0x10)?;
+        let len = word(arr + 0x18)?.min(32);
+        // SAFETY: the runtime's own C API on a guest thread; each pointer is checked first.
+        unsafe {
+            let method_name: ToPtr = std::mem::transmute(method_name);
+            let method_class: ToClass = std::mem::transmute(method_class);
+            let class_name: ToPtr = std::mem::transmute(class_name);
+            let text = |p: *const c_char| {
+                if !p.is_null() && mapped(p as usize, 1) {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                }
+            };
+            let mut lines = Vec::new();
+            for i in 0..len {
+                let Some(mi) = word(arr + 0x20 + 8 * i) else {
+                    continue;
+                };
+                if !mapped(mi, 0x20) {
+                    continue;
+                }
+                let n = text(method_name(mi));
+                if n.is_empty() || !n.chars().all(|c| c.is_ascii_graphic()) {
+                    lines.push(format!("frame {i}: {mi:#x}"));
+                    continue;
+                }
+                let c = method_class(mi);
+                lines.push(format!("{}.{n}", text(class_name(c))));
+            }
+            Some(lines)
+        }
+    })();
+    IN_MANAGED_STACK.with(|f| f.set(false));
+    out.unwrap_or_default()
+}
+
+/// A Unity IL2CPP runtime throws `Il2CppExceptionWrapper { Il2CppException* ex }` as a C++
+/// exception. Reads the class name and message of `ex` when every pointer on the way is mapped
+/// (a different C++ object, or an exception of another runtime, answers `None` or garbage-free
+/// text: only printable ASCII is kept).
+fn managed_exception_text(thrown: usize) -> Option<String> {
+    let word = |a: usize| -> Option<usize> {
+        (a != 0 && mapped(a, 8)).then(|| unsafe { (a as *const usize).read_unaligned() })
+    };
+    let string = |p: usize| -> Option<String> {
+        if p == 0 || !mapped(p, 0x14) {
+            return None;
+        }
+        // SAFETY: mapped above; Il2CppString: object header (16), i32 length, UTF-16 chars.
+        let len = unsafe { ((p + 0x10) as *const i32).read_unaligned() };
+        if !(0..=512).contains(&len) || !mapped(p + 0x14, len as usize * 2) {
+            return None;
+        }
+        let units: Vec<u16> = (0..len as usize)
+            .map(|i| unsafe { ((p + 0x14 + 2 * i) as *const u16).read_unaligned() })
+            .collect();
+        Some(
+            String::from_utf16_lossy(&units)
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_graphic() || c == ' ' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect(),
+        )
+    };
+    let ex = word(thrown)?;
+    let klass = word(ex)?;
+    // Il2CppClass: image (0), gc_desc (8), name (0x10), namespace (0x18).
+    let cname = word(klass + 0x10).filter(|&n| mapped(n, 64)).map(|n| {
+        let b = unsafe { std::slice::from_raw_parts(n as *const u8, 64) };
+        let end = b.iter().position(|&c| c == 0).unwrap_or(64);
+        String::from_utf8_lossy(&b[..end]).into_owned()
+    })?;
+    // Il2CppException: header (16), trace_ips, inner_ex, message at 0x20.
+    let msg = word(ex + 0x20).and_then(string).unwrap_or_default();
+    Some(format!("{cname}: {msg}"))
 }
 
 unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
@@ -1042,7 +1239,14 @@ unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
         if fault_trace_on() {
             trace_handler(rec, h, 0);
         }
-        if f(&mut ptrs) == -1 {
+        let verdict = f(&mut ptrs);
+        if crate::log::on(crate::log::SEH) {
+            eprintln!(
+                "nativ64:   vectored handler {} -> {verdict}",
+                crate::log::At(h)
+            );
+        }
+        if verdict == -1 {
             return resume(rec, ctx);
         }
     }
@@ -1050,6 +1254,11 @@ unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
     for i in 0..MAX_FRAMES {
         let mut frame_ctx = c.clone();
         let Some(f) = step(c.ptr(), UNW_FLAG_EHANDLER) else {
+            // Out of a consolidate callback's frame: on with its caller.
+            if let Some(p) = consolidate_bridge(Ctx(frame_ctx.ptr()).rsp() as usize) {
+                c = CtxBuf::from(p as *const u8);
+                continue;
+            }
             break;
         };
         if f.u.handler != 0 {
@@ -1060,7 +1269,19 @@ unsafe fn search_frames(rec: *mut ExceptionRecord, ctx: *mut u8) -> bool {
                 trace_handler(rec, f.u.handler, f.pc);
             }
             let h: FrameHandler = std::mem::transmute(f.u.handler);
-            match h(rec, f.u.establisher, fc, &mut d) {
+            if crate::log::on(crate::log::SEH) {
+                use crate::log::At;
+                eprintln!(
+                    "nativ64:   handler {} for frame {}",
+                    At(f.u.handler),
+                    At(f.pc)
+                );
+            }
+            let verdict = h(rec, f.u.establisher, fc, &mut d);
+            if crate::log::on(crate::log::SEH) {
+                eprintln!("nativ64:     -> {verdict}");
+            }
+            match verdict {
                 0 => return resume(rec, ctx),
                 1 => {}
                 // The handler raised and survived an exception of its own: keep searching,
@@ -1193,6 +1414,134 @@ pub unsafe fn backtrace_line(ctx: *mut u8, max: usize) -> String {
     line
 }
 
+/// The return addresses above the frame of `ctx`, up to `max`, each as `module+0x…` (the
+/// registered DLL's file name, `image` for an unregistered image such as the main one, bare for
+/// an address outside every image). Never waits for a lock: what it cannot name prints bare.
+unsafe fn callers_line(ctx: *mut u8, max: usize) -> String {
+    let mut line = String::new();
+    let mut buf = CtxBuf::from(ctx);
+    for _ in 0..max {
+        if step(buf.ptr(), 0).is_none() {
+            break;
+        }
+        let ret = Ctx(buf.ptr()).get(CONTEXT_RIP_OFF) as usize;
+        match crate::process::image_base_of_try(ret) {
+            Some(b) => {
+                let name = crate::process::module_name_at_try(b).unwrap_or_else(|| "image".into());
+                line.push_str(&format!(" {name}+{:#x}", ret - b));
+                if name == "gameassembly.dll" {
+                    if let Some(m) = managed_method_at(ret) {
+                        line.push_str(&format!("({m})"));
+                    }
+                }
+            }
+            None => line.push_str(&format!(" {ret:#x}")),
+        }
+    }
+    line
+}
+
+/// The managed method whose compiled code holds `pc`, as `Namespace.Class.Method+0x…`, from a
+/// table of every method's code address built once through the IL2CPP runtime's C API
+/// (`gameassembly.dll` exports). Shared generic code and code the table misses resolve to the
+/// nearest method below, so a name is a hint; `None` before the runtime has a domain, and past
+/// 64 KiB from the nearest method start (the runtime's own C++ code, in the same image).
+fn managed_method_at(pc: usize) -> Option<String> {
+    static TABLE: std::sync::OnceLock<Vec<(usize, String)>> = std::sync::OnceLock::new();
+    if IN_MANAGED_STACK.with(|f| f.get()) {
+        return None;
+    }
+    if TABLE.get().is_none() {
+        IN_MANAGED_STACK.with(|f| f.set(true));
+        let t = managed_method_table();
+        IN_MANAGED_STACK.with(|f| f.set(false));
+        let t = t?;
+        let _ = TABLE.set(t);
+    }
+    let t = TABLE.get()?;
+    let i = t.partition_point(|e| e.0 <= pc);
+    let (start, name) = t.get(i.checked_sub(1)?)?;
+    // Farther than any method body: runtime code (the C++ runtime lives in the same image).
+    (pc - start < 0x10000).then(|| format!("{name}+{:#x}", pc - start))
+}
+
+/// Every method of every loaded assembly with compiled code, sorted by code address.
+fn managed_method_table() -> Option<Vec<(usize, String)>> {
+    use crate::process::{registered_module, ExportRef};
+    use std::ffi::{c_char, CStr};
+    let m = registered_module("gameassembly.dll")?;
+    let e = |n: &str| m.export(ExportRef::Name(n));
+    // SAFETY: the runtime's own C API with the signatures it exports; pointers it returns are
+    // read only when non-NULL.
+    unsafe {
+        let domain_get: unsafe extern "win64" fn() -> usize =
+            std::mem::transmute(e("il2cpp_domain_get")?);
+        let assemblies: unsafe extern "win64" fn(usize, *mut usize) -> *const usize =
+            std::mem::transmute(e("il2cpp_domain_get_assemblies")?);
+        let assembly_image: unsafe extern "win64" fn(usize) -> usize =
+            std::mem::transmute(e("il2cpp_assembly_get_image")?);
+        let class_count: unsafe extern "win64" fn(usize) -> usize =
+            std::mem::transmute(e("il2cpp_image_get_class_count")?);
+        let image_class: unsafe extern "win64" fn(usize, usize) -> usize =
+            std::mem::transmute(e("il2cpp_image_get_class")?);
+        let class_methods: unsafe extern "win64" fn(usize, *mut usize) -> usize =
+            std::mem::transmute(e("il2cpp_class_get_methods")?);
+        let class_name: unsafe extern "win64" fn(usize) -> *const c_char =
+            std::mem::transmute(e("il2cpp_class_get_name")?);
+        let class_ns: unsafe extern "win64" fn(usize) -> *const c_char =
+            std::mem::transmute(e("il2cpp_class_get_namespace")?);
+        let method_name: unsafe extern "win64" fn(usize) -> *const c_char =
+            std::mem::transmute(e("il2cpp_method_get_name")?);
+        let text = |p: *const c_char| {
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        let domain = domain_get();
+        if domain == 0 {
+            return None;
+        }
+        let mut n = 0usize;
+        let list = assemblies(domain, &mut n);
+        if list.is_null() {
+            return None;
+        }
+        let mut t = Vec::new();
+        for a in 0..n {
+            let image = assembly_image(*list.add(a));
+            if image == 0 {
+                continue;
+            }
+            for c in 0..class_count(image) {
+                let k = image_class(image, c);
+                if k == 0 {
+                    continue;
+                }
+                let ns = text(class_ns(k));
+                let cn = text(class_name(k));
+                let mut iter = 0usize;
+                loop {
+                    let mi = class_methods(k, &mut iter);
+                    if mi == 0 {
+                        break;
+                    }
+                    // MethodInfo: the code address is its first word.
+                    let code = (mi as *const usize).read_unaligned();
+                    if code != 0 {
+                        let sep = if ns.is_empty() { "" } else { "." };
+                        t.push((code, format!("{ns}{sep}{cn}.{}", text(method_name(mi)))));
+                    }
+                }
+            }
+        }
+        t.sort_by_key(|e| e.0);
+        t.dedup_by_key(|e| e.0);
+        Some(t)
+    }
+}
+
 /// What the title's top-level filter says: `-1` continue, `1` execute handler (terminate), `0`
 /// when there is none or it declines.
 unsafe fn filter_verdict(info: *const ExceptionPointers) -> i32 {
@@ -1281,6 +1630,10 @@ pub unsafe fn unwind_ex(
     for _ in 0..MAX_FRAMES {
         let mut frame = c.clone();
         let Some(f) = step(c.ptr(), UNW_FLAG_UHANDLER) else {
+            if let Some(p) = consolidate_bridge(Ctx(frame.ptr()).rsp() as usize) {
+                c = CtxBuf::from(p as *const u8);
+                continue;
+            }
             if !bridged {
                 if let Some(p) = active_top() {
                     c = CtxBuf::from(p as *const u8);
@@ -1323,12 +1676,21 @@ pub unsafe fn unwind_ex(
         if is_target {
             let fc = Ctx(frame.ptr());
             fc.set_gp(0, retval as u64);
-            if target_ip != 0 {
+            if (*rec).code == STATUS_UNWIND_CONSOLIDATE {
+                consolidate(rec, frame.ptr());
+            } else if target_ip != 0 {
                 fc.set(CONTEXT_RIP_OFF, target_ip as u64);
             }
             // The dispatches this unwind abandons are those whose context is below the target.
             let sp = fc.rsp() as usize;
-            ACTIVE.with(|a| a.borrow_mut().retain(|&p| p >= sp));
+            if crate::log::on(crate::log::SEH) {
+                eprintln!(
+                    "nativ64:   unwind resumes at {} (frame {})",
+                    crate::log::At(fc.get(CONTEXT_RIP_OFF) as usize),
+                    crate::log::At(f.pc)
+                );
+            }
+            forget_below(sp);
             if fault_trace_on() {
                 trace_unwind(fc.get(CONTEXT_RIP_OFF) as usize, sp);
             }
@@ -1339,8 +1701,13 @@ pub unsafe fn unwind_ex(
         // Exit unwind: every frame is gone, resume at the target with the last context.
         let fc = Ctx(c.ptr());
         fc.set_gp(0, retval as u64);
-        fc.set(CONTEXT_RIP_OFF, target_ip as u64);
+        if (*rec).code == STATUS_UNWIND_CONSOLIDATE {
+            consolidate(rec, c.ptr());
+        } else {
+            fc.set(CONTEXT_RIP_OFF, target_ip as u64);
+        }
         ACTIVE.with(|a| a.borrow_mut().clear());
+        CONSOLIDATING.with(|x| x.borrow_mut().clear());
         if fault_trace_on() {
             trace_unwind(target_ip, usize::MAX);
         }
@@ -1358,6 +1725,13 @@ unsafe extern "win64" fn rtl_unwind_ex_impl(
     ctx: *mut u8,
     _caller_stack: *const usize,
 ) {
+    if crate::log::on(crate::log::SEH) {
+        eprintln!(
+            "nativ64:   RtlUnwindEx frame {target_frame:#x} ip {} retval {retval:#x} from {}",
+            crate::log::At(target_ip),
+            crate::log::At(Ctx(ctx).get(CONTEXT_RIP_OFF) as usize)
+        );
+    }
     unwind_ex(target_frame, target_ip, record, retval, ctx, false);
 }
 
@@ -2248,7 +2622,16 @@ mod tests {
         thread_local! {
             static LOG: RefCell<Log> = const { RefCell::new(Vec::new()) };
             static MODE: Cell<i32> = const { Cell::new(0) };
+            static CTX_FLAGS: RefCell<Vec<(&'static str, u32)>> = const { RefCell::new(Vec::new()) };
             static FILTER: Cell<i32> = const { Cell::new(0) };
+            /// Consolidate tests: the callback of the first unwind, the continuation it returns.
+            static CONS_CB: Cell<usize> = const { Cell::new(0) };
+            static CONS_TARGET: Cell<usize> = const { Cell::new(0) };
+        }
+
+        unsafe extern "win64" fn cons_cb(rec: *const ExceptionRecord) -> usize {
+            log("cons", (*rec).flags, (*rec).code);
+            CONS_TARGET.get()
         }
 
         fn log(tag: &'static str, a: u32, b: u32) {
@@ -2363,12 +2746,16 @@ mod tests {
         unsafe extern "win64" fn h_inner(
             rec: *mut ExceptionRecord,
             _frame: usize,
-            _ctx: *mut u8,
+            ctx: *mut u8,
             _d: *mut DispatcherContext,
         ) -> i32 {
             let code = (*rec).code;
             if code != 0xe002_0001 && code != STATUS_UNWIND {
                 return 1;
+            }
+            if (*rec).flags & EXCEPTION_UNWINDING == 0 {
+                let f = ctx.add(CONTEXT_FLAGS_OFF).cast::<u32>().read_unaligned();
+                CTX_FLAGS.with(|v| v.borrow_mut().push(("inner", f)));
             }
             log("inner", (*rec).flags, code);
             if MODE.get() == 4 && (*rec).flags & EXCEPTION_UNWINDING != 0 {
@@ -2384,10 +2771,32 @@ mod tests {
             d: *mut DispatcherContext,
         ) -> i32 {
             let code = (*rec).code;
-            if code != 0xe002_0001 && code != STATUS_UNWIND {
+            if code != 0xe002_0001 && code != 0xe002_0002 && code != STATUS_UNWIND {
                 return 1;
             }
             let flags = (*rec).flags;
+            if MODE.get() >= 5 && flags & EXCEPTION_UNWINDING == 0 {
+                // Consolidate: the C++ runtime's catch-block runner. Mode 6 runs a catch block
+                // that throws again; the second throw consolidates with a plain callback.
+                let begin = (*((*d).function_entry as *const RuntimeFunction)).begin as usize;
+                let target = (*d).image_base + begin + LABEL as usize;
+                CONS_TARGET.set(target);
+                let first = code == 0xe002_0001;
+                log(if first { "outer" } else { "outer2" }, flags, code);
+                let mut cr = ExceptionRecord::new(STATUS_UNWIND_CONSOLIDATE, 0, (*rec).address);
+                cr.nparams = 1;
+                cr.info[0] = if first && MODE.get() == 6 {
+                    CONS_CB.get()
+                } else {
+                    cons_cb as *const () as usize
+                };
+                nativ64_rtl_unwind_ex(frame, 0xdead_beef, &mut cr, 99, ctx, 0);
+            }
+            let flags = (*rec).flags;
+            if flags & EXCEPTION_UNWINDING == 0 {
+                let f = ctx.add(CONTEXT_FLAGS_OFF).cast::<u32>().read_unaligned();
+                CTX_FLAGS.with(|v| v.borrow_mut().push(("outer", f)));
+            }
             log("outer", flags, code);
             if flags & EXCEPTION_UNWINDING == 0 {
                 let begin = (*((*d).function_entry as *const RuntimeFunction)).begin as usize;
@@ -2489,6 +2898,52 @@ mod tests {
             (r, take_log())
         }
 
+        /// `chain` with a consolidate unwind; function 2 is the catch block of mode 6, which
+        /// raises `0xe002_0002` and would return nothing useful.
+        fn consolidate_chain(mode: i32) -> (u32, Log) {
+            MODE.set(mode);
+            let m = Mem::new();
+            let b_addr = m.0 + 0x1100;
+            let ho = stub(&m, 0, h_outer as *const () as usize);
+            let hi = stub(&m, 1, h_inner as *const () as usize);
+            func(&m, 0, body(b_addr, 0, 5, None), info(3, ho, &[]));
+            let raise = nativ64_raise_exception as *const () as usize;
+            func(&m, 1, body(raise, 0xe002_0001, 6, None), info(3, hi, &[]));
+            func(&m, 2, body(raise, 0xe002_0002, 7, None), info(0, 0, &[]));
+            CONS_CB.set(m.0 + 0x1200);
+            m.register(3);
+            let r = unsafe { call0(m.0 + 0x1000) };
+            (r, take_log())
+        }
+
+        #[test]
+        fn a_consolidate_unwind_resumes_where_the_callback_says() {
+            let (r, l) = consolidate_chain(5);
+            assert_eq!(r, 99, "the landing pad is the callback's result");
+            let u = EXCEPTION_UNWINDING | EXCEPTION_TARGET_UNWIND;
+            assert_eq!(
+                l.last(),
+                Some(&("cons", u, STATUS_UNWIND_CONSOLIDATE)),
+                "{l:?}"
+            );
+            assert!(take_stopped().is_empty());
+            assert!(CONSOLIDATING.with(|c| c.borrow().is_empty()));
+        }
+
+        #[test]
+        fn a_throw_from_the_catch_block_is_searched_from_the_catching_frame() {
+            // The catch block raises again (nested, while the first consolidate callback
+            // runs): the search comes out of the callback into the frame that catches, whose
+            // handler consolidates again and the second callback lands.
+            let (r, l) = consolidate_chain(6);
+            assert_eq!(r, 99, "{l:?}");
+            let again = ("outer2", 0, 0xe002_0002);
+            assert!(l.contains(&again), "{l:?}");
+            assert_eq!(l.iter().filter(|e| e.0 == "cons").count(), 1, "{l:?}");
+            assert!(take_stopped().is_empty());
+            assert!(CONSOLIDATING.with(|c| c.borrow().is_empty()));
+        }
+
         #[test]
         fn unwind_calls_unwind_handlers_and_lands_on_the_target() {
             let _serial = serial();
@@ -2505,6 +2960,17 @@ mod tests {
                 ]
             );
             assert!(take_stopped().is_empty());
+        }
+
+        #[test]
+        fn caller_frames_get_a_context_flagged_as_unwound_to_a_call() {
+            CTX_FLAGS.with(|v| v.borrow_mut().clear());
+            chain(0);
+            let seen = CTX_FLAGS.with(|v| v.borrow().clone());
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            // the first frame is where the exception was raised; the next one is a caller
+            assert_eq!(seen[0].1 & CONTEXT_UNWOUND_TO_CALL, 0, "{seen:?}");
+            assert_ne!(seen[1].1 & CONTEXT_UNWOUND_TO_CALL, 0, "{seen:?}");
         }
 
         #[test]

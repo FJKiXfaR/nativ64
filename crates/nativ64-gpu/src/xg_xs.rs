@@ -477,8 +477,8 @@ unsafe extern "win64" fn copy_into(
     }
 }
 
-/// `CopyFromSubresource(linear, plane, subresource, tiled, row pitch, slice pitch)`. VIctory
-/// has one more argument (a sample) before `tiled`; XCL, checked against the console's
+/// `CopyFromSubresource(linear, plane, subresource, tiled, row pitch, slice pitch)`. One independent
+/// implementation has one more argument (a sample) before `tiled`; another, checked against the console's
 /// library, does not, and agrees with `CopyIntoSubresource`.
 unsafe extern "win64" fn copy_from(
     this: This,

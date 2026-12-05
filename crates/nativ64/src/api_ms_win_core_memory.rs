@@ -31,6 +31,7 @@ pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
 pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_MAPPED: u32 = 0x4_0000;
 pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// With `MEM_RELEASE` and a size: gives the pages back but keeps the range reserved.
@@ -227,7 +228,8 @@ fn wait_for_pins(
         .iter()
         .any(|p| p.start < end && start < p.end && (p.write || !writers_only))
     {
-        t = UNPINNED.wait(t).unwrap_or_else(|e| e.into_inner());
+        t = crate::handles::suspend::blocking(|| UNPINNED.wait(t))
+            .unwrap_or_else(|e| e.into_inner());
     }
     t
 }
@@ -584,6 +586,11 @@ pub fn alloc(
         state = protect as u16;
     }
     t.regions.insert(at, Region::new(len, protect, state));
+    forget_stacks_in(
+        &mut STACKS.lock().unwrap_or_else(|e| e.into_inner()),
+        at,
+        at + len,
+    );
     Ok(at)
 }
 
@@ -636,6 +643,8 @@ pub fn release(base: usize) -> Result<(), u32> {
     unsafe { libc::munmap(base as *mut c_void, r.size) };
     drop(t);
     note_change_tag(base, r.size, 3);
+    crate::file_mapping::forget_view(base);
+    note_change(base, r.size);
     Ok(())
 }
 
@@ -853,11 +862,122 @@ pub struct Info {
     pub kind: u32,
 }
 
+/// Guest thread stacks (`lo..hi`, keyed by `lo`) with the id of their thread, which
+/// `VirtualQuery` reports as Windows lays a stack out rather than as the one big host mapping
+/// they are.
+static STACKS: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// Records the calling thread's stack so `VirtualQuery` can describe it; see [`stack_info`].
+pub fn register_stack(lo: usize, hi: usize) {
+    // SAFETY: gettid has no preconditions.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+    let mut stacks = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    forget_stacks_in(&mut stacks, lo, hi);
+    stacks.insert(lo, (hi, tid));
+}
+
+/// Drops the stacks overlapping `lo..hi`: their memory was reused (a thread that ended without
+/// unregistering, its mapping since given to a new stack or an allocation), and `VirtualQuery`
+/// must not describe the new owner as a stack.
+fn forget_stacks_in(stacks: &mut BTreeMap<usize, (usize, u32)>, lo: usize, hi: usize) {
+    let stale: Vec<usize> = stacks
+        .range(..hi)
+        .filter(|&(_, &(end, _))| end > lo)
+        .map(|(&s, _)| s)
+        .collect();
+    for s in stale {
+        stacks.remove(&s);
+    }
+}
+
+/// Forgets the stack that starts at `lo` (the thread is gone).
+pub fn unregister_stack(lo: usize) {
+    STACKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&lo);
+}
+
+/// The lowest page of `lo..hi` that is resident (the thread has touched it and it is in memory);
+/// the top page when none is, `None` when the kernel cannot tell. No allocation: a collector
+/// calls this with the world stopped.
+fn lowest_touched(lo: usize, hi: usize) -> Option<usize> {
+    const CHUNK: usize = 4096;
+    let mut v = [0u8; CHUNK];
+    let mut at = lo;
+    while at < hi {
+        let len = (hi - at).min(CHUNK * PAGE);
+        // SAFETY: `at..at + len` is inside the stack mapping of a live thread and `v` holds one
+        // byte per page.
+        if unsafe { libc::mincore(at as *mut c_void, len, v.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        if let Some(i) = v[..len / PAGE].iter().position(|&b| b & 1 != 0) {
+            return Some(at + i * PAGE);
+        }
+        at += len;
+    }
+    Some(hi - PAGE)
+}
+
+/// The stack pointer of the thread that owns the stack `lo..hi`: the caller's own when the
+/// stack is its own, the one saved at the stop of a thread `SuspendThread` stopped, else unknown.
+fn stack_rsp(lo: usize, hi: usize, tid: u32) -> Option<usize> {
+    let here = 0u8;
+    let here = std::ptr::addr_of!(here) as usize;
+    if (lo..hi).contains(&here) {
+        return Some(here);
+    }
+    crate::handles::parked_rsp(tid)
+}
+
+/// A stack as Windows reports it: the pages the thread has touched are committed read-write, the
+/// page below them is its `PAGE_GUARD` page and everything under that is reserved. (A Boehm
+/// collector finds the bottom of a stack by walking pages down while they stay read-write, so a
+/// 64 MiB stack shown as one committed block costs it 16384 queries per thread per collection.)
+///
+/// The committed part reaches down to the stack pointer when it is known, whatever the residency
+/// says: pages that were swapped out or compressed are not resident but may hold live frames.
+fn stack_info(lo: usize, hi: usize, page: usize, rsp: Option<usize>) -> Info {
+    // The red zone below the stack pointer is live too.
+    let sp_page = rsp.map(|r| (r.saturating_sub(128) & !(PAGE - 1)).clamp(lo, hi - PAGE));
+    let top = match (lowest_touched(lo, hi), sp_page) {
+        (Some(t), Some(s)) => t.min(s),
+        (Some(t), None) => t,
+        (None, Some(s)) => s,
+        // Unknown residency and stack pointer: all of it is committed.
+        (None, None) => lo,
+    };
+    let guard = top.saturating_sub(PAGE).max(lo);
+    let (end, state, protect) = if page >= top {
+        (hi, MEM_COMMIT, 0x04)
+    } else if page >= guard {
+        (top, MEM_COMMIT, 0x04 | PAGE_GUARD)
+    } else {
+        (guard, MEM_RESERVE, 0)
+    };
+    Info {
+        base: page,
+        allocation_base: lo,
+        allocation_protect: 0x04,
+        size: end - page,
+        state,
+        protect,
+        kind: MEM_PRIVATE,
+    }
+}
+
 pub fn query(addr: usize) -> Result<Info, u32> {
     if addr > MAX_ADDRESS {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let page = addr & !(PAGE - 1);
+    let stack = STACKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=page)
+        .next_back()
+        .map(|(&lo, &(hi, tid))| (lo, hi, tid));
+    if let Some((lo, hi, tid)) = stack.filter(|&(_, hi, _)| page < hi) {
+        return Ok(stack_info(lo, hi, page, stack_rsp(lo, hi, tid)));
+    }
     let t = table();
     if let Some(b) = find(&t, page) {
         let r = &t.regions[&b];
@@ -871,7 +991,11 @@ pub fn query(addr: usize) -> Result<Info, u32> {
             size: run * PAGE,
             state: if first == 0 { MEM_RESERVE } else { MEM_COMMIT },
             protect: first as u32,
-            kind: MEM_PRIVATE,
+            kind: if crate::file_mapping::is_view(b) {
+                MEM_MAPPED
+            } else {
+                MEM_PRIVATE
+            },
         });
     }
     // Free as far as the next allocation of the table or mapping of the host.
@@ -1024,6 +1148,121 @@ mod tests {
 
     fn err() -> u32 {
         unsafe { GetLastError() }
+    }
+
+    #[test]
+    fn registered_stack_reads_committed_guard_reserved() {
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a private anonymous mapping, unmapped below.
+        let lo = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        let hi = lo + SIZE;
+        register_stack(lo, hi);
+        // Touch the top 3 pages only.
+        for p in 1..=3 {
+            unsafe { ((hi - p * PAGE) as *mut u8).write_volatile(1) };
+        }
+        let top = query(hi - 1).unwrap();
+        assert_eq!(
+            (top.state, top.protect, top.allocation_base),
+            (MEM_COMMIT, RW, lo)
+        );
+        assert_eq!(top.size, PAGE);
+        let touched = query(hi - 3 * PAGE).unwrap();
+        assert_eq!(
+            (touched.state, touched.protect, touched.size),
+            (MEM_COMMIT, RW, 3 * PAGE)
+        );
+        let guard = query(hi - 4 * PAGE).unwrap();
+        assert_eq!(
+            (guard.state, guard.protect, guard.size),
+            (MEM_COMMIT, RW | PAGE_GUARD, PAGE)
+        );
+        let below = query(lo + 5 * PAGE).unwrap();
+        assert_eq!((below.state, below.protect), (MEM_RESERVE, 0));
+        assert_eq!(below.size, SIZE - 5 * PAGE - 4 * PAGE);
+        // A walk down page by page, as a collector does, stops at the guard page.
+        let (mut p, mut steps) = (hi, 0);
+        loop {
+            let i = query(p - 1).unwrap();
+            steps += 1;
+            if i.protect & PAGE_GUARD != 0 {
+                break;
+            }
+            p = i.base;
+        }
+        assert_eq!(steps, 4);
+        unregister_stack(lo);
+        unsafe { libc::munmap(lo as *mut c_void, SIZE) };
+    }
+
+    #[test]
+    fn an_allocation_over_a_stale_stack_is_not_a_stack() {
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a private anonymous mapping, unmapped below.
+        let m = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        let lo = align_up(m, GRANULARITY);
+        // A thread that ended without unregistering its stack, whose memory is then reused.
+        register_stack(lo, lo + 4 * GRANULARITY);
+        unsafe { libc::munmap(m as *mut c_void, SIZE) };
+        let p = unsafe { VirtualAlloc(lo, GRANULARITY, MEM_RESERVE | MEM_COMMIT, RW) } as usize;
+        assert_eq!(p, lo);
+        let i = query(lo).unwrap();
+        assert_eq!((i.state, i.protect, i.size), (MEM_COMMIT, RW, GRANULARITY));
+        assert!(!STACKS.lock().unwrap().contains_key(&lo));
+        assert_eq!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 1);
+    }
+
+    #[test]
+    fn a_stack_is_committed_down_to_its_stack_pointer() {
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a private anonymous mapping, unmapped below.
+        let lo = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        let hi = lo + SIZE;
+        // Only the top page is resident (the others were swapped out, say) but the thread's
+        // stack pointer is 10 pages down: those pages hold live frames.
+        unsafe { ((hi - 1) as *mut u8).write_volatile(1) };
+        let sp = hi - 10 * PAGE - 40;
+        let at = |p| stack_info(lo, hi, p, Some(sp));
+        assert_eq!(at(hi - 11 * PAGE).size, 11 * PAGE);
+        assert_eq!(at(hi - 11 * PAGE).protect, RW);
+        assert_eq!(at(hi - 12 * PAGE).protect, RW | PAGE_GUARD);
+        // Never above the real stack pointer: a resident page deeper than it still counts.
+        assert_eq!(stack_info(lo, hi, hi - PAGE, Some(hi - 8)).size, PAGE);
+        // Residency unknown (the kernel refuses): down to the stack pointer, or all of it.
+        let unmapped = 1usize << 46;
+        assert_eq!(lowest_touched(unmapped, unmapped + 4 * PAGE), None);
+        assert_eq!(
+            stack_info(unmapped, unmapped + 4 * PAGE, unmapped, None).protect,
+            RW
+        );
+        unsafe { libc::munmap(lo as *mut c_void, SIZE) };
     }
 
     fn mbi(addr: usize) -> [u8; MBI_SIZE] {

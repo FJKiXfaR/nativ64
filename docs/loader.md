@@ -41,7 +41,7 @@ executable without any compatibility layer, and runs its entry point.
    with every array bounds-checked (`LoadError::BadExports`; a failing DLL is `LoadError::Dll`).
    An import binds to the shipped DLL's export first, then `nativ64::lookup` /
    `nativ64_gpu::lookup`, then a trap stub. `LoadOptions::native_modules` (env
-   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. A
+   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules; `LoadOptions::preload` (env `NATIV64_PRELOAD_DLLS`) maps the listed package DLLs at start even if nothing names them. A
    package DLL also brings in every package DLL whose file name it contains (ASCII or UTF-16),
    since it may `LoadLibrary` it (a middleware loader picking its provider); one that fails to
    map is reported and left out. A name nothing maps at start is mapped on demand when the guest
@@ -105,9 +105,22 @@ printed and tracing continues live. Shows what led up to a flag flip without log
 `--trace-imports` (`LoadOptions::trace_imports`) routes every resolved import through a
 trampoline that logs `nativ64: call module!name(rcx, rdx, r8, r9)` on entry, followed by the
 string at rcx when it reads as ASCII or UTF-16 (argument registers, xmm0-3 and stack arguments are
-preserved; the return value is not logged). `NATIV64_TRACE_FILTER=sub1,sub2` keeps only the imports
+preserved; the return value is not logged). `NATIV64_TRAP_CONTINUE=1`: a call to an unresolved import prints `unimplemented import X (returning 0)` once, then returns 0
+instead of aborting; lists the imports a run reaches (the title then runs on wrong results). `NATIV64_TRACE_FILTER=sub1,sub2` keeps only the imports
 whose `module!name` contains one of the substrings. Off by default. Imports by ordinal
 resolve through `nativ64::lookup_ordinal` (only `ws2_32` has a table).
+
+## Code patches
+
+`NATIV64_CODE_PATCH` replaces bytes in a mapped image after relocation and before its final
+`mprotect` (`patch.rs`): comma-separated `[module!]rva:old=new`, hex RVA, hex byte strings of the same
+length (spaces allowed). No `module!` = the main image; `module!` = the package DLL of that file name
+(case-insensitive). An entry is written only where the image holds exactly `old`; otherwise it is
+left out with a `nativ64: code patch ... left out` line, so another build of the title is never
+changed blindly. Unset, nothing changes. The loader carries no title knowledge: the entries live in
+the run's environment. The use it was made for: a title that picks its upscaler from the console
+model alone takes, on Series S, a console upscaler library whose passes the host does not serve
+yet; a `mov eax, <kind>; ret` over the picker's first bytes makes it keep its own upscaler.
 
 ## CPU instructions the host may lack
 

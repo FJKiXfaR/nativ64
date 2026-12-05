@@ -40,7 +40,7 @@ const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 
-fn last_error_of(e: i32) -> u32 {
+pub(crate) fn last_error_of(e: i32) -> u32 {
     match e {
         libc::ENOTDIR => ERROR_PATH_NOT_FOUND,
         libc::EACCES | libc::EPERM | libc::EROFS | libc::EISDIR => ERROR_ACCESS_DENIED,
@@ -50,11 +50,12 @@ fn last_error_of(e: i32) -> u32 {
     }
 }
 
-fn errno() -> i32 {
+pub(crate) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-fn open_path(path: &str, access: u32, disposition: u32) -> Result<(OwnedFd, bool), u32> {
+pub(crate) fn open_path(path: &str, access: u32, disposition: u32) -> Result<(OwnedFd, bool), u32> {
+    let path = &*crate::api_ms_win_core_file_ext::resolve_relative(path);
     let write = access & WRITE_ACCESS != 0
         || matches!(
             disposition,
@@ -109,31 +110,6 @@ unsafe fn transfer(
     ov: *const c_void,
     write: bool,
 ) -> i32 {
-    // The standard handles are the console's, not kernel objects (`GetStdHandle`).
-    if crate::api_ms_win_core_console::is_std_handle(h) {
-        if write {
-            let bytes = unsafe { std::slice::from_raw_parts(buf, n as usize) };
-            if !crate::api_ms_win_core_console::write_std(h, bytes) {
-                set_last_error(ERROR_ACCESS_DENIED);
-                return 0;
-            }
-            if !done.is_null() {
-                unsafe { done.write_unaligned(n) };
-            }
-            return 1;
-        }
-        if h != crate::api_ms_win_core_console::STD_INPUT_HANDLE {
-            set_last_error(ERROR_ACCESS_DENIED);
-            return 0;
-        }
-        use std::io::Read;
-        let dst = unsafe { std::slice::from_raw_parts_mut(buf, n as usize) };
-        let got = std::io::stdin().read(dst).unwrap_or(0);
-        if !done.is_null() {
-            unsafe { done.write_unaligned(got as u32) };
-        }
-        return 1;
-    }
     let r = crate::handles::with_file(h, |f| {
         let fd = f.fd.as_raw_fd();
         let at = if ov.is_null() {
@@ -142,7 +118,13 @@ unsafe fn transfer(
             overlapped_offset(ov)
         };
         let got = loop {
-            let r = if write {
+            let r = if f.stream {
+                if write {
+                    libc::write(fd, buf as *const c_void, n as usize)
+                } else {
+                    libc::read(fd, buf as *mut c_void, n as usize)
+                }
+            } else if write {
                 libc::pwrite(fd, buf as *const c_void, n as usize, at as libc::off_t)
             } else {
                 libc::pread(fd, buf as *mut c_void, n as usize, at as libc::off_t)
@@ -150,10 +132,28 @@ unsafe fn transfer(
             if r < 0 && errno() == libc::EINTR {
                 continue;
             }
+            // A pipe, terminal or socket (the standard handles) has no offset.
+            if r < 0 && errno() == libc::ESPIPE {
+                let r = if write {
+                    libc::write(fd, buf as *const c_void, n as usize)
+                } else {
+                    libc::read(fd, buf as *mut c_void, n as usize)
+                };
+                if r < 0 && errno() == libc::EINTR {
+                    continue;
+                }
+                break r;
+            }
             break r;
         };
         if got >= 0 && ov.is_null() {
             *f.pos.lock().unwrap_or_else(|e| e.into_inner()) = at + got as u64;
+        }
+        if !ov.is_null() {
+            // The I/O is done: Internal = STATUS_SUCCESS (or the error), InternalHigh = bytes.
+            let o = ov as *mut usize;
+            o.write_unaligned(if got >= 0 { 0 } else { 0xC000_0001 });
+            o.add(1).write_unaligned(got.max(0) as usize);
         }
         (got, errno())
     });
@@ -195,12 +195,12 @@ unsafe fn convert_local(ft_in: *const u64, ft_out: *mut u64, direction: i64) -> 
 }
 
 /// FILETIME (100 ns since 1601) of a Unix time.
-fn filetime(sec: i64, nsec: i64) -> u64 {
+pub(crate) fn filetime(sec: i64, nsec: i64) -> u64 {
     const EPOCH_DIFF: i64 = 11_644_473_600;
     ((sec + EPOCH_DIFF).max(0) as u64) * 10_000_000 + nsec as u64 / 100
 }
 
-fn attrs_of(m: &std::fs::Metadata) -> u32 {
+pub(crate) fn attrs_of(m: &std::fs::Metadata) -> u32 {
     let mut a = if m.is_dir() {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -212,10 +212,17 @@ fn attrs_of(m: &std::fs::Metadata) -> u32 {
     a
 }
 
-/// Metadata of a title path: what the title saved first, then the package.
+/// Metadata of a title path: what the title saved first, then the package. The folders a
+/// Windows install always has (known folders, temp) exist: made under the write directory.
 pub(crate) fn stat_path(path: &str) -> std::io::Result<std::fs::Metadata> {
+    let path = &*crate::api_ms_win_core_file_ext::resolve_relative(path);
     if !path.starts_with('/') {
         if let Some(m) = crate::paths::map_write_path(path).and_then(|p| std::fs::metadata(p).ok())
+        {
+            return Ok(m);
+        }
+        if let Some(m) =
+            crate::paths::ensure_virtual_dir(path).and_then(|p| std::fs::metadata(p).ok())
         {
             return Ok(m);
         }
@@ -223,7 +230,7 @@ pub(crate) fn stat_path(path: &str) -> std::io::Result<std::fs::Metadata> {
     std::fs::metadata(map_read_path(path))
 }
 
-fn io_error(e: &std::io::Error) -> u32 {
+pub(crate) fn io_error(e: &std::io::Error) -> u32 {
     match e.raw_os_error() {
         Some(libc::ENOTDIR) => ERROR_PATH_NOT_FOUND,
         Some(libc::EACCES) => ERROR_ACCESS_DENIED,
@@ -231,31 +238,48 @@ fn io_error(e: &std::io::Error) -> u32 {
     }
 }
 
-fn exists_in_view(path: &str) -> bool {
+pub(crate) fn exists_in_view(path: &str) -> bool {
     stat_path(path).is_ok()
 }
 
-/// `(parent, last component)` of a title path (separators unified, drive dropped); the parent
-/// is empty for a top-level name and `/` for a host path at the root.
-fn split_path(path: &str) -> (String, String) {
+/// `(parent, last component)` of a title path (separators unified); the parent is empty for a
+/// top-level name, `/` for a host path at the root, `C:/` for the root of a drive and `\\` for
+/// the root of the current drive (both the package root).
+pub(crate) fn split_path(path: &str) -> (String, String) {
+    let path = crate::paths::strip_namespace(path);
     let u = path.replace('\\', "/");
     let b = u.as_bytes();
-    let rest = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        &u[2..]
+    // The drive stays on the parent (`C:/dir`), or the parent would read as a host path.
+    let (drive, rest) = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        (&u[..2], &u[2..])
     } else {
-        &u[..]
+        ("", &u[..])
     };
     match rest.rfind('/') {
+        Some(0) if !drive.is_empty() => (format!("{drive}/"), rest[1..].to_string()),
+        Some(0) if path.starts_with('\\') => ("\\".to_string(), rest[1..].to_string()),
         Some(0) => ("/".to_string(), rest[1..].to_string()),
-        Some(i) => (rest[..i].to_string(), rest[i + 1..].to_string()),
+        Some(i) => (format!("{drive}{}", &rest[..i]), rest[i + 1..].to_string()),
         None => (String::new(), rest.to_string()),
     }
 }
 
+/// Whether `parent` (from [`split_path`]) is a root that always exists: the host root or the
+/// package root as the title names it.
+fn is_root(parent: &str) -> bool {
+    parent.is_empty() || parent == "/" || is_package_root(parent)
+}
+
+/// `\\`, `C:/`: the package root as the title names it.
+pub(crate) fn is_package_root(parent: &str) -> bool {
+    let b = parent.as_bytes();
+    parent == "\\" || (b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/')
+}
+
 /// The error for a missing target: its parent directory missing is a path error.
-fn missing_error(path: &str) -> u32 {
+pub(crate) fn missing_error(path: &str) -> u32 {
     let (parent, _) = split_path(path);
-    if parent.is_empty() || parent == "/" || exists_in_view(&parent) {
+    if is_root(&parent) || exists_in_view(&parent) {
         ERROR_FILE_NOT_FOUND
     } else {
         ERROR_PATH_NOT_FOUND
@@ -263,7 +287,7 @@ fn missing_error(path: &str) -> u32 {
 }
 
 /// Windows wildcard match (`*`, `?`), ignoring case; `*.*` matches every name.
-fn wild_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn wild_match(pattern: &str, name: &str) -> bool {
     let pat: Vec<char> = if pattern == "*.*" {
         vec!['*']
     } else {
@@ -316,13 +340,15 @@ fn find_record(name: &str, m: &std::fs::Metadata) -> Option<Vec<u8>> {
 /// The records matching `path` (its last component is the pattern), the directory's entries
 /// of the write directory first, then of each package directory; `.` and `..` included.
 fn find_entries(path: &str, dirs_only: bool) -> Result<Vec<Vec<u8>>, u32> {
+    let path = &*crate::api_ms_win_core_file_ext::resolve_relative(path);
     let (parent, pattern) = split_path(path);
     if pattern.is_empty() {
         return Err(ERROR_PATH_NOT_FOUND);
     }
     let mut hosts = Vec::new();
     if !path.starts_with('/') {
-        let w = if parent.is_empty() {
+        crate::paths::ensure_virtual_dir(&parent);
+        let w = if parent.is_empty() || is_package_root(&parent) {
             Some(crate::paths::write_dir())
         } else {
             crate::paths::map_write_path(&parent)
@@ -395,14 +421,15 @@ unsafe fn find_first(path: *const u16, data: *mut u8, level: u32, op: u32) -> us
 }
 
 /// Maps a write target: refuses what is only in the package (never written).
-fn write_target(path: &str) -> Result<std::path::PathBuf, u32> {
-    crate::paths::map_write_path(path).ok_or(ERROR_PATH_NOT_FOUND)
+pub(crate) fn write_target(path: &str) -> Result<std::path::PathBuf, u32> {
+    crate::paths::map_write_path(&crate::api_ms_win_core_file_ext::resolve_relative(path))
+        .ok_or(ERROR_PATH_NOT_FOUND)
 }
 
 /// Creates the write-side parent of `path`; the parent must exist in the view.
-fn prepare_parent(path: &str, host: &std::path::Path) -> Result<(), u32> {
+pub(crate) fn prepare_parent(path: &str, host: &std::path::Path) -> Result<(), u32> {
     let (parent, _) = split_path(path);
-    if !(parent.is_empty() || parent == "/" || stat_path(&parent).is_ok_and(|m| m.is_dir())) {
+    if !(is_root(&parent) || stat_path(&parent).is_ok_and(|m| m.is_dir())) {
         return Err(ERROR_PATH_NOT_FOUND);
     }
     if let Some(p) = host.parent() {
@@ -450,7 +477,7 @@ fn remove_directory(path: &str) -> Result<(), u32> {
     }
 }
 
-fn move_file(from: &str, to: &str, flags: u32) -> Result<(), u32> {
+pub(crate) fn move_file(from: &str, to: &str, flags: u32) -> Result<(), u32> {
     let src = write_target(from)?;
     let dst = write_target(to)?;
     if std::fs::symlink_metadata(&src).is_err() {
@@ -483,7 +510,7 @@ fn disk_space(dir: Option<&str>) -> Result<(u64, u64, u64), u32> {
             .unwrap_or_else(|| ".".into()),
         Some(d) => {
             let (parent, last) = split_path(d);
-            if last.is_empty() && parent.is_empty() {
+            if last.is_empty() && (parent.is_empty() || is_package_root(&parent)) {
                 // A drive root: the write directory (or the nearest existing ancestor).
                 let mut w = crate::paths::write_dir();
                 while !w.exists() && w.pop() {}
@@ -512,7 +539,7 @@ fn disk_space(dir: Option<&str>) -> Result<(u64, u64, u64), u32> {
     ))
 }
 
-fn attributes(path: &str) -> u32 {
+pub(crate) fn attributes(path: &str) -> u32 {
     match stat_path(path) {
         Ok(m) => attrs_of(&m),
         Err(e) => {
@@ -739,6 +766,9 @@ crate::win32! {
                 crate::handles::create_file_handle(fd)
             }
             Err(e) => {
+                if crate::log::on(crate::log::FILE) {
+                    eprintln!("nativ64: CreateFileW {p:?} access {access:#x} disposition {disposition} -> error {e}");
+                }
                 set_last_error(e);
                 INVALID_HANDLE_VALUE
             }
@@ -811,6 +841,29 @@ crate::win32! {
             }
             None => INVALID_SET_FILE_POINTER,
         }
+    }
+    // FILE_TYPE_UNKNOWN (with ERROR_INVALID_HANDLE) for a bad handle, else DISK, CHAR or PIPE.
+    Native fn GetFileType(h: usize) -> u32 {
+        if crate::handles::with_file(h, |_| ()).is_none() {
+            return crate::api_ms_win_core_console::FILE_TYPE_UNKNOWN;
+        }
+        crate::api_ms_win_core_console::file_type(h)
+    }
+    // An anonymous pipe: two stream handles (read and write ends) on a Linux pipe. The size hint
+    // and the security attributes are ignored.
+    Native fn CreatePipe(read: *mut usize, write: *mut usize, _attrs: *const c_void, _size: u32) -> i32 {
+        if read.is_null() || write.is_null() {
+            set_last_error(crate::handles::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut fds = [0i32; 2];
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            set_last_error(8);
+            return 0;
+        }
+        *read = crate::handles::create_stream_handle(OwnedFd::from_raw_fd(fds[0]));
+        *write = crate::handles::create_stream_handle(OwnedFd::from_raw_fd(fds[1]));
+        1
     }
     Native fn ReadFile(h: usize, buf: *mut u8, n: u32, read: *mut u32, overlapped: *const c_void) -> i32 {
         transfer(h, buf, n, read, overlapped, false)
@@ -958,7 +1011,13 @@ crate::win32! {
     Native fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
         let _ = security;
         let r = match crate::handles::name_w(path) {
-            Some(p) => create_directory(&p),
+            Some(p) => {
+                let r = create_directory(&p);
+                if crate::log::on(crate::log::FILE) {
+                    eprintln!("nativ64: CreateDirectoryW {p:?} -> {r:?}");
+                }
+                r
+            }
             None => Err(crate::handles::ERROR_INVALID_PARAMETER),
         };
         status(r)
@@ -1141,8 +1200,34 @@ crate::win32! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_pipe_carries_bytes_from_write_end_to_read_end() {
+        unsafe {
+            let (mut r, mut w) = (0usize, 0usize);
+            assert_eq!(CreatePipe(&mut r, &mut w, std::ptr::null(), 0), 1);
+            let mut n = 0u32;
+            assert_eq!(
+                WriteFile(w, b"abc".as_ptr(), 3, &mut n, std::ptr::null()),
+                1
+            );
+            assert_eq!(n, 3);
+            let mut buf = [0u8; 8];
+            assert_eq!(
+                ReadFile(r, buf.as_mut_ptr(), 8, &mut n, std::ptr::null()),
+                1
+            );
+            assert_eq!((n, &buf[..3]), (3, &b"abc"[..]));
+            assert_eq!(
+                CreatePipe(std::ptr::null_mut(), &mut w, std::ptr::null(), 0),
+                0
+            );
+            crate::handles::close_handle(w);
+            crate::handles::close_handle(r);
+        }
+    }
 
     #[test]
     fn local_file_times_shift_by_the_current_offset() {
@@ -1258,7 +1343,7 @@ mod tests {
     }
 
     /// Points the write directory at a fresh temp directory (once per process).
-    fn sandbox() -> std::path::PathBuf {
+    pub(crate) fn sandbox() -> std::path::PathBuf {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         ROOT.get_or_init(|| {
             let r = std::env::temp_dir().join(format!("nativ64-wr-{}", std::process::id()));
@@ -1350,6 +1435,72 @@ mod tests {
             assert_eq!(FindNextFileW(0x7777_0000, d.as_mut_ptr()), 0);
             assert_eq!(last_error(), ERROR_INVALID_HANDLE);
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn drive_paths_stay_in_the_package_and_the_view() {
+        unsafe {
+            let _g = crate::paths::MAIN_MODULE_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let root = sandbox();
+            let pkg = root.join("drive-pkg");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("a.pak"), b"x").unwrap();
+            crate::process::set_main_module(0x1_4000_0000, pkg.join("prog.exe").to_str().unwrap());
+            crate::api_ms_win_core_processenvironment::reset_current_dir_for_tests();
+            let names = |pat: &str| -> Vec<String> {
+                let p = w(pat);
+                let mut d = [0u8; FIND_DATA_SIZE];
+                let h = FindFirstFileW(p.as_ptr(), d.as_mut_ptr());
+                assert_ne!(h, INVALID_HANDLE_VALUE, "{pat}");
+                let mut v = vec![name_of(&d)];
+                while FindNextFileW(h, d.as_mut_ptr()) == 1 {
+                    v.push(name_of(&d));
+                }
+                FindClose(h);
+                v
+            };
+            // The root of a drive is the package root, not the host root.
+            assert_eq!(names("C:\\*.pak"), ["a.pak"]);
+            assert_eq!(names("\\*.pak"), ["a.pak"]);
+            assert_eq!(split_path("C:\\x"), ("C:/".to_string(), "x".to_string()));
+            assert_eq!(split_path("/x"), ("/".to_string(), "x".to_string()));
+            // The default current directory is the package root: a relative directory made
+            // from a full path is found again through the same name.
+            let mut buf = [0u16; 64];
+            let n = crate::api_ms_win_core_file_ext::GetFullPathNameW(
+                w("saves").as_ptr(),
+                64,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) as usize;
+            assert_eq!(String::from_utf16_lossy(&buf[..n]), "C:\\saves");
+            assert_eq!(CreateDirectoryW(buf.as_ptr(), std::ptr::null()), 1);
+            assert!(crate::paths::write_dir().join("saves").is_dir());
+            assert_eq!(GetFileAttributesW(buf.as_ptr()), FILE_ATTRIBUTE_DIRECTORY);
+            // Known folders and the temp path exist.
+            let kf = w("C:\\Users\\Player\\AppData\\Local\\Game");
+            assert_eq!(CreateDirectoryW(kf.as_ptr(), std::ptr::null()), 1);
+            assert!(crate::paths::write_dir()
+                .join("Users/Player/AppData/Local/Game")
+                .is_dir());
+            let tmp = w("C:\\Users\\Player\\AppData\\Local\\Temp\\t1");
+            assert_eq!(CreateDirectoryW(tmp.as_ptr(), std::ptr::null()), 1);
+            assert_eq!(
+                GetFileAttributesW(w("C:\\Users\\Player\\Documents").as_ptr()),
+                FILE_ATTRIBUTE_DIRECTORY
+            );
+            // The long-path form names the same directories: a missing child is made under a
+            // virtual parent, and an existing one reads back as a directory.
+            let long = w("\\\\?\\C:\\Users\\Player\\AppData\\LocalLow\\Vendor");
+            assert_eq!(CreateDirectoryW(long.as_ptr(), std::ptr::null()), 1);
+            assert!(crate::paths::write_dir()
+                .join("Users/Player/AppData/LocalLow/Vendor")
+                .is_dir());
+            assert_eq!(GetFileAttributesW(long.as_ptr()), FILE_ATTRIBUTE_DIRECTORY);
+            std::fs::remove_dir_all(pkg).unwrap();
         }
     }
 

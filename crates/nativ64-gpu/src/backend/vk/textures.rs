@@ -18,10 +18,17 @@
 //! * the host images that neither this submission nor an earlier one of the frame reads are
 //!   freed, least recently used first, while the images exceed the budget
 //!   (`Gpu::image_budget`, `VkBackend::trim`);
-//! * once a frame, what a shader that indexes the whole heap could read besides that gets the
-//!   room left (`VkBackend::fill_extras`): it evicts nothing and goes first;
+//! * a shader that indexes the whole heap (a layout row of type 5) reads its texture index from
+//!   a buffer the GPU wrote, so the scan cannot name its textures. Live, it records the
+//!   registry indices it samples in a feedback buffer (`feedback.rs`); the host reads them after
+//!   the submission (`VkBackend::note_sampled`) and those sampled in the last `KEEP` frames join
+//!   `wanted` (`VkBackend::want_sampled`), so that they are made, uploaded and evicted like the
+//!   rest. A texture that is not resident the first time a shader samples it reads as the
+//!   neutral grey hole in that frame and is there in the next. In a replay (one frame, no
+//!   feedback loop), once a frame, what such a shader could read gets the room left
+//!   (`VkBackend::fill_extras`): it evicts nothing and goes first;
 //! * the descriptors of the changed entries are written once: a `VkImageView` per resident
-//!   texture (cached on the image by description), a 1x1 zero RGBA8 view for every index that
+//!   texture (cached on the image by description), a 1x1 neutral grey RGBA8 view for every index that
 //!   is not a usable texture or whose image is not resident, a `VkSampler` per heap sampler, a
 //!   default sampler elsewhere, so that no shader reads an unwritten descriptor. After that
 //!   only the image descriptor of an index is written again: when its image was replaced,
@@ -34,7 +41,9 @@
 //! the image changes). Binding 0 holds the hole at such an index. The resource of a storage
 //! entry a dispatch can read is made resident like a texture, then marked GPU-owned: its host
 //! memory is never uploaded again. A storage view is one mip of the image, in the view's
-//! format (an sRGB one takes its UNORM twin), when that format supports storage images.
+//! format (an sRGB one takes its UNORM twin), when that format supports storage images. A
+//! depth image has no storage view of its own: those of its depth plane name its colour twin
+//! (`twin.rs`).
 //!
 //! Copies from a host-owned image upload it first (`host_to_image`).
 //!
@@ -44,13 +53,13 @@
 //! submission with draws that read them.
 //!
 //! shortcuts: a depth image is viewed as its depth aspect with its own format; planar and
-//! multisampled textures and 1D textures have no image; a view type that the shader's variable
+//! multisampled textures have no image; a view type that the shader's variable
 //! does not match (a cube read through the 2D variable) cannot be detected here; the address
 //! of a placed view is read from words 10 and 11 of its description **[unverified]**.
 
 use super::format::FormatInfo;
 use super::profile::{self, Count, Exec, Phase};
-use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, GPU_WRITABLE, NEVER};
+use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, NEVER};
 use super::sampler::Spec;
 use super::{log_once, Gpu};
 use crate::d3d12::descriptor::{view_at, Consumer, View};
@@ -63,6 +72,8 @@ use nativ64::api_ms_win_core_memory as table;
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
+/// The console's 16-bit depth with stencil.
+const CONSOLE_D16_S8: u32 = 118;
 
 /// Key of a sampled view of an image: view type, format, first mip, mips, first layer, layers
 /// and the four swizzles (raw `VkComponentSwizzle`).
@@ -121,6 +132,10 @@ pub(super) struct TexState {
     pub(super) wanted: HashSet<u32>,
     /// The heaps a shader of the submission can index anywhere (`residency::Scan::whole`).
     pub(super) whole: Vec<super::residency::Heap>,
+    /// By registry index, the last frame whose submission had a shader sample it, as the GPU
+    /// reported (`feedback.rs`): what the whole-heap shaders reached, joined to `wanted` while
+    /// recent (`VkBackend::want_sampled`).
+    pub(super) sampled: HashMap<u32, u64>,
     /// The frame and submission of the last round of `fill_extras`.
     extras_at: Option<(u64, u64)>,
     /// By pipeline serial: what its shaders read of the resource heap.
@@ -164,12 +179,36 @@ pub(super) const UPLOAD_CAP: u64 = 64 << 20;
 /// A round of `fill_extras` makes no further image once it staged this much: what only a
 /// whole-heap shader could read comes in over several frames instead of stalling one.
 const EXTRA_UPLOAD: u64 = 32 << 20;
+/// Frames a texture a whole-heap shader sampled stays wanted after the last frame that
+/// sampled it: the shader may skip it for a few frames (a cut, a fade) and the texture would
+/// otherwise be made and uploaded again each time it comes back.
+pub(super) const KEEP: u64 = 4;
+/// What a sampled hole reads: neutral grey, opaque.
+const NEUTRAL: [f32; 4] = [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 
 /// Submissions after which an image of the current frame may be evicted, and after which a new
 /// round of `fill_extras` runs, when nothing is presented (scene loads).
 const FRAME_SUBMISSIONS: u64 = 256;
 
 impl TexState {
+    /// The resources that the views of registry `indices` read (shader resource views) and
+    /// have unordered access to, once each.
+    pub(super) fn views_of_resources(&self, indices: &HashSet<u32>) -> (Vec<usize>, Vec<usize>) {
+        let (mut sampled, mut unordered) = (Vec::new(), Vec::new());
+        for &i in indices {
+            match self.entries.get(i as usize) {
+                Some(Entry::Texture { res, .. }) => sampled.push(*res),
+                Some(Entry::Storage { res, .. }) => unordered.push(*res),
+                _ => {}
+            }
+        }
+        for v in [&mut sampled, &mut unordered] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        (sampled, unordered)
+    }
+
     /// Entries classified so far (one per registry index seen).
     pub(super) fn entries_len(&self) -> usize {
         self.entries.len()
@@ -295,15 +334,25 @@ const DEFAULT_MAPPING: u32 = 0x1688;
 
 /// The sampled view of `t` that `desc` (a `D3D12_SHADER_RESOURCE_VIEW_DESC` as words; none: the
 /// resource's own) describes, made on first use and cached on the image.
+/// `(most detailed mip, mip levels)` of a texture SRV description. Its union is 8-aligned (a
+/// buffer view's first element is a u64), so the texture fields start at word 4 after a padding
+/// word, each array's slice range (or a cube array's first face and cube count) in words 6-7:
+/// the title's per-mip views of a 5-mip image are `{.., 0, mip, 1}` in words 3-5.
+pub(super) fn srv_mips(w: &[u32; 10]) -> (u32, u32) {
+    (w[4], w[5])
+}
+
 fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<vk::ImageView> {
     let volume = t.desc.dimension == TEXTURE3D;
+    let line = t.desc.dimension == TEXTURE1D;
     let all_mips = mip_count(&t.desc);
     let all_layers = if volume {
         1
     } else {
         u32::from(t.desc.depth_or_array_size).max(1)
     };
-    let cube_ok = !volume && all_layers % 6 == 0 && u64::from(t.desc.height) == t.desc.width;
+    let cube_ok =
+        !volume && !line && all_layers % 6 == 0 && u64::from(t.desc.height) == t.desc.width;
     // (type, dxgi format, mapping, first mip, mips, first layer, layers)
     let (ty, dxgi, mapping, mip, mips, first, layers) = match desc {
         None => (
@@ -323,17 +372,21 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         ),
         Some(w) => {
             let (ty, first, layers) = match w[1] {
+                // 1D views are 2D views of the one-row image (`image_dim`)
+                2 => (vk::ImageViewType::TYPE_2D, 0, 1),
+                3 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 4 => (vk::ImageViewType::TYPE_2D, 0, 1),
-                5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[5], w[6]),
+                5 => (vk::ImageViewType::TYPE_2D_ARRAY, w[6], w[7]),
                 8 => (vk::ImageViewType::TYPE_3D, 0, 1),
                 9 => (vk::ImageViewType::CUBE, 0, 6),
-                10 => (vk::ImageViewType::CUBE_ARRAY, w[5], w[6].saturating_mul(6)),
+                10 => (vk::ImageViewType::CUBE_ARRAY, w[6], w[7].saturating_mul(6)),
                 d => {
                     log_once(format!("no texture view for view dimension {d}"));
                     return None;
                 }
             };
-            if (ty == vk::ImageViewType::TYPE_3D) != volume {
+            let is_line = matches!(w[1], 2 | 3);
+            if (ty == vk::ImageViewType::TYPE_3D) != volume || is_line != line {
                 log_once(format!("a view of dimension {} of {:?}", w[1], t.desc));
                 return None;
             }
@@ -341,7 +394,8 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
                 log_once(format!("a cube view of {:?}", t.desc));
                 return None;
             }
-            (ty, w[0], w[2], w[3], w[4], first, layers)
+            let (mip, mips) = srv_mips(&w);
+            (ty, w[0], w[2], mip, mips, first, layers)
         }
     };
     let mip = mip.min(all_mips - 1);
@@ -469,7 +523,12 @@ fn storage_view_of_format(
     desc: Option<[u32; 10]>,
     wide: bool,
 ) -> Option<vk::ImageView> {
-    if !t.storage {
+    let twin = t.twin.as_ref().map(|w| (w.image, w.format));
+    if twin.is_none() && super::twin::wants_twin(t.info.aspect, t.desc.flags) {
+        // made once a submission can read the view (`VkBackend::ensure_twin`)
+        return None;
+    }
+    if !t.storage && twin.is_none() {
         let reason = if t.desc.flags & super::format::FLAG_UNORDERED == 0 {
             "the resource does not allow unordered access"
         } else if t.info.aspect != vk::ImageAspectFlags::COLOR {
@@ -523,7 +582,20 @@ fn storage_view_of_format(
         ));
         return None;
     }
-    if t.info.aspect != vk::ImageAspectFlags::COLOR {
+    if t.info.aspect != vk::ImageAspectFlags::COLOR && twin.is_none() {
+        return None;
+    }
+    // the twin stands for the depth plane alone
+    let plane = match desc {
+        Some(w) if w[1] == 4 => w[3],
+        Some(w) if w[1] == 5 => w[5],
+        _ => 0,
+    };
+    if twin.is_some() && plane != 0 {
+        log_once(format!(
+            "no unordered access to plane {plane} of {:?}",
+            t.desc
+        ));
         return None;
     }
     let dxgi = match dxgi {
@@ -538,6 +610,7 @@ fn storage_view_of_format(
     };
     // images are MUTABLE_FORMAT: an sRGB view takes its UNORM twin (no storage in sRGB)
     let format = match dxgi {
+        0 if twin.is_some() => twin.map_or(t.info.format, |w| w.1),
         0 => match super::pipeline::srgb_twin(t.desc.format).filter(|_| {
             matches!(
                 t.info.format,
@@ -565,6 +638,25 @@ fn storage_view_of_format(
     };
     if super::format::is_integer(format) && !(wide && format == vk::Format::R32G32_UINT) {
         log_once("an integer storage view needs an integer shader image type".into());
+        return None;
+    }
+    if twin.is_some() && wide {
+        return None;
+    }
+    // The console's 16-bit depth plane is held in 32-bit floats (`format::lookup`), and so is
+    // its twin: the shaders declare float images without a format, so its `R16_UNORM` views
+    // read and write the same values there.
+    let format = match twin {
+        Some((_, held)) if t.desc.format == CONSOLE_D16_S8 && format == vk::Format::R16_UNORM => {
+            held
+        }
+        _ => format,
+    };
+    if twin.is_some_and(|w| w.1 != format) {
+        log_once(format!(
+            "no {format:?} unordered access view of the depth plane of {:?}",
+            t.desc
+        ));
         return None;
     }
     let format = if wide {
@@ -600,7 +692,7 @@ fn storage_view_of_format(
     let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
     let ci = vk::ImageViewCreateInfo::default()
         .push_next(&mut usage)
-        .image(t.image)
+        .image(twin.map_or(t.image, |w| w.0))
         .view_type(ty)
         .format(format)
         .subresource_range(vk::ImageSubresourceRange {
@@ -667,6 +759,7 @@ fn upload(
         ));
         return false;
     };
+    super::capture::note(at as u64, size as u64);
     // pages not written since the last look: the hash would be the same
     let watched = super::watch::is_watched((at, at + size))
         || table::committed_run(at).is_some_and(super::watch::watch);
@@ -833,6 +926,11 @@ impl<'g> VkBackend<'g> {
     fn host_upload(&mut self, d: &Device, cb: vk::CommandBuffer, res: usize) -> bool {
         // a view of a resource the title released stays in the registry
         profile::count(Count::Visited, 1);
+        // a depth image with a twin is the GPU's: nothing to upload, and taking it here would
+        // copy its planes in every submission
+        if self.has_twin(res) {
+            return false;
+        }
         let ti = profile::start();
         let ready = info_of_checked(res as *mut _).is_some() && self.image(d, cb, res).is_some();
         profile::stop(Phase::Image, ti);
@@ -1075,7 +1173,7 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// The 1x1 zero RGBA8 view every index that is not a texture holds (`storage`: the one of
+    /// The 1x1 neutral grey RGBA8 view every index that is not a texture holds (`storage`: the one of
     /// binding 1, a storage image of its own, since shaders may write to it).
     fn hole(&mut self, d: &Device, cb: vk::CommandBuffer, storage: bool) -> Option<vk::ImageView> {
         self.hole_of(d, cb, storage, false)
@@ -1195,7 +1293,12 @@ impl<'g> VkBackend<'g> {
                     cb,
                     image,
                     vk::ImageLayout::GENERAL,
-                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &vk::ClearColorValue {
+                        // a sampled hole is neutral grey, opaque: a material read from an
+                        // absent texture keeps its alpha and its colour range; storage
+                        // holes stay zero
+                        float32: if storage { [0.0; 4] } else { NEUTRAL },
+                    },
                     &[sub],
                 );
             }
@@ -1219,15 +1322,11 @@ impl<'g> VkBackend<'g> {
     fn classify(&self, v: &View) -> Entry {
         match v {
             View::Shader(res, desc) => match info_of_checked(*res as *mut _) {
-                Some((rd, _)) if rd.dimension == TEXTURE2D || rd.dimension == TEXTURE3D => {
+                Some((rd, _)) if matches!(rd.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) => {
                     Entry::Texture {
                         res: *res,
                         desc: *desc,
                     }
-                }
-                Some((rd, _)) if rd.dimension == TEXTURE1D => {
-                    log_once("a view of a 1D texture is left empty".into());
-                    Entry::Hole
                 }
                 _ => Entry::Hole,
             },
@@ -1243,7 +1342,7 @@ impl<'g> VkBackend<'g> {
             View::Placed(false, rd, vd) => {
                 let desc = placed_desc(rd);
                 let address = u64::from(vd[10]) | u64::from(vd[11]) << 32;
-                if address == 0 || (desc.dimension != TEXTURE2D && desc.dimension != TEXTURE3D) {
+                if address == 0 || !matches!(desc.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) {
                     return Entry::Hole;
                 }
                 let mut w = [0u32; 10];
@@ -1310,14 +1409,14 @@ impl<'g> VkBackend<'g> {
             .sum()
     }
 
-    /// Frees the least recently used host images that this submission does not read until the
-    /// images fit the device's budget (`Gpu::image_budget`).
+    /// Frees the least recently used host images that this submission does not read until
+    /// images and pooled indirect scratch fit the budget (`Gpu::image_budget`).
     fn trim(&mut self) {
         #[cfg(test)]
         let budget = self.trim_budget.unwrap_or_else(|| self.gpu.image_budget());
         #[cfg(not(test))]
         let budget = self.gpu.image_budget();
-        let mut live = self.image_bytes();
+        let mut live = self.image_bytes().saturating_add(self.scratch_bytes());
         if live <= budget {
             return;
         }
@@ -1336,11 +1435,27 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// The rank of registry index `i` among the extras: the textures the GPU does not write
+    /// first, each class by its texel count, the others (holes, samplers) last.
+    fn extra_order(&self, i: u32) -> u64 {
+        let rank = |d: &ResourceDesc| {
+            let texels = d.width * u64::from(d.height) * u64::from(d.depth_or_array_size.max(1));
+            (u64::from(d.flags & super::replay::GPU_WRITABLE != 0) << 62) | (texels & !(3 << 62))
+        };
+        match self.tex.entries.get(i as usize) {
+            Some(Entry::Placed { key, .. }) => rank(&placed_desc(&key.1)),
+            Some(&Entry::Texture { res, .. }) => {
+                info_of_checked(res as *mut _).map_or(u64::MAX, |(d, _)| rank(&d))
+            }
+            _ => u64::MAX,
+        }
+    }
+
     /// What a whole-heap shader can read among the registry indices `indices`: the resident
     /// textures are uploaded again when the host changed them, and the others get an image
     /// while there is room under `extra_budget`, until `EXTRA_UPLOAD` bytes are staged.
     /// Nothing is evicted for them, none is marked used (they are the first to go when a
-    /// table names something else) and nothing the GPU can write is made: an unordered or
+    /// table names something else) and what the GPU can write is made too: an unordered or
     /// target view in a heap says nothing about a write. True when a copy was recorded.
     pub(super) fn fill_extras(
         &mut self,
@@ -1354,19 +1469,23 @@ impl<'g> VkBackend<'g> {
         let mut done_placed = HashSet::default();
         self.extra = true;
         self.extra_full = false;
-        for &i in indices {
+        // The room is the device's, not the heap's: what the title writes the least and what is
+        // smallest comes first, so that the most textures a shader may name are in before it
+        // is full (`extra_order`).
+        let mut order: Vec<(u64, u32)> =
+            indices.iter().map(|&i| (self.extra_order(i), i)).collect();
+        order.sort_by_key(|&(k, _)| k);
+        for &(_, i) in &order {
             if self.tex.wanted.contains(&i) {
                 continue;
             }
-            let room = !self.extra_full && self.tex.staged - start < EXTRA_UPLOAD;
+            let room = !self.extra_full
+                && (super::restore::replay_mode() || self.tex.staged - start < EXTRA_UPLOAD);
             match self.tex.entries.get(i as usize) {
                 Some(&Entry::Texture { res, .. }) if done.insert(res) => {
                     let Some((desc, address)) = info_of_checked(res as *mut _) else {
                         continue;
                     };
-                    if desc.flags & GPU_WRITABLE != 0 {
-                        continue;
-                    }
                     let mut t = match self.images.remove(&res) {
                         Some(Some(t)) if t.desc == desc => t,
                         // a stale image is left to `image`, which replaces it
@@ -1401,9 +1520,7 @@ impl<'g> VkBackend<'g> {
                         }
                         None => {
                             let desc = placed_desc(&key.1);
-                            let made = (room && desc.flags & GPU_WRITABLE == 0)
-                                .then(|| self.make_image(d, cb, desc, key.0))
-                                .flatten();
+                            let made = room.then(|| self.make_image(d, cb, desc, key.0)).flatten();
                             let Some(t) = made else {
                                 continue;
                             };
@@ -1421,6 +1538,47 @@ impl<'g> VkBackend<'g> {
         }
         self.extra = false;
         uploaded
+    }
+
+    /// Records the registry indices the whole-heap shaders of the last submission sampled
+    /// (`indices`, from the feedback buffer) as sampled in this frame.
+    pub(super) fn note_sampled(&mut self, indices: &[u32]) {
+        let frames = self.frames;
+        self.tex
+            .sampled
+            .extend(indices.iter().map(|&i| (i, frames)));
+        self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
+    }
+
+    /// With whole-heap shaders in the submission, the textures they sampled in the last `KEEP`
+    /// frames join `wanted`: they get their image like those a root table names, within the
+    /// budget, and the others are evicted for them in least recently used order. Returns the
+    /// indices only the feedback wants that have no view yet (for `viewed`).
+    pub(super) fn want_sampled(&mut self) -> Vec<u32> {
+        let frames = self.frames;
+        self.tex.sampled.retain(|_, f| *f + KEEP >= frames);
+        let lazy = self
+            .tex
+            .sampled
+            .keys()
+            .copied()
+            .filter(|i| !self.tex.wanted.contains(i) && !self.has_view(*i))
+            .collect();
+        self.tex.wanted.extend(self.tex.sampled.keys().copied());
+        lazy
+    }
+
+    /// Whether the descriptor of registry index `i` holds a view (sampled or storage).
+    fn has_view(&self, i: u32) -> bool {
+        let i = i as usize;
+        [&self.tex.bound, &self.tex.bound1]
+            .iter()
+            .any(|b| b.get(i).is_some_and(|v| *v != vk::ImageView::null()))
+    }
+
+    /// How many of `indices` have a view now.
+    pub(super) fn viewed(&self, indices: &[u32]) -> usize {
+        indices.iter().filter(|&&i| self.has_view(i)).count()
     }
 
     /// The first step of a submission with draws: see the module documentation.
@@ -1513,6 +1671,7 @@ impl<'g> VkBackend<'g> {
         storage.dedup();
         for res in storage {
             self.own(res);
+            self.ensure_twin(d, cb, res);
         }
         {
             let _t = profile::exec_timer(Exec::EvictNs);
@@ -1522,14 +1681,17 @@ impl<'g> VkBackend<'g> {
             .tex
             .extras_at
             .is_none_or(|(f, s)| f != self.frames || self.tex.submission - s >= FRAME_SUBMISSIONS);
-        if due && !self.tex.whole.is_empty() {
+        // Live, the GPU reports what the whole-heap shaders sample (`want_sampled`); a replay
+        // sees one frame and has no later frame to report into, so it makes what they may read.
+        let guess = super::restore::replay_mode() || !super::feedback::lazy_tex();
+        if guess && due && !self.tex.whole.is_empty() {
             self.tex.extras_at = Some((self.frames, self.tex.submission));
             let indices = super::residency::heap_indices(&self.tex.whole);
             if self.fill_extras(d, cb, &indices) {
                 global_barrier(d, cb);
             }
         }
-        if !self.tex.whole.is_empty() {
+        if guess && !self.tex.whole.is_empty() {
             self.hold_extras();
         }
         let _descr = profile::exec_timer(Exec::DescrNs);
@@ -1709,7 +1871,7 @@ impl<'g> VkBackend<'g> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::draw::tests::{
         clear, draw, floats, pipeline, pixel, state, title_memory, TRIANGLE,
     };
@@ -1858,7 +2020,7 @@ mod tests {
     }
 
     /// Registers a view at `slot`.
-    fn srv(res: usize, view: Option<[u32; 10]>, slot: u64) {
+    pub(in crate::backend::vk) fn srv(res: usize, view: Option<[u32; 10]>, slot: u64) {
         let p = view.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         // SAFETY: a live resource, a valid description or NULL, and a slot in title memory.
         unsafe { create_shader_resource_view(std::ptr::null_mut(), res as *mut _, p.cast(), slot) };
@@ -1889,7 +2051,11 @@ mod tests {
     }
 
     /// The commands of one draw of the full-screen triangle with `table` as root parameter 1.
-    fn textured_draw(pipe: usize, target: u64, table: u64) -> Vec<Command> {
+    pub(in crate::backend::vk) fn textured_draw(
+        pipe: usize,
+        target: u64,
+        table: u64,
+    ) -> Vec<Command> {
         let verts = title_memory(&floats(&TRIANGLE));
         let mut l = state(pipe, target);
         l.extend([
@@ -1911,7 +2077,7 @@ mod tests {
 
     const SAMPLING: fn() -> Vec<u8> = stage::draw_ps_sampling_a_texture;
 
-    fn sampling_pipeline(ps: Vec<u8>) -> usize {
+    pub(in crate::backend::vk) fn sampling_pipeline(ps: Vec<u8>) -> usize {
         pipeline(stage::draw_vs_pulling_from_a_root_buffer(), ps, None)
     }
 
@@ -2209,7 +2375,80 @@ mod tests {
     }
 
     #[test]
-    fn a_texture_view_is_sampled_with_its_mapping_and_a_hole_reads_zero() {
+    fn a_one_dimensional_texture_is_a_linear_image_with_one_dimensional_views() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut d = desc(16, 1, 1, 28, 0, 0);
+        d.dimension = TEXTURE1D;
+        // layout 0 of a 1D texture is linear: texel x holds x
+        let bytes: Vec<u8> = (0..16u8).flat_map(|x| [x, 0, 0, 255]).collect();
+        let tex = resource_at(title_memory(&bytes), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let t1 = table();
+        // a 1D view: dimension 2, mip 0, one mip
+        srv(tex, Some([28, 2, 0x1688, 0, 0, 1, 0, 0, 0, 0]), t1 + 0x20);
+        let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        l.extend(textured_draw(pipe, handle, t1));
+        b.execute(&[l]);
+        let img = b.images[&tex].as_ref().expect("a 1D texture has an image");
+        assert_eq!(img.uploads, 1);
+        assert!(img
+            .views
+            .keys()
+            .any(|k| k[0] == vk::ImageViewType::TYPE_2D.as_raw() as u32));
+    }
+
+    #[test]
+    fn a_one_dimensional_array_view_uses_the_array_view_type() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut d = desc(16, 1, 1, 28, 0, 0);
+        d.dimension = TEXTURE1D;
+        d.depth_or_array_size = 2;
+        let bytes: Vec<u8> = (0..32u8).flat_map(|x| [x, 0, 0, 255]).collect();
+        let tex = resource_at(title_memory(&bytes), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let t1 = table();
+        // a 1D array view: dimension 3, mip 0, one mip, first layer 0, two layers
+        srv(tex, Some([28, 3, 0x1688, 0, 0, 1, 0, 2, 0, 0]), t1 + 0x20);
+        let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        l.extend(textured_draw(pipe, handle, t1));
+        b.execute(&[l]);
+        let img = b.images[&tex].as_ref().expect("a 1D array has an image");
+        assert!(img
+            .views
+            .keys()
+            .any(|k| k[0] == vk::ImageViewType::TYPE_2D_ARRAY.as_raw() as u32));
+    }
+
+    #[test]
+    fn a_one_dimensional_texture_taller_than_one_row_gets_no_image() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut d = desc(16, 4, 1, 28, 0, 0);
+        d.dimension = TEXTURE1D;
+        let bytes = vec![0u8; 16 * 4 * 4];
+        let tex = resource_at(title_memory(&bytes), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let t1 = table();
+        srv(tex, Some([28, 2, 0x1688, 0, 0, 1, 0, 0, 0, 0]), t1 + 0x20);
+        let mut l = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        l.extend(textured_draw(pipe, handle, t1));
+        b.execute(&[l]);
+        assert!(b.images.get(&tex).is_none_or(Option::is_none));
+    }
+
+    #[test]
+    fn a_texture_view_is_sampled_with_its_mapping_and_a_hole_reads_grey() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
         let mut b = VkBackend::new(&g);
@@ -2229,10 +2468,10 @@ mod tests {
         // the resource's own view, a swizzled one (red from blue, alpha forced to one), a view
         // that is a sampler (not a texture), and a view of mip 1 only
         srv(tex, None, t1 + 0x20);
-        let swizzled = [28, 4, 2 | 1 << 3 | 5 << 9, 0, 1, 0, 0, 0, 0, 0];
+        let swizzled = [28, 4, 2 | 1 << 3 | 5 << 9, 0, 0, 1, 0, 0, 0, 0];
         srv(tex, Some(swizzled), t2 + 0x20);
         sampler(1, t3 + 0x20);
-        let mip1 = [28, 4, 0x1688, 1, 1, 0, 0, 0, 0, 0];
+        let mip1 = [28, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
         srv(tex, Some(mip1), t4 + 0x20);
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
         let run = |b: &mut VkBackend, table: u64| {
@@ -2247,8 +2486,9 @@ mod tests {
         assert!(all_pixels(&r, [200, 100, 50, 10]), "{:?}", pixel(&r, 3, 3));
         assert!(all_pixels(&run(&mut b, t2), [50, 100, 200, 255]));
         assert!(
-            all_pixels(&run(&mut b, t3), [0, 0, 0, 0]),
-            "a hole reads zero"
+            all_pixels(&run(&mut b, t3), [128, 128, 128, 255]),
+            "a hole reads neutral grey: {:?}",
+            pixel(&run(&mut b, t3), 3, 3)
         );
         assert!(all_pixels(&run(&mut b, t4), [0, 0, 255, 255]), "mip 1 only");
         assert_eq!(uploads_of(&b, tex), 1, "uploaded once, used four times");
@@ -2468,7 +2708,7 @@ mod tests {
         vd[0] = 28;
         vd[1] = 4;
         vd[2] = 0x1688;
-        vd[4] = 1;
+        vd[5] = 1;
         vd[10] = green as u32;
         vd[11] = (green >> 32) as u32;
         let t2 = table();
@@ -2503,7 +2743,7 @@ mod tests {
         vd[0] = 28;
         vd[1] = 4;
         vd[2] = 0x1688;
-        vd[4] = 1;
+        vd[5] = 1;
         vd[10] = green as u32;
         vd[11] = (green >> 32) as u32;
         let t = table();
@@ -2566,7 +2806,7 @@ mod tests {
         );
         assert!(!b.tex.sources.contains(&tex) && !b.tex.by_res.contains_key(&tex));
         assert!(
-            all_pixels(&b.read_back(target).unwrap(), [0, 0, 0, 0]),
+            all_pixels(&b.read_back(target).unwrap(), [128, 128, 128, 255]),
             "the descriptor reads the hole"
         );
     }
@@ -2678,10 +2918,6 @@ mod tests {
         b.tex.ring.end_submission(&g);
         assert!(b.image_live > one && b.image_live <= extra_budget(b.budget.unwrap()));
         assert_eq!(b.stats.evictions, 0);
-        assert!(
-            !b.images.contains_key(&written),
-            "nothing the GPU can write"
-        );
         let extras = |b: &VkBackend| {
             b.images
                 .values()
@@ -2715,6 +2951,31 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_heap_shader_can_sample_a_texture_the_gpu_can_write() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // a view in a heap says nothing about a write: such a texture is sampled like any
+        let written = texture(8, 8, 28, TARGET);
+        let t = table();
+        srv(written, None, t);
+        // SAFETY: the slot of the table above.
+        let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[textured_draw(pipe, rtv(target), table())]);
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            b.frames += 1;
+            b.tex.wanted.clear();
+            b.fill_extras(d, cb, &[index]);
+        })
+        .unwrap();
+        b.tex.ring.end_submission(&g);
+        assert!(b.images.get(&written).is_some_and(|t| t.is_some()));
+    }
+
+    #[test]
     fn a_whole_heap_shader_wants_no_slot_but_lists_the_heap() {
         use super::super::pipeline::HeapReads;
         use super::super::residency::{heap_indices, Scanner};
@@ -2731,6 +2992,162 @@ mod tests {
         // SAFETY: a slot of the table above.
         let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
         assert_eq!(heap_indices(&[heap]), vec![index]);
+    }
+
+    /// A resource heap of `slots` view slots placed at `start` (title memory).
+    fn heap_at(start: u64, slots: u32) -> usize {
+        #[repr(C)]
+        struct Placed(crate::d3d12::descriptor::HeapDesc, u64, u64);
+        let p = Placed(
+            crate::d3d12::descriptor::HeapDesc {
+                kind: 0,
+                count: slots,
+                flags: 1,
+                node_mask: 0,
+            },
+            start,
+            32 * u64::from(slots),
+        );
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a plain description followed by the placement, as titles pass it.
+        let hr = unsafe {
+            crate::d3d12::descriptor::create_descriptor_heap(
+                std::ptr::null_mut(),
+                (&p as *const Placed).cast(),
+                &crate::d3d12::descriptor::DESCRIPTOR_HEAP_IIDS[0],
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0);
+        out as usize
+    }
+
+    /// A draw of the full-screen triangle whose pixel program indexes the whole resource heap
+    /// `heap` (its T# is the slot at +0x20).
+    fn heap_draw(pipe: usize, target: u64, heap: usize) -> Vec<Command> {
+        let verts = title_memory(&floats(&TRIANGLE));
+        let mut l = state(pipe, target);
+        l.extend([
+            Command::Heaps(vec![heap]),
+            Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address: verts,
+            },
+            draw(3),
+        ]);
+        l
+    }
+
+    fn heap_pipeline() -> usize {
+        pipeline(
+            stage::draw_vs_pulling_from_a_root_buffer(),
+            stage::draw_ps_sampling_a_texture_of_the_heap(),
+            None,
+        )
+    }
+
+    fn registry_index(slot: u64) -> u32 {
+        // SAFETY: a slot of a table made by the test.
+        unsafe { crate::d3d12::descriptor::registry_index_at(slot) }.unwrap()
+    }
+
+    /// Whether every pixel is the neutral grey of a hole (to a rounding step).
+    fn all_grey(r: &super::super::replay::Readback) -> bool {
+        r.bytes
+            .chunks(4)
+            .all(|p| p[..3].iter().all(|&c| (127..=129).contains(&c)) && p[3] == 255)
+    }
+
+    #[test]
+    fn a_whole_heap_shader_reports_the_textures_it_samples() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        // the program samples the slot at +0x20; its neighbours are in the heap and unread
+        for (k, rgba) in [[9, 9, 9, 255], [10, 200, 30, 255], [250, 0, 0, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            srv(flat(rgba), None, t + 0x20 * k as u64);
+        }
+        let heap = heap_at(t, 8);
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
+        assert!(b.draw.feedback.as_ref().is_some_and(Option::is_some));
+        let got: HashMap<u32, u64> = b.tex.sampled.clone();
+        assert_eq!(got, HashMap::from_iter([(registry_index(t + 0x20), 0)]));
+        // reported once per frame, and again in the next
+        b.frames += 1;
+        b.execute(&[heap_draw(heap_pipeline(), rtv(target), heap)]);
+        assert_eq!(b.tex.sampled[&registry_index(t + 0x20)], 1);
+        assert_eq!(b.tex.sampled.len(), 1);
+    }
+
+    #[test]
+    fn a_texture_only_the_whole_heap_reaches_is_grey_once_then_its_own() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let t = table();
+        let tex = flat([10, 200, 30, 255]);
+        srv(tex, None, t + 0x20);
+        let heap = heap_at(t, 8);
+        let target = texture(16, 8, 28, TARGET);
+        let list = [heap_draw(heap_pipeline(), rtv(target), heap)];
+        b.execute(&list);
+        assert!(all_grey(&b.read_back(target).unwrap()), "not resident yet");
+        assert!(!b.images.contains_key(&tex), "no guess, no image");
+        b.frames += 1;
+        b.execute(&list);
+        assert!(all_pixels(
+            &b.read_back(target).unwrap(),
+            [10, 200, 30, 255]
+        ));
+        assert_eq!(uploads_of(&b, tex), 1);
+    }
+
+    #[test]
+    fn a_whole_heap_texture_not_sampled_for_a_while_gives_its_room_to_a_new_one() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (t1, t2) = (table(), table());
+        let (a, c) = (flat([0, 0, 255, 255]), flat([255, 255, 0, 255]));
+        srv(a, None, t1 + 0x20);
+        srv(c, None, t2 + 0x20);
+        let (h1, h2) = (heap_at(t1, 8), heap_at(t2, 8));
+        let pipe = heap_pipeline();
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        b.execute(&[heap_draw(pipe, handle, h1)]);
+        b.frames += 1;
+        b.execute(&[heap_draw(pipe, handle, h1)]);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
+        // room for one of them
+        b.budget = Some(b.image_live);
+        // the shader reads the other one from now on: `a` was sampled last in frame 1
+        for frame in 2..=1 + KEEP {
+            b.frames = frame;
+            b.execute(&[heap_draw(pipe, handle, h2)]);
+            assert!(b.images[&a].is_some(), "frame {frame}: still wanted");
+            assert!(
+                !matches!(b.images.get(&c), Some(Some(_))),
+                "frame {frame}: no room"
+            );
+        }
+        assert!(all_grey(&b.read_back(target).unwrap()));
+        assert_eq!(b.stats.evictions, 0);
+        b.frames = 2 + KEEP;
+        b.execute(&[heap_draw(pipe, handle, h2)]);
+        assert!(all_pixels(
+            &b.read_back(target).unwrap(),
+            [255, 255, 0, 255]
+        ));
+        assert!(!matches!(b.images.get(&a), Some(Some(_))), "evicted");
+        assert_eq!(b.stats.evictions, 1);
     }
 
     #[test]

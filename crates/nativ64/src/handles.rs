@@ -46,8 +46,11 @@ fn tid() -> u32 {
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// A guard of a host lock: its thread cannot be stopped by `SuspendThread` while it is held.
+type Guard<'a, T> = suspend::Held<MutexGuard<'a, T>>;
+
+fn lock<T>(m: &Mutex<T>) -> Guard<'_, T> {
+    suspend::Held::new(|| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 // ---------------------------------------------------------------- objects
@@ -105,6 +108,8 @@ enum Object {
     Thread(threads::ThreadObj),
     File(FileObj),
     Find(FindObj),
+    Section(SectionObj),
+    Timer(timers::TimerObj),
 }
 
 /// An open file: the descriptor and the current position (for calls without an offset). A file
@@ -112,6 +117,18 @@ enum Object {
 pub struct FileObj {
     pub fd: std::os::fd::OwnedFd,
     pub pos: Mutex<u64>,
+    /// A standard handle: read and written through the descriptor's own offset (`read` /
+    /// `write`), never at an explicit one, so a redirected log appends.
+    pub stream: bool,
+    waiters: Waiters,
+}
+
+/// A file mapping (`CreateFileMappingW`): the descriptor views map, the section size and the
+/// page protection it was created with. Never signaled.
+pub struct SectionObj {
+    pub fd: std::os::fd::OwnedFd,
+    pub size: u64,
+    pub protect: u32,
     waiters: Waiters,
 }
 
@@ -137,6 +154,8 @@ impl Object {
             Object::Thread(o) => &o.waiters,
             Object::File(o) => &o.waiters,
             Object::Find(o) => &o.waiters,
+            Object::Section(o) => &o.waiters,
+            Object::Timer(o) => o.waiters(),
         }
     }
 
@@ -154,7 +173,8 @@ impl Object {
             }
             Object::Semaphore(o) => lock(&o.state).count > 0,
             Object::Thread(o) => lock(&o.state).exited,
-            Object::File(_) | Object::Find(_) => false,
+            Object::Timer(o) => o.signaled(),
+            Object::File(_) | Object::Find(_) | Object::Section(_) => false,
         }
     }
 
@@ -187,8 +207,14 @@ impl Object {
                 s.count = (s.count - 1).max(0);
                 Taken::Normal
             }
+            Object::Timer(o) => {
+                o.taken();
+                Taken::Normal
+            }
             // A thread stays signaled for good.
-            Object::Thread(_) | Object::File(_) | Object::Find(_) => Taken::Normal,
+            Object::Thread(_) | Object::File(_) | Object::Find(_) | Object::Section(_) => {
+                Taken::Normal
+            }
         }
     }
 }
@@ -236,8 +262,11 @@ fn abandon(list: Vec<Weak<Object>>) {
     }
 }
 
+pub(crate) mod suspend;
 mod threads;
+mod timers;
 pub use threads::*;
+pub use timers::*;
 
 // ---------------------------------------------------------------- table
 
@@ -258,7 +287,7 @@ static KERNEL: LazyLock<Mutex<Kernel>> = LazyLock::new(|| {
     })
 });
 
-fn kernel() -> MutexGuard<'static, Kernel> {
+fn kernel() -> Guard<'static, Kernel> {
     lock(&KERNEL)
 }
 
@@ -470,9 +499,19 @@ pub fn close_handle(h: Handle) -> i32 {
 
 /// A new handle owning an open file at position 0.
 pub fn create_file_handle(fd: std::os::fd::OwnedFd) -> Handle {
+    new_file_handle(fd, false)
+}
+
+/// A new handle for a standard stream (see [`FileObj::stream`]).
+pub fn create_stream_handle(fd: std::os::fd::OwnedFd) -> Handle {
+    new_file_handle(fd, true)
+}
+
+fn new_file_handle(fd: std::os::fd::OwnedFd, stream: bool) -> Handle {
     let o = Arc::new(Object::File(FileObj {
         fd,
         pos: Mutex::new(0),
+        stream,
         waiters: Waiters::default(),
     }));
     kernel().insert(o)
@@ -483,6 +522,54 @@ pub fn with_file<R>(h: Handle, f: impl FnOnce(&FileObj) -> R) -> Option<R> {
     let o = kernel().get(h);
     match o.as_deref() {
         Some(Object::File(file)) => Some(f(file)),
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            None
+        }
+    }
+}
+
+/// Creates (or opens, by name) a file mapping over `fd`. Like the other objects, an existing
+/// name returns a handle to the existing section with `ERROR_ALREADY_EXISTS`.
+pub fn create_section(
+    name: Option<String>,
+    fd: std::os::fd::OwnedFd,
+    size: u64,
+    protect: u32,
+) -> Handle {
+    create(name, || {
+        Object::Section(SectionObj {
+            fd,
+            size,
+            protect,
+            waiters: Waiters::default(),
+        })
+    })
+    .0
+}
+
+/// `OpenFileMappingW`: a new handle to the named section; `ERROR_FILE_NOT_FOUND` when no live
+/// section has the name, `ERROR_INVALID_HANDLE` when another kind of object has it.
+pub fn open_section(name: &str) -> Handle {
+    let mut k = kernel();
+    match k.names.get(name).and_then(Weak::upgrade) {
+        Some(o) if matches!(&*o, Object::Section(_)) => k.insert(o),
+        Some(_) => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+        None => {
+            set_last_error(2);
+            0
+        }
+    }
+}
+
+/// Runs `f` on the section behind `h`; `None` (and `ERROR_INVALID_HANDLE`) if `h` is not one.
+pub fn with_section<R>(h: Handle, f: impl FnOnce(&SectionObj) -> R) -> Option<R> {
+    let o = kernel().get(h);
+    match o.as_deref() {
+        Some(Object::Section(s)) => Some(f(s)),
         _ => {
             set_last_error(ERROR_INVALID_HANDLE);
             None
@@ -510,6 +597,11 @@ pub fn find_next(h: Handle) -> Option<Option<Vec<u8>>> {
             None
         }
     }
+}
+
+/// Whether `h` is a live handle (any kind), without setting an error.
+pub fn with_any(h: Handle) -> bool {
+    h == threads::CURRENT_THREAD || h == usize::MAX || kernel().get(h).is_some()
 }
 
 /// Closes a search handle (`FindClose`); other kinds of handle are refused.
@@ -567,6 +659,9 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
 
     let mut registered = false;
     let mut slept = false;
+    // an event a GPU-thread signal sets: the title is blocked on that thread (`stall`)
+    let for_gpu = crate::stall::waits_for_gpu(handles);
+    let mut held = None;
     let result = loop {
         let seq = waiter.futex.load(SeqCst);
         let done = if wait_all {
@@ -600,6 +695,9 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
             }
             registered = true;
         }
+        if for_gpu {
+            held.get_or_insert_with(crate::stall::waiting);
+        }
         drop(k);
         futex_wait(&waiter.futex, seq, remaining);
         slept = true;
@@ -611,6 +709,7 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
         }
     }
     drop(k);
+    drop(held);
     result
 }
 
@@ -1024,6 +1123,26 @@ mod tests {
         assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
         assert_eq!(poll(a), WAIT_TIMEOUT);
         assert_eq!(poll(b), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn a_wait_on_an_armed_event_waits_for_the_gpu_thread() {
+        let e = event(false, false);
+        crate::stall::arm_gpu_event(e);
+        let before = crate::stall::waiters();
+        let t = spawn(move || unsafe { WaitForSingleObject(e, INF) });
+        sleep();
+        assert_eq!(crate::stall::waiters(), before + 1);
+        crate::stall::disarm_gpu_event(e);
+        unsafe { SetEvent(e) };
+        assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
+        assert_eq!(crate::stall::waiters(), before);
+        // an unarmed event is any other wait
+        let t = spawn(move || unsafe { WaitForSingleObject(e, INF) });
+        sleep();
+        assert_eq!(crate::stall::waiters(), before);
+        unsafe { SetEvent(e) };
+        assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
     }
 
     #[test]

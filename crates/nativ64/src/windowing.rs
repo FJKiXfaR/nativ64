@@ -37,6 +37,7 @@ pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
@@ -188,6 +189,64 @@ pub fn window_surface(hwnd: usize) -> Option<RawSurface> {
     with_backend(|b| b.surface(hwnd))
 }
 
+/// Whether the window system has the keyboard focus on the title (it starts with it).
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The window that has the focus: the main window, or none while the host took the focus away
+/// (`GetFocus`, `GetActiveWindow`, `GetForegroundWindow`).
+pub fn focus_window() -> Option<usize> {
+    if FOCUSED.load(Ordering::Relaxed) {
+        main_window()
+    } else {
+        None
+    }
+}
+
+/// What a host activation or size event does on Windows. Records the focus (and the minimized
+/// state) and returns the messages that follow the event: a lost activation also sends
+/// `WM_ACTIVATEAPP(FALSE)` and `WM_KILLFOCUS`, a gained one `WM_ACTIVATEAPP(TRUE)` before it and
+/// `WM_SETFOCUS` after. Any other message is returned as it is.
+pub fn expand_host_event(m: Msg) -> Vec<Msg> {
+    let thread = current_thread() as isize;
+    let to = |message, wparam, lparam| Msg::new(m.hwnd, message, wparam, lparam);
+    match m.message {
+        WM_ACTIVATE => {
+            let active = m.wparam & 0xffff != 0;
+            if crate::log::on(crate::log::LIFE) {
+                eprintln!("nativ64: host activation {active}");
+            }
+            if FOCUSED.swap(active, Ordering::Relaxed) == active {
+                return vec![m];
+            }
+            if active {
+                vec![to(WM_ACTIVATEAPP, 1, thread), m, to(WM_SETFOCUS, 0, 0)]
+            } else {
+                vec![m, to(WM_ACTIVATEAPP, 0, thread), to(WM_KILLFOCUS, 0, 0)]
+            }
+        }
+        WM_SIZE => {
+            windows(|t| {
+                if let Some(w) = t.get_mut(&m.hwnd) {
+                    w.minimized = m.wparam == SIZE_MINIMIZED;
+                    w.maximized = m.wparam == SIZE_MAXIMIZED;
+                }
+            });
+            vec![m]
+        }
+        _ => vec![m],
+    }
+}
+
+/// The `WM_SIZE` of a minimize (client size 0) or restore (the window's size) of `hwnd`.
+pub fn size_message(hwnd: usize, minimize: bool) -> Option<Msg> {
+    let (w, h) = windows(|t| t.get(&hwnd).map(|w| (w.w, w.h)))?;
+    Some(if minimize {
+        Msg::new(hwnd, WM_SIZE, SIZE_MINIMIZED, 0)
+    } else {
+        Msg::new(hwnd, WM_SIZE, SIZE_RESTORED, makelong(w, h))
+    })
+}
+
 /// The title's main window: the oldest live top-level window (None before the first).
 pub fn main_window() -> Option<usize> {
     windows(|t| {
@@ -195,6 +254,68 @@ pub fn main_window() -> Option<usize> {
             .filter(|(_, w)| w.parent == 0)
             .map(|(&h, _)| h)
             .min()
+    })
+}
+
+/// `(x, y, width, height)` of `hwnd` (the client size is the window size), if it exists.
+pub fn window_rect(hwnd: usize) -> Option<(i32, i32, i32, i32)> {
+    windows(|t| t.get(&hwnd).map(|w| (w.x, w.y, w.w, w.h)))
+}
+
+/// Moves and resizes `hwnd`; `WM_MOVE` / `WM_SIZE` follow when the position or size changed.
+/// False for an unknown window.
+pub fn set_window_rect(hwnd: usize, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let old = windows(|t| {
+        t.get_mut(&hwnd).map(|win| {
+            let old = (win.x, win.y, win.w, win.h);
+            (win.x, win.y, win.w, win.h) = (x, y, w, h);
+            old
+        })
+    });
+    let Some(old) = old else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    };
+    if (old.0, old.1) != (x, y) {
+        send_message(hwnd, WM_MOVE, 0, makelong(x, y));
+    }
+    if (old.2, old.3) != (w, h) {
+        send_message(hwnd, WM_SIZE, SIZE_RESTORED, makelong(w, h));
+    }
+    true
+}
+
+/// `(visible, parent, owning thread, minimized)` of `hwnd`, if it exists.
+pub fn window_info(hwnd: usize) -> Option<(bool, usize, u32, bool)> {
+    windows(|t| {
+        t.get(&hwnd)
+            .map(|w| (w.visible, w.parent, w.thread, w.minimized))
+    })
+}
+
+/// The current window procedure of `hwnd` (what `GWLP_WNDPROC` reads).
+pub fn window_proc(hwnd: usize) -> Option<usize> {
+    windows(|t| t.get(&hwnd).map(|w| w.wnd_proc))
+}
+
+/// Subclasses `hwnd`: its messages go to `proc_addr` from now on; returns the old procedure.
+pub fn set_window_proc(hwnd: usize, proc_addr: usize) -> Option<usize> {
+    windows(|t| {
+        t.get_mut(&hwnd)
+            .map(|w| std::mem::replace(&mut w.wnd_proc, proc_addr))
+    })
+}
+
+/// The top-level windows, oldest first.
+pub fn top_level_windows() -> Vec<usize> {
+    windows(|t| {
+        let mut v: Vec<usize> = t
+            .iter()
+            .filter(|(_, w)| w.parent == 0)
+            .map(|(&h, _)| h)
+            .collect();
+        v.sort_unstable();
+        v
     })
 }
 
@@ -228,9 +349,7 @@ struct Window {
     visible: bool,
     #[allow(dead_code)]
     title: String,
-    #[allow(dead_code)]
     x: i32,
-    #[allow(dead_code)]
     y: i32,
     w: i32,
     h: i32,
@@ -320,9 +439,17 @@ fn find_class(class: *const u8) -> Option<(usize, usize)> {
 }
 
 /// Calls the window procedure stored at `proc_addr`.
-fn call_proc(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
+pub(crate) fn call_proc(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
     // SAFETY: the address was supplied through RegisterClassExA as a win64 window procedure.
     unsafe { std::mem::transmute::<usize, WndProc>(proc_addr)(hwnd, msg, w, l) }
+}
+
+/// `CallWindowProc`: forwards to `proc_addr` (a NULL procedure does nothing and returns 0).
+pub fn call_window_proc(proc_addr: usize, hwnd: usize, msg: u32, w: usize, l: isize) -> isize {
+    if proc_addr == 0 {
+        return 0;
+    }
+    call_proc(proc_addr, hwnd, msg, w, l)
 }
 
 /// Sends a message synchronously to a window (0 if the window does not exist).
@@ -574,9 +701,24 @@ pub unsafe fn peek_message(out: *mut Msg, hwnd: usize, min: u32, max: u32, flags
         set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    for m in with_backend(|b| b.poll_events()) {
+    let mut events = with_backend(|b| b.poll_events());
+    if let Some(main) = main_window() {
+        events.extend(crate::keyboard::poll_script(main));
+    }
+    for m in events.into_iter().flat_map(expand_host_event) {
         // Events for unknown windows are dropped (the window is gone).
-        if m.hwnd == 0 || windows(|t| t.contains_key(&m.hwnd)) {
+        if m.hwnd != 0 && !windows(|t| t.contains_key(&m.hwnd)) {
+            continue;
+        }
+        // A raw input device registered for this kind of event also gets `WM_INPUT`.
+        let mut legacy = true;
+        if let Some((raw, no_legacy)) = crate::keyboard::raw_input_for(&m) {
+            legacy = !no_legacy;
+            if raw.hwnd == 0 || windows(|t| t.contains_key(&raw.hwnd)) {
+                post_message(raw.hwnd, raw.message, raw.wparam, raw.lparam);
+            }
+        }
+        if legacy {
             post_message(m.hwnd, m.message, m.wparam, m.lparam);
         }
     }
@@ -629,16 +771,23 @@ pub unsafe fn dispatch_message(msg: *const Msg) -> isize {
     }
 }
 
-/// `TranslateMessage`: no `WM_CHAR` generation yet (TODO with the input backend), so it
-/// reports FALSE for every message, as Windows does for non-key messages.
+/// `TranslateMessage`: a key-down message posts its `WM_CHAR` (US layout) and reports TRUE; any
+/// other message reports FALSE.
 ///
 /// # Safety
 /// `msg` must be NULL or point to a readable `MSG`.
 pub unsafe fn translate_message(msg: *const Msg) -> bool {
     if msg.is_null() {
         set_last_error(ERROR_NOACCESS);
+        return false;
     }
-    false
+    match crate::keyboard::translate(&*msg) {
+        Some(c) => {
+            post_message(c.hwnd, c.message, c.wparam, c.lparam);
+            true
+        }
+        None => false,
+    }
 }
 
 /// `DefWindowProcA`: `WM_NCCREATE` -> TRUE, `WM_CLOSE` -> `DestroyWindow`, anything else 0.
@@ -655,6 +804,9 @@ pub fn def_window_proc(hwnd: usize, msg: u32, _w: usize, _l: isize) -> isize {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Tests that change the process-wide focus state take this.
+    static FOCUS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     use super::*;
     use std::cell::RefCell;
 
@@ -775,6 +927,46 @@ pub(crate) mod tests {
                 ERROR_INVALID_PARAMETER
             );
         }
+    }
+
+    #[test]
+    fn host_activation_sends_the_app_and_focus_messages() {
+        let _g = FOCUS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        FOCUSED.store(true, Ordering::Relaxed);
+        let lost = expand_host_event(Msg::new(0x10, WM_ACTIVATE, 0, 0));
+        let kinds: Vec<u32> = lost.iter().map(|m| m.message).collect();
+        assert_eq!(kinds, [WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS]);
+        assert_eq!(lost[1].wparam, 0);
+        assert_eq!(focus_window(), None, "no window has the focus");
+        // the same state again adds nothing
+        assert_eq!(
+            expand_host_event(Msg::new(0x10, WM_ACTIVATE, 0, 0)).len(),
+            1
+        );
+        let gained = expand_host_event(Msg::new(0x10, WM_ACTIVATE, 1, 0));
+        let kinds: Vec<u32> = gained.iter().map(|m| m.message).collect();
+        assert_eq!(kinds, [WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS]);
+        assert_eq!(gained[0].wparam, 1);
+    }
+
+    #[test]
+    fn host_size_events_track_the_minimized_state() {
+        let _g = FOCUS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        class(c"w_min");
+        let h = make(c"w_min", 0);
+        take_log();
+        let m = size_message(h, true).unwrap();
+        assert_eq!(
+            (m.message, m.wparam, m.lparam),
+            (WM_SIZE, SIZE_MINIMIZED, 0)
+        );
+        expand_host_event(m);
+        assert!(window_info(h).unwrap().3, "iconic");
+        let r = size_message(h, false).unwrap();
+        assert_eq!(r.wparam, SIZE_RESTORED);
+        assert_ne!(r.lparam, 0, "the restored size is reported");
+        expand_host_event(r);
+        assert!(!window_info(h).unwrap().3);
     }
 
     #[test]
@@ -903,7 +1095,7 @@ pub(crate) mod tests {
             assert!(!peek_message(std::ptr::null_mut(), 0, 0, 0, PM_REMOVE));
             assert_eq!(dispatch_message(&Msg::new(0, WM_USER, 0, 0)), 0);
             assert_eq!(dispatch_message(&Msg::new(0x7777, WM_USER, 0, 0)), 0);
-            assert!(!translate_message(&Msg::new(a, WM_KEYDOWN, 65, 0)));
+            assert!(!translate_message(&Msg::new(a, WM_USER, 65, 0)));
         }
         assert!(!post_message(0x7777, WM_USER, 0, 0));
     }

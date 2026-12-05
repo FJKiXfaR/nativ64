@@ -5,9 +5,10 @@
 
 use std::ffi::c_void;
 
+use crate::capture::objects::CommandSignatureCapture;
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
-use crate::xobj::{Guid, Iface, SlotTable, HRESULT};
+use crate::xobj::{Guid, Iface, SlotTable, XObject, HRESULT};
 
 pub static COMMAND_SIGNATURE_IIDS: [Guid; 4] = [
     guid(
@@ -83,6 +84,45 @@ pub unsafe extern "win64" fn create_command_signature(
     )
 }
 
+/// The data of the command signature `obj`, if it is one of ours (and readable).
+pub fn snapshot_command_signature(obj: usize) -> Option<CommandSignatureCapture> {
+    if !crate::capture::has_vtbl(obj, std::ptr::addr_of!(TABLE) as usize) {
+        return None;
+    }
+    // SAFETY: the vtable word matches, so `obj` is one of our live command signatures.
+    let d = unsafe { XObject::<CommandSignatureData>::data(obj as *mut c_void) };
+    Some(CommandSignatureCapture {
+        obj,
+        stride: d.stride,
+        arguments: d.arguments.clone(),
+    })
+}
+
+/// The bytes [`restore_command_signature`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<CommandSignatureData>::block_size()
+}
+
+/// Recreates a command signature at its captured address; never released. NULL when the
+/// address cannot hold an object.
+///
+/// # Safety
+/// The memory around `c.obj` is writable and unused ([`XObject::create_at`]).
+pub unsafe fn restore_command_signature(c: &CommandSignatureCapture) -> *mut c_void {
+    XObject::create_at(
+        c.obj,
+        &TABLE,
+        Iface::CommandSignature,
+        &COMMAND_SIGNATURE_IIDS,
+        CommandSignatureData {
+            bits: 0,
+            console_refs: 0,
+            stride: c.stride,
+            arguments: c.arguments.clone(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +177,35 @@ mod tests {
                 create_command_signature(n, &desc, n, &other, &mut s),
                 E_NOINTERFACE
             );
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_snapshot() {
+        use crate::capture::Region;
+        unsafe {
+            let n = std::ptr::null_mut();
+            let args = [[2u32, 0, 0, 0], [5, 1, 2, 3]];
+            let desc = CommandSignatureDesc {
+                stride: 32,
+                count: 2,
+                arguments: args.as_ptr(),
+                node_mask: 0,
+            };
+            let mut s = n;
+            assert_eq!(
+                create_command_signature(n, &desc, n, &COMMAND_SIGNATURE_IIDS[0], &mut s),
+                S_OK
+            );
+            let a = snapshot_command_signature(s as usize).unwrap();
+            assert_eq!((a.stride, a.arguments.as_slice()), (32, &args[..]));
+            let region = Region::new(4096);
+            let at = region.object(0);
+            let c = CommandSignatureCapture { obj: at, ..a };
+            assert_eq!(restore_command_signature(&c) as usize, at);
+            assert_eq!(snapshot_command_signature(at), Some(c));
+            assert!(snapshot_command_signature(region.object(1)).is_none());
+            XObject::<CommandSignatureData>::release(s);
         }
     }
 }

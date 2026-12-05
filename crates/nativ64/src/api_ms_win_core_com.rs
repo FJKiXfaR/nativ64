@@ -556,10 +556,13 @@ win32! {
         let kind = if flags & 0x2 != 0 { APARTMENT_STA } else { APARTMENT_MTA };
         init_apartment(kind)
     }
-    Native fn CoUninitialize() {
-        uninit_apartment();
+    // The legacy entry point: single-threaded apartment, same counting.
+    Native fn CoInitialize(_reserved: *mut u8) -> HRESULT {
+        CoInitializeEx(std::ptr::null_mut(), 2)
     }
-    Native fn CoGetApartmentType(apartment_type: *mut u32, qualifier: *mut u32) -> HRESULT {
+    // APTTYPE_STA (0) / APTTYPE_MTA (1) with APTTYPEQUALIFIER_NONE (0) once initialized;
+    // CO_E_NOTINITIALIZED before. (APTTYPE is an int, so the out parameters are *mut i32.)
+    Native fn CoGetApartmentType(apartment_type: *mut i32, qualifier: *mut i32) -> HRESULT {
         if apartment_type.is_null() || qualifier.is_null() {
             return E_INVALIDARG;
         }
@@ -567,9 +570,16 @@ win32! {
             return CO_E_NOTINITIALIZED;
         };
         // APTTYPE_STA 0 / APTTYPE_MTA 1; APTTYPEQUALIFIER_NONE 0 for an explicit initialization.
-        *apartment_type = kind;
+        *apartment_type = kind as i32;
         *qualifier = 0;
         S_OK
+    }
+    // Proxy security is not modelled; objects are in-process.
+    Native fn CoSetProxyBlanket(_proxy: *mut u8, _a: u32, _b: u32, _c: *const u16, _d: u32, _e: u32, _f: *const u8, _g: u32) -> HRESULT {
+        S_OK
+    }
+    Native fn CoUninitialize() {
+        uninit_apartment();
     }
     Native fn CoGetContextToken(out: *mut usize) -> HRESULT {
         if out.is_null() {
@@ -741,6 +751,30 @@ win32! {
     }
 }
 
+/// The same functions under their `ole32` name, which forwards to `combase`.
+macro_rules! ole32_aliases {
+    ($($n:ident),*) => {
+        pub static OLE32: &[crate::Export] = &[
+            $(crate::Export { module: "ole32", name: stringify!($n), addr: $n as *const (),
+                status: crate::Status::Native }),*
+        ];
+    };
+}
+ole32_aliases!(
+    CoInitialize,
+    CoInitializeEx,
+    CoUninitialize,
+    CoCreateGuid,
+    CoCreateInstance,
+    CoTaskMemAlloc,
+    CoTaskMemFree,
+    PropVariantClear,
+    StringFromGUID2,
+    CoGetApartmentType,
+    CoSetProxyBlanket,
+    CoCreateFreeThreadedMarshaler
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,7 +803,7 @@ mod tests {
     #[test]
     fn the_apartment_type_and_context_token() {
         unsafe {
-            let (mut kind, mut qualifier) = (99u32, 99u32);
+            let (mut kind, mut qualifier) = (99i32, 99i32);
             assert_eq!(
                 CoGetApartmentType(&mut kind, &mut qualifier),
                 CO_E_NOTINITIALIZED
@@ -779,7 +813,7 @@ mod tests {
             assert_eq!(CoGetContextToken(&mut token), CO_E_NOTINITIALIZED);
             assert_eq!(CoInitializeEx(null_mut(), 0), S_OK); // MTA
             assert_eq!(CoGetApartmentType(&mut kind, &mut qualifier), S_OK);
-            assert_eq!((kind, qualifier), (APARTMENT_MTA, 0));
+            assert_eq!((kind, qualifier), (APARTMENT_MTA as i32, 0));
             assert_eq!(CoGetContextToken(&mut token), S_OK);
             assert_ne!(token, 0);
             let mut again = 0usize;
@@ -998,7 +1032,7 @@ mod tests {
             // marshaling the marshaler goes through its own IMarshal (pointer form)
             let mut stream = std::ptr::null_mut();
             assert_eq!(
-                CoMarshalInterThreadInterfaceInStream(&IID_IMARSHAL, ftm, &mut stream),
+                CoMarshalInterThreadInterfaceInStream(&IID_IMARSHAL, ftm.cast(), &mut stream),
                 S_OK
             );
             let mut out = std::ptr::null_mut();
@@ -1006,7 +1040,7 @@ mod tests {
                 CoGetInterfaceAndReleaseStream(stream, &IID_IMARSHAL, &mut out),
                 S_OK
             );
-            assert_eq!(out, ftm);
+            assert_eq!(out, ftm.cast());
             release_object(out as usize);
             release_object(ftm as usize);
             assert_eq!(
@@ -1045,6 +1079,35 @@ mod tests {
             assert_eq!(seek(stream as usize, 0, 0, &mut pos), S_OK);
             assert_eq!(stream_read_pointer(stream as usize), Some(0x1234_5678));
             release_object(stream as usize);
+        }
+    }
+
+    #[test]
+    fn ole32_names_and_legacy_calls() {
+        for n in [
+            "CoInitialize",
+            "CoCreateGuid",
+            "CoTaskMemAlloc",
+            "CoGetApartmentType",
+            "StringFromGUID2",
+        ] {
+            assert!(crate::lookup("ole32.dll", n).is_some(), "{n}");
+        }
+        unsafe {
+            let (mut kind, mut q) = (9, 9);
+            // This thread has not initialized COM yet.
+            assert_eq!(
+                CoGetApartmentType(&mut kind, &mut q),
+                0x800401F0u32 as HRESULT
+            );
+            assert_eq!(CoInitialize(null_mut()), S_OK);
+            assert_eq!(CoInitialize(null_mut()), S_FALSE);
+            assert_eq!(CoGetApartmentType(&mut kind, &mut q), S_OK);
+            // CoInitialize asks for the single-threaded apartment
+            assert_eq!((kind, q), (0, 0));
+            assert_eq!(CoGetApartmentType(null_mut(), &mut q), E_INVALIDARG);
+            CoUninitialize();
+            CoUninitialize();
         }
     }
 }

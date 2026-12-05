@@ -107,17 +107,32 @@ unsafe fn ansi_to_string(p: *const c_char) -> String {
     CStr::from_ptr(p).to_string_lossy().into_owned()
 }
 
+/// A host path as the title sees it: `C:\` plus the path under the package root (or under
+/// another package directory), separators `\`. A path outside every package directory is
+/// returned as it is. Titles that find their data folder from their own module path
+/// (`<dir>\<name>_Data`) need a drive-letter path to treat it as absolute.
+fn title_path(host: &str) -> String {
+    for dir in crate::paths::package_dirs() {
+        let dir = dir.to_string_lossy().into_owned();
+        let dir = dir.trim_end_matches('/');
+        if let Some(rest) = host.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+            return format!("C:\\{}", rest.replace('/', "\\"));
+        }
+    }
+    host.to_string()
+}
+
 /// The path of module `h` (NULL = main module), or None for an unknown handle.
 fn module_path(h: usize) -> Option<String> {
     let main = main_module();
     if h == 0 {
-        return main.map(|m| m.path);
+        return main.map(|m| title_path(&m.path));
     }
     if main.as_ref().is_some_and(|m| m.base == h) {
-        return main.map(|m| m.path);
+        return main.map(|m| title_path(&m.path));
     }
     if let Some(m) = registered_module_at(h) {
-        return Some(m.path);
+        return Some(title_path(&m.path));
     }
     host_name(h).map(|n| format!("C:\\Windows\\System32\\{n}.dll"))
 }
@@ -132,6 +147,35 @@ fn module_handle(name: Option<String>) -> usize {
         set_last_error(ERROR_MOD_NOT_FOUND);
         0
     })
+}
+
+unsafe fn module_handle_ex(flags: u32, name: usize, out: *mut usize, wide: bool) -> i32 {
+    const FROM_ADDRESS: u32 = 4;
+    // Pin and "unchanged refcount" are mutually exclusive.
+    if out.is_null() || flags & !7 != 0 || flags & 3 == 3 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *out = 0;
+    let found = if flags & FROM_ADDRESS != 0 {
+        crate::process::image_base_of(name)
+    } else if name == 0 {
+        main_module().map(|m| m.base)
+    } else if wide {
+        find_module(&wide_to_string(name as *const u16))
+    } else {
+        find_module(&ansi_to_string(name as *const c_char))
+    };
+    match found {
+        Some(h) => {
+            *out = h;
+            1
+        }
+        None => {
+            set_last_error(ERROR_MOD_NOT_FOUND);
+            0
+        }
+    }
 }
 
 /// Copies `s` as UTF-16 into `buf` (capacity `size`), truncating like `GetModuleFileNameW`.
@@ -230,6 +274,13 @@ unsafe fn proc_address(h: usize, name: *const c_char) -> *const c_void {
     };
     match crate::lookup(&module, n) {
         Some(e) => e.addr as *const c_void,
+        // An offline Steamworks client answers every function of its flat API.
+        None if module == "steam_api64" && n.starts_with("Steam") => {
+            if crate::log::on(crate::log::DEBUG) {
+                eprintln!("nativ64: steam_api64!{n}: offline fallback");
+            }
+            crate::steam_api64::fallback(n) as *const c_void
+        }
         None => fail(ERROR_PROC_NOT_FOUND),
     }
 }
@@ -244,6 +295,9 @@ fn load_library(name: String) -> usize {
     // the error, never an unwind into the guest.
     if let Some(base) = crate::process::load_module(file_name(&name)) {
         return base;
+    }
+    if crate::log::on(crate::log::DEBUG) {
+        eprintln!("nativ64: LoadLibrary({name:?}) failed: module not found");
     }
     set_last_error(ERROR_MOD_NOT_FOUND);
     0
@@ -456,53 +510,24 @@ unsafe fn load_resource(h: usize, resource: usize) -> usize {
     base + offset
 }
 
-/// `BOOL GetModuleHandleExW(DWORD flags, LPCWSTR name_or_address, HMODULE *out)`.
-unsafe fn module_handle_ex(flags: u32, param: usize, out: *mut usize) -> i32 {
-    if out.is_null() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    unsafe { *out = 0 };
-    let known = GET_MODULE_HANDLE_EX_FLAG_PIN
-        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
-        | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
-    if flags & !known != 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let found = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
-        if param == 0 {
-            None
-        } else {
-            crate::process::image_base_of(param)
-        }
-    } else if param == 0 {
-        main_module().map(|m| m.base)
-    } else {
-        let name = unsafe { wide_to_string(param as *const u16) };
-        find_module(&name)
-    };
-    match found {
-        Some(base) => {
-            // PIN and UNCHANGED_REFCOUNT only matter to a loader that unloads modules; the host
-            // keeps every image for the process lifetime.
-            unsafe { *out = base };
-            1
-        }
-        None => {
-            set_last_error(ERROR_MOD_NOT_FOUND);
-            0
-        }
-    }
-}
-
 win32! {
     module "api-ms-win-core-libraryloader" => "kernel32";
+    // The title only restricts where it loads its own plugins from; module lookup keeps its order.
+    Native fn SetDllDirectoryW(_dir: *const u16) -> i32 { 1 }
+    Native fn SetDefaultDllDirectories(_flags: u32) -> i32 { 1 }
     Native fn GetModuleHandleW(name: *const u16) -> usize {
         module_handle((!name.is_null()).then(|| wide_to_string(name)))
     }
     Native fn GetModuleHandleA(name: *const c_char) -> usize {
         module_handle((!name.is_null()).then(|| ansi_to_string(name)))
+    }
+    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4): `name` is an address inside the module.
+    // PIN (1) and UNCHANGED_REFCOUNT (2) need no work: modules are never unloaded.
+    Native fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut usize) -> i32 {
+        module_handle_ex(flags, name as usize, out, true)
+    }
+    Native fn GetModuleHandleExA(flags: u32, name: *const c_char, out: *mut usize) -> i32 {
+        module_handle_ex(flags, name as usize, out, false)
     }
     Native fn GetModuleFileNameW(h: usize, buf: *mut u16, size: u32) -> u32 {
         module_file_name(h, buf as *mut c_void, size, true)
@@ -531,20 +556,6 @@ win32! {
             return 0;
         }
         unsafe { rd32(resource + 4) }
-    }
-    Native fn GetModuleHandleExW(flags: u32, name: usize, out: *mut usize) -> i32 {
-        unsafe { module_handle_ex(flags, name, out) }
-    }
-    Native fn GetModuleHandleExA(flags: u32, name: *const c_char, out: *mut usize) -> i32 {
-        let wide = if name.is_null() {
-            0
-        } else {
-            let s = unsafe { ansi_to_string(name) };
-            let mut w: Vec<u16> = s.encode_utf16().collect();
-            w.push(0);
-            return unsafe { module_handle_ex(flags, w.as_ptr() as usize, out) };
-        };
-        unsafe { module_handle_ex(flags, wide, out) }
     }
     Native fn LoadLibraryExW(name: *const u16, _file: usize, _flags: u32) -> usize {
         if name.is_null() {
@@ -583,6 +594,11 @@ win32! {
         }
         known as i32
     }
+    // `FreeLibrary` then `ExitThread`: the caller's code may be in the module, so it never returns.
+    Native fn FreeLibraryAndExitThread(h: usize, code: u32) -> ! {
+        FreeLibrary(h);
+        crate::handles::end_current_thread(code)
+    }
     // Records that the module wants no DLL_THREAD_ATTACH/DETACH call (the base reads it);
     // ERROR_INVALID_HANDLE for an unknown module.
     Native fn DisableThreadLibraryCalls(h: usize) -> i32 {
@@ -597,6 +613,14 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dll_directory_calls_succeed() {
+        unsafe {
+            assert_eq!(SetDllDirectoryW(std::ptr::null()), 1);
+            assert_eq!(SetDefaultDllDirectories(0x1000), 1);
+        }
+    }
     use crate::api_ms_win_core_errorhandling::GetLastError;
 
     fn w(s: &str) -> Vec<u16> {
@@ -623,6 +647,7 @@ mod tests {
             "LoadLibraryW",
             "LoadLibraryA",
             "FreeLibrary",
+            "FreeLibraryAndExitThread",
         ] {
             assert!(crate::lookup("api-ms-win-core-libraryloader-l1-2-0.dll", n).is_some());
             assert!(crate::lookup("kernel32", n).is_some());
@@ -707,6 +732,40 @@ mod tests {
     }
 
     #[test]
+    fn module_handle_ex() {
+        let _g = crate::paths::MAIN_MODULE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::process::set_main_module(0x1_4000_0000, "/games/prog.exe");
+        crate::process::register_image_range(0x1_4000_0000, 0x1000);
+        unsafe {
+            let mut h = 1usize;
+            assert_eq!(GetModuleHandleExW(0, std::ptr::null(), &mut h), 1);
+            assert_eq!(h, 0x1_4000_0000);
+            assert_eq!(
+                GetModuleHandleExW(4, 0x1_4000_0800 as *const u16, &mut h),
+                1
+            );
+            assert_eq!(h, 0x1_4000_0000);
+            assert_eq!(GetModuleHandleExW(2, w("prog.exe").as_ptr(), &mut h), 1);
+            assert_eq!(GetModuleHandleExA(0, c"nosuchmodule".as_ptr(), &mut h), 0);
+            assert_eq!(h, 0);
+            assert_eq!(
+                crate::api_ms_win_core_errorhandling::GetLastError(),
+                ERROR_MOD_NOT_FOUND
+            );
+            assert_eq!(GetModuleHandleExW(4, 0x10 as *const u16, &mut h), 0);
+            // Pin and unchanged refcount together, and unknown bits, are refused.
+            assert_eq!(GetModuleHandleExW(3, std::ptr::null(), &mut h), 0);
+            assert_eq!(GetModuleHandleExW(8, std::ptr::null(), &mut h), 0);
+            assert_eq!(
+                GetModuleHandleExW(0, std::ptr::null(), std::ptr::null_mut()),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn main_module() {
         let _g = crate::paths::MAIN_MODULE_LOCK
             .lock()
@@ -718,9 +777,10 @@ mod tests {
             assert_eq!(GetModuleHandleA(c"prog".as_ptr()), 0x1_4000_0000);
             let mut buf = [0u16; 64];
             let n = GetModuleFileNameW(0, buf.as_mut_ptr(), 64) as usize;
-            assert_eq!(String::from_utf16_lossy(&buf[..n]), "/games/prog.exe");
+            // The title sees a drive-letter path relative to the package root.
+            assert_eq!(String::from_utf16_lossy(&buf[..n]), "C:\\prog.exe");
             let n = GetModuleFileNameW(0x1_4000_0000, buf.as_mut_ptr(), 64) as usize;
-            assert_eq!(n, 15);
+            assert_eq!(n, 11);
             assert!(GetProcAddress(0x1_4000_0000, c"Foo".as_ptr()).is_null());
             assert_eq!(GetLastError(), ERROR_PROC_NOT_FOUND);
             assert_eq!(FreeLibrary(0x1_4000_0000), 1);
@@ -854,20 +914,26 @@ mod tests {
         unsafe {
             let mut h = 0usize;
             let name: Vec<u16> = "nativ64fake.dll".encode_utf16().chain([0]).collect();
-            assert_eq!(GetModuleHandleExW(0, name.as_ptr() as usize, &mut h), 1);
+            assert_eq!(GetModuleHandleExW(0, name.as_ptr(), &mut h), 1);
             assert_eq!(h, base);
             // by address, with the image range registered
             h = 0;
-            assert_eq!(GetModuleHandleExW(4, base + 0x100, &mut h), 1);
+            assert_eq!(
+                GetModuleHandleExW(4, (base + 0x100) as *const u16, &mut h),
+                1
+            );
             assert_eq!(h, base);
             // unknown names and bad flags are refused with their errors
             let missing: Vec<u16> = "nativ64nope.dll".encode_utf16().chain([0]).collect();
-            assert_eq!(GetModuleHandleExW(0, missing.as_ptr() as usize, &mut h), 0);
+            assert_eq!(GetModuleHandleExW(0, missing.as_ptr(), &mut h), 0);
             assert_eq!(h, 0);
             assert_eq!(GetLastError(), 126);
-            assert_eq!(GetModuleHandleExW(0x8, 0, &mut h), 0);
+            assert_eq!(GetModuleHandleExW(0x8, std::ptr::null(), &mut h), 0);
             assert_eq!(GetLastError(), 87);
-            assert_eq!(GetModuleHandleExW(0, 0, std::ptr::null_mut()), 0);
+            assert_eq!(
+                GetModuleHandleExW(0, std::ptr::null(), std::ptr::null_mut()),
+                0
+            );
         }
         crate::process::unregister_module("nativ64fake.dll");
         unmap(base);

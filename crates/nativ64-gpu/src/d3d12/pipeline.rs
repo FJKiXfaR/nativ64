@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::capture::objects::PipelineCapture;
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
 use crate::d3d12::rootobj::RootSignatureData;
@@ -326,6 +327,53 @@ fn data(
 }
 
 static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The data of the pipeline `obj`, if it is one of ours (and readable).
+pub fn snapshot_pipeline(obj: usize) -> Option<PipelineCapture> {
+    if !crate::capture::has_vtbl(obj, std::ptr::addr_of!(TABLE) as usize) {
+        return None;
+    }
+    // SAFETY: the vtable word matches, so `obj` is one of our live pipelines.
+    let d = unsafe { XObject::<PipelineData>::data(obj as *mut c_void) };
+    Some(PipelineCapture {
+        obj,
+        root: d.root.clone(),
+        stages: d.stages.clone(),
+        graphics: d.graphics.clone(),
+        serial: d.serial,
+    })
+}
+
+/// The bytes [`restore_pipeline`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<PipelineData>::block_size()
+}
+
+/// Recreates a pipeline at its captured address with its captured serial; never released.
+/// NULL when the address cannot hold an object. (The shader log is not told of it: that is
+/// for the title's own creations.)
+///
+/// # Safety
+/// The memory around `c.obj` is writable and unused ([`XObject::create_at`]).
+pub unsafe fn restore_pipeline(c: &PipelineCapture) -> *mut c_void {
+    if !XObject::<PipelineData>::placeable(c.obj) {
+        return std::ptr::null_mut();
+    }
+    // New pipelines made after this one never reuse its serial.
+    NEXT_SERIAL.fetch_max(c.serial + 1, std::sync::atomic::Ordering::Relaxed);
+    let d = PipelineData {
+        bits: 0,
+        console_refs: 0,
+        packet: [0; 8],
+        root: c.root.clone(),
+        stages: c.stages.clone(),
+        graphics: c.graphics.clone(),
+        serial: c.serial,
+    };
+    LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LIVE[1].fetch_add(d.copied_bytes(), std::sync::atomic::Ordering::Relaxed);
+    XObject::create_at(c.obj, &TABLE, Iface::PipelineState, &PIPELINE_IIDS, d)
+}
 
 /// Pipeline objects alive and the bytes of the descriptions they copied, for the memory line
 /// (`NATIV64_MEM_REPORT`).
@@ -1015,6 +1063,50 @@ mod tests {
                 create_stream(N, &desc, &PIPELINE_IIDS[0], std::ptr::null_mut()),
                 S_FALSE
             );
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_snapshot() {
+        use crate::capture::Region;
+        let cs = [8u8; 3];
+        let mut s = vec![0u8; 24];
+        put32(&mut s, 0, 6);
+        put(&mut s, 8, cs.as_ptr() as u64);
+        put(&mut s, 16, 3);
+        let desc = [s.len(), s.as_ptr() as usize];
+        unsafe {
+            let mut p = N;
+            assert_eq!(create_stream(N, &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            let a = snapshot_pipeline(p as usize).unwrap();
+            assert_eq!(a.serial, pipe(p).serial);
+            assert_eq!(a.stages.len(), 1);
+            // a graphics state too, whatever the original had
+            let c = PipelineCapture {
+                graphics: Some(GraphicsState {
+                    target_formats: vec![28],
+                    input_layout: vec![InputElement {
+                        name: "POSITION".into(),
+                        index: 0,
+                        format: 6,
+                        slot: 0,
+                        offset: 0,
+                        class: 0,
+                        step_rate: 0,
+                    }],
+                    raw: vec![1, 2, 3],
+                    ..Default::default()
+                }),
+                ..a.clone()
+            };
+            let region = Region::new(4096);
+            let at = region.object(0);
+            let c = PipelineCapture { obj: at, ..c };
+            assert_eq!(restore_pipeline(&c) as usize, at);
+            assert_eq!(snapshot_pipeline(at), Some(c));
+            assert!(snapshot_pipeline(region.object(1)).is_none());
+            assert!(snapshot_pipeline(p as usize + 8).is_none());
+            XObject::<PipelineData>::release(p);
         }
     }
 }

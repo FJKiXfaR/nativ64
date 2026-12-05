@@ -2,9 +2,10 @@
 //! group in which thread `i` exports vertex `i` and primitive `i`, after thread 0 has asked for
 //! the output space (`s_sendmsg MSG_GS_ALLOC_REQ`, vertex and primitive counts in `m0`).
 //! Vulkan wants the counts set once, in uniform control flow, before any output is written, so
-//! the program runs as a function that exports into `Private` variables and keeps `m0` in a
-//! `Workgroup` one; the entry point then meets the group at a barrier, calls
-//! `OpSetMeshOutputsEXT` and writes the thread's vertex and primitive.
+//! the program runs as a function that exports into `Private` variables (`m0` into a `Workgroup`
+//! one); the entry point then meets the group at a barrier, calls `OpSetMeshOutputsEXT` with
+//! the declared maxima (or `m0`'s counts, `Host::mesh_alloc_counts`) and writes the thread's
+//! vertex and primitive, primitives that are null or name an unwritten vertex culled.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -349,18 +350,28 @@ impl<'a> Tr<'a> {
         // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory
         let (wg, sem) = (self.g.k(2), self.g.k(0x108));
         self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
-        let alloc = self.mesh_alloc();
-        let m0 = self.g.load(tu, alloc);
-        let (twelve, field) = (self.g.k(12), self.g.k(0xfff));
-        let high = self.g.op(Op::ShiftRightLogical, tu, &[m0, twelve]);
-        let count = |t: &mut Self, x: u32, max: u32| {
-            let x = t.g.op(Op::BitwiseAnd, tu, &[x, field]);
-            let max = t.g.k(max);
-            let less = t.g.op(Op::ULessThan, tb, &[x, max]);
-            t.g.select(less, x, max)
+        // The counts are the declared maxima: every primitive no lane exports stays null
+        // (`mesh_prim`), so the group draws what the console draws without trusting the
+        // `Workgroup` copy of `m0` (not zero-initialised, stored by one lane only in cooperative
+        // mode). `Host::mesh_alloc_counts` keeps the counts of the request, for A/B runs.
+        let (vertices, primitives) = if self.host.mesh_alloc_counts {
+            let alloc = self.mesh_alloc();
+            let m0 = self.g.load(tu, alloc);
+            let (twelve, field) = (self.g.k(12), self.g.k(0xfff));
+            let high = self.g.op(Op::ShiftRightLogical, tu, &[m0, twelve]);
+            let count = |t: &mut Self, x: u32, max: u32| {
+                let x = t.g.op(Op::BitwiseAnd, tu, &[x, field]);
+                let max = t.g.k(max);
+                let less = t.g.op(Op::ULessThan, tb, &[x, max]);
+                t.g.select(less, x, max)
+            };
+            (
+                count(self, m0, m.max_vertices),
+                count(self, high, m.max_primitives),
+            )
+        } else {
+            (self.g.k(m.max_vertices), self.g.k(m.max_primitives))
         };
-        let vertices = count(self, m0, m.max_vertices);
-        let primitives = count(self, high, m.max_primitives);
         self.g.op0(Op::SetMeshOutputsEXT, &[vertices, primitives]);
 
         let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
@@ -431,19 +442,25 @@ impl<'a> Tr<'a> {
         let has_primitive = self.g.op(Op::ULessThan, tb, &[i, primitives]);
         self.guarded(Some(has_primitive), |t| {
             let p = t.g.load(tu, prim);
-            // three 9-bit indices from bits 0, 10 and 20 (bits 9, 19, 29 are edge flags);
-            // a null primitive becomes a degenerate triangle
+            // three 9-bit indices from bits 0, 10 and 20 (bits 9, 19, 29 are edge flags); a
+            // null primitive, or one naming a vertex no lane writes (an index at or past the
+            // vertex count, itself at most the group's lanes: `check_mesh`), becomes a
+            // degenerate triangle
             let null = t.g.k(NULL_PRIM);
             let bit = t.g.op(Op::BitwiseAnd, tu, &[p, null]);
             let zero = t.g.k(0);
-            let is_null = t.g.op(Op::INotEqual, tb, &[bit, zero]);
-            let p = t.g.select(is_null, zero, p);
+            let mut is_null = t.g.op(Op::INotEqual, tb, &[bit, zero]);
             let mask = t.g.k(0x1ff);
             let corners = [0, 10, 20].map(|at| {
                 let at = t.g.k(at);
                 let x = t.g.op(Op::ShiftRightLogical, tu, &[p, at]);
                 t.g.op(Op::BitwiseAnd, tu, &[x, mask])
             });
+            for &c in &corners {
+                let past = t.g.op(Op::UGreaterThanEqual, tb, &[c, vertices]);
+                is_null = t.g.op(Op::LogicalOr, tb, &[is_null, past]);
+            }
+            let corners = corners.map(|c| t.g.select(is_null, zero, c));
             let tri = t.g.op(Op::CompositeConstruct, v3, &corners);
             let ptr = t.g.t_ptr(StorageClass::Output, v3);
             let a = t.g.op(Op::AccessChain, ptr, &[indices, i]);

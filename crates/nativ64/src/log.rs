@@ -1,10 +1,15 @@
 //! `NATIV64_LOG`: optional diagnostics on stderr, as a comma-separated list of channels read
 //! once from the environment.
 //!
-//! - `debug`: the strings the title passes to `OutputDebugString*`;
+//! - `debug`: the strings the title passes to `OutputDebugString*` and the `LoadLibrary*` calls
+//!   that fail;
 //! - `seh`: every exception as its dispatch starts (software ones included, which
 //!   `NATIV64_TRACE_FAULTS` does not see);
 //! - `crt`: every invalid parameter the C runtime rejects;
+//! - `file`: every `CreateDirectory*` call and every `CreateFile*` that fails, with the path
+//!   and the error;
+//! - `life`: the window and process life cycle: `PostQuitMessage`, `DestroyWindow`, host
+//!   activation changes, `ExitProcess` and `TerminateProcess`;
 //! - `all`: every channel.
 
 use std::fmt;
@@ -13,6 +18,8 @@ use std::sync::OnceLock;
 pub(crate) const DEBUG: u8 = 1;
 pub(crate) const SEH: u8 = 2;
 pub(crate) const CRT: u8 = 4;
+pub(crate) const FILE: u8 = 8;
+pub(crate) const LIFE: u8 = 16;
 
 /// The channels named in `spec`; unknown names are ignored.
 fn parse(spec: &str) -> u8 {
@@ -21,7 +28,9 @@ fn parse(spec: &str) -> u8 {
             "debug" => DEBUG,
             "seh" => SEH,
             "crt" => CRT,
-            "all" => DEBUG | SEH | CRT,
+            "file" => FILE,
+            "life" => LIFE,
+            "all" => DEBUG | SEH | CRT | FILE | LIFE,
             _ => 0,
         }
     })
@@ -61,7 +70,9 @@ mod tests {
         assert_eq!(parse(""), 0);
         assert_eq!(parse("debug"), DEBUG);
         assert_eq!(parse("seh, crt"), SEH | CRT);
-        assert_eq!(parse("all"), DEBUG | SEH | CRT);
+        assert_eq!(parse("all"), DEBUG | SEH | CRT | FILE | LIFE);
+        assert_eq!(parse("life"), LIFE);
+        assert_eq!(parse("file"), FILE);
         assert_eq!(parse("nope,,1"), 0);
         assert_eq!(At(0x1234).to_string(), "0x1234");
     }

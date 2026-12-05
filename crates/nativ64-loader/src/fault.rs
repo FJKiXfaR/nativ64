@@ -891,6 +891,86 @@ pub(crate) unsafe fn emulate_clzero(
     true
 }
 
+/// Emulates `clwb` / `clflushopt` (`66 [REX] 0f ae /6` / `/7`, memory forms), which hosts
+/// older than Skylake-SP or Zen 2 lack. On coherent write-back memory both only hint the cache
+/// hierarchy, so they are no-ops here. The range loop compilers build around them (`r`, `b` any
+/// registers) is skipped whole, leaving `r` and the flags as its last pass would:
+///
+/// ```text
+/// top: clwb [r]
+///      add r, 0x40
+///      cmp r, b
+///      jbe top   (or jb)
+/// ```
+///
+/// Returns `false` when `code` is not one of them.
+///
+/// # Safety
+/// `code` must be readable for `fwd` bytes.
+pub(crate) unsafe fn emulate_cache_wb(regs: &mut Regs, code: *const u8, fwd: usize) -> bool {
+    let b = unsafe { std::slice::from_raw_parts(code, fwd.min(32)) };
+    let [0x66, ..] = b else { return false };
+    let rex = match b.get(1) {
+        Some(&r @ 0x40..=0x4f) => r,
+        _ => 0,
+    };
+    let at = 1 + (rex != 0) as usize;
+    let Some(&[0x0f, 0xae, modrm]) = b.get(at..at + 3) else {
+        return false;
+    };
+    let (md, reg, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+    if md == 3 || reg < 6 {
+        return false;
+    }
+    // ModRM, then SIB (rm 4), then the displacement: disp32 for mod 0 with rm 5 or SIB base 5.
+    let mut len = at + 3;
+    if rm == 4 {
+        let Some(&sib) = b.get(len) else { return false };
+        len += 1;
+        if md == 0 && sib & 7 == 5 {
+            len += 4;
+        }
+    }
+    len += match md {
+        0 if rm == 5 => 4,
+        0 => 0,
+        1 => 1,
+        _ => 4,
+    };
+    if len > b.len() {
+        return false;
+    }
+    // Range loop: `[r]` alone (mod 0, no SIB, no displacement), stepped by a line.
+    if md == 0 && rm != 4 && rm != 5 {
+        let r = rm as usize | ((rex as usize & 1) << 3);
+        if let Some(&[add_rex, 0x83, add, 0x40, c0, c1, c2, jcc @ (0x72 | 0x76), rel]) =
+            b.get(len..len + 9)
+        {
+            let add_reg = (add & 7) as usize | ((add_rex as usize & 1) << 3);
+            let looped = add_rex & 0xfe == 0x48
+                && add & 0xf8 == 0xc0
+                && add_reg == r
+                && rel as i8 as isize == -((len + 9) as isize);
+            if let Some((_, lim)) = decode_cmp(&[c0, c1, c2]).filter(|&(cr, _)| looped && cr == r) {
+                let limit = regs.gpr[lim];
+                let mut v = regs.gpr[r].wrapping_add(0x40);
+                // jb loops while v < limit, jbe while v <= limit.
+                let jbe = jcc == 0x76;
+                if v < limit || (jbe && v == limit) {
+                    let span = (limit - v) as u128 + jbe as u128;
+                    v = v.wrapping_add((span.div_ceil(0x40) * 0x40) as u64);
+                }
+                regs.gpr[r] = v;
+                regs.eflags = regs.eflags & !CMP_FLAGS | cmp_flags(v, limit);
+                regs.rip += len as u64 + 9;
+                return true;
+            }
+        }
+    }
+    regs.rip += len as u64;
+    true
+}
+
 /// Emulates the AMD-only SSE4a `extrq` / `insertq` (register forms: `66 0f 78 /0 ib ib`,
 /// `66 0f 79`, `f2 0f 78 ib ib`, `f2 0f 79`, optional REX) on the saved XMM registers, as the
 /// vendor manual defines them; returns the instruction's length, `None` for anything else.
@@ -1163,7 +1243,8 @@ unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
     }
     // Stay inside the page of the faulting instruction: the neighbouring one may be unmapped.
     let off = rip as usize & 0xfff;
-    if !emulate_clzero(&mut regs, rip as *const u8, off, 0x1000 - off) {
+    let fwd = 0x1000 - off;
+    if !emulate_cache_wb(&mut regs, code, fwd) && !emulate_clzero(&mut regs, code, off, fwd) {
         return false;
     }
     for (r, i) in regs.gpr.iter().zip(GREG) {
@@ -1344,6 +1425,70 @@ mod tests {
         assert_eq!(regs.rip, 0x1000 + 8);
         assert!(zeroed(&m, s, s + 256));
         assert_eq!(regs.eflags & CMP_FLAGS, cmp_flags(s + 256, s + 256));
+    }
+
+    fn wb(code: &[u8], regs: &mut Regs) -> bool {
+        regs.rip = 0x1000;
+        unsafe { emulate_cache_wb(regs, code.as_ptr(), code.len()) }
+    }
+
+    #[test]
+    fn clwb_range_loop_runs_to_its_last_pass() {
+        // top: clwb [r9]; add r9,0x40; cmp r9,rax; jbe top (the title's flush loop), then jb.
+        let mut code = [
+            0x66, 0x41, 0x0f, 0xae, 0x31, 0x49, 0x83, 0xc1, 0x40, 0x49, 0x39, 0xc1, 0x76, 0xf2,
+        ];
+        for jcc in [0x76u8, 0x72] {
+            code[12] = jcc;
+            for (start, limit) in [
+                (0x1000u64, 0x10ff),
+                (0x1000, 0x1100),
+                (0x1000, 0x1000),
+                (0x2000, 0x1000),
+            ] {
+                let mut v = start;
+                loop {
+                    v += 0x40;
+                    if !(v < limit || (jcc == 0x76 && v == limit)) {
+                        break;
+                    }
+                }
+                let mut regs = Regs::default();
+                regs.gpr[9] = start;
+                regs.gpr[0] = limit;
+                assert!(wb(&code, &mut regs));
+                assert_eq!(regs.gpr[9], v, "{jcc:#x} {start:#x} {limit:#x}");
+                assert_eq!(regs.rip, 0x1000 + 14);
+                assert_eq!(regs.eflags & CMP_FLAGS, cmp_flags(v, limit));
+            }
+        }
+    }
+
+    #[test]
+    fn clwb_and_clflushopt_alone_are_skipped() {
+        for (code, len) in [
+            (&[0x66, 0x0f, 0xae, 0x30, 0x90][..], 4), // clwb [rax]
+            (&[0x66, 0x0f, 0xae, 0x38, 0x90][..], 4), // clflushopt [rax]
+            (&[0x66, 0x41, 0x0f, 0xae, 0x71, 0x40, 0x90][..], 6), // clwb [r9+0x40]
+            (&[0x66, 0x0f, 0xae, 0x34, 0x24, 0x90][..], 5), // clwb [rsp]
+            (&[0x66, 0x0f, 0xae, 0x35, 1, 2, 3, 4, 0x90][..], 8), // clwb [rip+disp32]
+            (&[0x66, 0x0f, 0xae, 0xb4, 0x88, 1, 2, 3, 4, 0x90][..], 9), // clwb [rax+rcx*4+disp32]
+        ] {
+            let mut regs = Regs::default();
+            assert!(wb(code, &mut regs), "{code:x?}");
+            assert_eq!(regs.rip, 0x1000 + len, "{code:x?}");
+        }
+        // Register form (tpause and friends), other 0f ae groups, no 66 prefix, truncated.
+        for code in [
+            &[0x66, 0x0f, 0xae, 0xf0][..],
+            &[0x66, 0x0f, 0xae, 0x28][..],
+            &[0x0f, 0xae, 0x38][..],
+            &[0x66, 0x0f, 0xae, 0x70][..],
+        ] {
+            let mut regs = Regs::default();
+            assert!(!wb(code, &mut regs), "{code:x?}");
+            assert_eq!(regs.rip, 0x1000);
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub struct Gpu {
     mem_type: u32,
     /// The smallest and largest subgroup the device may run a shader with.
     pub subgroup_sizes: (u32, u32),
+    pub subgroups: Subgroups,
     /// 64-bit image atomics are enabled (`R64_UINT` views of `R32G32_UINT` images).
     pub image_int64: bool,
     pub shared_int64: bool,
@@ -81,7 +82,10 @@ impl Gpu {
         // everything the device supports: the stage tests need 64-bit integers, bindless
         // arrays and formatless storage images
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut f12)
+            .push_next(&mut f13);
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         let sg = Subgroups::query(&instance, pd);
         let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
@@ -147,12 +151,115 @@ impl Gpu {
             pool,
             mem_type,
             subgroup_sizes,
+            subgroups: sg,
             image_int64,
             shared_int64: f12.shader_shared_int64_atomics != 0,
         })
     }
 
+    /// How long `vkCreateComputePipelines` takes on `words` with no pipeline cache, with the
+    /// subgroup size required when `required` is not zero (a layout holding what the
+    /// runtime's does for the stage: the heap's sampled images, two samplers, 8 push bytes).
+    pub fn compile_time(
+        &self,
+        words: &[u32],
+        required: u32,
+    ) -> Result<std::time::Duration, String> {
+        let e = |x: vk::Result| format!("{x:?}");
+        let d = &self.device;
+        let binding = |ty, count| {
+            vk::DescriptorSetLayoutBinding::default()
+                .descriptor_type(ty)
+                .descriptor_count(count)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
+        let set0 = [binding(vk::DescriptorType::SAMPLED_IMAGE, 1024).binding(0)];
+        let set1 = [
+            binding(vk::DescriptorType::SAMPLER, 1).binding(0),
+            binding(vk::DescriptorType::SAMPLER, 1).binding(1),
+        ];
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(8)];
+        // SAFETY: every object made here is destroyed before returning.
+        unsafe {
+            let mut sets = Vec::new();
+            for b in [&set0[..], &set1[..]] {
+                let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(b);
+                sets.push(d.create_descriptor_set_layout(&info, None).map_err(e)?);
+            }
+            let layout = d
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&sets)
+                        .push_constant_ranges(&push),
+                    None,
+                )
+                .map_err(e)?;
+            let module = d
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+                .map_err(e)?;
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(required);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            if required != 0 {
+                stage = stage.push_next(&mut size);
+            }
+            let info = [vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)];
+            let t0 = std::time::Instant::now();
+            let made = d.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
+            let took = t0.elapsed();
+            d.destroy_shader_module(module, None);
+            d.destroy_pipeline_layout(layout, None);
+            for s in sets {
+                d.destroy_descriptor_set_layout(s, None);
+            }
+            let pipeline = made.map_err(|(_, x)| format!("{x:?}"))?[0];
+            d.destroy_pipeline(pipeline, None);
+            Ok(took)
+        }
+    }
+
     pub fn load(&self, words: &[u32], n_in: usize, n_out: usize) -> Result<Run<'_>, String> {
+        self.load_subgroups(words, n_in, n_out, 0)
+    }
+
+    pub fn load_full_wave32(
+        &self,
+        words: &[u32],
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<Run<'_>, String> {
+        self.load_subgroups(words, n_in, n_out, 32)
+    }
+
+    pub fn load_full_wave64(
+        &self,
+        words: &[u32],
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<Run<'_>, String> {
+        self.load_subgroups(words, n_in, n_out, 64)
+    }
+
+    fn load_subgroups(
+        &self,
+        words: &[u32],
+        n_in: usize,
+        n_out: usize,
+        width: u32,
+    ) -> Result<Run<'_>, String> {
+        let full = width != 0;
+        let required = if full {
+            self.subgroups.full_size(width)?
+        } else {
+            0
+        };
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         unsafe {
@@ -181,10 +288,18 @@ impl Gpu {
                     None,
                 )
                 .map_err(e)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(required);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(shader)
                 .name(c"main");
+            if full {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            if required != 0 {
+                stage = stage.push_next(&mut size);
+            }
             let pipeline = d
                 .create_compute_pipelines(
                     vk::PipelineCache::null(),

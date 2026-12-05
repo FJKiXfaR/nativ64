@@ -227,6 +227,9 @@ pub struct EntryRegs {
     pub fetch: Option<Vec<u16>>,
     /// Entry VGPRs the stage table marks wave-uniform (mesh `v5`): the same in every lane.
     pub uniform_vgprs: Vec<Range<u16>>,
+    /// VGPRs the program is allocated (its stage record), the end of the range a relative
+    /// move can reach; 0 when unknown (`MOVREL_VGPRS`).
+    pub allocated_vgprs: u16,
 }
 
 /// Dwords each `SPI_PS_INPUT_ADDR` bit takes, in bit order: the barycentric pairs (the pull
@@ -272,6 +275,19 @@ impl EntryRegs {
         self
     }
 
+    pub fn with_allocated_vgprs(mut self, n: u16) -> Self {
+        self.allocated_vgprs = n;
+        self
+    }
+
+    /// One past the highest VGPR a relative move can reach.
+    fn movrel_end(&self) -> u16 {
+        match self.allocated_vgprs {
+            0 => MOVREL_VGPRS,
+            n => n.min(MOVREL_VGPRS),
+        }
+    }
+
     pub fn with_fetch(mut self, vgprs: Vec<u16>) -> Self {
         self.fetch = Some(vgprs);
         self
@@ -291,6 +307,7 @@ impl EntryRegs {
         let user = || user_range(rec);
         let mut r = Self::new();
         r.mode = Some(rec.mode);
+        r.allocated_vgprs = u16::try_from(rec.vgprs).unwrap_or(MOVREL_VGPRS);
         match &rec.data {
             StageData::Vertex(d) => {
                 r = r.with_sgprs(user()).with_vgprs(0..1).with_vgprs(2..4);
@@ -422,7 +439,7 @@ struct Lowered {
     olds: Vec<Reg>,
 }
 
-/// The VGPRs a relative move may reach.
+/// The most VGPRs a relative move may reach.
 pub const MOVREL_VGPRS: u16 = 256;
 
 fn bad(at: usize, kind: IrErrorKind) -> IrError {
@@ -671,7 +688,7 @@ fn reads_scc(i: &Instr) -> bool {
 
 /// Reads and writes of `i`, or `None` when it vanishes.
 #[allow(unreachable_patterns)] // the decoder grows encodings; they must stay a typed error
-fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
+fn lower(i: &Instr, movrel_end: u16) -> Result<Option<Lowered>, IrError> {
     if vanishes(i) {
         return Ok(None);
     }
@@ -697,9 +714,7 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         | Enc::Flat => {}
         e => return Err(bad(i.at, IrErrorKind::UnsupportedEncoding(e.name()))),
     }
-    if (name.contains("movrel") && !name.starts_with("v_movrels_b32"))
-        || name.starts_with("s_set_gpr_idx")
-    {
+    if name.starts_with("s_movrel") || name.starts_with("s_set_gpr_idx") {
         return Err(bad(
             i.at,
             IrErrorKind::Unsupported(format!("{name}: indexed register access")),
@@ -835,17 +850,8 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         lo.dsts.push(s);
         lo.olds.push(s);
     }
-    // `v_movrels_b32 vD, vS` reads `v[S + M0]`: M0 and every VGPR from S on are read (one
-    // never written reads `undef`)
-    if name.starts_with("v_movrels_b32") {
-        let Some([Rd::Reg(Reg::V(s))]) = lo.srcs.first().map(Vec::as_slice) else {
-            return Err(bad(
-                i.at,
-                IrErrorKind::Unsupported("v_movrels_b32 of something that is not a VGPR".into()),
-            ));
-        };
-        lo.olds.extend((s + 1..MOVREL_VGPRS).map(Reg::V));
-        lo.imps.push(Reg::M0);
+    if name.starts_with("v_movrel") {
+        lower_movrel(i, movrel_end, &mut lo)?;
     }
     if vector && !matches!(name, "v_readlane_b32" | "v_writelane_b32") {
         lo.imps.extend(mask_regs(i.wave32));
@@ -873,6 +879,38 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         lo.dsts.push(Reg::Scc);
     }
     Ok(Some(lo))
+}
+
+/// The M0-relative moves: `v_movrels` reads `v[S + M0]`, `v_movreld` writes `v[D + M0]`,
+/// `v_movrelsd` and `v_movrelsd_2` do both. The index is only known at run time, so every VGPR
+/// from the base up to `end` is read (source side; one never written reads `undef`) or
+/// rewritten with itself where M0 does not select it (destination side).
+fn lower_movrel(i: &Instr, end: u16, lo: &mut Lowered) -> Result<(), IrError> {
+    let name = i.name();
+    let reads = !name.starts_with("v_movreld");
+    let writes = !name.starts_with("v_movrels_");
+    if reads {
+        let Some([Rd::Reg(Reg::V(s))]) = lo.srcs.first().map(Vec::as_slice) else {
+            return Err(bad(
+                i.at,
+                IrErrorKind::Unsupported(format!("{name} of something that is not a VGPR")),
+            ));
+        };
+        lo.olds.extend((s + 1..end).map(Reg::V));
+    }
+    if writes {
+        let Some(&Reg::V(d)) = lo.dsts.first() else {
+            return Err(bad(
+                i.at,
+                IrErrorKind::Unsupported(format!("{name} to something that is not a VGPR")),
+            ));
+        };
+        let above = (d + 1..end).map(Reg::V);
+        lo.olds.extend(above.clone());
+        lo.dsts.extend(above);
+    }
+    lo.imps.push(Reg::M0);
+    Ok(())
 }
 
 impl Rd {
@@ -1082,6 +1120,12 @@ fn lower_ds(i: &Instr, lo: &mut Lowered) -> Result<(), IrError> {
             lo.srcs.push(src_dwords(o, reg_count(o).unwrap_or(1), i)?);
         }
     }
+    // A masked D16 return reads the preserved VGPR half even with full EXEC.
+    // Model it as data as well as an old destination, so uniformity and other
+    // analyses cannot discard that dependency when all lanes run the load.
+    if name.starts_with("ds_read_") && name.contains("_d16") {
+        lo.srcs.push(vec_rd(&lo.dsts));
+    }
     if i.mem.gds
         || matches!(name, "ds_ordered_count" | "ds_append" | "ds_consume")
         || name.ends_with("_addtid_b32")
@@ -1254,6 +1298,20 @@ fn fold(i: &Instr, srcs: &[Vec<Src>], scc_in: Option<Src>, code: &[u8]) -> Optio
             ],
             scc: None,
         }),
+        // a field mask: `width` ones shifted up by `offset`; SCC is left alone
+        ("s_bfm_b32", _) => Some(Folded {
+            vals: vec![Src::Const(
+                ((1u32 << (all[0] & 31)).wrapping_sub(1)) << (all[1] & 31),
+            )],
+            scc: None,
+        }),
+        ("s_bfm_b64", _) => {
+            let m = ((1u64 << (all[0] & 63)).wrapping_sub(1)) << (all[1] & 63);
+            Some(Folded {
+                vals: vec![Src::Const(m as u32), Src::Const((m >> 32) as u32)],
+                scc: None,
+            })
+        }
         ("s_mul_i32", _) => Some(Folded {
             vals: vec![Src::Const(all[0].wrapping_mul(all[1]))],
             scc: None,
@@ -1497,7 +1555,7 @@ fn resolve_jumps(
                 }
             }
         } else {
-            match lower(&i) {
+            match lower(&i, MOVREL_VGPRS) {
                 Ok(Some(l)) => {
                     apply_known(&i, &l, &mut st, code);
                     succs.push(next);
@@ -1609,8 +1667,12 @@ pub fn build(code: &[u8], entry: usize, wave32: bool, regs: &EntryRegs) -> Resul
                 let symbolic = f
                     .blocks
                     .iter()
-                    .flat_map(|b| &b.insts)
-                    .flat_map(|i| i.srcs.iter().flatten())
+                    .flat_map(|b| {
+                        b.insts
+                            .iter()
+                            .flat_map(|i| i.srcs.iter().flatten().copied())
+                            .chain(b.phis.iter().flat_map(|p| p.args.iter().map(|a| a.1)))
+                    })
                     .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi));
                 if symbolic {
                     let end = prog
@@ -1736,7 +1798,7 @@ fn split_blocks(
         if fetch_call {
             b.insts.push((i.clone(), fetch_lowered(i, regs)));
         } else if !(i.is_endpgm() || i.is_branch() || i.is_cbranch() || jump_through_register) {
-            if let Some(l) = lower(i)? {
+            if let Some(l) = lower(i, regs.movrel_end())? {
                 b.insts.push((i.clone(), l));
             }
         }

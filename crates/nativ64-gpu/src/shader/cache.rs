@@ -192,6 +192,7 @@ fn decode_stage(data: &[u8], at: &mut usize) -> Option<Translated> {
         storage_images: flags & 2 != 0,
         memory_addresses: flags & 4 != 0,
         code: flags & 8 != 0,
+        full_subgroups: 0,
     })
 }
 
@@ -345,6 +346,7 @@ mod tests {
             storage_images: false,
             memory_addresses: true,
             code: true,
+            full_subgroups: 0,
         }
     }
 
@@ -365,6 +367,7 @@ mod tests {
             storage_images: true,
             memory_addresses: false,
             code: false,
+            full_subgroups: 0,
         };
         store(&path, &[&a, &b]);
         let entries = load(&path, 2).expect("two entries");

@@ -4,12 +4,19 @@
 //! The loader (`libvulkan.so.1`) is opened at run time; a machine without it gets
 //! `VkError::Load`, never a link error. Driver failures are `VkError`s, not panics.
 
+#[cfg(test)]
+mod bary_tests;
 mod bindless;
+mod capture;
 mod composite;
 mod compute;
+mod debugview;
 mod device;
 mod draw;
+pub mod dxrender;
+mod dxstatic;
 mod fault;
+pub(crate) mod feedback;
 mod format;
 mod gpumem;
 mod gputime;
@@ -27,6 +34,7 @@ mod passmap;
 mod pdump;
 mod pipecache;
 mod pipeline;
+pub(crate) mod pool;
 #[cfg(test)]
 mod pool_chunks_probe;
 #[cfg(test)]
@@ -36,15 +44,19 @@ mod profile;
 mod readback;
 mod replay;
 mod residency;
+mod restore;
 mod rgb9e5;
 mod rootblock;
 mod sampler;
+mod sanitize;
 pub(crate) mod skiptally;
 mod staging;
 mod status;
 pub(crate) mod subgroup;
 mod swapchain;
+mod tcache;
 mod textures;
+mod twin;
 mod watch;
 
 use crate::fx::HashSet;
@@ -53,13 +65,14 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 pub use compute::DispatchSkips;
-pub use device::Gpu;
 #[cfg(test)]
 pub(crate) use device::{entry, loader_lock};
+pub use device::{AdapterInfo, Gpu};
 pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
-pub use present::Window;
+pub use present::{dump_wanted, note_timed_dump, write_png, Window};
 pub use replay::{Readback, ReplayStats, VkBackend};
+pub use restore::{enter_replay_mode, replay_mode, PlaneHash};
 pub use swapchain::Swapchain;
 
 #[derive(Debug)]
@@ -74,6 +87,12 @@ pub enum VkError {
     Misaligned { value: usize, align: usize },
     /// No memory type satisfies the request.
     NoMemoryType,
+    /// An image exceeds a D3D12 or physical-device limit.
+    ImageLimit {
+        dimension: &'static str,
+        requested: u32,
+        max: u32,
+    },
     /// A caller mistake (zero size, ...).
     Invalid(&'static str),
 }
@@ -88,6 +107,13 @@ impl fmt::Display for VkError {
                 write!(f, "{value:#x} is not a multiple of {align:#x}")
             }
             VkError::NoMemoryType => write!(f, "no suitable memory type"),
+            VkError::ImageLimit {
+                dimension,
+                requested,
+                max,
+            } => {
+                write!(f, "image {dimension} {requested} exceeds the limit {max}")
+            }
             VkError::Invalid(e) => write!(f, "invalid argument: {e}"),
         }
     }
@@ -110,6 +136,17 @@ fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
 /// every device-addressable allocation we make or free, to `/tmp/nativ64-va.log` (a path
 /// given as the value is used instead): maps a faulting GPU address back to its object.
 pub(crate) fn va_log(add: bool, kind: &str, addr: u64, len: usize, detail: &str) {
+    va_line(if add { '+' } else { '-' }, kind, addr, len, detail);
+}
+
+/// Whether `NATIV64_VA_LOG` is set.
+pub(crate) fn va_logging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NATIV64_VA_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// A line of the address log; `op` is `+`, `-`, or `?` for what a lost submission used.
+pub(crate) fn va_line(op: char, kind: &str, addr: u64, len: usize, detail: &str) {
     use std::io::Write;
     static F: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
@@ -131,8 +168,7 @@ pub(crate) fn va_log(add: bool, kind: &str, addr: u64, len: usize, detail: &str)
         .as_millis();
     let _ = writeln!(
         f.lock().unwrap(),
-        "{ms} {} {kind} {addr:#x} {len:#x} {detail}",
-        if add { '+' } else { '-' }
+        "{ms} {op} {kind} {addr:#x} {len:#x} {detail}"
     );
 }
 
@@ -218,6 +254,7 @@ mod tests {
 
     /// A `Gpu`, or None after printing the skip line (no loader or no suitable device).
     pub fn gpu_or_skip() -> Option<Gpu> {
+        super::rootblock::FULL_ROOT_ADDRESS.set(true);
         match Gpu::open() {
             Ok(g) => Some(g),
             Err(e) => {

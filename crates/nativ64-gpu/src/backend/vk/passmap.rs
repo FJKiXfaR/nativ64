@@ -12,7 +12,8 @@
 //! [`MAX_BYTES`] per submission.
 //!
 //! The arm file may hold pass numbers (`12,40`): those passes keep every row and also write
-//! each of their images as a PNG (values clamped to 0..1, alpha ignored).
+//! each of their images as a PNG (values clamped to 0..1, alpha ignored). `all` does it for
+//! every pass.
 
 use ash::{vk, Device};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,7 +24,9 @@ use std::sync::OnceLock;
 use super::draw::pipeline_data;
 use super::log_once;
 use super::present::write_png;
-use super::replay::{committed, global_barrier, mip_size, uav_range, view_range, VkBackend};
+use super::replay::{
+    committed, global_barrier, mip_size, uav_range, view_range, TitleImage, VkBackend,
+};
 use super::textures::{placed_desc, PlacedKey};
 use crate::d3d12::command::{Command, Rect};
 use crate::d3d12::descriptor::{view, View};
@@ -72,6 +75,23 @@ fn sample_rows(h: u32, full: bool) -> Vec<u32> {
     (0..ROWS)
         .map(|i| ((u64::from(i) * 2 + 1) * u64::from(h) / (u64::from(ROWS) * 2)) as u32)
         .collect()
+}
+
+/// A mip `w` x `h` texels in blocks of 4x4 (the edge ones included).
+fn block_dims(w: u32, h: u32) -> (u32, u32) {
+    (w.div_ceil(4), h.div_ceil(4))
+}
+
+/// What a sampled block-compressed image holds, byte-wise, like a buffer line.
+fn block_summary(data: &[u8]) -> String {
+    let n = data.len();
+    match data.iter().filter(|&&x| x != 0).count() {
+        0 => format!("ALL ZERO ({n} bytes looked at)"),
+        z => {
+            let hex: String = data.iter().take(8).map(|x| format!("{x:02x}")).collect();
+            format!("nonzero bytes {z}/{n}, first {hex}")
+        }
+    }
 }
 
 /// Which channels of one texel are not zero (bit 0 is the first in memory order).
@@ -146,7 +166,7 @@ fn summary(format: vk::Format, bytes: u32, data: &[u8], texels: u64) -> String {
     )
 }
 
-fn half(v: u16) -> f32 {
+pub(super) fn half(v: u16) -> f32 {
     let (s, e, m) = (v >> 15, i32::from(v >> 10 & 31), f32::from(v & 1023));
     let x = match e {
         0 => m * 2f32.powi(-24),
@@ -161,7 +181,7 @@ fn half(v: u16) -> f32 {
 }
 
 /// An unsigned small float of `bits` bits with a 5 bit exponent (the 11/11/10 formats).
-fn small_float(v: u32, bits: u32) -> f32 {
+pub(super) fn small_float(v: u32, bits: u32) -> f32 {
     let mbits = bits - 5;
     let (e, m) = (v >> mbits, (v & ((1 << mbits) - 1)) as f32);
     let scale = (1u32 << mbits) as f32;
@@ -207,23 +227,23 @@ fn to_rgb8(format: vk::Format, t: &[u8]) -> [u8; 4] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum ImageKey {
+pub(super) enum ImageKey {
     Resource(usize),
     Placed(PlacedKey),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Place {
+pub(super) enum Place {
     Image { key: ImageKey, mip: u32, layer: u32 },
     Buffer { address: u64, size: u64 },
 }
 
 /// One view a pass declares.
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Operand {
-    out: bool,
-    slot: String,
-    place: Place,
+pub(super) struct Operand {
+    pub(super) out: bool,
+    pub(super) slot: String,
+    pub(super) place: Place,
 }
 
 /// A line of the map: text, or a sample whose content is known after the submission.
@@ -252,6 +272,8 @@ struct Sample {
     rows: u32,
     stride: u64,
     png: Option<PathBuf>,
+    /// Block-compressed: `width` and `rows` count blocks and `bytes` is one block.
+    compressed: bool,
 }
 
 /// A run of draws on the same attachments.
@@ -270,6 +292,8 @@ struct Group {
 pub(super) struct PassMap {
     active: bool,
     full: HashSet<u32>,
+    /// Every pass keeps every row and writes its images (the arm file says `all`).
+    full_all: bool,
     next: u32,
     lines: Vec<Line>,
     group: Option<Group>,
@@ -282,6 +306,9 @@ pub(super) struct PassMap {
     pages: HashMap<u64, bool>,
     /// Why the command being recorded was skipped.
     skipped: Option<String>,
+    /// Why a root table found no view: descriptors on unreadable pages, not views, views
+    /// without a place.
+    probe: std::cell::Cell<[u32; 3]>,
     /// Resources named so far, so each keeps one short name in the file.
     names: HashMap<ImageKey, usize>,
 }
@@ -332,7 +359,7 @@ fn readable(page: u64) -> bool {
     unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == 1 }
 }
 
-fn is_work(c: &Command) -> bool {
+pub(super) fn is_work(c: &Command) -> bool {
     matches!(
         c,
         Command::Draw { .. }
@@ -353,7 +380,7 @@ fn is_work(c: &Command) -> bool {
     )
 }
 
-fn is_draw(c: &Command) -> bool {
+pub(super) fn is_draw(c: &Command) -> bool {
     matches!(
         c,
         Command::Draw { .. }
@@ -364,7 +391,7 @@ fn is_draw(c: &Command) -> bool {
 }
 
 impl VkBackend<'_> {
-    fn bound_pipeline(&self) -> Option<&'static PipelineData> {
+    pub(super) fn bound_pipeline(&self) -> Option<&'static PipelineData> {
         let p = self.draw.list.pipeline;
         // SAFETY: the pointer was recorded from a live pipeline object of ours.
         (p != 0).then(|| unsafe { pipeline_data(p) }).flatten()
@@ -437,6 +464,13 @@ impl VkBackend<'_> {
         };
         let mut found: Vec<Operand> = Vec::new();
         let mut add = |out: bool, slot: String, place: Option<Place>| {
+            if place.is_none() {
+                self.pm.probe.set({
+                    let mut p = self.pm.probe.get();
+                    p[2] += 1;
+                    p
+                });
+            }
             if let Some(place) = place {
                 if !found.iter().any(|o| o.out == out && o.place == place) {
                     found.push(Operand { out, slot, place });
@@ -444,10 +478,24 @@ impl VkBackend<'_> {
             }
         };
         // Descriptors are 32 bytes at a 32 byte alignment: none straddles a page.
+        let probe = &self.pm.probe;
+        let bump = |i: usize| {
+            let mut p = probe.get();
+            p[i] += 1;
+            probe.set(p);
+        };
         let mut read = |at: u64| {
             let page = at & !4095;
             let ok = *pages.entry(page).or_insert_with(|| readable(page));
-            ok.then(|| view(at)).flatten()
+            if !ok {
+                bump(0);
+                return None;
+            }
+            let v = view(at);
+            if v.is_none() {
+                bump(1);
+            }
+            v
         };
         match &pd.root {
             Some(rs) => {
@@ -520,13 +568,44 @@ impl VkBackend<'_> {
     fn operands_of(&mut self, pd: Option<&PipelineData>) -> Vec<Operand> {
         let Some(pd) = pd else { return Vec::new() };
         let mut pages = std::mem::take(&mut self.pm.pages);
+        self.pm.probe.set([0; 3]);
         let found = self.root_operands(pd, &mut pages);
         self.pm.pages = pages;
         found
     }
 
+    /// The views a dispatch, indirect execution, clear, copy or resolve declares, for the
+    /// debug view outside a mapped frame.
+    pub(super) fn written_by(&mut self, c: &Command) -> Vec<Operand> {
+        let v = match c {
+            Command::Dispatch { .. } | Command::ExecuteIndirect { .. } => {
+                let pd = self.bound_pipeline();
+                let mut v = self.operands_of(pd);
+                if pd.is_some_and(|pd| pd.graphics.is_some()) {
+                    v.extend(self.attachments());
+                }
+                v
+            }
+            _ => self.transfer_operands(c),
+        };
+        // the page cache only holds for a submission: a mapped frame clears it itself
+        if !self.pm.active {
+            self.pm.pages.clear();
+        }
+        v
+    }
+
+    /// The image behind a view's key, if the replay holds one.
+    pub(super) fn title_image(&self, key: ImageKey) -> Option<&TitleImage> {
+        match key {
+            ImageKey::Resource(r) => self.images.get(&r),
+            ImageKey::Placed(k) => self.placed.get(&k),
+        }
+        .and_then(Option::as_ref)
+    }
+
     /// The attachments bound for draws.
-    fn attachments(&self) -> Vec<Operand> {
+    pub(super) fn attachments(&self) -> Vec<Operand> {
         let mut v = Vec::new();
         for (i, t) in self.draw.list.targets().iter().enumerate() {
             if let Some(t) = *t {
@@ -680,6 +759,13 @@ impl VkBackend<'_> {
             Place::Image { key, mip, layer } => (key, mip, layer),
         };
         let name = self.pm.name(key);
+        if let ImageKey::Resource(r) = key {
+            // what was written through an unordered access view of a depth plane
+            if self.depth_behind(r) {
+                self.end_rendering(d, cb);
+                self.update_depth(d, cb, r);
+            }
+        }
         let found = match key {
             ImageKey::Resource(r) => self.images.get(&r),
             ImageKey::Placed(k) => self.placed.get(&k),
@@ -710,7 +796,76 @@ impl VkBackend<'_> {
             if gpu_owned { "gpu" } else { "host" }
         );
         if img.info.compressed {
-            self.pm.text(format!("{head}: compressed, not sampled"));
+            let full = self.pm.full_all || self.pm.full.contains(&pass);
+            let (bw, bh) = block_dims(w, h);
+            let block = img.info.bytes;
+            let rows = sample_rows(bh, full);
+            let stride = u64::from(bw) * u64::from(block);
+            let size = stride * rows.len() as u64;
+            if size == 0 || self.pm.held + size > MAX_BYTES {
+                self.pm.text(format!("{head}: not sampled (byte cap)"));
+                return;
+            }
+            let Some((chunk, offset, buffer)) = self.sample_space(size) else {
+                self.pm.text(format!("{head}: no buffer"));
+                return;
+            };
+            let z = (mip_size(img.depth, mip) / 2) as i32;
+            // One row of blocks per region; the last one may be cut by the image edge.
+            let regions: Vec<vk::BufferImageCopy> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, &by)| vk::BufferImageCopy {
+                    buffer_offset: offset + stride * i as u64,
+                    buffer_row_length: bw * 4,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip,
+                        base_array_layer: layer,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D {
+                        x: 0,
+                        y: (by * 4) as i32,
+                        z,
+                    },
+                    image_extent: vk::Extent3D {
+                        width: w,
+                        height: (h - by * 4).min(4),
+                        depth: 1,
+                    },
+                })
+                .collect();
+            self.end_rendering(d, cb);
+            global_barrier(d, cb);
+            // SAFETY: as for an uncompressed image below; the buffer holds `size` bytes.
+            unsafe {
+                d.cmd_copy_image_to_buffer(
+                    cb,
+                    img.image,
+                    vk::ImageLayout::GENERAL,
+                    buffer,
+                    &regions,
+                )
+            };
+            global_barrier(d, cb);
+            self.pm.held += size;
+            self.pm.lines.push(Line::Image(
+                head,
+                Sample {
+                    chunk,
+                    offset,
+                    size,
+                    format: img.info.format,
+                    bytes: block,
+                    width: bw,
+                    rows: rows.len() as u32,
+                    stride,
+                    png: None,
+                    compressed: true,
+                },
+            ));
             return;
         }
         let depth = img.info.aspect.contains(vk::ImageAspectFlags::DEPTH);
@@ -724,7 +879,7 @@ impl VkBackend<'_> {
         } else {
             4
         };
-        let full = self.pm.full.contains(&pass);
+        let full = self.pm.full_all || self.pm.full.contains(&pass);
         let rows = sample_rows(h, full);
         let stride = (u64::from(w) * u64::from(bytes)).next_multiple_of(u64::from(bytes) * 4);
         let size = stride * rows.len() as u64;
@@ -793,6 +948,7 @@ impl VkBackend<'_> {
                 rows: rows.len() as u32,
                 stride,
                 png,
+                compressed: false,
             },
         ));
     }
@@ -972,6 +1128,32 @@ impl VkBackend<'_> {
         let operands = match c {
             Command::Dispatch { .. } | Command::ExecuteIndirect { .. } => {
                 let mut v = self.operands_of(pd);
+                if let Command::ExecuteIndirect {
+                    arguments,
+                    offset,
+                    count,
+                    count_offset,
+                    ..
+                } = c
+                {
+                    for (slot, res, at) in [
+                        ("indirect arguments", *arguments, *offset),
+                        ("indirect count", *count, *count_offset),
+                    ] {
+                        if res != 0 {
+                            if let Some((_, a)) = info_of_checked(res as *mut _) {
+                                v.push(Operand {
+                                    out: false,
+                                    slot: slot.into(),
+                                    place: Place::Buffer {
+                                        address: a + at,
+                                        size: 256,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
                 if pd.is_some_and(|pd| pd.graphics.is_some()) {
                     v.extend(self.attachments());
                 }
@@ -990,8 +1172,11 @@ impl VkBackend<'_> {
         if let (Command::Dispatch { .. }, Some(pd), true) = (c, pd, operands.is_empty()) {
             let parameters = pd.root.as_ref().map(|r| &r.parameters);
             let t = format!(
-                "  no declared view: root signature {parameters:?}\n  arguments {:?}",
-                self.draw.list.croot
+                "  no declared view: root signature {parameters:?}\n  arguments {:?}\n  descriptors: {} on unreadable pages, {} not views, {} views without a place",
+                self.draw.list.croot,
+                self.pm.probe.get()[0],
+                self.pm.probe.get()[1],
+                self.pm.probe.get()[2]
             );
             self.pm.text(t);
         }
@@ -1078,10 +1263,14 @@ impl VkBackend<'_> {
                                     .collect();
                                 d.unmap_memory(c.memory);
                                 let texels = u64::from(s.width) * u64::from(s.rows);
-                                text = format!(
-                                    "{head}: {}",
-                                    summary(s.format, s.bytes, &tight, texels)
-                                );
+                                text = if s.compressed {
+                                    format!("{head}: {}", block_summary(&tight))
+                                } else {
+                                    format!(
+                                        "{head}: {}",
+                                        summary(s.format, s.bytes, &tight, texels)
+                                    )
+                                };
                                 if let Some(path) = &s.png {
                                     png_of(path, s, &tight);
                                 }
@@ -1156,11 +1345,19 @@ impl VkBackend<'_> {
         let arm = dir.join("arm");
         if let Ok(text) = std::fs::read_to_string(&arm) {
             if std::fs::remove_file(&arm).is_ok() {
-                let _ = std::fs::create_dir_all(dir);
-                self.pm.active = true;
-                self.pm.full = parse_full(&text);
+                self.pass_map_arm_now(&text);
             }
         }
+    }
+
+    /// Maps the next frame whole, as an arm file holding `text` would: pass numbers, or `all`.
+    /// Does nothing without `NATIV64_PASS_MAP`.
+    pub(super) fn pass_map_arm_now(&mut self, text: &str) {
+        let Some(dir) = dir() else { return };
+        let _ = std::fs::create_dir_all(dir);
+        self.pm.active = true;
+        self.pm.full = parse_full(text);
+        self.pm.full_all = text.contains("all");
     }
 
     #[cfg(test)]
@@ -1203,6 +1400,21 @@ mod tests {
         assert!(parse_full("").is_empty());
         let f = parse_full("12, 40\n7");
         assert_eq!(f, HashSet::from([7, 12, 40]));
+    }
+
+    #[test]
+    fn block_geometry() {
+        assert_eq!(block_dims(1, 1), (1, 1));
+        assert_eq!(block_dims(4, 8), (1, 2));
+        assert_eq!(block_dims(2049, 5), (513, 2));
+        assert_eq!(block_summary(&[0; 16]), "ALL ZERO (16 bytes looked at)");
+        let mut b = [0u8; 16];
+        b[1] = 0xab;
+        b[9] = 1;
+        assert_eq!(
+            block_summary(&b),
+            "nonzero bytes 2/16, first 00ab000000000000"
+        );
     }
 
     #[test]

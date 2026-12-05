@@ -263,6 +263,9 @@ pub struct Translated {
     /// memory, for which the backend passes the code buffer's device address in the root block
     /// (`rootblock::CODE_BASE`).
     pub code: bool,
+    /// Compute logical IDs use subgroup order; the pipeline must require full subgroups of
+    /// this width (32 or 64), 0 when it does not.
+    pub full_subgroups: u32,
 }
 
 #[cfg(test)]

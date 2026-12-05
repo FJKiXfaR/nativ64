@@ -6,10 +6,11 @@
 
 use std::ffi::c_void;
 
+use crate::capture::objects::RootSignatureCapture;
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
 use crate::d3d12::rootsig::{deserialize, RootSignature};
-use crate::xobj::{Guid, Iface, SlotTable, HRESULT};
+use crate::xobj::{Guid, Iface, SlotTable, XObject, HRESULT};
 
 pub static ROOT_SIGNATURE_IIDS: [Guid; 4] = [
     guid(
@@ -72,6 +73,43 @@ pub unsafe extern "win64" fn create_root_signature(
         },
         iid,
         out,
+    )
+}
+
+/// The data of the root signature `obj`, if it is one of ours (and readable).
+pub fn snapshot_root_signature(obj: usize) -> Option<RootSignatureCapture> {
+    if !crate::capture::has_vtbl(obj, std::ptr::addr_of!(TABLE) as usize) {
+        return None;
+    }
+    // SAFETY: the vtable word matches, so `obj` is one of our live root signatures.
+    let d = unsafe { XObject::<RootSignatureData>::data(obj as *mut c_void) };
+    Some(RootSignatureCapture {
+        obj,
+        model: d.model.clone(),
+    })
+}
+
+/// The bytes [`restore_root_signature`] writes from `obj - PREFIX_SIZE`: the whole object block.
+pub fn restored_block_size() -> usize {
+    XObject::<RootSignatureData>::block_size()
+}
+
+/// Recreates a root signature at its captured address; never released. NULL when the address
+/// cannot hold an object.
+///
+/// # Safety
+/// The memory around `c.obj` is writable and unused ([`XObject::create_at`]).
+pub unsafe fn restore_root_signature(c: &RootSignatureCapture) -> *mut c_void {
+    XObject::create_at(
+        c.obj,
+        &TABLE,
+        Iface::RootSignature,
+        &ROOT_SIGNATURE_IIDS,
+        RootSignatureData {
+            bits: 0,
+            console_refs: 0,
+            model: c.model.clone(),
+        },
     )
 }
 
@@ -141,6 +179,29 @@ mod tests {
                 create_root_signature(n, 0, b.as_ptr(), b.len(), &ROOT_SIGNATURE_IIDS[0], n.cast()),
                 S_FALSE
             );
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_snapshot() {
+        use crate::capture::Region;
+        unsafe {
+            let n = std::ptr::null_mut();
+            let b = blob();
+            let mut r = n;
+            assert_eq!(
+                create_root_signature(n, 0, b.as_ptr(), b.len(), &ROOT_SIGNATURE_IIDS[0], &mut r),
+                S_OK
+            );
+            let a = snapshot_root_signature(r as usize).unwrap();
+            assert_eq!(a.model.flags, 1);
+            let region = Region::new(4096);
+            let at = region.object(0);
+            let c = RootSignatureCapture { obj: at, ..a };
+            assert_eq!(restore_root_signature(&c) as usize, at);
+            assert_eq!(snapshot_root_signature(at), Some(c));
+            assert!(snapshot_root_signature(region.object(1)).is_none());
+            XObject::<RootSignatureData>::release(r);
         }
     }
 }

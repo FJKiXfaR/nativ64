@@ -6,8 +6,8 @@ APIs only (libc as its only dependency).
 
 ## Reported run status
 
-Not playable yet. On an RTX 2070 the run reaches the legal screens and intro, then the
-first 3D scene, which renders black. A crash ends long runs: the title's own hang watchdog
+Not playable yet. On an RTX 2070 the run boots and reaches its first 3D frames, whose final
+image is not correct yet. A crash ends long runs: the title's own hang watchdog
 fires when its main thread stalls for 30 s (under investigation). Speed is a blocker.
 `spirv-val` validity of the shaders is not proof of correct rendering.
 
@@ -113,7 +113,13 @@ separate limits, not total process or device memory measurements.
   default `XMemAlloc` are glibc: thresholds are fixed (`xmem::return_big_blocks_to_the_host`) so
   blocks of 1 MiB or more are `munmap`ped by `free`. The GPU keeps host-pointer imports
   (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB, counting only imports not used in the last two submissions: a lower cap churned dozens of imports and view records per frame) and
-  placed images (dropped when memory under them changes). The memory line (every 600 frames) ends
+  placed images (dropped when memory under them changes). **RADV limit**: it refuses host-pointer
+  import (`vkAllocateMemory`) of shared memfd memory, which is what pool memory (`XMemMapPhysicalPages`)
+  is: the import fails, is logged once (`RADV refuses host-pointer import of shared memfd memory`) and
+  remembered per range until memory there changes, and a draw reading pool memory is skipped. NVIDIA
+  imports it. The two pool import tests (`gpumem.rs`) print `SKIPPED` there; a fallback is not
+  designed here. Device addresses on RADV are canonical upper-half (`0xffff_8000_0000_0000` and up):
+  `address_fits` accepts them, shaders sign-extend 48-bit bases (`docs/shaders.md`). The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
 - Lifetime of images (`d3d12/resource.rs`, `backend/vk/textures.rs`, `draw.rs`): releasing a
@@ -129,8 +135,15 @@ separate limits, not total process or device memory measurements.
   the current frame (or not for 256 submissions, when nothing is presented) are destroyed,
   least recently used first (placed images included); they are made and uploaded again at next
   use. A texture that still finds no room reads zero; an image the GPU writes may pass the
-  budget up to `device_budget`. What only a shader that indexes the whole heap could read is
-  made once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round; it
+  budget up to `device_budget`. With [lazy residency enabled](#texture-residency-opt-in), what
+  a shader that indexes the whole heap samples is reported by the GPU (`feedback.rs`: the
+  shader records the registry indices it samples, the host reads them after the submission);
+  those sampled in the last `KEEP` (4) frames are wanted
+  like the textures of a root table, so they are made within the budget and evicted least
+  recently used. A texture not resident when first sampled reads the grey hole for that frame.
+  A replay, which sees one frame, or a live run without the opt-in makes what such a shader
+  could read once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round
+  (`fill_extras`); it
   evicts nothing and is the first to go. The root block arena is kept across submissions, made in `DrawState::begin`
   before any image, and doubled (or sized to the need if larger) when a submission has more draws.
   `ReplayStats` counts images and placed images alive with their bytes, released and evictions,
@@ -138,7 +151,37 @@ separate limits, not total process or device memory measurements.
   `NATIV64_GPU_BACKEND=vulkan` runs Vulkan headless with no dump directory, to measure memory
   without the dump readbacks.
 
-## What the title expects (facts from reading VIctory, to confirm on our run)
+  **Pool in device memory (RADV).** A driver that pins anonymous memory only (RADV) refuses to
+  import the `MAP_SHARED` views of the memfd pool, so there the pool is made of 256 MiB chunks
+  of host-visible, cached device memory (`backend/vk/pool.rs`), each exported as a dma-buf: a
+  view of a slot is `mmap(MAP_SHARED | MAP_FIXED)` of that fd at the slot's offset, and the GPU
+  reaches it at `chunk address + slot offset` with no import (`GpuMemory::import_pool`, a "span"
+  of consecutive slots of one chunk; `xmem::pool_span`). Chosen once, at the first physical page
+  allocation, which may come before the window exists (so the device is opened then, unless
+  `NATIV64_GPU_BACKEND=null`): when the device refuses shared imports
+  (`Gpu::imports_shared_memory`), or `NATIV64_XMEM_POOL=vulkan`; `memfd` forces the file. The
+  choice and its reason are logged once. The chunks are system memory (not VRAM) and count in
+  the RAM budget. Slots are handed out best fit in runs so that a buffer over several pages is
+  one device range. A freed slot is quarantined for two GPU syncs (commands recorded before the
+  free may still touch it), then zeroed and reusable. Slot numbers are the title's page handles,
+  so slots cannot be moved to defragment: the pool adds a chunk only when no free run holds a
+  request and the chunks hold less than the slots in use plus one chunk of slack (at most 32
+  chunks), else it takes the longest free runs; chunks wholly free for 32 syncs go back to the
+  system (one spare stays).
+
+  A range whose pages are not consecutive slots of one chunk (buffers over several allocations,
+  past 256 MiB, or with an unmapped page inside) is reached through a **sparse buffer** of its
+  own (`Gpu::sparse_pool_buffer`, `SparseBuffer`), its 64 KiB pages bound to the chunk memory
+  (`vkQueueBindSparse` on a sparse-capable queue, a separate family on RADV, waited on): one
+  device range, no copy and no extra memory, and a write by the GPU lands in the guest views.
+  Unmapped pages inside read as zeros. Sparse buffers share the driver's 4 GiB of sparse address
+  space: `SPARSE_CAP` (1 GiB) of them are kept, the oldest give way. Without sparse support the
+  range does not translate (logged, the draw is skipped; `NATIV64_XMEM_SPARSE=0` forces that). Limits: the write watch cannot
+  register a dma-buf mapping (`EINVAL`), so pool surfaces are hashed; there are no holes to skip.
+  `gpumem` test `chunked_pool_end_to_end` covers it in a process of its own with
+  `NATIV64_XMEM_POOL=vulkan` (skips where the dma-buf cannot be mapped at an offset: NVIDIA).
+
+## What the title expects (facts reported by an independent implementation, to confirm on our run)
 
 The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
 `D3D12SerializeVersionedRootSignature` (plus `D3D12ConfigureVirtualMemoryX`); from `xg_xs`
@@ -158,9 +201,9 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   `PresentX` and `ExecuteCommandListsX`, device `CreateCommandQueueX`/`CreateCommandListX`,
   placed views from a GPU address, page pools, frame pacing (`SetFrameIntervalX`,
   `ScheduleFrameEventX`, `WaitFrameEventX`, statistics).
-- **Slot layouts depend on the title's SDK.** VIctory carries two queue and two list layouts
+- **Slot layouts depend on the title's SDK.** One independent implementation carries two queue and two list layouts
   (one shifted by 2 slots). We only trust slot numbers that our own run confirms. Confirmed
-  on our title: the device follows VIctory's layout (slot 48 = `CreateCommandQueueX`); the
+  on our title: the device follows that implementation's layout (slot 48 = `CreateCommandQueueX`); the
   command list uses the "newer" layout (every slot from 59 on shifted by +2; syncs at +0x418
   and +0x420); the queue uses the same "newer" layout (every slot from 14 on is two later than the older SDK's; confirmed by slot 18 = `GetTimestampFrequency`, which only fits there).
 - **Methods returning a struct take the hidden return pointer first** (`rcx`), `this` second
@@ -169,7 +212,7 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   before writing it. `ID3D12Resource::GetDesc` is the exception seen so far: `this` first (`rcx`),
   buffer second (`rdx`), as its call site loads them.
 - **`D3D12XboxCreateDevice(adapter, params, iid, out)`**: `params[0]` is the interface version
-  (0x00020004 for the title VIctory follows), the rest (ring sizes, opt-outs) can be ignored at
+  (0x00020004 for the title that implementation follows), the rest (ring sizes, opt-outs) can be ignored at
   first; `iid` is one of ID3D12Device, Device1..Device8, Device11.
 - **Memory is unified.** A resource's GPU address is its CPU address in memory the title got
   from `XMemAlloc`; descriptor heaps are title memory holding raw RDNA2 descriptors (32-byte
@@ -220,15 +263,12 @@ internal targets and RSS/pins/VRAM against the 10 GB / 4 GB limits. Use
 `NATIV64_TRACE_FILTER=RegOpenKey,RegQueryValue,RegGetValue` with `nativ64-run --trace-imports`
 to identify the linked-thunk path; trace output is local only and must be sanitized before sharing.
 
-Facts only, no reference code copied: VIctory `victory-hle/src/modules/xsystem.rs` documents
-the linked registry thunk (`0x60` Series S, `0x64` Series X, absent PC);
-`victory-gpu/src/dxgi.rs` supplies the console mode layout/slot and advertises fixed 4K60;
-`victory-gpu/src/console.rs` supplies the Series X 10 GiB + 3.5 GiB split and the conservative
-7776 MiB Series S allowance.
-XCL `hle/kernelx.rs` and `hle/xgameruntime/mod.rs` agree on the model mapping and offer
-Series S/X; its `d3d12x/dxgi_device.rs` exposes the host adapter. X2W's
-`startup_stubs/console_mode.h` supports the same registry mapping when overridden, while
-`xgameruntime_shim.cpp`'s direct query defaults to PC. None proves which path this particular
+Facts only, no reference code copied; they come from independent implementations and are
+unverified. One documents the linked registry thunk (`0x60` Series S, `0x64` Series X, absent
+PC), the console mode layout/slot (fixed 4K60 advertised), the Series X 10 GiB + 3.5 GiB split
+and the conservative 7776 MiB Series S allowance. A second agrees on the model mapping and
+offers Series S/X, and exposes the host adapter. A third supports the same registry mapping
+when overridden, while its direct runtime query defaults to PC. None proves which path this particular
 title takes without a run. Microsoft's
 [Simple120Hz sample](https://github.com/microsoft/Xbox-GDK-Samples/blob/main/Samples/Graphics/Simple120Hz/Simple120Hz.cpp)
 shows the device-to-output query chain and `DXGIXBOX_MODE_DESC`; the
@@ -243,8 +283,8 @@ distinguishes the generic XDisplay availability flag from output modes.
 
 - Own code, clean licences: Vulkan through `ash` (MIT/Apache, bindings only), Wayland through
   `wayland-client` + `wayland-protocols` (MIT), zlib through `miniz_oxide`. No vkd3d,
-  dxil-spirv, DXVK, Mesa code. VIctory is read for facts (offsets, slot meanings, formats),
-  never copied (GPL-3).
+  dxil-spirv, DXVK, Mesa code. Independent implementations are read for facts (offsets, slot meanings, formats),
+  never copied.
 - **Unknown slot = stop, like an unresolved import.** Every slot of every table starts as a
   trap that prints `nativ64: unimplemented ID3D12Device slot 12 (+0x60)` and aborts. The loop
   stays run → implement the slot that stopped → rerun, one Sonnet agent per round.
@@ -287,7 +327,7 @@ distinguishes the generic XDisplay availability flag from output modes.
 - **Buffers without copies.** All three drivers here have `VK_EXT_external_memory_host` and
   `VK_KHR_buffer_device_address`: title memory is imported as `VkDeviceMemory`, buffers are
   bound to it, and a GPU address stays the title's address. No shadow copies and no page
-  watching, unlike VIctory (which needs them on D3D12). Cost: on the discrete GPU these
+  watching, unlike an independent implementation that needs them on D3D12. Cost: on the discrete GPU these
   buffers live in system memory over PCIe; acceptable until measured.
 - **Textures and render targets are device-local `VkImage`s.** The title lays textures out with
   RDNA swizzle modes (`xg_xs`); uploads detile on the CPU first (compute shader later). A
@@ -298,7 +338,7 @@ distinguishes the generic XDisplay availability flag from output modes.
   bindless array (`VK_EXT_descriptor_indexing`, core in 1.2). Translated shaders look
   descriptors up by index in that array (see Shaders).
 - **Synchronisation:** first, every `ExecuteCommandLists` waited for idle (CPU and GPU never
-  overlapped, as in VIctory); now the replay runs on one GPU thread (see "Asynchronous queue"),
+  overlapped, as in one independent implementation); now the replay runs on one GPU thread (see "Asynchronous queue"),
   each item still waiting for idle there. Later D3D12 fences map to Vulkan timeline semaphores (core 1.2), one
   per fence, and queue `Wait`/`Signal` become semaphore waits/signals. One mutex per `VkQueue`.
 - **Shaders: GFX10 ISA → our IR → SPIR-V.** Steps: unpack the container (DXBC parts, `XDAT`,
@@ -306,7 +346,7 @@ distinguishes the generic XDisplay availability flag from output modes.
   become per-lane booleans; SPIR-V needs structured control flow) → resource tracing (which
   descriptor a load comes from: root parameter, heap index) → SPIR-V emitter (own code over the
   `spirv` enums crate, Apache-2.0) → validate with `spirv-val` in tests when present. Cached on
-  disk by content hash under `$XDG_CACHE_HOME/nativ64/shaders`. VIctory's version of this is
+  disk by content hash under `$XDG_CACHE_HOME/nativ64/shaders`. One independent implementation's version of this is
   about 23k lines (decoder 3.6k, IR + structuring 3.3k, resources 3.6k, DXIL emitter 19k): it
   is the long part, with its own spec before any code.
 
@@ -371,8 +411,12 @@ title memory meets the image: the upload of the host's memory and copies from a 
 (decode) and copies to a buffer (encode). Half floats hold every 9e5 value exactly.
 A render target clear is rounded to 9e5 precision first (negative values to 0, the shared
 exponent picked by the largest component), so it writes what the console's texel holds.
-Deviations: shader writes and blends keep negative values and finer precision than 9e5 would (nothing clamps
-or rounds them in the image; only a copy to a buffer or a readback rounds them); blend factors that read
+A pixel program's red, green and blue exports to an R9G9B9E5 target are held to [0, 65408], the
+console's range, and to [0, 65024] for an R11G11B10_FLOAT target (`io::hdr_max`): the half float would
+store a larger value as infinity, which the title's tonemap turns into black; a NaN is written as it is
+(held at a bound, it would bias the exposure average). Deviations: storage writes and blends keep negative
+values and values past the half range, and every write keeps finer precision than 9e5 would (only a copy
+to a buffer or a readback rounds them); blend factors that read
 destination alpha become ONE / ZERO, but a storage load returns the alpha last written. A
 shader that reads the resource's memory as a buffer or through another resource at the same
 address sees the title's bytes, not the GPU's, as for every written image. Copies between a
@@ -431,13 +475,11 @@ define the rules used here. Tests simulate differing storage format support and 
 typed R16 writes, sRGB/UNORM views, array layers and depth refusal when Vulkan is available.
 No extra image or staging allocation is introduced; RAM/VRAM changes still need a title run.
 
-Fact checks (read-only; no reference implementation copied): XCL `gpu/desc.rs:77-78,
-123-147,151-163` establishes unified image codes, packed order, sRGB and DST_SEL;
-X2W `startup_stubs/buffer_format_word3.h:1-4,40-59` establishes buffer selectors
-and `tools/startup/gfx2hlsl.py:173-178` the constant types and RESOURCE_LEVEL selection;
-VIctory `victory-gpu/src/resource.rs:125-128` and the NVIDIA mirror's same file `142-145`
-agree on ordinary packed/X8 sizes. Console 118-120 layouts differ between reference
-summaries and XCL's flag-dependent plane handling (`hle/xg.rs:165-203`); keep the current
+Fact checks (read-only; no reference implementation copied; independent implementations,
+unverified): one establishes unified image codes, packed order, sRGB and DST_SEL; another
+establishes buffer selectors, the constant types and RESOURCE_LEVEL selection; two more agree
+on ordinary packed/X8 sizes. Console 118-120 layouts differ between reference
+summaries and one implementation's flag-dependent plane handling; keep the current
 layout pending independent evidence. Sizes for other console-only formats remain unknown.
 The [DXGI format specification](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format),
 [X-channel interpretation](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/interpretation-of-x-channel),
@@ -466,7 +508,7 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
 - **Plane** (`D3D12XBOX_PRESENT_PLANE_PARAMETERS`): `+0x00 u64 token` (the frame token
   `WaitFrameEventX` handed out), `+0x08 u32 resource_count`, `+0x10 ID3D12Resource **resources`,
   `+0x18 const RECT *source_rect` (may be NULL), rest unread (destination, flags, colour space:
-  to identify from the logged words). Stride 0x48: xcl's reading of another title, unverified
+  to identify from the logged words). Stride 0x48: an independent implementation's reading of another title, unverified
   on ours (only matters with two planes or more). `params` is unread.
 - **Now (null backend), `d3d12/present.rs`:** never fails for the title (S_OK, as on the
   console and in both references), also for 0 planes or NULL pointers (logged once).
@@ -487,13 +529,13 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   left every boot, setup and legal screen black, as they are drawn only in plane 1. Each
   plane with a resource of ours is passed on (`shown_planes`); with two, the compute shader of
   `shader/spirv/composite.rs` (`backend/vk/composite.rs`) writes `over + under * (1 - over.a)`
-  (premultiplied alpha, as the display and VIctory's compositor blend), each sampled
+  (premultiplied alpha, as the display and an independent compositor blend), each sampled
   linearly in its source window, into an `rgba8` image the size of the largest window; the
   swapchain blit and the frame dump take that image. Planes past the second are ignored.
 
 ### CopyPageMappingsBatchX (queue slot 31, +0xf8)
 
-- **Call** (VIctory, older layout slot 29; ours reached it after 64 frames):
+- **Call** (independent implementation, older layout slot 29; ours reached it after 64 frames):
   `HRESULT CopyPageMappingsBatchX(this, u32 count, const Batch *batches, u64 pool, u32
   pool_pages, u32 flags)`. `Batch { u64 destination; u32 count; const Range *ranges }` (16+8
   bytes, pointer at +0x10), `Range { u32 kind; u32 start; u32 count }`, pages of 64 KiB. From
@@ -501,7 +543,7 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   kind 0 = pool pages `start..start+count` one to one; kind 1 = pool page `start` repeated
   `count` times; kind 2 = unmap; kind 3 = leave as is. Any other kind or a range past
   `pool_pages` fails that range (logged once), the call still returns S_OK.
-- **`pool`**: VIctory reads it as the pool's address. Our `RegisterPagePoolX` hands out
+- **`pool`**: that implementation reads it as the pool's address. Our `RegisterPagePoolX` hands out
   index + 1 handles: on the first call, log the raw arguments and accept both (a value that
   is a live handle maps to its pool's address; otherwise it is an address).
 - **Mapping = aliasing, never a copy**: the title keeps writing the pool and expects the
@@ -628,7 +670,8 @@ dispatches wrote is what runs. Draws and mesh dispatches take the ordinary draw 
 with `vkCmdDraw(Indexed)Indirect(Count)` or `vkCmdDrawMeshTasksIndirect(Count)EXT`, one call
 for all records with `multiDrawIndirect` (else one per record); dispatches take the dispatch
 path with one `vkCmdDispatchIndirect` per record, no barrier between records (D3D12 puts
-none), the global barrier after. Rendering stays open across indirect draws. The residency
+none), the global barrier after. Sanitization ends rendering before its compute pass; the
+ordinary draw path reopens rendering and restores its pipeline and bindings. The residency
 scan reads an indirect execution as a draw or dispatch by its signature. Buffers of title
 memory carry `INDIRECT_BUFFER` usage; `drawIndirectFirstInstance`, `multiDrawIndirect` and
 `drawIndirectCount` are enabled when present.
@@ -636,8 +679,73 @@ memory carry `INDIRECT_BUFFER` usage; `drawIndirectFirstInstance`, `multiDrawInd
 Refused (tally `indirect`): signatures with several arguments (root constants or views,
 vertex or index buffer changes), counted dispatches (Vulkan has no counted indirect
 dispatch), counted draws without `drawIndirectCount`, indirect quad lists (the quad index
-buffer is built from the count), argument spans outside their buffer. Group counts are on the
-GPU, so they are not checked against device limits as direct ones are.
+buffer is built from the count), argument spans outside their buffer.
+
+By default, an internal compute pass (`backend/vk/sanitize.rs`,
+`shader/spirv/indirect.rs`, built with the compositor's SPIR-V builder) copies active records
+to tightly packed device-local scratch. It also copies the optional GPU count, clamped to
+`max_count`. Replay never maps scratch or reads back records/counts. One global barrier makes
+earlier GPU writes visible to the sanitizer (and covers attachment dependencies when ending
+rendering); one compute-write to indirect-read barrier makes the copy visible to the indirect
+consumer. The source records and padding stay untouched.
+
+- Dispatch and mesh axes are clamped to the device's `maxComputeWorkGroupCount` and
+  `maxMeshWorkGroupCount`; a pipeline with a task stage uses `maxTaskWorkGroupCount` instead.
+  Mesh totals use the matching `maxMeshWorkGroupTotalCount` / `maxTaskWorkGroupTotalCount`.
+  Vulkan has no total compute group limit: replay uses a conservative `UINT32_MAX` ceiling.
+  X, then Y, then Z are reduced to fit the total. If the **original** nonzero product exceeds
+  `UINT32_MAX`, the entire record is zeroed before any axis clamping can disguise the
+  overflow. A zero axis stays a no-op, even when the other axes would overflow.
+- Indexed draws are zeroed when `first_index + index_count` exceeds the bound index view's
+  element count (view size divided by 2 or 4, passed in push constants). Subtraction checks
+  also reject a wrapped sum. Non-indexed vertex ranges and both draw forms' instance
+  ranges are zeroed only when `first + count` overflows 32 bits. Large offsets, counts
+  and vertex/index count times instance count are preserved without workload budgets.
+  This does not inspect index values/base vertices or validate accesses through shader
+  pointers; it is not a general buffer-access validator.
+- Scratch grows on demand in 1 MiB blocks (larger for a single large execution), up to a
+  **64 MiB total allocation cap**, including Vulkan padding. Blocks stay at their high-water
+  mark across submissions; only slice offsets reset after a successful submission fence wait.
+  Slices remain unique until that wait. Live scratch, including idle pooled blocks, is charged
+  alongside images against `Gpu::device_budget` and the image allocation/eviction budgets.
+  Growth is refused before allocating device memory if the cap or remaining device budget
+  cannot fit the actual Vulkan memory requirement. A refusal records no sanitizer work and
+  replays the original arguments through the raw path; later calls can still use any room
+  remaining in the pool. Without `multiDrawIndirect`, uncounted draws issue one call per
+  record. With it, uncounted raw draws split at `maxDrawIndirectCount`, advancing by the
+  original stride (VUID-vkCmdDrawIndirect-drawCount-02719). Counted draws retain one GPU count.
+
+`NATIV64_INDIRECT_RAW=1` bypasses sanitization for A/B runs. `ReplayStats::indirect_sanitized`
+counts candidate records submitted to the pass (the CPU maximum, including inactive counted
+records), not records modified: determining that number would require readback.
+`indirect_scratch_peak` reports allocated bytes; the existing memory report includes both
+counters, and enabling the sanitizer is logged once per pipeline/kind, without per-frame
+messages. Scratch growth, reuse and budget accounting are checked in device tests. The tests
+were run with validation on llvmpipe (software Vulkan); physical GPU residency and performance
+have not been measured in this sandbox.
+
+Arithmetic tests execute the same expression graph the shader builder emits; `spirv-val`
+checks all three shader variants when installed. The ignored device test
+`backend::vk::sanitize::tests::gpu_written_records_and_counts_match_the_arithmetic` uses GPU
+transfer writes earlier in the same submission, padded strides, multiple executions, zero,
+oversized and partial counts, overflow and out-of-range records, and scratch reuse.
+`scratch_grows_past_16_mib_for_large_maxima_and_later_calls` checks a large counted maximum
+with one GPU-active record followed by another execution. Only device tests copy scratch
+back for assertions. Memory is measured using Vulkan memory requirements and live allocated
+bytes: tests fill the 64 MiB cap, verify identical buffer/memory handles after the fence,
+reject allocation padding beyond the budget, and check that images and scratch each prevent
+new allocations by the other at the shared limit. The refusal test checks rendered pixels
+from two raw calls after cap exhaustion, device budget exhaustion, unsupported dispatch
+limits or setup failure. `draws_advance_records_without_mdi_and_on_raw_limit_fallback`
+checks rendering of a later record when `maxDrawIndirectCount` is one, with and without MDI,
+then repeats the submission to verify pool reuse. Run the sanitizer device tests with:
+
+```bash
+NATIV64_VK_VALIDATION=1 cargo test -p nativ64-gpu -j 4 \
+  backend::vk::sanitize::tests -- --include-ignored --nocapture
+```
+
+The device count limits follow the [Vulkan limits specification](https://docs.vulkan.org/spec/latest/chapters/limits.html).
 `NATIV64_INDIRECT_SKIP=<kinds>` (comma-separated `Draw`, `DrawIndexed`, `Dispatch`, `Mesh`)
 skips those kinds, to tell which one a behaviour depends on. `NATIV64_INDIRECT_PIPES=<hashes>`
 logs each indirect dispatch pipeline with its first record's group counts as the CPU sees them
@@ -652,8 +760,8 @@ report also prints cumulative counts. Synthetic backend tests check translated m
 the direct X form, graphics roots, scissor, cached pipelines, depth without a PS and named
 refusals. Mesh rendering tests print a skip when the device has no mesh support.
 
-Console facts were read in VIctory `crates/victory-gpu/src/list.rs` (`dispatch_mesh_x`)
-and `draw.rs` (`dispatch_mesh`, graphics roots), without copying code. The Vulkan contract is
+Console facts (`dispatch_mesh_x`, graphics roots) were reported by an independent
+implementation [unverified], without copying code. The Vulkan contract is
 [EXT mesh shader](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
 and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawMeshTasksEXT.html).
 
@@ -664,11 +772,41 @@ for that submission: compiling its misses one after the other can hold it for te
 
 - **Together** (`draw.rs` `prefetch_pipelines`, `pipeline.rs` `Pipelines::prefetch`): before
   recording, the lists are scanned for the (pipeline, rectangle variant) pairs with no outcome,
-  which are translated and compiled on all the process's processors but two (`parallel.rs`,
+  which are translated and compiled on all the process's processors but two, at most
+  `NATIV64_PREFETCH_THREADS` (`parallel.rs`,
   whose threads undo the affinity the title gave the replay thread; one thread under
   `NATIV64_PIPELINE_TRACE`). Only the pipeline layouts are made under a lock. A variant for
   another target format is only known at its draw and is built there. The longest single
   pipeline of a batch still bounds the wait.
+- **Slow compiles** (`pipeline.rs` `Worker`): by default every pipeline, graphics ones
+  included, is compiled off the replay thread: the replay thread only translates.
+  `NATIV64_ASYNC_COMPILE=0` keeps the compile on the replay thread under the 8 MiB cap
+  (`MAX_MODULE_WORDS`); any value other than `0` and `1` defers only the modules of more than
+  1 MiB of SPIR-V (`ASYNC_WORDS`). The pipeline is `Outcome::Pending`; two lanes of threads
+  (`nativ64-compile-<n>`, unpinned, lowest priority), one thread for the modules above 4 MiB
+  (`GIANT_WORDS`) and up to four for the others, make the queued ones, the smallest module
+  first, and `get` / `prefetch` take in what they finished. A draw or dispatch of a pending
+  pipeline is skipped and counted as `compiling`, not as a refusal.
+  `NATIV64_PIPELINE_WAIT_MS=<ms>` (default 0: never) lets the replay thread wait that long for
+  a pipeline it just sent, 10 s at most over the run (counted as stalled time). Deferred
+  modules have the cap of the synchronous ones (8 MiB): the driver's compiler held about
+  10 GB of host memory for each module of 8 to 12 MiB (the world's frame, replayed, went from
+  0.9 to 11.7 GB of heap with them), which killed title runs near frame 3500.
+  `NATIV64_ASYNC_MODULE_WORDS` raises the cap up to 12 MiB. The memory line counts the
+  queued compiles. Leaving drops the
+  queue and waits only for the compiles in flight.
+- **Compile memory budget**: the driver's compiler holds many times a module's size in host
+  memory, so every compile thread first takes a permit from one budget of SPIR-V words in
+  flight, `NATIV64_COMPILE_WORDS` (default 524288, i.e. 2 MiB). A module bigger than the
+  budget runs alone; permits are granted in arrival order, so a big module is not overtaken
+  by a stream of small ones. A prefetch batch (above) uses at most
+  `NATIV64_PREFETCH_THREADS` threads (default 2). Without both, title runs were killed by the
+  10 GB cap around frame 3400; with them a run passed frame 4094 at a 9.8 GB peak. Measured on
+  NVIDIA (RTX 2070, no cache, title run of 2026-12-03, before graphics pipelines were
+  deferred): 26 of 27 deferred modules ready within the run, 3 to 56 s each up to 1M words, 35
+  to 96 s for
+  1.2M to 1.8M words; the 2.3M-word one was still compiling after 4 min. The title kept
+  presenting meanwhile.
 - **Kept** (`pipecache.rs`): one `VkPipelineCache` per device, in
   `$XDG_CACHE_HOME/nativ64/<NATIV64_APP_ID or exe stem>/pipelines.bin` (default `~/.cache`).
   A file whose header names another device or driver is removed. A thread saves it (beside,
@@ -686,10 +824,23 @@ for that submission: compiling its misses one after the other can hold it for te
   it would have every such sleep doubled, and a real stall of a watched thread forgiven for
   as long as it renders. Frames that hold the title up by other means therefore still count
   towards its detector. Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns
-  the stretching off.
+  the stretching off, `=force` (diagnostics) stretches every sleep so no detector fires.
   Compiles and imports now run on the GPU thread (see below): they are marked there, and count
   as a stall only while a title thread is blocked on that thread (a full queue, the frame
-  limit, a drain), since the title otherwise runs on and keeps its sleeps.
+  limit, a drain, a wait on an event a fence's `SetEventOnCompletion` will set: the queue
+  signal that sets it runs on the GPU thread, or a `Sleep` shorter than a second: our title's
+  main thread waits for its renderer's frame by polling between `Sleep(1)` calls, with no
+  object to wait on), since the title otherwise runs on and keeps its sleeps. `NATIV64_STALL_TRACE=1` logs each one-second sleep (`watchdog sleep`: title
+  held, GPU thread busy, title threads waiting on it, stretched or kept).
+
+### Texture residency opt-in
+
+`NATIV64_LAZY_TEX=1` enables lazy texture residency for shaders that index the whole resource
+heap (`backend/vk/feedback.rs`, `textures.rs`): shaders report the texture indices they sample,
+and later submissions make those textures resident. This feedback path is experimental;
+its pixel-shader writes have not been validated on screen. Unset or `=0`, live runs keep
+the once-per-frame fill of textures those shaders may read, with no shader feedback marks
+or buffer. Any other value enables the option. Frame replay keeps the eager fill.
 
 ### Asynchronous queue
 
@@ -722,10 +873,30 @@ read them. Render target and depth views are the exception: D3D12 consumes them 
 `OMSetRenderTargets` / `Clear*View`, and a title may overwrite those descriptors right after, so
 the recorder reads them then and stores the records in the command (`views`, `depth_view`,
 `view`). What the title cannot observe through a fence is ordered by draining the queue first:
-`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
-have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
-empty queue starved the title in its first run), then maps. Queue
-`Wait` keeps its shortcut (one FIFO serves every queue).
+`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items its queue submitted
+before it have run, and the item the GPU thread is running (sequence numbers, not an empty queue,
+which the render thread keeps filling: waiting for an empty queue starved the title in its first
+run), then maps. It does not wait for other queues' waiting items: a held one would block the
+title thread until the valve, every frame.
+
+Holds: items carry their queue, and the GPU thread serves the oldest item that is the oldest of
+its queue (per-queue order never changes) and ready. The title's lists contain
+`Wait{32,64}BitValueX` (a compute list that starts by waiting for a frame counter that a graphics
+list on another queue writes at its end), which the recorder keeps as `WaitValue`. A submission
+is cut at submission so that every wait comes before a segment's first work (a wait after work
+starts a new `Execute` item; state commands are not work; no waits, one item). The second part of
+a list cut in the middle starts with the state commands of the first, as the replay starts every
+list from the default state. A queue `Wait` is an item too, ready once its fence got there. An `Execute` is ready
+when its leading waits hold on the title's memory (uncommitted memory does not hold; an unknown
+comparison does). With nothing runnable the thread re-reads every 1 ms (the title's CPU writes
+do not wake it). Safety valve: an item blocked 2 s with nothing else runnable runs anyway
+(`held work forced after 2 s: queue .. waits [(address, comparison, reference, value)]`, once per
+100 forcings); `hold #n: queue .. waits [..], ran after N ms, released by ..` logs the first 20
+holds that resolved, then every 1000th (`NATIV64_WAIT_TRACE` logs them all, and every forcing).
+The releaser is the item that completed since the last check (named only with
+`NATIV64_WAIT_TRACE`), or the CPU when none did. A hold
+only delays a submission: no semaphore waits on the GPU, so a hold cannot hang it. A drain waits by
+sequence number, since items no longer run in push order.
 
 Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are
 already queued, and any item blocks while 256 are queued, so the CPU never runs unboundedly
@@ -743,7 +914,9 @@ in the title run (pool peak, frame time).
   tests (clear + readback, host-pointer import, present to a headless surface) on lavapipe.
 - `NATIV64_DUMP_FRAMES=<dir>` writes each presented image as a PNG: the real check of each
   milestone is the title's own frames, compared with what the title shows on a console
-  (captures from the user or public footage of the same screen).
+  (captures from the user or public footage of the same screen). With several planes each one
+  is also written alone as `frame_N_pK.png` (plane 0 is the 3D scene, plane 1 the UI), at 1080p
+  at most, and the log prints each dump's format, size and a hash of its raw bytes.
 - `NATIV64_DUMP_TARGETS=<dir>` (with `NATIV64_DUMP_FRAMES`, same frames: 1, 2, 4, 8, ... and every
   60th) describes what the replay did in those frames: one `inspect: cmd` line per command, one
   `inspect: frame N draw` line per replayed draw (pipeline, targets, viewport, scissor, cull,
@@ -776,6 +949,35 @@ in the title run (pool peak, frame time).
   of non-zero texels per channel; buffers (first MiB) show their state after the submission. The
   present line lists the planes. Pass numbers written in the arm file keep every row of those
   passes and write their images as PNGs. At most 40000 passes and 768 MiB of samples a submission.
+- Debug view: `NATIV64_DEBUG_VIEW=<selectors>` shows chosen render targets instead of the title's
+  final image (`backend/vk/debugview.rs`), to find the pass at which a picture dies. Unset, nothing
+  is allocated or recorded; set, it only copies images out between passes (every pass still
+  runs). Selectors, comma separated, shown as a grid read row by row (at most 16 images):
+  - `gbuffer`: every attachment of the G-buffer pass, found as the consecutive draws and
+    graphics indirect executions with a depth target and the most colour attachments (3 at
+    least; the larger, then the later, on a tie), copied at their end.
+    `gbuffer:<n>` is colour attachment `n` alone, `depth` its depth target. Which plane is albedo
+    or normals is the title's choice: the format printed for each tile tells them apart.
+  - `pass:<k>` (every image the pass writes) or `pass:<k>:<o>` (its image output `o`): pass `k`
+    as numbered in the `NATIV64_PASS_MAP` file of a frame, for the lighting, tonemap or upscaler
+    outputs. Numbers can move from one frame to the next of a live run.
+  - `pipe:<text>` or `pipe:<text>:<o>`: the same for the last pass using a pipeline whose pass map
+    name (`#serial [CS=hash ...]`) contains `text`; a stage hash holds across runs and frames.
+    A run of draws gives its attachments only, not its unordered outputs.
+
+  `@<file>` as the value reads the selectors from that file again after every present, to change
+  what is shown without restarting a run. The image is copied right after the pass (later passes
+  may reuse its memory). Unorm formats show as stored; floats and depth are stretched from their
+  smallest to their largest value with a 1/2.2 curve; infinities and NaN are magenta; alpha is
+  ignored; images are scaled to their tile by nearest texel. A `debug view:` line per tile (when
+  the tiles change and every 60th frame) gives its pass, size, format, zero and non-finite texel
+  counts and value range, over the texels shown. A frame in which nothing matched shows the
+  title's own image. With `NATIV64_DUMP_FRAMES` (and in `nativ64-replay`) dumped frames also write
+  the grid as `frame_NNNNN_view.png`. It reads the images on the CPU at each present: slower.
+- Subgroup size: a wave32 compute, task or mesh program the host would refuse on its default
+  subgroups (RADV: 64) is translated for 32 and its pipeline asks for that size
+  (`VK_EXT_subgroup_size_control`, `backend/vk/subgroup.rs`); the pass map lists each indirect
+  execution's argument buffer and says why a dispatch's tables declared no view.
 - `NATIV64_SKIP_TALLY=<frames>` counts the draws, mesh dispatches and dispatches the replay
   skipped, per (kind, pipeline serial and stage hashes, reason with its numbers folded), and every
   `<frames>` presented frames prints the 25 biggest (`skip tally` lines), then starts over: which
@@ -791,12 +993,18 @@ in the title run (pool peak, frame time).
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
   An MMU fault that keeps the device: `kill -s RTMIN+2 <pid>` prints the draws before the last
   marker set and their pipelines (a later lost device still prints its own report).
-- `NATIV64_VA_LOG=1` (or a path) appends every host import and host buffer with its GPU address and
+- `NATIV64_VA_LOG=1` (or a path) appends every host import, host buffer, pool chunk and sparse buffer with its GPU address and
   length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
+  RADV reports bits 47:0 of the address (`0x8002..` is `0xffff8002..` in the log). When a
+  submission is lost or the GPU hangs on it for 6 s, `?` lines give the root descriptors it
+  used, the view records that name freed memory and those outside the pool's chunks.
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048; all imports,
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
+- `NATIV64_MEM_REPORT=<seconds>` prints the memory line (heap blocks, staging, imports, view
+  registry, texture entries, pipelines, image views, host memory) at most once in that period,
+  from each submission rather than from presents: scene loads present nothing for minutes.
 - `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch (at most
   4096 per submission) and at each end of the replay's command buffer, and prints every 60
   presented frames, per frame: the time of the submissions, of all dispatches, and of the `n`
@@ -809,6 +1017,105 @@ in the title run (pool peak, frame time).
   sweep: live, free and quarantined indices after it, indices freed, heap bytes and outside
   slots read (and outside slots dropped from the set), time of the mark (step 2) and of the
   settle (step 3, under the lock).
+
+#### Frame capture
+
+`NATIV64_CAPTURE_FRAME=<n>` records one frame at the backend boundary (`backend/vk/capture.rs`,
+format in `capture/file.rs`) so that a replay tool can run it again without the title. The window
+opens right after the present that brings the presented-frame count to `n` or more and closes
+after the next present; one capture per run, written then. `NATIV64_CAPTURE_DIR=<dir>` names the
+directory (default `nativ64/capture-<n>` under `$XDG_CACHE_HOME`, else `~/.cache`, outside any checkout). Unset, the cost is a
+thread-local flag read per execute and per read of title memory (the live-object sets, `LIVE` for resources and `LIVE_HEAPS`, are a mutex-guarded hash set updated at each creation and release, with or without a capture). A capture is derived from the
+title's memory: keep it out of the repository.
+
+- `capture.bin`: header (magic, format version, frame, device), then each `execute` (its command
+  lists and the ids of the memory granules valid at its start) and the closing `present` (planes
+  and the live `drawn`/skip counters of the window).
+- `memory.bin`: 64 KiB granules of title memory, each with a 16-bit committed-page bitmap (one
+  bit per 4 KiB page; an uncommitted page is never read), deflated; a granule of zeros has no
+  bytes, and one equal to the last copy of the same address is not stored again.
+- `objects.bin`: every live resource and descriptor heap, the pipelines, root signatures, command
+  signatures and query heaps the commands name, each with its address, and the whole view
+  registry.
+- `images.bin`: the GPU-owned images at the start of the window, raw per subresource as
+  `vkCmdCopyImageToBuffer` gives it (depth and stencil apart). Multisampled render images are
+  skipped and logged; block-compressed ones are captured (GPU-written ones too).
+- `live/frame_NNNNN_pK.png` and `live.txt`: the live planes of the closing present and their
+  hashes, to compare a replay with.
+
+What is copied: every read of title memory the backend makes is noted while the window is open,
+and the first note of a granule in an execute copies it then: the whole import range at each
+`GpuMemory` hit, the memory of each texture the sync looks at, the CPU read sites (index
+buffers, buffer to texture copies, indirect arguments), every `committed()` that holds, and the
+whole memory of every live descriptor heap at the start of each execute. Shortcuts: the copy is
+made while the execute is recorded, so memory the title changes between two reads in one
+execute is seen at its first read; whole import ranges are copied although a draw reads less (a
+larger file, never a missing byte); at the window start the host-owned images last used in the
+previous or current frame, or by no draw (read only by whole-heap shaders), are noted as extra
+textures with the first execute. The capture work is marked busy for the title's watchdog.
+
+##### Replay
+
+```
+nativ64-replay <capture dir> [--out <dir>] [--passes all|<n,n,..>] [--draws] [--repeat <k>]
+```
+
+Runs the captured frame again without the title (`bin/nativ64-replay.rs`, logic in
+`capture/replay.rs`, backend side in `backend/vk/restore.rs`). `--out` defaults to
+`<capture dir>/replay`; the replay never captures (it clears `NATIV64_CAPTURE_*`).
+
+1. Before Vulkan or anything heavy, it reads the header and the granule index and takes the
+   addresses the capture used: every granule, every descriptor heap range and the block of every
+   object, reserved in the memory table (`MAP_FIXED_NOREPLACE`, so nothing is replaced) and the
+   committed pages made read-write. A range that is already mapped is a collision: the process
+   runs itself again (`/proc/self/exe`, the same arguments, `NATIV64_REPLAY_TRY` counting) for a
+   new address-space layout, at most 8 runs in all, then fails naming the range.
+2. It restores the view registry (the registry sweep off) and every object in place with the
+   `restore_*` functions, then opens Vulkan headless (the pipeline cache as a title run has it),
+   and puts the GPU-owned images of `images.bin` back.
+3. Each captured execute writes its granules into memory (only the committed pages), puts back
+   the object blocks those granules cover, and runs. The present shows the planes, every frame
+   being dumped under `<out>/frames` (`frame_N_pK.png`, and the `dump frame ... hash` lines on
+   stderr). The frame keeps its live number (the backend counts from the capture's frame).
+
+It prints, per present, the live counters next to the replay's, each plane's hash against
+`live.txt`, then a summary:
+
+```
+present: live drawn=812 skips=pipe:0,mem:3,target:0,state:0 / replay drawn=812 skips=pipe:0,mem:3,target:0,state:0
+plane 0: live 25b39ab65378b225 replay 25b39ab65378b225 MATCH
+replay: 14 events, 812 drawn, planes: p0=25b39ab65378b225 p1=...
+```
+
+The exit code is 0 when everything replayed (a plane that DIFFERs is reported, not an error);
+2 for bad arguments, 1 for an unreadable capture, a collision after all runs, an object or
+image that could not be restored, or no Vulkan device.
+
+Shortcuts and aids:
+
+- `--passes all|12,40`: the pass map of the replayed frame (`NATIV64_PASS_MAP=<out>/passes`,
+  armed before the first execute): `all` keeps every row and writes the images of every pass.
+  On a world frame (18 executes, 444 draws) the map alone takes 190 s (585 000 lines) and `all`
+  did not finish in 500 s (2 500 PNGs): read `frame_N_passes.txt` from a run with one pass, then
+  name the passes wanted.
+- `--draws`: `NATIV64_DUMP_TARGETS=<out>/draws` and `NATIV64_DUMP_DRAWS=<frame>` for the replayed
+  frame: one PNG per draw and dispatch (see the dump variables above).
+- `--repeat <k>`: the frame runs `k` times in the same process (granules and GPU-owned images
+  put back each time) and the last line says whether every plane hash was the same each time.
+  Images the GPU first wrote inside the window stay as the previous run left them.
+- Replay mode makes every texture that only a whole-heap shader could read in the first round
+  instead of 32 MiB a frame, under the device budget instead of 7/8 of the texture budget
+  (all of a world frame's textures are 8.6 GB), GPU-writable ones included, so the first
+  replayed frame has them all; the live run may have
+  had fewer (a difference in draws is then visible in the `drawn=` lines).
+- Not captured, so not restored: multisampled render images, memory the
+  backend never noted, anything the title changes between two reads in one execute.
+- Pipelines compile at their first use, so a first replay on a new cache takes the compile time.
+
+Measured on a world frame of the first title (frame 4400, NVIDIA): capture 20 s in the title
+(18 executes, 22 000 granules, 4.2 GiB noted, 250 MiB written, 907 GPU-owned images in 29 MiB,
+305 MiB on disk); replay 320 s on a cold pipeline cache, 28 s after; both replays gave the live
+hashes of both planes and the live `drawn=444 skips=pipe:46,mem:0,target:3,state:0`.
 
 ## Milestones and chunks
 

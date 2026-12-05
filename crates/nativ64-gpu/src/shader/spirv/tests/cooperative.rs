@@ -14,6 +14,105 @@ fn cooperative_program(lines: &[&str]) -> (Func, Structured, Structured) {
     (f, reference, cooperative)
 }
 
+/// HLSL `WaveIsFirstLane` as the console compiler writes it for a wave64, the elected lane
+/// writing a value under the compare's EXEC.
+const WAVE64_FIRST_ACTIVE: [&str; 10] = [
+    "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    "[w64] s_and_saveexec_b64 s[2:3], vcc",
+    "v_mbcnt_lo_u32_b32 v1, -1, 0",
+    "[w64] s_ff1_i32_b64 s4, exec",
+    "v_mbcnt_hi_u32_b32 v1, -1, v1",
+    "v_mov_b32 v2, 0",
+    "[w64] v_cmpx_eq_u32 s4, v1",
+    "v_mov_b32 v2, 1",
+    "[w64] s_mov_b64 exec, s[2:3]",
+    "v_mov_b32 v3, v2",
+];
+
+fn first_active_counts(st: &Structured) -> (usize, usize) {
+    let n = |want: LaneUse| st.masks.lanes.values().filter(|u| **u == want).count();
+    (n(LaneUse::FirstActive), n(LaneUse::Unused))
+}
+
+#[test]
+fn wave64_first_active_compare_elects_the_first_console_lane() {
+    let f = func(&WAVE64_FIRST_ACTIVE);
+    let st = structure(&f).unwrap();
+    assert_eq!(first_active_counts(&st), (1, 1));
+    validate(&translate(&f, &st).unwrap().words);
+    assert!(crate::shader::io::refuse_wave(&f, &st, 64, false).is_ok());
+    let exchange = crate::shader::io::refuse_wave(&f, &st, 32, false).unwrap();
+    let at = *st
+        .masks
+        .lanes
+        .iter()
+        .find(|(_, u)| **u == LaneUse::FirstActive)
+        .unwrap()
+        .0;
+    assert!(exchange.contains(&at));
+    let mut st32 = st.clone();
+    st32.exchange.extend(exchange);
+    // first running lane: low half, upper half only, none at all
+    for first in [4u32, 17, 31, 32, 40, 63, 64] {
+        let input = |l: u32| vec![(Reg::V(0), if l % 64 >= first { 100 } else { 0 })];
+        for (host, st) in [(64, &st), (32, &st32)] {
+            let out = lock(&f, st, 128, host, input);
+            for (l, o) in out.iter().enumerate() {
+                let want = u32::from(l as u32 % 64 == first.max(4) && first < 64);
+                assert_eq!(
+                    get(o, Reg::V(3)),
+                    want,
+                    "first {first}, host {host}, lane {l}"
+                );
+            }
+        }
+    }
+    // the cooperative form builds and validates
+    let (f, _, s) = cooperative_program(&WAVE64_FIRST_ACTIVE);
+    for lanes in [64, 128, 256] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+#[test]
+fn wave64_first_active_compare_refuses_other_shapes() {
+    let swap = |from: &str, to: &str| -> Vec<String> {
+        WAVE64_FIRST_ACTIVE
+            .iter()
+            .map(|l| l.replace(from, to))
+            .collect()
+    };
+    let none = |lines: Vec<String>| {
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let f = func(&lines);
+        let uses = structure(&f).map_or((0, 0), |st| first_active_counts(&st));
+        assert_eq!(uses, (0, 0), "{lines:?}");
+    };
+    // the first set bit of VCC, not of EXEC
+    none(swap("s_ff1_i32_b64 s4, exec", "s_ff1_i32_b64 s4, vcc"));
+    // the console index needs both counts
+    none(
+        swap("v_mbcnt_hi_u32_b32 v1, -1, v1", "v_mov_b32 v1, v1")
+            .into_iter()
+            .collect(),
+    );
+    none(swap(
+        "v_mbcnt_hi_u32_b32 v1, -1, v1",
+        "v_mbcnt_hi_u32_b32 v1, -1, 0",
+    ));
+    // halves swapped
+    let mut halved: Vec<String> = WAVE64_FIRST_ACTIVE.iter().map(|l| l.to_string()).collect();
+    halved[3] = "[w64] s_ff1_i32_b64 s4, exec".into();
+    halved.insert(3, "s_mov_b32 s8, exec_hi".into());
+    halved.insert(4, "s_mov_b32 s9, exec_lo".into());
+    halved[5] = "[w64] s_ff1_i32_b64 s4, s[8:9]".into();
+    none(halved);
+    // the index read elsewhere
+    let mut more: Vec<String> = WAVE64_FIRST_ACTIVE.iter().map(|l| l.to_string()).collect();
+    more.push("v_mov_b32 v4, s4".into());
+    none(more);
+}
+
 #[test]
 fn cooperative_wave64_has_uniform_scalar_flow_and_bounded_console_storage() {
     let lines = [
@@ -111,6 +210,7 @@ fn cooperative_wave64_operations_match_console_waves_on_a_device() {
             "[w64] s_ff1_i32_b64 s5, vcc",
             "v_mov_b32_e32 v2, s5",
         ],
+        WAVE64_FIRST_ACTIVE.to_vec(),
         vec![
             "[w64] v_cmp_lt_u32 vcc, 31, v0",
             "s_cmp_eq_u64 vcc, 0",
@@ -549,27 +649,209 @@ fn cooperative_wave64_reductions_and_scans_are_proved_from_isa_sections() {
     validate(&translate_wave(&f, &s, 128).unwrap().words);
 }
 
+/// `WavePrefixSum` as the compiler writes it for a wave64: an inclusive sum within each row of
+/// 16 by DPP row shifts (the old value kept where no source lane exists), row 15's total moved
+/// to the next row by `v_permlanex16` with FI under EXEC 0xffff0000 (its source lanes are
+/// inactive), the lower half's total added to the upper one, minus the lane's own value.
+pub(super) const WAVE64_PREFIX_SUM: [&str; 18] = [
+    "[w64] s_or_saveexec_b64 s[4:5], -1",
+    "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]",
+    "v_mov_b32_e32 v2, v1",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:2 row_mask:0xf bank_mask:0xf",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:4 row_mask:0xf bank_mask:0xf",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:8 row_mask:0xf bank_mask:0xf",
+    "s_mov_b32 exec_lo, 0xffff0000",
+    "s_mov_b32 exec_hi, 0xffff0000",
+    "v_permlanex16_b32 v3, v2, -1, -1 op_sel:[1,0]",
+    "v_add_nc_u32_e32 v2, v3, v2",
+    "[w64] v_readlane_b32 s9, v2, 31",
+    "s_mov_b32 exec_lo, 0",
+    "s_mov_b32 exec_hi, -1",
+    "v_add_nc_u32_e32 v2, s9, v2",
+    "s_mov_b32 exec_lo, -1",
+    "v_sub_nc_u32_e32 v2, v2, v1",
+    "[w64] s_mov_b64 exec, s[4:5]",
+];
+
+/// The same prefix sum of a uniform value, as the console compiler writes it: the SGPR is moved
+/// to a VGPR before the section, EXEC is restored to all ones before the closing subtraction,
+/// and the section's result is copied out after the restore.
+const WAVE64_UNIFORM_PREFIX_SUM: [&str; 24] = [
+    "v_mov_b32_e32 v4, s3",
+    "[w64] s_or_saveexec_b64 s[4:5], -1",
+    "[w64] v_cndmask_b32_e64 v1, 0, v4, s[4:5]",
+    "v_mov_b32_e32 v2, v1",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:2 row_mask:0xf bank_mask:0xf",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:4 row_mask:0xf bank_mask:0xf",
+    "v_add_nc_u32_dpp v2, v2, v2 row_shr:8 row_mask:0xf bank_mask:0xf",
+    "s_mov_b32 exec_lo, 0xffff0000",
+    "s_mov_b32 exec_hi, 0xffff0000",
+    "v_permlanex16_b32 v3, v2, -1, -1 op_sel:[1,0]",
+    "v_add_nc_u32_e32 v2, v3, v2",
+    "[w64] v_readlane_b32 s9, v2, 31",
+    "s_mov_b32 exec_lo, 0",
+    "s_mov_b32 exec_hi, -1",
+    "v_add_nc_u32_e32 v2, s9, v2",
+    "s_mov_b32 exec_lo, -1",
+    "s_mov_b32 exec_hi, -1",
+    "v_sub_nc_u32_e32 v2, v2, v1",
+    "[w64] s_mov_b64 exec, s[4:5]",
+    "v_mov_b32_e32 v4, s10",
+    "v_mov_b32_e32 v6, s11",
+    "v_mov_b32_e32 v5, v2",
+    "v_add_nc_u32_e32 v5, s7, v5",
+];
+
+#[test]
+fn wave64_prefix_sum_of_a_uniform_value_is_proved() {
+    let (f, reference, s) = cooperative_program(&WAVE64_UNIFORM_PREFIX_SUM);
+    assert!(s.masks.lanes.values().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::IAdd,
+            scan: Scan::Exclusive,
+            ..
+        }
+    )));
+    let out = lock(&f, &reference, 64, 64, |_| {
+        vec![(Reg::S(3), 7), (Reg::S(7), 100)]
+    });
+    for (l, o) in out.iter().enumerate() {
+        assert_eq!(get(o, Reg::V(5)), 100 + 7 * l as u32, "lane {l}");
+    }
+    for lanes in [64, 128] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+/// The same prefix sum inside a loop: the partially written `v3` of one iteration reaches the
+/// next one through a phi, which reads it only as the old value of the lanes `v_permlanex16`
+/// leaves out.
+#[test]
+fn wave64_prefix_sum_in_a_loop_carries_the_partial_temporary() {
+    // the loop starts after the entry instruction (no program branches back to its entry)
+    let mut lines = vec!["s_mov_b32 s13, 0"];
+    lines.extend(&WAVE64_UNIFORM_PREFIX_SUM[..19]);
+    lines.extend([
+        "[w64] s_mov_b64 exec, s[4:5]",
+        "v_mov_b32_e32 v5, v2",
+        "s_sub_i32 s12, s12, 1",
+        "s_cmp_lg_u32 s12, 0",
+        "s_cbranch_scc1 -33",
+    ]);
+    let (f, reference, s) = cooperative_program(&lines);
+    assert!(s.masks.lanes.values().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::IAdd,
+            scan: Scan::Exclusive,
+            ..
+        }
+    )));
+    let out = lock(&f, &reference, 64, 64, |_| {
+        vec![(Reg::S(3), 7), (Reg::S(12), 3)]
+    });
+    for (l, o) in out.iter().enumerate() {
+        assert_eq!(get(o, Reg::V(5)), 7 * l as u32, "lane {l}");
+    }
+    validate(&translate_wave(&f, &s, 64).unwrap().words);
+}
+
+#[test]
+fn wave64_prefix_sum_reads_inactive_lanes_through_permlanex16_fi() {
+    let mut lines = WAVE64_PREFIX_SUM.to_vec();
+    lines.push("v_mov_b32_e32 v4, v2");
+    let (f, reference, s) = cooperative_program(&lines);
+    assert!(s.masks.lanes.values().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::IAdd,
+            scan: Scan::Exclusive,
+            ..
+        }
+    )));
+    let input = |l: u32| 3 * l + 1;
+    let out = lock(&f, &reference, 64, 64, |l| vec![(V0, input(l))]);
+    for (l, o) in out.iter().enumerate() {
+        let want: u32 = (0..l as u32).map(input).sum();
+        assert_eq!(get(o, Reg::V(4)), want, "lane {l}");
+    }
+    for lanes in [64, 128] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+    // without FI the moved totals come from lanes EXEC leaves out: no section is proved
+    let mut plain = lines.clone();
+    plain[9] = "v_permlanex16_b32 v3, v2, -1, -1";
+    let f = func(&plain);
+    let proved = structure(&f).is_ok_and(|st| {
+        st.masks
+            .lanes
+            .values()
+            .any(|u| matches!(u, LaneUse::WaveOut { .. }))
+    });
+    assert!(!proved);
+}
+
 #[test]
 fn cooperative_wave64_requires_canonical_mask_words() {
-    for lines in [
-        vec![
-            "[w64] v_cmp_lt_u32 vcc, 31, v0",
-            "s_bcnt1_i32_b32 s4, vcc_hi",
-        ],
-        vec![
-            "[w64] v_cmp_lt_u32 vcc, 31, v0",
-            "s_mov_b32 s4, vcc_hi",
-            "s_mov_b32 s5, vcc_lo",
-            "[w64] s_bcnt1_i32_b64 s6, s[4:5]",
-        ],
-    ] {
-        let f = func(&lines);
-        match structure(&f) {
-            Ok(s) => assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s)),
-            Err(e) => assert!(matches!(
-                e,
-                crate::shader::structure::StructError::CrossLane(_)
-            )),
-        }
+    // a count of one word keeps the console half it came from
+    let f = func(&[
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "s_bcnt1_i32_b32 s4, vcc_hi",
+    ]);
+    let s = structure(&f).unwrap();
+    assert!(crate::shader::structure::cooperative_masks_proved(&f, &s));
+    // swapped words are not a console-ordered 64-bit mask
+    let f = func(&[
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "s_mov_b32 s4, vcc_hi",
+        "s_mov_b32 s5, vcc_lo",
+        "[w64] s_bcnt1_i32_b64 s6, s[4:5]",
+    ]);
+    match structure(&f) {
+        Ok(s) => assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s)),
+        Err(e) => assert!(matches!(
+            e,
+            crate::shader::structure::StructError::CrossLane(_)
+        )),
+    }
+}
+
+/// A wave64 compute kernel that widens its entry EXEC to whole quads, narrows it twice and
+/// counts a mask built from the saved copies.
+pub(super) fn wqm_masked_count(wqm_source: &'static str) -> Vec<&'static str> {
+    vec![
+        "[w64] s_mov_b64 s[56:57], exec",
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        wqm_source,
+        "[w64] v_cmp_gt_u32 s[20:21], 100, v0",
+        "[w64] s_and_saveexec_b64 s[6:7], s[20:21]",
+        "[w64] s_mov_b64 exec, s[6:7]",
+        "[w64] s_and_b64 s[0:1], s[20:21], exec",
+        "[w64] s_and_b64 s[2:3], s[56:57], exec",
+        "[w64] s_and_b64 s[0:1], s[0:1], s[2:3]",
+        "[w64] s_xor_b64 s[0:1], s[0:1], s[2:3]",
+        "[w64] s_bcnt1_i32_b64 s4, s[0:1]",
+    ]
+}
+
+#[test]
+fn cooperative_wave64_masks_keep_their_halves_through_a_wqm_of_the_entry_exec() {
+    let (f, _, s) = cooperative_program(&wqm_masked_count("[w64] s_wqm_b64 exec, exec"));
+    assert!(crate::shader::structure::cooperative_masks_proved(&f, &s));
+    for lanes in [64, 128] {
+        validate(&translate_wave(&f, &s, lanes).unwrap().words);
+    }
+}
+
+#[test]
+fn cooperative_wave64_refuses_a_wqm_of_a_narrowed_mask() {
+    // the emitter copies `s_wqm` lane by lane: a quad member the source leaves out would
+    // stay out of the count
+    let f = func(&wqm_masked_count("[w64] s_wqm_b64 exec, vcc"));
+    if let Ok(s) = structure(&f) {
+        assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s));
     }
 }

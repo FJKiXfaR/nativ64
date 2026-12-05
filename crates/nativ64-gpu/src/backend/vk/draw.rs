@@ -20,6 +20,7 @@
 //! into its first; the viewport and scissor default to the first target's whole area.
 
 use super::bindless::{Bindless, HostBuf, ViewTable};
+use super::feedback::Feedback;
 use super::format::{self, FLAG_RENDER_TARGET};
 use super::gpumem::GpuMemory;
 use super::indirect::{Indirect, Kind};
@@ -47,6 +48,8 @@ pub(super) enum Skip {
     Target(String),
     /// Anything else in the state (topology, vertex buffer, index format, arena).
     State(String),
+    /// The pipeline is being made by the slow compiler thread (not a refusal).
+    Compiling(String),
 }
 
 /// Draws skipped, by reason.
@@ -56,11 +59,12 @@ pub struct DrawSkips {
     pub memory: u64,
     pub target: u64,
     pub state: u64,
+    pub compiling: u64,
 }
 
 impl DrawSkips {
     pub fn total(&self) -> u64 {
-        self.pipeline + self.memory + self.target + self.state
+        self.pipeline + self.memory + self.target + self.state + self.compiling
     }
 }
 
@@ -72,7 +76,7 @@ pub(super) struct ListState {
     pub(super) scissor: Option<Rect>,
     pub(super) blend: Option<[f32; 4]>,
     stencil_ref: u32,
-    index: Option<IndexView>,
+    pub(super) index: Option<IndexView>,
     pub(super) vertex: BTreeMap<u32, VertexView>,
     /// The views `OMSetRenderTargets` bound, read when it was recorded.
     targets: Vec<Option<TargetRecord>>,
@@ -80,6 +84,10 @@ pub(super) struct ListState {
     pub(super) root: RootArgs,
     /// The arguments of the compute root signature (dispatches).
     pub(super) croot: RootArgs,
+    /// The root signatures (graphics, compute) and the view heaps bound, for what a draw or
+    /// dispatch reaches (`twin.rs`).
+    pub(super) signatures: [usize; 2],
+    pub(super) heaps: Vec<super::residency::Heap>,
 }
 
 impl Default for ListState {
@@ -97,6 +105,8 @@ impl Default for ListState {
             depth: None,
             root: RootArgs::default(),
             croot: super::compute::new_args(),
+            signatures: [0; 2],
+            heaps: Vec::new(),
         }
     }
 }
@@ -148,6 +158,13 @@ impl ListState {
                 self.depth = *depth_view;
             }
             _ => {
+                match c {
+                    Command::RootSignature { compute, signature } => {
+                        self.signatures[usize::from(*compute)] = *signature;
+                    }
+                    Command::Heaps(h) => self.heaps = super::residency::heaps_of(h),
+                    _ => {}
+                }
                 self.root.apply(c);
                 self.croot.apply(c);
             }
@@ -171,11 +188,16 @@ pub(super) struct DrawState<'g> {
     gpu: &'g Gpu,
     pub(super) list: ListState,
     pub(super) mem: GpuMemory<'g>,
+    /// Dropped before `bindless`: its slow compile thread may still use the pipeline layouts
+    /// that `Bindless` destroys.
+    pub(super) pipelines: Pipelines<'g>,
     /// `Some(None)`: tried and failed.
     pub(super) bindless: Option<Option<Bindless<'g>>>,
     views: Option<ViewTable<'g>>,
     views_ready: bool,
-    pub(super) pipelines: Pipelines<'g>,
+    /// What the whole-heap shaders sampled (`feedback.rs`); `Some(None)`: tried and failed, or
+    /// not wanted (replay mode).
+    pub(super) feedback: Option<Option<Feedback<'g>>>,
     image_views: HashMap<ViewKey, vk::ImageView>,
     open: Option<Open>,
     /// The submission's root blocks: the buffer and the bytes used.
@@ -187,9 +209,44 @@ pub(super) struct DrawState<'g> {
     quad_indices: HashMap<u32, HostBuf<'g>>,
     /// Index buffers made for one submission (indexed quads), dropped by `end`.
     scratch: Vec<HostBuf<'g>>,
+    /// With `NATIV64_VA_LOG`, the root descriptors of the submission: pipeline, title address,
+    /// device address, bytes imported from there on.
+    pub(super) roots: Vec<(u64, u64, u64, u64)>,
 }
 
 impl<'g> DrawState<'g> {
+    /// After a lost submission, or one the GPU hung on, with `NATIV64_VA_LOG`: the root descriptors it used and the view
+    /// records that name freed memory, for the address the driver reports.
+    pub(super) fn log_lost(&self) {
+        if !super::va_logging() {
+            return;
+        }
+        for &(serial, title, address, reach) in &self.roots {
+            let detail = format!("pipeline={serial} title={title:#x}");
+            super::va_line('?', "root", address, reach as usize, &detail);
+        }
+        let stale = match &self.views {
+            Some(v) => v.stale(&self.mem.device_ranges()),
+            None => Vec::new(),
+        };
+        eprintln!(
+            "nativ64-gpu: lost submission: {} root descriptors, {} stale view records",
+            self.roots.len(),
+            stale.len()
+        );
+        let outside = match &self.views {
+            Some(v) => v.stale(&crate::xmem::chunk_ranges()),
+            None => Vec::new(),
+        };
+        // the records outside the pool's chunks: what a fault past a sparse buffer is near to
+        for (kind, records) in [("stale-view", stale), ("view", outside)] {
+            for (index, address, len, title) in records {
+                let detail = format!("index={index} title={title:#x}");
+                super::va_line('?', kind, address, len as usize, &detail);
+            }
+        }
+    }
+
     pub(super) fn new(gpu: &'g Gpu) -> Self {
         DrawState {
             gpu,
@@ -198,6 +255,7 @@ impl<'g> DrawState<'g> {
             bindless: None,
             views: None,
             views_ready: false,
+            feedback: None,
             pipelines: Pipelines::new(gpu),
             image_views: HashMap::default(),
             open: None,
@@ -206,6 +264,7 @@ impl<'g> DrawState<'g> {
             samplers: SamplerCache::new(gpu),
             quad_indices: HashMap::default(),
             scratch: Vec::new(),
+            roots: Vec::new(),
         }
     }
 
@@ -232,6 +291,7 @@ impl<'g> DrawState<'g> {
         }
         super::profile::stop(super::profile::Phase::Begin, t);
         self.views_ready = false;
+        self.roots.clear();
         self.arena_size = draws * rootblock::STRIDE;
         if let Some((_, used)) = &mut self.arena {
             *used = 0;
@@ -363,11 +423,38 @@ impl<'g> DrawState<'g> {
         self.bindless.as_ref().and_then(Option::as_ref)
     }
 
+    /// The feedback buffer, made at the first call when there is a bindless set (and this is
+    /// not a replay, which sees one frame and has no loop to feed back into) and published in
+    /// the view table. Submits once to clear it: called outside any recording.
+    pub(super) fn feedback(&mut self) -> Option<&Feedback<'g>> {
+        if self.feedback.is_none() {
+            let made = if super::restore::replay_mode() || !super::feedback::lazy_tex() {
+                None
+            } else {
+                self.bindless().map(|b| b.count).and_then(|n| {
+                    Feedback::new(self.gpu, n)
+                        .map_err(|e| log_once(format!("no feedback buffer: {e}")))
+                        .ok()
+                })
+            };
+            if let (Some(f), Some(v)) = (&made, self.views.as_mut()) {
+                v.set_feedback(f.address);
+            }
+            self.feedback = Some(made);
+        }
+        self.feedback.as_ref().and_then(Option::as_ref)
+    }
+
     /// The view table, with the records of the views registered since the last submission.
     pub(super) fn view_table(&mut self) -> Option<u64> {
         if self.views.is_none() {
             match ViewTable::new(self.gpu) {
-                Ok(v) => self.views = Some(v),
+                Ok(mut v) => {
+                    if let Some(Some(f)) = &self.feedback {
+                        v.set_feedback(f.address);
+                    }
+                    self.views = Some(v);
+                }
                 Err(e) => {
                     log_once(format!("no view table: {e}"));
                     return None;
@@ -505,10 +592,20 @@ pub(super) enum ClearValue {
 impl<'g> VkBackend<'g> {
     /// Ends the open rendering instance, if any.
     pub(super) fn end_rendering(&mut self, d: &Device, cb: vk::CommandBuffer) {
+        if self.close_rendering(d, cb) {
+            global_barrier(d, cb);
+        }
+    }
+
+    /// Ends rendering without a barrier when the caller supplies the dependency (the
+    /// indirect sanitizer's first barrier also covers the attachment writes).
+    pub(super) fn close_rendering(&mut self, d: &Device, cb: vk::CommandBuffer) -> bool {
         if self.draw.open.take().is_some() {
             // SAFETY: `cb` is recording inside a rendering instance.
             unsafe { d.cmd_end_rendering(cb) };
-            global_barrier(d, cb);
+            true
+        } else {
+            false
         }
     }
 
@@ -655,7 +752,7 @@ impl<'g> VkBackend<'g> {
         let Some((desc, _)) = (unsafe { crate::d3d12::resource::info_of(res as *mut _) }) else {
             return false;
         };
-        self.image_desc(res) == Some(desc)
+        self.image_desc(res) == Some(desc) && !self.depth_behind(res)
     }
 
     /// Records a `Draw` or `DrawIndexed`.
@@ -679,6 +776,7 @@ impl<'g> VkBackend<'g> {
                     Skip::Memory(w) => (&mut self.stats.draw_skips.memory, w),
                     Skip::Target(w) => (&mut self.stats.draw_skips.target, w),
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
+                    Skip::Compiling(w) => (&mut self.stats.draw_skips.compiling, w),
                 };
                 *n += 1;
                 self.pm.note_skip(&why);
@@ -724,6 +822,9 @@ impl<'g> VkBackend<'g> {
                     Skip::Memory(w) => (&mut self.stats.mesh_skips.memory, w, Count::MeshMemory),
                     Skip::Target(w) => (&mut self.stats.mesh_skips.target, w, Count::MeshTarget),
                     Skip::State(w) => (&mut self.stats.mesh_skips.state, w, Count::MeshState),
+                    Skip::Compiling(w) => {
+                        (&mut self.stats.mesh_skips.compiling, w, Count::MeshState)
+                    }
                 };
                 *n += 1;
                 self.pm.note_skip(&why);
@@ -808,6 +909,11 @@ impl<'g> VkBackend<'g> {
         let set = bl.set;
         let built = match draw.pipelines.get(bl, &mut draw.samplers, pd, rects, over) {
             Outcome::Built(b) => b.clone(),
+            Outcome::Pending(_) => {
+                return skip(Skip::Compiling(
+                    "the pipeline is still being compiled".into(),
+                ));
+            }
             Outcome::Failed(w) => return skip(Skip::Pipeline(w.clone())),
         };
         let layout = built.layouts.layout;
@@ -929,15 +1035,20 @@ impl<'g> VkBackend<'g> {
         let mem = &mut self.draw.mem;
         let windows = mem.windows();
         let list = &self.draw.list;
+        let roots = &mut self.draw.roots;
         let block = rootblock::fill(
             &built.rows,
             &list.root,
             view_table,
             &built.code,
             windows,
-            &mut |a| {
-                let m = mem.translate(a, 1)?;
-                Some((m.address, mem.reach(a)))
+            &mut |a, span| {
+                let m = mem.translate_span(a, span)?;
+                let reach = mem.reach(a);
+                if super::va_logging() {
+                    roots.push((pd.serial, a, m.address, reach));
+                }
+                Some((m.address, reach))
             },
         )
         .map_err(|e| match e {
@@ -1007,7 +1118,7 @@ impl<'g> VkBackend<'g> {
                     return skip(Skip::State(format!(
                         "topology {} for this pipeline",
                         list.topology
-                    )))
+                    )));
                 }
             }
         };
@@ -1043,6 +1154,7 @@ impl<'g> VkBackend<'g> {
                     if q == 0 {
                         return Ok(());
                     }
+                    super::capture::note(iv.address + first * size, n * size);
                     // SAFETY: the whole index view translated above, so its pages are
                     // committed and readable; the range is inside it.
                     let raw = unsafe {
@@ -1090,6 +1202,7 @@ impl<'g> VkBackend<'g> {
         if self.skipped_by_filter() {
             return Ok(());
         }
+        self.twins_for_shaders(d, cb, pd, true, depth_view.map(|v| v.resource));
 
         // Rendering.
         let want = Open {
@@ -1361,6 +1474,18 @@ pub(super) mod tests {
         input: Option<u32>,
         depth: bool,
     ) -> Vec<u8> {
+        // test LESS against D32_FLOAT
+        stream_depth(vs, ps, input, depth.then_some((2, 40)))
+    }
+
+    /// As [`stream`], `depth` being the comparison function (`D3D12_COMPARISON_FUNC`) and the
+    /// format of the depth target.
+    pub(in crate::backend::vk) fn stream_depth(
+        vs: &[u8],
+        ps: &[u8],
+        input: Option<u32>,
+        depth: Option<(u32, u32)>,
+    ) -> Vec<u8> {
         let mut s = Vec::new();
         let mut sub = |kind: u32, len: usize| {
             let at = s.len();
@@ -1383,10 +1508,10 @@ pub(super) mod tests {
         puts.push((at + 8, 1u32.to_le_bytes().to_vec())); // cull none
         puts.push((at + 28, 1u32.to_le_bytes().to_vec())); // depth clip
         let at = sub(11, 56);
-        if depth {
+        if let Some((func, _)) = depth {
             puts.push((at + 4, 1u32.to_le_bytes().to_vec())); // test on
             puts.push((at + 8, 1u32.to_le_bytes().to_vec())); // write all
-            puts.push((at + 12, 2u32.to_le_bytes().to_vec())); // LESS
+            puts.push((at + 12, func.to_le_bytes().to_vec()));
         }
         if let Some(format) = input {
             let el: &'static mut [u8; 32] = Box::leak(Box::new([0u8; 32]));
@@ -1401,9 +1526,9 @@ pub(super) mod tests {
         let at = sub(15, 40);
         puts.push((at + 4, 28u32.to_le_bytes().to_vec()));
         puts.push((at + 36, 1u32.to_le_bytes().to_vec()));
-        if depth {
+        if let Some((_, format)) = depth {
             let at = sub(16, 8);
-            puts.push((at + 4, 40u32.to_le_bytes().to_vec())); // D32_FLOAT
+            puts.push((at + 4, format.to_le_bytes().to_vec()));
         }
         for (at, b) in puts {
             s[at..at + b.len()].copy_from_slice(&b);
@@ -1425,6 +1550,23 @@ pub(super) mod tests {
     ) -> usize {
         let (vs, ps): (&'static [u8], &'static [u8]) = (Vec::leak(vs), Vec::leak(ps));
         let s = Vec::leak(stream(vs, ps, input, depth));
+        let desc = [s.len(), s.as_ptr() as usize];
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a valid stream and out pointer.
+        let hr = unsafe { create_stream(std::ptr::null_mut(), &desc, &PIPELINE_IIDS[0], &mut out) };
+        assert_eq!(hr, 0);
+        out as usize
+    }
+
+    /// As [`pipeline`], testing `func` against a depth target of DXGI `format`.
+    pub(in crate::backend::vk) fn pipeline_depth(
+        vs: Vec<u8>,
+        ps: Vec<u8>,
+        func: u32,
+        format: u32,
+    ) -> usize {
+        let (vs, ps): (&'static [u8], &'static [u8]) = (Vec::leak(vs), Vec::leak(ps));
+        let s = Vec::leak(stream_depth(vs, ps, None, Some((func, format))));
         let desc = [s.len(), s.as_ptr() as usize];
         let mut out = std::ptr::null_mut();
         // SAFETY: a valid stream and out pointer.
@@ -1824,6 +1966,33 @@ pub(super) mod tests {
         for (x, y) in [(0, 0), (15, 0), (0, 7), (15, 7), (8, 4), (3, 6), (12, 1)] {
             assert_eq!(pixel(&r, x, y), [255, 0, 0, 255], "({x}, {y})");
         }
+    }
+
+    /// With every compile deferred, the first draw is skipped (counted as compiling) rather
+    /// than waited for, and the same draw lands once the compile thread is done.
+    #[test]
+    fn a_draw_is_skipped_while_its_pipeline_compiles_then_lands() {
+        use super::super::pipeline::TEST_ASYNC_WORDS;
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        TEST_ASYNC_WORDS.with(|c| c.set(0));
+        let mut b = VkBackend::new(&g);
+        TEST_ASYNC_WORDS.with(|c| c.set(usize::MAX));
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let verts = title_memory(&floats(&QUAD));
+        let list = quad_list(quad_pipeline(), handle, verts, 19);
+        let mut list = list;
+        list.push(draw(4));
+        let start = std::time::Instant::now();
+        while b.stats.drawn == 0 {
+            assert!(start.elapsed().as_secs() < 60, "never built: {:?}", b.stats);
+            b.execute(&[list.clone()]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(b.draw.pipelines.pending(), 0);
+        let r = b.read_back(target).unwrap();
+        assert_eq!(pixel(&r, 8, 4), [255, 0, 0, 255]);
     }
 
     #[test]

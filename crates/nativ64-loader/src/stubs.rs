@@ -6,14 +6,44 @@ use std::sync::Mutex;
 const STUB_SIZE: usize = 32;
 
 /// Names of every trapped import in the process, indexed by the number the stub passes.
-static TRAPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Each carries whether its page was built to continue after the trap (see [`continue_after_trap`]).
+static TRAPPED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
-extern "win64" fn trap_handler(index: u32) -> ! {
-    let name = match TRAPPED.try_lock() {
+/// Imports already reported under `NATIV64_TRAP_CONTINUE`.
+static REPORTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether a call to an unresolved import returns 0 (after reporting it once) instead of
+/// aborting: `NATIV64_TRAP_CONTINUE` set and not `0`. A discovery aid, to list the imports a run
+/// reaches without stopping at the first; the title then runs on wrong results.
+fn continue_after_trap() -> bool {
+    std::env::var_os("NATIV64_TRAP_CONTINUE").is_some_and(|v| v != "0")
+}
+
+/// The stub's target. It is jumped to with the import's number in `ecx`, so it returns to the
+/// import's caller when it returns.
+extern "win64" fn trap_handler(index: u32) -> u64 {
+    let (name, cont) = match TRAPPED.try_lock() {
         Ok(g) => g.get(index as usize).cloned(),
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().get(index as usize).cloned(),
         Err(_) => None,
-    };
+    }
+    .map_or((None, false), |(n, c)| (Some(n), c));
+    if cont {
+        let first = match REPORTED.try_lock() {
+            Ok(mut r) if !r.contains(&index) => {
+                r.push(index);
+                true
+            }
+            _ => false,
+        };
+        if first {
+            eprintln!(
+                "nativ64: unimplemented import {} (returning 0)",
+                name.as_deref().unwrap_or("<unknown>")
+            );
+        }
+        return 0;
+    }
     eprintln!(
         "nativ64: unimplemented import {}",
         name.as_deref().unwrap_or("<unknown>")
@@ -33,14 +63,21 @@ unsafe impl Send for StubPage {}
 unsafe impl Sync for StubPage {}
 
 impl StubPage {
-    /// Builds one stub per name; `addr(i)` gives the address of stub `i`.
+    /// Builds one stub per name; `addr(i)` gives the address of stub `i`. A call to a stub
+    /// returns 0 instead of aborting when [`continue_after_trap`] says so.
     pub fn new(names: &[String]) -> Result<Self, LoadError> {
+        Self::with_continue(names, continue_after_trap())
+    }
+
+    /// [`StubPage::new`] with the continue-after-trap choice given instead of read from the
+    /// environment.
+    pub fn with_continue(names: &[String], cont: bool) -> Result<Self, LoadError> {
         let count = names.len();
         let len = (count.max(1) * STUB_SIZE).div_ceil(4096) * 4096;
         let first = {
             let mut t = TRAPPED.lock().unwrap_or_else(|p| p.into_inner());
             let first = t.len();
-            t.extend(names.iter().cloned());
+            t.extend(names.iter().map(|n| (n.clone(), cont)));
             first
         };
         let base = unsafe {
@@ -371,5 +408,15 @@ mod tests {
             unsafe { std::mem::transmute(page.addr(1) as usize) };
         assert_eq!(g(1.0, 2.0, 3.0, 4.0), 1.0 + 4.0 + 9.0 + 16.0);
         assert!(trace_calls() >= before + 2);
+    }
+
+    #[test]
+    fn trap_continue_returns_zero_to_the_caller() {
+        let page = StubPage::with_continue(&["t!missing".into()], true).unwrap();
+        let f: extern "win64" fn(u64, u64) -> u64 =
+            unsafe { std::mem::transmute(page.addr(0) as usize) };
+        assert_eq!(f(7, 8), 0);
+        assert_eq!(f(7, 8), 0, "a second call is silent and still returns");
+        assert!(REPORTED.lock().unwrap().len() == 1);
     }
 }

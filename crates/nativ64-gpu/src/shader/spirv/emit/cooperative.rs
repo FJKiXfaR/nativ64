@@ -3,6 +3,7 @@
 //! dormant until their turn, so every exchange barrier has workgroup-uniform control flow.
 //! Multi-wave callers exclude all memory writes and LDS accesses. Their console barriers
 //! carry no communication and are removed; the mesh epilogue still synchronizes outputs.
+//! Converged direct reductions also reuse the source exchange, with one base per wave.
 
 use spirv::{BuiltIn, Op, StorageClass};
 
@@ -10,6 +11,54 @@ use super::{bad, Backend, IBin, ICmp, Scan, Tr, WaveOp, R};
 use crate::shader::io::StageIo;
 
 impl Tr<'_> {
+    /// Evaluate exactly the original scalar expression on the exchanged leaves.
+    /// No algebraic identity or reassociation is used, including for signed zero.
+    pub(super) fn exchange_ordered(
+        &mut self,
+        op: WaveOp,
+        tree: &crate::shader::structure::OrderedReduction,
+        x: u32,
+    ) -> R<u32> {
+        use crate::shader::structure::OrderedNode;
+        if self.group_lanes()? % 64 != 0 {
+            return bad("an ordered reduction needs complete console waves");
+        }
+        let index = self.console_index();
+        let (array, ptr) = self.cooperative_sources(x, index)?;
+        let base = if self.s.cooperative {
+            self.selected_base()
+        } else {
+            let mask = self.g.k(!63);
+            self.g.ibin(IBin::And, index, mask)
+        };
+        let mut values = Vec::with_capacity(tree.nodes.len());
+        for node in &tree.nodes {
+            let value = match *node {
+                OrderedNode::Lane(lane) => {
+                    let lane = self.g.k(u32::from(lane));
+                    let target = self.g.ibin(IBin::Add, base, lane);
+                    let at = self.g.op(Op::AccessChain, ptr, &[array, target]);
+                    let tu = self.g.t_u32();
+                    self.g.load(tu, at)
+                }
+                OrderedNode::Constant(c) => self.g.k(c),
+                OrderedNode::Apply(a, b) => match op {
+                    WaveOp::FAdd => self.g.precise(super::FBin::Add, values[a], values[b]),
+                    WaveOp::FMin | WaveOp::FMax => super::alu::float_minmax(
+                        &mut self.g,
+                        values[a],
+                        values[b],
+                        op == WaveOp::FMax,
+                    ),
+                    _ => return bad("an ordered reduction with an unproved operation"),
+                },
+            };
+            values.push(value);
+        }
+        self.exchange_barrier();
+        Ok(values[tree.root])
+    }
+
     pub(super) fn group_lanes(&self) -> R<u32> {
         match self.stage.as_ref().map(|s| s.io()) {
             Some(StageIo::Compute(c)) => Ok(c.group.iter().product()),
@@ -22,6 +71,35 @@ impl Tr<'_> {
     }
 
     pub(super) fn console_index(&mut self) -> u32 {
+        if self
+            .s
+            .masks
+            .lanes
+            .values()
+            .any(|u| *u == super::LaneUse::Rank)
+        {
+            // A permutation of physical workgroup invocations: every logical wave is a
+            // full subgroup, with logical thread IDs derived from exactly the same index.
+            let tu = self.g.t_u32();
+            let var = match self.subgroup_number {
+                Some(v) => v,
+                None => {
+                    let ptr = self.g.t_ptr(StorageClass::Input, tu);
+                    let v = self.g.m.global_var(ptr, StorageClass::Input, None);
+                    self.g
+                        .m
+                        .decorate(v, spirv::Decoration::BuiltIn, &[BuiltIn::SubgroupId as u32]);
+                    self.extra_iface.push(v);
+                    self.subgroup_number = Some(v);
+                    v
+                }
+            };
+            let wave = self.g.load(tu, var);
+            let shift = self.g.k(if self.f.wave32 { 5 } else { 6 });
+            let base = self.g.ibin(IBin::Shl, wave, shift);
+            let lane = self.subgroup_id();
+            return self.g.ibin(IBin::Add, base, lane);
+        }
         let tu = self.g.t_u32();
         if self.stage.is_some() {
             self.load_builtin(BuiltIn::LocalInvocationIndex, tu)
@@ -73,12 +151,20 @@ impl Tr<'_> {
         self.exchange_swizzle(x, index, target, None)
     }
 
-    /// Collect every selected source before any reader proceeds. Keep the final barrier:
-    /// the next instruction, or the next wave, reuses this bounded array.
-    pub(super) fn cooperative_group(&mut self, op: WaveOp, scan: Scan, x: u32) -> R<u32> {
+    /// Collect each console wave's sources in converged workgroup flow, or just the
+    /// scheduler's selected wave. Retire readers before reusing the bounded array.
+    pub(super) fn exchange_group(&mut self, op: WaveOp, scan: Scan, x: u32) -> R<u32> {
+        if self.group_lanes()? % 64 != 0 {
+            return bad("a reduction or scan needs complete console waves");
+        }
         let index = self.console_index();
         let (array, ptr) = self.cooperative_sources(x, index)?;
-        let base = self.selected_base();
+        let base = if self.s.cooperative {
+            self.selected_base()
+        } else {
+            let mask = self.g.k(!63);
+            self.g.ibin(IBin::And, index, mask)
+        };
         let count = self.g.k(self.group_lanes()?);
         let mask = self.g.k(63);
         let lane = self.g.ibin(IBin::And, index, mask);

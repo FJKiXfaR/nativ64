@@ -51,8 +51,12 @@ use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// A built pipeline and what a draw needs to know about it.
 #[derive(Clone)]
@@ -86,6 +90,9 @@ pub struct Built {
 
 pub enum Outcome {
     Built(Built),
+    /// A big compute module the slow compiler is making (its `pipeline` is null until then);
+    /// its dispatches are skipped, never waited for.
+    Pending(Built),
     Failed(String),
 }
 
@@ -137,6 +144,310 @@ fn import_code<'g>(gpu: &'g Gpu, store: &mut Vec<CodeHost<'g>>, bytes: &[u8]) ->
     }
 }
 
+/// What `build` makes: a pipeline, or a compute module that is too big to compile on the
+/// calling thread (the `Built` without its pipeline, the module and the required subgroup size).
+enum Made {
+    Ready(Built),
+    Deferred(Built, Work),
+}
+
+/// What the slow compiler makes the pipeline of.
+enum Work {
+    Compute {
+        words: Vec<u32>,
+        required: u32,
+        full: bool,
+    },
+    Graphics(Box<Gfx>),
+}
+
+/// A pipeline's key: its serial, whether it is the rectangle-list variant (it has a geometry
+/// stage), the replaced target formats and the subgroup size the stages are translated for.
+type Key = (u64, bool, Vec<u32>, u32);
+
+/// A compute module for the slow compiler.
+struct Slow {
+    key: Key,
+    work: Work,
+    layout: vk::PipelineLayout,
+    device: ash::Device,
+    cache: vk::PipelineCache,
+}
+
+/// The slow compiler's answer: the pipeline or the refusal, and the time it took.
+struct Done {
+    key: Key,
+    made: Result<vk::Pipeline, String>,
+    ms: u128,
+    /// Words of the module(s) and the process's resident memory growth while it compiled
+    /// (KiB; other compiles in flight share it).
+    words: usize,
+    grown: i64,
+}
+
+/// The process's `VmRSS` in KiB (zero where unreadable).
+fn resident_kib() -> i64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<i64>().ok())
+        .map_or(0, |pages| pages * 4)
+}
+
+/// What the compile threads of a lane share: the queue (smallest module first) and the signal.
+struct Queue {
+    jobs: Mutex<(Vec<Slow>, bool)>,
+    wake: Condvar,
+}
+
+/// Words and jobs waiting in every queue (not yet taken by a compile thread), for the memory
+/// line.
+static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// `(jobs, words)` waiting for a compile thread.
+pub fn queued() -> (usize, usize) {
+    (
+        QUEUED[0].load(Ordering::Relaxed),
+        QUEUED[1].load(Ordering::Relaxed),
+    )
+}
+
+/// The threads that make the pipelines, the smallest module first: a 2M-word one takes RADV
+/// over ten minutes, and the many of a few hundred thousand words queued behind it would
+/// have their draws skipped all that time.
+struct Worker {
+    queue: Arc<Queue>,
+    done: Receiver<Done>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn(count: usize) -> Option<Worker> {
+        let queue = Arc::new(Queue {
+            jobs: Mutex::new((Vec::new(), false)),
+            wake: Condvar::new(),
+        });
+        let (sent, done) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for n in 0..count.max(1) {
+            let (queue, sent, halt) = (queue.clone(), sent.clone(), stop.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("nativ64-compile-{n}"))
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    nativ64::handles::unpin_current_thread();
+                    // SAFETY: the calling thread's own priority; a refusal leaves it as it was.
+                    unsafe {
+                        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                        libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+                    }
+                    loop {
+                        let job = {
+                            let mut g = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                // the owner is leaving: queued jobs are dropped, only those
+                                // in flight end
+                                if g.1 || halt.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let at = (0..g.0.len()).min_by_key(|&i| g.0[i].work.size());
+                                if let Some(at) = at {
+                                    let job = g.0.swap_remove(at);
+                                    QUEUED[0].fetch_sub(1, Ordering::Relaxed);
+                                    QUEUED[1].fetch_sub(job.work.size(), Ordering::Relaxed);
+                                    break job;
+                                }
+                                g = queue.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let permit = CompileBudget::acquire(job.work.size());
+                        // the owner left while this thread waited for the budget
+                        if halt.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let t0 = Instant::now();
+                        let rss = resident_kib();
+                        let made = compile_slow(&job);
+                        let grown = resident_kib() - rss;
+                        drop(permit);
+                        let ms = t0.elapsed().as_millis();
+                        let _ = sent.send(Done {
+                            key: job.key,
+                            made,
+                            ms,
+                            words: job.work.size(),
+                            grown,
+                        });
+                    }
+                })
+                .ok();
+            threads.extend(thread);
+        }
+        if threads.is_empty() {
+            return None;
+        }
+        Some(Worker {
+            queue,
+            done,
+            stop,
+            threads,
+        })
+    }
+
+    /// Queues a job; false when no thread is left to take it.
+    fn send(&self, job: Slow) -> bool {
+        let mut g = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let words = job.work.size();
+        if g.1 {
+            return false;
+        }
+        QUEUED[0].fetch_add(1, Ordering::Relaxed);
+        QUEUED[1].fetch_add(words, Ordering::Relaxed);
+        g.0.push(job);
+        self.queue.wake.notify_one();
+        true
+    }
+}
+
+/// The most threads a prefetch batch may compile on (`NATIV64_PREFETCH_THREADS`, default 2): each
+/// driver compile holds hundreds of MB of host memory, and a batch of the world's first frames
+/// on all cores took the process past its RAM budget.
+fn prefetch_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_PREFETCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(2, |n| n.max(1))
+    })
+}
+
+impl Work {
+    /// The module's size in words (graphics: all stages).
+    fn size(&self) -> usize {
+        match self {
+            Work::Compute { words, .. } => words.len(),
+            Work::Graphics(g) => {
+                g.vs.len()
+                    + g.ps.as_ref().map_or(0, Vec::len)
+                    + g.gs.as_ref().map_or(0, Vec::len)
+                    + g.task.as_ref().map_or(0, Vec::len)
+            }
+        }
+    }
+}
+
+/// Words of modules the driver may compile at the same time, over every compile thread
+/// (`NATIV64_COMPILE_WORDS`): the driver's compiler holds many times a module's size in host
+/// memory, and the world's first frames queue hundreds of large modules that, on all the
+/// threads at once, took the process past its RAM budget. A module bigger than the budget
+/// runs alone. Permits are granted in arrival order, so a big module waiting for the others
+/// to end is not overtaken by a stream of small ones.
+struct CompileBudget {
+    /// Words in flight.
+    inflight: usize,
+    /// The next ticket to hand out and the one served next.
+    next: u64,
+    serving: u64,
+}
+
+struct Permit(usize);
+
+impl CompileBudget {
+    fn state() -> &'static (Mutex<CompileBudget>, Condvar) {
+        static S: std::sync::OnceLock<(Mutex<CompileBudget>, Condvar)> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            let budget = CompileBudget {
+                inflight: 0,
+                next: 0,
+                serving: 0,
+            };
+            (Mutex::new(budget), Condvar::new())
+        })
+    }
+
+    fn limit() -> usize {
+        static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *L.get_or_init(|| {
+            std::env::var("NATIV64_COMPILE_WORDS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(512 * 1024)
+        })
+    }
+
+    /// Whether `words` more may start now, `inflight` being in flight (always when none is).
+    fn fits(inflight: usize, words: usize, limit: usize) -> bool {
+        inflight == 0 || inflight.saturating_add(words) <= limit
+    }
+
+    fn acquire(words: usize) -> Permit {
+        let (lock, wake) = Self::state();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = g.next;
+        g.next += 1;
+        while g.serving != ticket || !Self::fits(g.inflight, words, Self::limit()) {
+            g = wake.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.serving += 1;
+        g.inflight += words;
+        // the next ticket may fit too
+        wake.notify_all();
+        Permit(words)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let (lock, wake) = CompileBudget::state();
+        lock.lock().unwrap_or_else(|e| e.into_inner()).inflight -= self.0;
+        wake.notify_all();
+    }
+}
+
+/// The driver's compile of a deferred compute module (the worker thread).
+fn compile_slow(job: &Slow) -> Result<vk::Pipeline, String> {
+    let d = &job.device;
+    let (words, required, full) = match &job.work {
+        Work::Graphics(g) => return compile_graphics(g, d, job.cache),
+        Work::Compute {
+            words,
+            required,
+            full,
+        } => (words, *required, *full),
+    };
+    // SAFETY: the module is destroyed before returning; the pipeline goes to its owner. The
+    // device outlives the worker (`Pipelines` joins it before its own drop ends).
+    unsafe {
+        let module = d
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+            .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
+        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(required);
+        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        if full {
+            stage_info =
+                stage_info.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        }
+        if required != 0 {
+            stage_info = stage_info.push_next(&mut size);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage_info)
+            .layout(job.layout);
+        let made = d.create_compute_pipelines(job.cache, &[info], None);
+        d.destroy_shader_module(module, None);
+        match made {
+            Ok(p) => Ok(p[0]),
+            Err((_, e)) => Err(format!("vkCreateComputePipelines: {e}")),
+        }
+    }
+}
+
 pub struct Pipelines<'g> {
     gpu: &'g Gpu,
     /// Host memory the stages' code buffers are imported from; kept for the pipelines'
@@ -145,6 +456,13 @@ pub struct Pipelines<'g> {
     /// By serial, whether the pipeline is the rectangle-list variant (it has a geometry stage),
     /// the replaced target formats and the subgroup size the stages are translated for.
     map: HashMap<(u64, bool, Vec<u32>, u32), Outcome>,
+    /// Made on first use: one for the modules up to `GIANT_WORDS`, one for those above, so
+    /// that a module the driver takes ten minutes for holds back none of the others.
+    worker: [Option<Worker>; 2],
+    /// A compute module above this many words is made by the worker.
+    async_words: usize,
+    /// Milliseconds the replay thread has waited for the slow compiler so far.
+    waited: u128,
 }
 
 /// How pipelines were obtained in this process: cache hits from `self.map`, new builds, and of
@@ -192,6 +510,127 @@ impl<'g> Pipelines<'g> {
             gpu,
             code: Vec::new(),
             map: HashMap::default(),
+            worker: [None, None],
+            async_words: async_words(),
+            waited: 0,
+        }
+    }
+
+    /// Takes in what the slow compiler finished: a pending outcome becomes built (or failed).
+    fn drain(&mut self) {
+        loop {
+            let done = self
+                .worker
+                .iter()
+                .flatten()
+                .find_map(|w| w.done.try_recv().ok());
+            let Some(done) = done else { return };
+            let serial = done.key.0;
+            if done.ms >= 1000 || done.words >= ASYNC_WORDS {
+                eprintln!(
+                    "nativ64-gpu: slow pipeline {serial} compiled in {} ms ({} words, resident {:+} MiB)",
+                    done.ms,
+                    done.words,
+                    done.grown >> 10
+                );
+            }
+            let Some(slot) = self.map.get_mut(&done.key) else {
+                continue;
+            };
+            let Outcome::Pending(b) = slot else { continue };
+            *slot = match done.made {
+                Ok(pipeline) => {
+                    self.gpu.pipeline_added();
+                    Outcome::Built(Built {
+                        pipeline,
+                        ..b.clone()
+                    })
+                }
+                Err(why) => {
+                    log_once(format!("pipeline {serial} is not replayed: {why}"));
+                    Outcome::Failed(why)
+                }
+            };
+        }
+    }
+
+    /// Waits, within `wait_ms` and the run's total, for a pipeline the slow compiler has.
+    fn wait_for(&mut self, key: &Key) {
+        let each = u128::from(wait_ms());
+        if each == 0 || !matches!(self.map.get(key), Some(Outcome::Pending(_))) {
+            return;
+        }
+        let _busy = nativ64::stall::busy();
+        let t0 = Instant::now();
+        while matches!(self.map.get(key), Some(Outcome::Pending(_)))
+            && t0.elapsed().as_millis() < each
+            && self.waited + t0.elapsed().as_millis() < TOTAL_WAIT_MS
+        {
+            std::thread::sleep(Duration::from_millis(2));
+            self.drain();
+        }
+        self.waited += t0.elapsed().as_millis();
+    }
+
+    /// Imports the code blobs a `Built`'s stages read through `s_getpc` and fills its `code`
+    /// slots; a blob the device cannot import leaves its slot 0 (the stage's reads are bounded).
+    fn import_codes(&mut self, mut b: Built) -> Built {
+        for (slot, bytes) in std::mem::take(&mut b.code_needs) {
+            if let Some(addr) = import_code(self.gpu, &mut self.code, &bytes) {
+                b.code[usize::from(slot)] = addr;
+            }
+        }
+        b
+    }
+
+    /// The outcome of a build; a deferred compute module goes to the worker.
+    fn settle(
+        &mut self,
+        key: &Key,
+        pd: &PipelineData,
+        rect: bool,
+        made: Result<Made, String>,
+    ) -> Outcome {
+        match made {
+            Ok(Made::Ready(b)) => outcome(pd, rect, Ok(self.import_codes(b))),
+            Ok(Made::Deferred(b, work)) => {
+                let b = self.import_codes(b);
+                let n = work.size();
+                let lane = usize::from(n > GIANT_WORDS);
+                if self.worker[lane].is_none() {
+                    // the giants get a thread of their own; the rest share the spare cores
+                    let threads = if lane == 1 {
+                        1
+                    } else {
+                        parallel::workers().min(4)
+                    };
+                    self.worker[lane] = Worker::spawn(threads);
+                }
+                let job = Slow {
+                    key: key.clone(),
+                    work,
+                    layout: b.layouts.layout,
+                    device: self.gpu.device.clone(),
+                    cache: self.gpu.pipeline_cache(),
+                };
+                let sent = self.worker[lane].as_ref().is_some_and(|w| w.send(job));
+                if sent {
+                    if n >= ASYNC_WORDS {
+                        eprintln!(
+                            "nativ64-gpu: slow pipeline {} sent to its own thread ({n} words)",
+                            pd.serial
+                        );
+                    }
+                    Outcome::Pending(b)
+                } else {
+                    outcome(
+                        pd,
+                        rect,
+                        Err("the slow compile thread is not running".into()),
+                    )
+                }
+            }
+            Err(why) => outcome(pd, rect, Err(why)),
         }
     }
 
@@ -223,6 +662,7 @@ impl<'g> Pipelines<'g> {
         formats: &[u32],
     ) -> &Outcome {
         let gpu = self.gpu;
+        self.drain();
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
         if self.map.contains_key(&key) {
             STATS.lock().unwrap_or_else(|e| e.into_inner()).hits += 1;
@@ -236,6 +676,7 @@ impl<'g> Pipelines<'g> {
                 pd,
                 rect,
                 injected: injected(pd.serial),
+                async_words: self.async_words,
             };
             let built = compile(gpu, &layouts_of(&shared), &job, formats);
             let built_in = t0.elapsed();
@@ -257,29 +698,11 @@ impl<'g> Pipelines<'g> {
             }
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
-            let built = built.map(|mut b| {
-                for (slot, bytes) in std::mem::take(&mut b.code_needs) {
-                    if let Some(addr) = import_code(gpu, &mut self.code, &bytes) {
-                        b.code[usize::from(slot)] = addr;
-                    }
-                }
-                b
-            });
-            let reads_code = match &built {
-                Ok(b) => u64::from(b.code.iter().any(|&a| a != 0)),
-                Err(_) => 0,
-            };
-            stats_add(1, reads_code);
-            if let Some(dir) = Self::pipeline_library() {
-                super::pdump::dump(&dir, pd, rect, formats);
-            }
-            let outcome = outcome(pd, rect, built);
-            if let Outcome::Failed(why) = &outcome {
-                super::status::event("skipped", &format!("{}: {why}", pd.serial));
-            }
-            self.map.insert(key.clone(), outcome);
+            let o = self.settle(&key, pd, rect, built);
+            self.map.insert(key.clone(), o);
+            self.wait_for(&key);
         }
-        self.map.get(&key).expect("just inserted")
+        &self.map[&key]
     }
 
     /// Builds together, on several threads, those of `wanted` (pipeline, rectangle variant;
@@ -293,6 +716,8 @@ impl<'g> Pipelines<'g> {
         wanted: &[(&PipelineData, bool)],
     ) {
         let gpu = self.gpu;
+        self.drain();
+        let async_words = self.async_words;
         let key = |pd: &PipelineData, rect| (pd.serial, rect, Vec::new(), gpu.subgroups.size);
         let mut seen = HashSet::default();
         let jobs: Vec<Job> = wanted
@@ -304,6 +729,7 @@ impl<'g> Pipelines<'g> {
                 pd,
                 rect,
                 injected: injected(pd.serial),
+                async_words,
             })
             .collect();
         if jobs.is_empty() {
@@ -317,7 +743,7 @@ impl<'g> Pipelines<'g> {
         let workers = if trace::enabled() {
             1
         } else {
-            parallel::workers()
+            parallel::workers().min(prefetch_cap())
         };
         let shared = Mutex::new((bindless, samplers));
         let layouts = layouts_of(&shared);
@@ -341,22 +767,9 @@ impl<'g> Pipelines<'g> {
         }
         let mut code_reading = 0u64;
         for (job, built) in jobs.iter().zip(built) {
-            let built = built.map(|mut b| {
-                for (slot, bytes) in std::mem::take(&mut b.code_needs) {
-                    if let Some(addr) = import_code(gpu, &mut self.code, &bytes) {
-                        b.code[usize::from(slot)] = addr;
-                    }
-                }
-                b
-            });
-            if let Ok(b) = &built {
-                code_reading += u64::from(b.code.iter().any(|&a| a != 0));
-            }
-            if let Some(dir) = Self::pipeline_library() {
-                super::pdump::dump(&dir, job.pd, job.rect, &[]);
-            }
-            self.map
-                .insert(key(job.pd, job.rect), outcome(job.pd, job.rect, built));
+            let k = key(job.pd, job.rect);
+            let o = self.settle(&k, job.pd, job.rect, built);
+            self.map.insert(k, o);
         }
         stats_add(jobs.len() as u64, code_reading);
     }
@@ -369,10 +782,31 @@ impl<'g> Pipelines<'g> {
             .filter(|o| matches!(o, Outcome::Built(_)))
             .count()
     }
+
+    /// How many pipelines the slow compiler has not finished (tests).
+    #[cfg(test)]
+    pub fn pending(&self) -> usize {
+        self.map
+            .values()
+            .filter(|o| matches!(o, Outcome::Pending(_)))
+            .count()
+    }
 }
 
 impl Drop for Pipelines<'_> {
     fn drop(&mut self) {
+        // queued jobs are dropped, the one in flight ends, and what it made is ours to destroy
+        for w in self.worker.iter_mut().flatten() {
+            w.stop.store(true, Ordering::Release);
+            w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+            w.queue.wake.notify_all();
+        }
+        for w in self.worker.iter_mut().flatten() {
+            for t in w.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
+        self.drain();
         for o in self.map.values() {
             if let Outcome::Built(b) = o {
                 // SAFETY: built by us; the queue is idle when the backend drops.
@@ -386,6 +820,8 @@ impl Drop for Pipelines<'_> {
 struct Job<'a> {
     pd: &'a PipelineData,
     rect: bool,
+    /// A compute module above this many words is deferred to the slow compiler.
+    async_words: usize,
     /// Taken on the replay thread: the tests' injected modules are its own.
     injected: Option<Injected>,
 }
@@ -409,7 +845,7 @@ fn compile(
     layouts: &LayoutsOf<'_>,
     job: &Job<'_>,
     formats: &[u32],
-) -> Result<Built, String> {
+) -> Result<Made, String> {
     let t0 = Instant::now();
     trace::begin(job.pd, job.rect, formats);
     let built = build(
@@ -419,6 +855,7 @@ fn compile(
         job.rect,
         formats,
         job.injected.as_ref(),
+        job.async_words,
     );
     trace::end(job.pd, t0.elapsed());
     built
@@ -455,7 +892,7 @@ mod trace {
     use crate::shader::fnv1a64;
     use std::fmt::Write as _;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     pub fn enabled() -> bool {
         dir().is_some()
@@ -480,10 +917,35 @@ mod trace {
         };
     }
 
+    /// What `CLOCK` holds: when the build began, when its modules reached the driver, their
+    /// size in words, and the resident memory it began with (KiB).
+    type Clock = (Instant, Option<Instant>, usize, u64);
+
+    thread_local! {
+        /// The pipeline being built on this thread: when it began, when its modules were
+        /// handed to the driver, their size in words, and the resident memory it began with.
+        static CLOCK: std::cell::Cell<Option<Clock>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The process's `VmRSS` and `VmHWM` in KiB (zero where unreadable).
+    fn memory() -> (u64, u64) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap_or(0)
+        };
+        (field("VmRSS:"), field("VmHWM:"))
+    }
+
     pub fn begin(pd: &PipelineData, rect: bool, formats: &[u32]) {
         if dir().is_none() {
             return;
         }
+        CLOCK.with(|c| c.set(Some((Instant::now(), None, 0, memory().0))));
         let mut line = format!("pipeline {} rect {rect} formats {formats:?}", pd.serial);
         for s in &pd.stages {
             let _ = write!(line, " {} {:016x}", s.name, fnv1a64(&s.bytes));
@@ -495,6 +957,12 @@ mod trace {
     /// Writes the modules about to be handed to the driver.
     pub fn driver(pd: &PipelineData, modules: &[(&str, &[u32])]) {
         let Some(dir) = dir() else { return };
+        let words_total: usize = modules.iter().map(|(_, w)| w.len()).sum();
+        CLOCK.with(|c| {
+            if let Some((t0, _, _, rss)) = c.get() {
+                c.set(Some((t0, Some(Instant::now()), words_total, rss)));
+            }
+        });
         for (what, words) in modules {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = std::fs::write(dir.join(format!("{}-{what}.spv", pd.serial)), bytes);
@@ -504,6 +972,31 @@ mod trace {
 
     pub fn end(pd: &PipelineData, took: Duration) {
         note(&format!("phase done in {} ms\n", took.as_millis()), true);
+        if let Some((t0, driver, words, rss)) = CLOCK.with(|c| c.take()) {
+            let translated = driver.map_or(took, |d| d.duration_since(t0));
+            let (now, peak) = memory();
+            let mut line = format!(
+                "pipeline {} translate {} ms driver {} ms spirv {} words rss {:+} KiB peak {} KiB",
+                pd.serial,
+                translated.as_millis(),
+                took.saturating_sub(translated).as_millis(),
+                words,
+                now as i64 - rss as i64,
+                peak
+            );
+            for s in &pd.stages {
+                let _ = write!(line, " {} {:016x}", s.name, fnv1a64(&s.bytes));
+            }
+            line.push('\n');
+            if let Some(dir) = dir() {
+                use std::io::Write as _;
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("times.txt"))
+                    .and_then(|mut f| f.write_all(line.as_bytes()));
+            }
+        }
         if took >= Duration::from_secs(1) {
             eprintln!(
                 "nativ64-gpu: slow pipeline {}: {} ms",
@@ -518,25 +1011,99 @@ mod trace {
 /// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
 /// minutes, holding its execute (and the title) the whole time; the upscaler's three wave64
 /// passes that write and read its flags are 4.9 to 7.6 MiB and take 40 to 70 seconds
-/// on their first compilation (subsequent runs use the pipeline cache).
+/// on their first compilation (subsequent runs use the pipeline cache). RADV is no faster:
+/// a 7 MB compute module (1.74M words) took 7 min 14 s on an RX 6950 XT without a cache, and
+/// a 9.3 MB one did not finish in 10 minutes (`compile_time_of_a_module`). Bigger compute
+/// modules (up to `MAX_ASYNC_MODULE_WORDS`) are compiled off the replay thread.
 const MAX_MODULE_WORDS: usize = 2 << 20;
+
+/// A compute module above this many words (1 MiB) is compiled by the slow compiler thread
+/// (`Worker`), its dispatches skipped until it is done.
+const ASYNC_WORDS: usize = 256 * 1024;
+
+/// A deferred module above this many words (4 MiB) has a slow compiler thread of its own:
+/// RADV took 7 min for one of 1.74M words.
+const GIANT_WORDS: usize = 1 << 20;
+
+/// The largest compute module the slow compiler may be given on request, in words (12 MiB).
+/// It is not the default: the driver's compiler held about 10 GB of host memory for each
+/// module between 2M and 3M words (a replay of the world's frame went from 0.9 to 11.7 GB
+/// and the title runs were killed for lack of memory), so by default a deferred module has
+/// the cap of a synchronous one (`MAX_MODULE_WORDS`).
+const MAX_ASYNC_MODULE_WORDS: usize = 3 << 20;
+
+/// The largest module given to the slow compiler: `MAX_MODULE_WORDS`, or what
+/// `NATIV64_ASYNC_MODULE_WORDS` says (up to `MAX_ASYNC_MODULE_WORDS`).
+fn max_async_words() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NATIV64_ASYNC_MODULE_WORDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(MAX_MODULE_WORDS, |n| n.min(MAX_ASYNC_MODULE_WORDS))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The threshold of `ASYNC_WORDS` that the `Pipelines` made by this thread start with.
+    pub(super) static TEST_ASYNC_WORDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(ASYNC_WORDS) };
+}
+
+#[cfg(test)]
+fn async_words() -> usize {
+    TEST_ASYNC_WORDS.with(|c| c.get())
+}
+
+/// Every pipeline compiles off the replay thread by default (a threshold of 0 words: all
+/// modules are deferred, graphics ones included); a draw or dispatch whose pipeline is not
+/// ready is skipped. `NATIV64_ASYNC_COMPILE=0` restores the old behaviour: no module is
+/// deferred and the compile stays on the replay thread under `MAX_MODULE_WORDS`.
+#[cfg(not(test))]
+fn async_words() -> usize {
+    match std::env::var("NATIV64_ASYNC_COMPILE").as_deref() {
+        Ok("0") => usize::MAX,
+        Ok("1") | Err(_) => 0,
+        Ok(_) => ASYNC_WORDS,
+    }
+}
+
+/// How long the replay thread may wait for a pipeline it just sent to the slow compiler, in
+/// milliseconds (`NATIV64_PIPELINE_WAIT_MS`, 0 by default: never wait), and the total it may
+/// wait over the run.
+fn wait_ms() -> u64 {
+    std::env::var("NATIV64_PIPELINE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The most the replay thread waits for pipelines in all over a run.
+const TOTAL_WAIT_MS: u128 = 10_000;
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
 fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
-    match modules.iter().find(|(_, w)| w.len() > MAX_MODULE_WORDS) {
+    fits(modules, MAX_MODULE_WORDS)
+}
+
+/// Refuses a module (or modules in all) above `cap` words.
+fn fits(modules: &[(&str, &[u32])], cap: usize) -> Result<(), String> {
+    match modules.iter().find(|(_, w)| w.len() > cap) {
         Some((what, w)) => Err(format!(
             "the {what} module is {:.1} MiB of SPIR-V, above the {} MiB the driver is given",
             (w.len() * 4) as f64 / f64::from(1 << 20),
-            (MAX_MODULE_WORDS * 4) >> 20
+            (cap * 4) >> 20
         )),
         None => {
             let total = modules
                 .iter()
                 .fold(0usize, |n, (_, w)| n.saturating_add(w.len()));
-            if total > MAX_MODULE_WORDS {
+            if total > cap {
                 return Err(format!(
-                    "the pipeline modules total {:.1} MiB of SPIR-V, above the 8 MiB the driver is given",
-                    total as f64 * 4.0 / f64::from(1 << 20)
+                    "the pipeline modules total {:.1} MiB of SPIR-V, above the {} MiB the driver is given",
+                    total as f64 * 4.0 / f64::from(1 << 20),
+                    (cap * 4) >> 20
                 ));
             }
             Ok(())
@@ -767,6 +1334,170 @@ fn parse_stage(bytes: &[u8], what: &str) -> Result<ParsedShader, String> {
     parse(bytes).map_err(|e| format!("the {what} blob: {e}"))
 }
 
+/// Whole-heap pixel modules made with early depth tests, and those with the feedback marks but
+/// without (a discard, a write, a depth output or `NATIV64_FEEDBACK_EARLY=0`); for the frame line.
+pub(super) static FEEDBACK_EARLY: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE: AtomicU64 = AtomicU64::new(0);
+/// The late ones by reason: a discard, a depth or stencil export, otherwise a memory write.
+pub(super) static FEEDBACK_LATE_DISCARD: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE_DEPTH: AtomicU64 = AtomicU64::new(0);
+pub(super) static FEEDBACK_LATE_WRITE: AtomicU64 = AtomicU64::new(0);
+
+const OP_ENTRY_POINT: u32 = 15;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_ATOMIC_EXCHANGE: u32 = 229;
+const OP_KILL: u32 = 252;
+const OP_TERMINATE_INVOCATION: u32 = 4416;
+const OP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5380;
+const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
+const MODE_DEPTH_REPLACING: u32 = 12;
+const MODE_DEPTH_GREATER: u32 = 14;
+const MODE_DEPTH_LESS: u32 = 15;
+const MODE_DEPTH_UNCHANGED: u32 = 16;
+const MODE_STENCIL_REF_REPLACING: u32 = 5027;
+const MODEL_FRAGMENT: u32 = 4;
+
+/// `NATIV64_FEEDBACK_EARLY`: unset keeps the modules as made; `0` strips their
+/// `EarlyFragmentTests` to time the late depth tests the marks would otherwise force; `all`
+/// (debug, timing only: a discarding shader may render wrong) adds `EarlyFragmentTests` to every
+/// marked module that can take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedbackEarly {
+    On,
+    Off,
+    All,
+}
+
+impl FeedbackEarly {
+    fn parse(v: Option<&str>) -> Self {
+        match v {
+            Some("0") => Self::Off,
+            Some("all") => Self::All,
+            _ => Self::On,
+        }
+    }
+
+    fn get() -> Self {
+        static MODE: std::sync::OnceLock<FeedbackEarly> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| Self::parse(std::env::var("NATIV64_FEEDBACK_EARLY").ok().as_deref()))
+    }
+}
+
+/// `words` without every `OpExecutionMode <id> EarlyFragmentTests` (a copy).
+fn without_early_tests(words: &[u32]) -> Vec<u32> {
+    let mut out = words[..words.len().min(5)].to_vec();
+    let mut at = 5;
+    while at < words.len() {
+        let n = ((words[at] >> 16) as usize).max(1).min(words.len() - at);
+        let early = words[at] & 0xffff == OP_EXECUTION_MODE
+            && n >= 3
+            && words[at + 2] == MODE_EARLY_FRAGMENT_TESTS;
+        if !early {
+            out.extend_from_slice(&words[at..at + n]);
+        }
+        at += n;
+    }
+    out
+}
+
+/// What a pixel module's words say about its feedback marks and depth tests.
+#[derive(Default)]
+struct PixelScan {
+    early: bool,
+    marked: bool,
+    discards: bool,
+    /// A depth or stencil reference export, which forbids early tests.
+    exports: bool,
+    /// The fragment entry point's id and the word index just after the last `OpEntryPoint`.
+    entry: Option<u32>,
+    after_entries: usize,
+}
+
+fn scan_pixel(words: &[u32]) -> PixelScan {
+    let mut s = PixelScan::default();
+    let mut at = 5;
+    while at < words.len() {
+        let n = ((words[at] >> 16) as usize).max(1);
+        match words[at] & 0xffff {
+            OP_ENTRY_POINT => {
+                if s.entry.is_none() && words.get(at + 1) == Some(&MODEL_FRAGMENT) {
+                    s.entry = words.get(at + 2).copied();
+                }
+                s.after_entries = (at + n).min(words.len());
+            }
+            OP_EXECUTION_MODE => match words.get(at + 2).copied() {
+                Some(MODE_EARLY_FRAGMENT_TESTS) => s.early = true,
+                Some(
+                    MODE_DEPTH_REPLACING
+                    | MODE_DEPTH_GREATER
+                    | MODE_DEPTH_LESS
+                    | MODE_DEPTH_UNCHANGED
+                    | MODE_STENCIL_REF_REPLACING,
+                ) => s.exports = true,
+                _ => {}
+            },
+            OP_ATOMIC_EXCHANGE => s.marked = true,
+            OP_KILL | OP_TERMINATE_INVOCATION | OP_DEMOTE_TO_HELPER_INVOCATION => s.discards = true,
+            _ => {}
+        }
+        at += n;
+    }
+    s
+}
+
+/// `words` with `OpExecutionMode <entry> EarlyFragmentTests` right after the entry points.
+fn with_early_tests(words: &[u32], entry: u32, at: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(words.len() + 3);
+    out.extend_from_slice(&words[..at]);
+    out.extend_from_slice(&[
+        (3 << 16) | OP_EXECUTION_MODE,
+        entry,
+        MODE_EARLY_FRAGMENT_TESTS,
+    ]);
+    out.extend_from_slice(&words[at..]);
+    out
+}
+
+/// Counts a late marked module by why it cannot test depth early; a discard wins over a depth
+/// export, and a module with neither is held back by the memory the program writes.
+fn count_late(s: &PixelScan) {
+    FEEDBACK_LATE.fetch_add(1, Ordering::Relaxed);
+    let reason = if s.discards {
+        &FEEDBACK_LATE_DISCARD
+    } else if s.exports {
+        &FEEDBACK_LATE_DEPTH
+    } else {
+        &FEEDBACK_LATE_WRITE
+    };
+    reason.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The words of the pixel module to create, counting the whole-heap ones (they have the
+/// feedback marks, whose `OpAtomicExchange` is the telltale) by whether they test depth early.
+fn pixel_words(words: &[u32]) -> Cow<'_, [u32]> {
+    let s = scan_pixel(words);
+    if !s.marked {
+        return Cow::Borrowed(words);
+    }
+    let mode = FeedbackEarly::get();
+    if s.early && mode == FeedbackEarly::Off {
+        count_late(&s);
+        return Cow::Owned(without_early_tests(words));
+    }
+    if !s.early && mode == FeedbackEarly::All && !s.exports {
+        if let Some(entry) = s.entry {
+            FEEDBACK_EARLY.fetch_add(1, Ordering::Relaxed);
+            return Cow::Owned(with_early_tests(words, entry, s.after_entries));
+        }
+    }
+    if s.early {
+        FEEDBACK_EARLY.fetch_add(1, Ordering::Relaxed);
+    } else {
+        count_late(&s);
+    }
+    Cow::Borrowed(words)
+}
+
 /// `NATIV64_SHADER_VALIDATE`: runs the module through `spirv-val` and logs a failure.
 fn validate(words: &[u32], what: &str) {
     if std::env::var_os("NATIV64_SHADER_VALIDATE").is_none() {
@@ -861,7 +1592,7 @@ fn vertex_input(g: &GraphicsState, io: &StageIo) -> Result<Input, String> {
                 return Err(format!(
                     "slot {} mixes per-vertex and per-instance data",
                     e.slot
-                ))
+                ));
             }
             Some(_) => {}
             None => input.bindings.push(vk::VertexInputBindingDescription {
@@ -914,9 +1645,11 @@ fn build(
     rect: bool,
     formats: &[u32],
     injected: Option<&Injected>,
-) -> Result<Built, String> {
+    async_words: usize,
+) -> Result<Made, String> {
+    let async_all = async_words == 0;
     let Some(g) = pd.graphics.as_ref() else {
-        return build_compute(gpu, layouts_of, pd, injected);
+        return build_compute(gpu, layouts_of, pd, injected, async_words);
     };
     let varied;
     let g = if formats.is_empty() {
@@ -964,6 +1697,8 @@ fn build(
         (StageIo::Vertex(_), None) => (),
         _ => return Err("the producer blob does not match its pipeline stage".into()),
     }
+    let mut task_size = 0u32;
+    let mut mesh_size = 0u32;
     let mut task = match stage(pd, "amplification") {
         Some(bytes) => {
             if !support.is_some_and(|s| s.task) {
@@ -977,9 +1712,22 @@ fn build(
             }
             // The current translator has no amplification record/I/O. Keep its refusal
             // explicit; never substitute a compute shader for a TaskEXT entry point.
-            let translated =
-                io::translate_stage_on(&shader, &[], None, gpu.subgroups.size, gpu.host())
-                    .map_err(|e| format!("amplification translation: {e}"))?;
+            let host = gpu.subgroups.size;
+            let translated = match super::tcache::translate_stage(bytes, &shader, host, gpu.host())
+            {
+                Err(e)
+                    if host != 32
+                        && e.contains("a wave32 program")
+                        && gpu
+                            .subgroups
+                            .can_require(vk::ShaderStageFlags::TASK_EXT, 32) =>
+                {
+                    task_size = 32;
+                    super::tcache::translate_stage(bytes, &shader, 32, gpu.host())
+                }
+                t => t,
+            }
+            .map_err(|e| format!("amplification translation: {e}"))?;
             Some((shader, translated))
         }
         None => None,
@@ -997,22 +1745,56 @@ fn build(
                     s.varying_locations.min(gpu.caps.varying_locations)
                 }))
                 .map_err(|e| e.to_string())?;
-            let (a, b) = io::translate_pair_on(
-                &vs,
-                ps,
-                &g.target_formats,
-                gpu.subgroups.size,
-                gpu.host(),
-                dual_source,
-            )
-            .map_err(|e| e.to_string())?;
+            let ps_bytes = stage(pd, "pixel").ok_or("no pixel stage")?;
+            let host = gpu.subgroups.size;
+            let pair = |vs_size| {
+                super::tcache::translate_pair(
+                    vs_bytes,
+                    ps_bytes,
+                    &vs,
+                    ps,
+                    &g.target_formats,
+                    vs_size,
+                    host,
+                    gpu.host(),
+                    dual_source,
+                )
+            };
+            let (a, b) = match pair(host) {
+                // a wave32 mesh program on a host that defaults to wider subgroups: run it on 32
+                Err(e)
+                    if mesh
+                        && host != 32
+                        && e.contains("a wave32 program")
+                        && gpu
+                            .subgroups
+                            .can_require(vk::ShaderStageFlags::MESH_EXT, 32) =>
+                {
+                    mesh_size = 32;
+                    pair(32)
+                }
+                r => r,
+            }?;
             (a, Some(b))
         }
-        None => (
-            io::translate_stage_on(&vs, &[], None, gpu.subgroups.size, gpu.host())
-                .map_err(|e| e.to_string())?,
-            None,
-        ),
+        None => {
+            let host = gpu.subgroups.size;
+            let t = match super::tcache::translate_stage(vs_bytes, &vs, host, gpu.host()) {
+                Err(e)
+                    if mesh
+                        && host != 32
+                        && e.contains("a wave32 program")
+                        && gpu
+                            .subgroups
+                            .can_require(vk::ShaderStageFlags::MESH_EXT, 32) =>
+                {
+                    mesh_size = 32;
+                    super::tcache::translate_stage(vs_bytes, &vs, 32, gpu.host())?
+                }
+                t => t?,
+            };
+            (t, None)
+        }
     };
     if let Some(s) = support {
         let link = ps.as_ref().map(|p| io::link(&vs, p));
@@ -1162,22 +1944,89 @@ fn build(
         fits_the_driver(&modules)?;
         trace::driver(pd, &modules);
     }
+    let gfx = Gfx {
+        vs: tv.words,
+        ps: tp.map(|t| t.words),
+        gs,
+        task: task.map(|(_, t)| t.words),
+        mesh,
+        mesh_size,
+        task_size,
+        topo,
+        input,
+        fixed: fixed.clone(),
+        depth_format: g.depth_format,
+        depth,
+        color: color.clone(),
+        blends,
+        layout: layouts.layout,
+    };
+    let built = Built {
+        pipeline: vk::Pipeline::null(),
+        mesh,
+        task: gfx.task.is_some(),
+        layouts,
+        rows,
+        color,
+        depth,
+        vertex_slots: gfx.input.bindings.iter().map(|b| b.binding).collect(),
+        strip_cut: fixed.strip_cut != 0,
+        topology: topo,
+        topology_type: g.topology_type,
+        code: [0; crate::backend::vk::rootblock::CODE_SLOTS],
+        code_needs,
+    };
+    if async_all {
+        return Ok(Made::Deferred(built, Work::Graphics(Box::new(gfx))));
+    }
+    let mut built = built;
+    built.pipeline = compile_graphics(&gfx, d, gpu.pipeline_cache())?;
+    gpu.pipeline_added();
+    Ok(Made::Ready(built))
+}
+
+/// A graphics pipeline's translated modules and fixed state, owned so that a worker thread can
+/// hand them to the driver.
+struct Gfx {
+    vs: Vec<u32>,
+    ps: Option<Vec<u32>>,
+    gs: Option<Vec<u32>>,
+    task: Option<Vec<u32>>,
+    mesh: bool,
+    mesh_size: u32,
+    task_size: u32,
+    topo: vk::PrimitiveTopology,
+    input: Input,
+    fixed: FixedState,
+    depth_format: u32,
+    depth: Option<(u32, FormatInfo)>,
+    color: Vec<(u32, vk::Format)>,
+    blends: Vec<vk::PipelineColorBlendAttachmentState>,
+    layout: vk::PipelineLayout,
+}
+
+/// The driver's compile of a graphics pipeline.
+fn compile_graphics(
+    x: &Gfx,
+    d: &ash::Device,
+    cache: vk::PipelineCache,
+) -> Result<vk::Pipeline, String> {
     // SAFETY: every object made here is destroyed before returning (modules) or owned by the
-    // returned `Built`.
+    // caller.
     unsafe {
         let module = |w: &[u32]| {
             d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(w), None)
                 .map_err(|e| format!("vkCreateShaderModule: {e}"))
         };
-        let vm = module(&tv.words)?;
-        let pm = match tp.as_ref().map(|t| module(&t.words)).transpose() {
+        let vm = module(&x.vs)?;
+        let pm = match x.ps.as_ref().map(|w| module(&pixel_words(w))).transpose() {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_shader_module(vm, None);
                 return Err(e);
             }
         };
-        let gm = match gs.as_ref().map(|w| module(w)).transpose() {
+        let gm = match x.gs.as_ref().map(|w| module(w)).transpose() {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_shader_module(vm, None);
@@ -1187,7 +2036,7 @@ fn build(
                 return Err(e);
             }
         };
-        let tm = match task.as_ref().map(|(_, t)| module(&t.words)).transpose() {
+        let tm = match x.task.as_ref().map(|w| module(w)).transpose() {
             Ok(m) => m,
             Err(e) => {
                 for m in [Some(vm), pm, gm].into_iter().flatten() {
@@ -1197,14 +2046,22 @@ fn build(
             }
         };
         let entry = c"main";
-        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
-            .stage(if mesh {
+        let mut mesh_req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(x.mesh_size);
+        let mut task_req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(x.task_size);
+        let mut first = vk::PipelineShaderStageCreateInfo::default()
+            .stage(if x.mesh {
                 vk::ShaderStageFlags::MESH_EXT
             } else {
                 vk::ShaderStageFlags::VERTEX
             })
             .module(vm)
-            .name(entry)];
+            .name(entry);
+        if x.mesh_size != 0 {
+            first = first.push_next(&mut mesh_req);
+        }
+        let mut stages = vec![first];
         if let Some(pm) = pm {
             stages.push(
                 vk::PipelineShaderStageCreateInfo::default()
@@ -1223,63 +2080,65 @@ fn build(
             );
         }
         if let Some(tm) = tm {
-            stages.insert(
-                0,
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::TASK_EXT)
-                    .module(tm)
-                    .name(entry),
-            );
+            let mut t = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TASK_EXT)
+                .module(tm)
+                .name(entry);
+            if x.task_size != 0 {
+                t = t.push_next(&mut task_req);
+            }
+            stages.insert(0, t);
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&input.bindings)
-            .vertex_attribute_descriptions(&input.attributes);
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topo);
+            .vertex_binding_descriptions(&x.input.bindings)
+            .vertex_attribute_descriptions(&x.input.attributes);
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(x.topo);
         let vp = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
-        let bias = fixed.depth_bias != 0 || fixed.slope_bias != 0.0;
+        let bias = x.fixed.depth_bias != 0 || x.fixed.slope_bias != 0.0;
         let rs = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(!fixed.depth_clip)
-            .polygon_mode(if fixed.fill == 2 {
+            .depth_clamp_enable(!x.fixed.depth_clip)
+            .polygon_mode(if x.fixed.fill == 2 {
                 vk::PolygonMode::LINE
             } else {
                 vk::PolygonMode::FILL
             })
-            .cull_mode(match fixed.cull {
+            .cull_mode(match x.fixed.cull {
                 1 => vk::CullModeFlags::NONE,
                 2 => vk::CullModeFlags::FRONT,
                 _ => vk::CullModeFlags::BACK,
             })
-            .front_face(if fixed.front_ccw {
+            .front_face(if x.fixed.front_ccw {
                 vk::FrontFace::COUNTER_CLOCKWISE
             } else {
                 vk::FrontFace::CLOCKWISE
             })
             .depth_bias_enable(bias)
-            .depth_bias_constant_factor(constant_bias(g.depth_format, fixed.depth_bias))
-            .depth_bias_slope_factor(fixed.slope_bias)
+            .depth_bias_constant_factor(constant_bias(x.depth_format, x.fixed.depth_bias))
+            .depth_bias_slope_factor(x.fixed.slope_bias)
             .line_width(1.0);
         // D3D12 conservative rasterization (tier 1: a pixel any part of which the primitive
         // covers) is overestimation by the device's own uncertainty, no extra size
         let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
             .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
-        let rs = if fixed.conservative {
+        let rs = if x.fixed.conservative {
             rs.push_next(&mut conservative)
         } else {
             rs
         };
-        let mask = [fixed.sample_mask];
+        let mask = [x.fixed.sample_mask];
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1)
             .sample_mask(&mask)
-            .alpha_to_coverage_enable(fixed.alpha_to_coverage);
-        let ds_state = &fixed.depth;
-        let has_stencil =
-            depth.is_some_and(|(_, i)| i.aspect.contains(vk::ImageAspectFlags::STENCIL));
+            .alpha_to_coverage_enable(x.fixed.alpha_to_coverage);
+        let ds_state = &x.fixed.depth;
+        let has_stencil = x
+            .depth
+            .is_some_and(|(_, i)| i.aspect.contains(vk::ImageAspectFlags::STENCIL));
         let ds = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(depth.is_some() && ds_state.depth_enable)
-            .depth_write_enable(depth.is_some() && ds_state.depth_write)
+            .depth_test_enable(x.depth.is_some() && ds_state.depth_enable)
+            .depth_write_enable(x.depth.is_some() && ds_state.depth_write)
             .depth_compare_op(compare(ds_state.depth_func))
             .stencil_test_enable(has_stencil && ds_state.stencil_enable)
             .front(stencil_op(
@@ -1292,14 +2151,14 @@ fn build(
                 ds_state.read_mask,
                 ds_state.write_mask,
             ));
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&x.blends);
         let mut dynamic = vec![
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
             vk::DynamicState::STENCIL_REFERENCE,
         ];
-        if !mesh {
+        if !x.mesh {
             dynamic.extend([
                 vk::DynamicState::PRIMITIVE_TOPOLOGY,
                 vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
@@ -1307,14 +2166,14 @@ fn build(
         }
         // Strides are bound with the vertex buffers: without a binding there is nothing to bind
         // them to (VUID-vkCmdDraw-pStrides-04913).
-        if !input.bindings.is_empty() {
+        if !x.input.bindings.is_empty() {
             dynamic.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
         }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        let formats: Vec<vk::Format> = color.iter().map(|c| c.1).collect();
+        let formats: Vec<vk::Format> = x.color.iter().map(|c| c.1).collect();
         let mut rendering =
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-        if let Some((_, i)) = depth {
+        if let Some((_, i)) = x.depth {
             rendering = rendering.depth_attachment_format(i.format);
             if has_stencil {
                 rendering = rendering.stencil_attachment_format(i.format);
@@ -1328,12 +2187,12 @@ fn build(
             .depth_stencil_state(&ds)
             .color_blend_state(&cb)
             .dynamic_state(&dy)
-            .layout(layouts.layout)
+            .layout(x.layout)
             .push_next(&mut rendering);
-        if !mesh {
+        if !x.mesh {
             info = info.vertex_input_state(&vi).input_assembly_state(&ia);
         }
-        let made = d.create_graphics_pipelines(gpu.pipeline_cache(), &[info], None);
+        let made = d.create_graphics_pipelines(cache, &[info], None);
         d.destroy_shader_module(vm, None);
         for m in [pm, gm, tm].into_iter().flatten() {
             d.destroy_shader_module(m, None);
@@ -1342,22 +2201,7 @@ fn build(
             Ok(p) => p[0],
             Err((_, e)) => return Err(format!("vkCreateGraphicsPipelines: {e}")),
         };
-        gpu.pipeline_added();
-        Ok(Built {
-            pipeline,
-            mesh,
-            task: task.is_some(),
-            layouts,
-            rows,
-            color,
-            depth,
-            vertex_slots: input.bindings.iter().map(|b| b.binding).collect(),
-            strip_cut: fixed.strip_cut != 0,
-            topology: topo,
-            topology_type: g.topology_type,
-            code: [0; crate::backend::vk::rootblock::CODE_SLOTS],
-            code_needs,
-        })
+        Ok(pipeline)
     }
 }
 
@@ -1389,18 +2233,46 @@ fn build_compute(
     layouts_of: &LayoutsOf<'_>,
     pd: &PipelineData,
     injected: Option<&Injected>,
-) -> Result<Built, String> {
+    async_words: usize,
+) -> Result<Made, String> {
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
     let mut code_needs: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut required = 0u32;
+    let mut full_subgroups = false;
     let (mut words, static_samplers, rows) = match injected {
         Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t = io::translate_stage_on(&cs, &[], None, gpu.subgroups.size, gpu.host())
-                .map_err(|e| e.to_string())?;
+            let host = gpu.subgroups.size;
+            let t = match super::tcache::translate_stage(bytes, &cs, host, gpu.host()) {
+                // a wave32 program on a host that defaults to wider subgroups: run it on 32
+                // (the cache key carries the subgroup size, so each choice has its own entry)
+                Err(e)
+                    if host != 32
+                        && e.contains("a wave32 program")
+                        && gpu.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 32) =>
+                {
+                    required = 32;
+                    super::tcache::translate_stage(bytes, &cs, 32, gpu.host())?
+                }
+                // a wave64 count of EXEC needs full subgroups of 64 when the host defaults narrower
+                Err(e)
+                    if host != 64
+                        && e.contains("a wave64 program with a rank in a mask")
+                        && gpu.subgroups.can_require(vk::ShaderStageFlags::COMPUTE, 64) =>
+                {
+                    required = 64;
+                    super::tcache::translate_stage(bytes, &cs, 64, gpu.host())?
+                }
+                t => t?,
+            };
+            if t.full_subgroups != 0 {
+                required = gpu.subgroups.full_size(t.full_subgroups)?;
+                full_subgroups = true;
+            }
             if t.memory_addresses {
                 // as in the graphics path: bounded reads, not a refusal
                 log_once(
@@ -1418,45 +2290,49 @@ fn build_compute(
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
     let layouts = layouts_of(&static_samplers)?;
     validate(&words, "compute");
-    fits_the_driver(&[("compute", &words)])?;
+    let deferred = words.len() > async_words;
+    fits(
+        &[("compute", &words)],
+        if deferred {
+            max_async_words()
+        } else {
+            MAX_MODULE_WORDS
+        },
+    )?;
     trace::driver(pd, &[("compute", &words)]);
-    let d = &gpu.device;
-    // SAFETY: the module is destroyed before returning; the pipeline is owned by the `Built`.
-    unsafe {
-        let module = d
-            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-            .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main"),
-            )
-            .layout(layouts.layout);
-        let made = d.create_compute_pipelines(gpu.pipeline_cache(), &[info], None);
-        d.destroy_shader_module(module, None);
-        let pipeline = match made {
-            Ok(p) => p[0],
-            Err((_, e)) => return Err(format!("vkCreateComputePipelines: {e}")),
-        };
-        gpu.pipeline_added();
-        Ok(Built {
-            pipeline,
-            mesh: false,
-            task: false,
-            layouts,
-            rows,
-            color: Vec::new(),
-            depth: None,
-            vertex_slots: Vec::new(),
-            strip_cut: false,
-            topology_type: 0,
-            topology: vk::PrimitiveTopology::POINT_LIST,
-            code: [0; crate::backend::vk::rootblock::CODE_SLOTS],
-            code_needs,
-        })
+    let mut built = Built {
+        pipeline: vk::Pipeline::null(),
+        mesh: false,
+        task: false,
+        layouts,
+        rows,
+        color: Vec::new(),
+        depth: None,
+        vertex_slots: Vec::new(),
+        strip_cut: false,
+        topology_type: 0,
+        topology: vk::PrimitiveTopology::POINT_LIST,
+        code: [0; crate::backend::vk::rootblock::CODE_SLOTS],
+        code_needs,
+    };
+    let work = Work::Compute {
+        words,
+        required,
+        full: full_subgroups,
+    };
+    if deferred {
+        return Ok(Made::Deferred(built, work));
     }
+    let job = Slow {
+        key: (pd.serial, false, Vec::new(), 0),
+        work,
+        layout: built.layouts.layout,
+        device: gpu.device.clone(),
+        cache: gpu.pipeline_cache(),
+    };
+    built.pipeline = compile_slow(&job)?;
+    gpu.pipeline_added();
+    Ok(Made::Ready(built))
 }
 
 /// The state the backend refuses rather than approximates.
@@ -1655,16 +2531,133 @@ mod size_tests {
             "the pixel module is 16.0 MiB of SPIR-V, above the 8 MiB the driver is given"
         );
     }
+
+    #[test]
+    fn a_deferred_compute_module_is_refused_above_its_own_cap() {
+        const _: () =
+            assert!(ASYNC_WORDS < MAX_MODULE_WORDS && MAX_MODULE_WORDS < MAX_ASYNC_MODULE_WORDS);
+        let at_cap = vec![0u32; MAX_ASYNC_MODULE_WORDS];
+        assert_eq!(
+            fits(&[("compute", &at_cap)], MAX_ASYNC_MODULE_WORDS),
+            Ok(())
+        );
+        assert!(fits_the_driver(&[("compute", &at_cap)]).is_err());
+        let over = vec![0u32; MAX_ASYNC_MODULE_WORDS + 1];
+        let e = fits(&[("compute", &over)], MAX_ASYNC_MODULE_WORDS).unwrap_err();
+        assert!(e.contains("12 MiB"), "{e}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deferred_module_has_the_synchronous_cap_by_default() {
+        if std::env::var_os("NATIV64_ASYNC_MODULE_WORDS").is_none() {
+            assert_eq!(super::max_async_words(), super::MAX_MODULE_WORDS);
+        }
+    }
+
+    #[test]
+    fn a_module_over_the_budget_runs_alone_and_the_others_fit() {
+        assert!(super::CompileBudget::fits(0, 4 << 20, 512 * 1024));
+        assert!(super::CompileBudget::fits(100, 1000, 2000));
+        assert!(!super::CompileBudget::fits(1500, 1000, 2000));
+        assert!(!super::CompileBudget::fits(1, usize::MAX, 2000));
+    }
+
     use super::constant_bias;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn the_console_depth_bias_counts_in_16_bit_steps() {
         assert_eq!(constant_bias(40, 100), 100.0);
         let step = constant_bias(118, 1) * 2f32.powi(-24);
         assert!((step - 1.0 / 65535.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stripping_the_early_tests_keeps_every_other_instruction() {
+        let inst = |op: u32, ops: &[u32]| {
+            let mut w = vec![((ops.len() as u32 + 1) << 16) | op];
+            w.extend_from_slice(ops);
+            w
+        };
+        let head = [0x0723_0203, 0x10600, 0, 9, 0];
+        let keep = [
+            inst(17, &[1]),
+            inst(16, &[4, 7]),
+            inst(229, &[1, 2, 3, 4, 5, 6]),
+        ];
+        let mut words = head.to_vec();
+        words.extend(keep[..2].concat());
+        words.extend(inst(16, &[4, 9])); // EarlyFragmentTests
+        words.extend(keep[2].clone());
+        let mut want = head.to_vec();
+        want.extend(keep.concat());
+        assert_eq!(super::without_early_tests(&words), want);
+    }
+
+    fn inst(op: u32, ops: &[u32]) -> Vec<u32> {
+        let mut w = vec![((ops.len() as u32 + 1) << 16) | op];
+        w.extend_from_slice(ops);
+        w
+    }
+
+    fn module(body: &[Vec<u32>]) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x10600, 0, 9, 0];
+        w.extend(body.concat());
+        w
+    }
+
+    #[test]
+    fn the_early_tests_are_inserted_for_the_entry_point_only() {
+        let entry = inst(15, &[4, 7, 0x6e69_616d, 0]);
+        let marked = inst(229, &[1, 2, 3, 4, 5, 6]);
+        let words = module(&[inst(17, &[1]), entry.clone(), marked.clone()]);
+        let s = super::scan_pixel(&words);
+        assert!(s.marked && !s.early && !s.exports);
+        assert_eq!(s.entry, Some(7));
+        let out = super::with_early_tests(&words, 7, s.after_entries);
+        assert_eq!(
+            out,
+            module(&[inst(17, &[1]), entry, inst(16, &[7, 9]), marked])
+        );
+        assert!(super::scan_pixel(&out).early);
+
+        let depth = module(&[inst(15, &[4, 7, 0]), inst(16, &[7, 12]), inst(229, &[1])]);
+        let s = super::scan_pixel(&depth);
+        assert!(s.exports && !s.early);
+        let before = super::FEEDBACK_EARLY.load(Ordering::Relaxed);
+        // only the pure helper decides: a module with exports never reaches `with_early_tests`
+        assert!(!(s.entry.is_some() && !s.early && !s.exports));
+        assert_eq!(super::FEEDBACK_EARLY.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn the_late_reason_comes_from_the_words() {
+        let reason = |ops: &[Vec<u32>]| {
+            let mut body = vec![inst(15, &[4, 7, 0]), inst(229, &[1])];
+            body.extend_from_slice(ops);
+            let s = super::scan_pixel(&module(&body));
+            assert!(s.marked);
+            (s.discards, s.exports)
+        };
+        assert_eq!(reason(&[]), (false, false));
+        assert_eq!(reason(&[inst(5380, &[])]), (true, false));
+        assert_eq!(reason(&[inst(252, &[])]), (true, false));
+        assert_eq!(reason(&[inst(4416, &[])]), (true, false));
+        for mode in [12, 14, 15, 16, 5027] {
+            assert_eq!(reason(&[inst(16, &[7, mode])]), (false, true));
+        }
+        assert_eq!(reason(&[inst(16, &[7, 12]), inst(252, &[])]), (true, true));
+    }
+
+    #[test]
+    fn the_feedback_early_env_parses() {
+        use super::FeedbackEarly as F;
+        assert_eq!(F::parse(None), F::On);
+        assert_eq!(F::parse(Some("0")), F::Off);
+        assert_eq!(F::parse(Some("all")), F::All);
+        assert_eq!(F::parse(Some("1")), F::On);
     }
 }

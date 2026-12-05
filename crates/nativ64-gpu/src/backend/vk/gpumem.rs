@@ -26,9 +26,10 @@
 //! `Translated::memory_addresses`).
 
 use super::{log_once, profile, Gpu, HostBuffer};
+use crate::fx::HashMap;
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Device addresses must stay below this (a built V# keeps 48 bits of base).
 /// The window table's records (title range, device address) and their count.
@@ -36,6 +37,30 @@ const WINDOW_CAP: usize = 8192;
 const WINDOW_RECORD: usize = 24;
 
 const ADDRESS_LIMIT: u64 = 1 << 48;
+/// Device addresses must fit a 48-bit base (a built V# keeps 48 bits), which the shader
+/// sign-extends from bit 47 as the hardware does: below `2^47`, or in the upper canonical half
+/// (RADV places its addresses from `0xffff_8000_0000_0000`).
+const ADDRESS_LOWER: u64 = 1 << 47;
+const ADDRESS_UPPER: u64 = 0xffff_8000_0000_0000;
+
+/// Whether the device range `address..address + len` is expressible in a 48-bit base.
+fn address_fits(address: u64, len: u64) -> bool {
+    if address < ADDRESS_LOWER {
+        address
+            .checked_add(len)
+            .is_some_and(|end| end <= ADDRESS_LOWER)
+    } else {
+        // a range may end exactly at the top (wrapping to 0), never past it
+        address >= ADDRESS_UPPER
+            && address
+                .checked_add(len)
+                .map_or(address.wrapping_add(len) == 0, |_| true)
+    }
+}
+
+/// The most sparse address space the scattered pool ranges hold at once (the driver's whole
+/// sparse space is 4 GiB).
+const SPARSE_CAP: usize = 1 << 30;
 
 /// The most a miss imports around the address (more when the access itself is longer): the
 /// driver pins the host pages of an import, and a title can commit a multi-gigabyte run (2.2 GB
@@ -53,6 +78,34 @@ pub struct Mapped {
     pub offset: u64,
     /// The device address of the same byte.
     pub address: vk::DeviceAddress,
+}
+
+/// The bytes after a root descriptor's address made reachable in pool memory of the device (cut
+/// where the pool's views end): nothing is pinned for them, and a shader that reads past what is
+/// reachable hangs the GPU. The first title reads a 2.3 MB buffer through one.
+const POOL_ROOT_SPAN: usize = 8 << 20;
+
+/// An import already holding this many bytes after a root descriptor's address in the pool (or
+/// the span asked for if bigger, or the whole run if shorter) serves it: asking for the run at
+/// every new page would grow a sparse buffer each time.
+const POOL_ROOT_HELD: usize = 4 << 20;
+
+/// What `pool_root` asks for, in bytes from the address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// An import that already holds them.
+    Held(usize),
+    /// Importing them if need be.
+    Import(usize),
+}
+
+/// The device side of a root descriptor whose address starts a pool run of `run` bytes, of
+/// which `span` are asked for: an import already holding enough, else the whole run, else (the
+/// run cannot be imported) the span. None leaves the paths outside the pool to try.
+fn pool_root<T>(span: usize, run: usize, mut get: impl FnMut(Ask) -> Option<T>) -> Option<T> {
+    get(Ask::Held(run.min(span.max(POOL_ROOT_HELD))))
+        .or_else(|| get(Ask::Import(run)))
+        .or_else(|| (span < run).then(|| get(Ask::Import(span))).flatten())
 }
 
 /// The most `prepare` merges into one import: windows that only touch (no overlap) stop
@@ -160,9 +213,61 @@ fn grow_resident(resident: &[bool], mut first: usize, mut last: usize) -> (usize
     (first, last)
 }
 
+/// What an import's device range is: pages of the host the driver pinned, or (with the xmem pool
+/// in device memory) a run of consecutive slots of a pool chunk, which costs no driver call and
+/// pins nothing.
+enum Source<'g> {
+    Host(HostBuffer<'g>),
+    Pool {
+        buffer: vk::Buffer,
+        address: vk::DeviceAddress,
+    },
+    /// A sparse buffer bound to pool slots that are not consecutive (pins nothing; counts
+    /// against `SPARSE_CAP`).
+    Sparse(super::pool::SparseBuffer<'g>),
+}
+
+impl Source<'_> {
+    fn handle(&self) -> vk::Buffer {
+        match self {
+            Source::Host(h) => h.buffer,
+            Source::Pool { buffer, .. } => *buffer,
+            Source::Sparse(b) => b.buffer,
+        }
+    }
+
+    fn address(&self) -> vk::DeviceAddress {
+        match self {
+            Source::Host(h) => h.address,
+            Source::Pool { address, .. } => *address,
+            Source::Sparse(b) => b.address,
+        }
+    }
+
+    /// Bytes of host memory the driver pins for it (what the import cap counts).
+    fn pinned(&self) -> usize {
+        match self {
+            Source::Host(h) => h.len,
+            Source::Pool { .. } | Source::Sparse(_) => 0,
+        }
+    }
+
+    /// Bytes of sparse address space it takes.
+    fn sparse_len(&self) -> usize {
+        match self {
+            Source::Sparse(b) => b.len,
+            _ => 0,
+        }
+    }
+
+    fn is_pool(&self) -> bool {
+        matches!(self, Source::Pool { .. })
+    }
+}
+
 struct Import<'g> {
     end: usize,
-    buffer: HostBuffer<'g>,
+    buffer: Source<'g>,
     /// The `epoch` of the last submission that translated an address in it.
     used: u64,
 }
@@ -217,17 +322,32 @@ impl Drop for WindowsTable<'_> {
     }
 }
 
+/// Ranges `GpuMemory::drop_changed` handled, for the next `sync` to report.
+#[derive(Default)]
+struct Carried {
+    dropped: Vec<(usize, usize)>,
+    changed: Vec<(usize, usize)>,
+}
+
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
+    /// The `(start, end)` ranges the driver refused to import: not asked again (a frame would
+    /// repeat the failing `vkAllocateMemory` for every draw) until memory there changes.
+    refused: BTreeSet<(usize, usize)>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
+    /// Per pool page a span was asked from, the end of what it may reach (the remap gate keeps the
+    /// pool's views as they are during a submission).
+    pool_runs: HashMap<usize, usize>,
     /// Submissions that synced.
     epoch: u64,
     /// The ranges the last `sync` saw changed (the placed images over them go too).
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
+    /// What `drop_changed` dropped and saw changed since the last `sync`, which reports it.
+    carried: Carried,
     /// The `epoch` the frame in progress began at (`end_frame`).
     frame_start: u64,
     /// The `epoch` the previous frame began at: imports used since are protected from the cap
@@ -247,10 +367,13 @@ impl<'g> GpuMemory<'g> {
         GpuMemory {
             gpu,
             imports: BTreeMap::new(),
+            refused: BTreeSet::new(),
             retired: Vec::new(),
+            pool_runs: HashMap::default(),
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
+            carried: Carried::default(),
             frame_start: 0,
             last_frame_start: None,
             windows: None,
@@ -275,9 +398,23 @@ impl<'g> GpuMemory<'g> {
         &self.changed
     }
 
+    /// The device ranges `(start, end)` a submission in progress may use, sorted: the imports
+    /// those replaced during it, and the pool's chunks (a span replaced by a bigger one leaves
+    /// records into its chunk).
+    pub fn device_ranges(&self) -> Vec<(u64, u64)> {
+        let live = self.imports.iter().map(|(&s, i)| (s, i));
+        let mut out: Vec<(u64, u64)> = live
+            .chain(self.retired.iter().map(|(s, i)| (*s, i)))
+            .map(|(s, i)| (i.buffer.address(), i.buffer.address() + (i.end - s) as u64))
+            .chain(crate::xmem::chunk_ranges())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Bytes imported.
     pub fn imported_bytes(&self) -> usize {
-        self.imports.values().map(|i| i.buffer.len).sum()
+        self.imports.values().map(|i| i.buffer.pinned()).sum()
     }
 
     /// Drops the imports not used for `idle` submissions, then the least recently used while
@@ -290,7 +427,9 @@ impl<'g> GpuMemory<'g> {
         let before = self.imports.len();
         let dropped = &mut self.dropped;
         self.imports.retain(|&s, i| {
-            let keep = epoch - i.used <= idle;
+            // pool spans pin nothing and records may point into them: they go only when the
+            // memory they cover changes
+            let keep = i.buffer.is_pool() || epoch - i.used <= idle;
             if !keep {
                 dropped.push((s, i.end));
             }
@@ -302,13 +441,13 @@ impl<'g> GpuMemory<'g> {
             .imports
             .values()
             .filter(|i| !protected(i))
-            .map(|i| i.buffer.len)
+            .map(|i| i.buffer.pinned())
             .sum();
         if bytes > cap {
             let mut by_age: Vec<(u64, usize)> = self
                 .imports
                 .iter()
-                .filter(|(_, i)| !protected(i))
+                .filter(|(_, i)| !protected(i) && !i.buffer.is_pool())
                 .map(|(&s, i)| (i.used, s))
                 .collect();
             by_age.sort_unstable();
@@ -318,7 +457,7 @@ impl<'g> GpuMemory<'g> {
                 }
                 self.generation += 1;
                 if let Some(i) = self.imports.remove(&s) {
-                    bytes -= i.buffer.len;
+                    bytes -= i.buffer.pinned();
                     self.dropped.push((s, i.end));
                 }
             }
@@ -326,8 +465,12 @@ impl<'g> GpuMemory<'g> {
         let hard = cap.saturating_mul(HARD_CAP_FACTOR);
         let mut all = self.imported_bytes();
         if all > hard {
-            let mut by_age: Vec<(u64, usize)> =
-                self.imports.iter().map(|(&s, i)| (i.used, s)).collect();
+            let mut by_age: Vec<(u64, usize)> = self
+                .imports
+                .iter()
+                .filter(|(_, i)| !i.buffer.is_pool())
+                .map(|(&s, i)| (i.used, s))
+                .collect();
             by_age.sort_unstable();
             for (_, s) in by_age {
                 if all <= hard {
@@ -335,7 +478,7 @@ impl<'g> GpuMemory<'g> {
                 }
                 self.generation += 1;
                 if let Some(i) = self.imports.remove(&s) {
-                    all -= i.buffer.len;
+                    all -= i.buffer.pinned();
                     self.dropped.push((s, i.end));
                 }
             }
@@ -368,6 +511,12 @@ impl<'g> GpuMemory<'g> {
         // a replaced import goes now: what was translated into it (view records) has another
         // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
+        self.pool_runs.clear();
+        let Carried {
+            dropped: carried_drops,
+            changed: carried_changes,
+        } = std::mem::take(&mut self.carried);
+        self.dropped.extend(carried_drops);
         let replaced = std::mem::take(&mut self.retired);
         self.dropped
             .extend(replaced.iter().map(|(s, i)| (*s, i.end)));
@@ -375,13 +524,16 @@ impl<'g> GpuMemory<'g> {
         let replaced = !self.dropped.is_empty();
         self.epoch += 1;
         self.changed = table::take_gpu_changes();
-        let changed = !self.changed.is_empty();
+        let changed = !self.changed.is_empty() || !carried_changes.is_empty();
         let mut any = changed || replaced;
         if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
+            self.refused
+                .retain(|&(s, e)| !changes.iter().any(|&(a, b)| a < e && s < b));
             self.changed = changes;
         }
+        self.changed.extend(carried_changes);
         self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
         // the imports over every range changed before this sync are gone: pool slots left
@@ -398,7 +550,7 @@ impl<'g> GpuMemory<'g> {
         let idle: Vec<(usize, usize)> = self
             .imports
             .iter()
-            .filter(|(_, i)| epoch - i.used > idle)
+            .filter(|(_, i)| epoch - i.used > idle && !i.buffer.is_pool())
             .map(|(&s, i)| (s, i.end))
             .collect();
         if idle.is_empty() {
@@ -409,6 +561,22 @@ impl<'g> GpuMemory<'g> {
                 i.used = epoch;
             }
         }
+    }
+
+    /// Drops now the imports over ranges the title changed since the last `sync`, for a
+    /// submission that is not a replay (a present): the driver takes every import into each
+    /// submission, and one over pages that became a shared mapping makes it reject them
+    /// all. The next `sync` reports what went (`dropped`, `changed`) as if it had done it.
+    pub fn drop_changed(&mut self) {
+        let changes = table::take_gpu_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let before = self.dropped.len();
+        self.forget(&changes);
+        let gone: Vec<_> = self.dropped.drain(before..).collect();
+        self.carried.dropped.extend(gone);
+        self.carried.changed.extend(changes);
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
@@ -422,6 +590,11 @@ impl<'g> GpuMemory<'g> {
             }
             !hit
         });
+        // Pool spans are not kept for good (a bigger one replaces them silently), so a record may
+        // point into pool memory no span covers now: every change is reported.
+        if crate::xmem::chunked() {
+            dropped.extend(changes.iter().map(|&(a, n)| (a, a.saturating_add(n))));
+        }
     }
 
     /// The device side of `len` bytes (at least 1) at title address `va`, importing the memory
@@ -435,9 +608,182 @@ impl<'g> GpuMemory<'g> {
         if let Some(m) = self.hit(at, end) {
             return Some(m);
         }
+        if crate::xmem::chunked() {
+            if let Some(done) = self.import_pool(at, end) {
+                done?;
+                return self.hit(at, end);
+            }
+        }
         let need = self.plan(at, end)?;
         self.import(need.start, need.end)?;
         self.hit(at, end)
+    }
+
+    /// The device side of the `span` bytes from title address `va`, for an address whose extent
+    /// the caller does not know (a root descriptor): as much of the span as the committed run
+    /// holds, at least the byte `va` itself.
+    pub fn translate_span(&mut self, va: u64, span: u64) -> Option<Mapped> {
+        let (at, end) = bounds(va, span)?;
+        if span <= 1 {
+            return self.translate(va, 1);
+        }
+        if crate::xmem::chunked() {
+            let page = at & !0xffff;
+            let run = match self.pool_runs.get(&page) {
+                Some(&e) => Some(e),
+                None => crate::xmem::pool_run_end(at, POOL_ROOT_SPAN),
+            };
+            if let Some(run_end) = run {
+                self.pool_runs.insert(page, run_end);
+                let span = usize::try_from(span).unwrap_or(usize::MAX);
+                let found = pool_root(span, run_end - at, |ask| match ask {
+                    Ask::Held(n) => self.hit(at, at + n),
+                    Ask::Import(n) => self.translate(va, n as u64),
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        // the common case: an import already holds the span
+        if let Some(m) = self.hit(at, end) {
+            return Some(m);
+        }
+        let align = self.gpu.import_alignment().max(1);
+        let room = self.run_around(at).map_or(1, |(_, run_end)| {
+            (run_end / align * align).saturating_sub(at)
+        });
+        let len = span.min(room as u64).max(1);
+        if len > 1 {
+            if let Some(m) = self.translate(va, len) {
+                return Some(m);
+            }
+        }
+        self.translate(va, 1)
+    }
+
+    /// Makes `at..end` reachable when it lies in pool pages of device memory: the span of
+    /// consecutive slots around it, or when its pages are scattered (buffers over several
+    /// allocations or past a chunk) a sparse buffer bound to them, which replace the imports they
+    /// overlap. None when it does not start in a pool page; `Some(None)` (logged) when it
+    /// cannot be reached.
+    fn import_pool(&mut self, at: usize, end: usize) -> Option<Option<()>> {
+        // a scattered range grows over the sparse imports it overlaps, or two overlapping ranges
+        // would replace each other for good
+        let mut query = (at, end);
+        let mut span = crate::xmem::pool_span(at, end);
+        for _ in 0..4 {
+            let crate::xmem::PoolSpan::Scattered { start, end: e, .. } = &span else {
+                break;
+            };
+            let (mut lo, mut hi) = (*start, *e);
+            for (s, e) in self.overlapping(lo, hi) {
+                if self
+                    .imports
+                    .get(&s)
+                    .is_some_and(|i| i.buffer.sparse_len() > 0)
+                {
+                    (lo, hi) = (lo.min(s), hi.max(e));
+                }
+            }
+            if (lo, hi) == (*start, *e) || (lo, hi) == query {
+                break;
+            }
+            let grown = crate::xmem::pool_span(lo, hi);
+            if matches!(grown, crate::xmem::PoolSpan::Mixed) {
+                // pages of those imports changed since: keep the access's own span
+                break;
+            }
+            query = (lo, hi);
+            span = grown;
+        }
+        let (start, span_end, source) = match span {
+            crate::xmem::PoolSpan::NotPool => return None,
+            crate::xmem::PoolSpan::Mixed => {
+                log_once(format!(
+                    "GPU memory: {at:#x} (+{:#x}) starts in pool pages and runs into memory \
+                     the pool does not hold",
+                    end - at
+                ));
+                return Some(None);
+            }
+            crate::xmem::PoolSpan::Scattered {
+                start,
+                end: span_end,
+                pieces,
+            } => {
+                let len = span_end - start;
+                let held: usize = self.imports.values().map(|i| i.buffer.sparse_len()).sum();
+                if !self.gpu.can_bind_sparse() || pieces.is_empty() {
+                    log_once(format!(
+                        "GPU memory: {at:#x} (+{:#x}) is in pool pages that are not consecutive \
+                         slots of one chunk, and sparse binding is not available",
+                        end - at
+                    ));
+                    return Some(None);
+                }
+                if held + len > SPARSE_CAP {
+                    // the oldest scattered ranges give way (their records are written again)
+                    let mut by_age: Vec<(u64, usize)> = self
+                        .imports
+                        .iter()
+                        .filter(|(_, i)| i.buffer.sparse_len() > 0)
+                        .map(|(&s, i)| (i.used, s))
+                        .collect();
+                    by_age.sort_unstable();
+                    let mut held = held;
+                    for (_, s) in by_age {
+                        if held + len <= SPARSE_CAP {
+                            break;
+                        }
+                        if let Some(i) = self.imports.remove(&s) {
+                            held -= i.buffer.sparse_len();
+                            self.retired.push((s, i));
+                        }
+                    }
+                }
+                match self.gpu.sparse_pool_buffer(len, &pieces) {
+                    Ok(b) => (start, span_end, Source::Sparse(b)),
+                    Err(e) => {
+                        log_once(format!(
+                            "GPU memory: sparse buffer for the pool range {at:#x} (+{:#x}): {e}",
+                            end - at
+                        ));
+                        return Some(None);
+                    }
+                }
+            }
+            crate::xmem::PoolSpan::Span {
+                start,
+                end: span_end,
+                buffer,
+                address,
+            } => (start, span_end, Source::Pool { buffer, address }),
+        };
+        if !address_fits(source.address(), (span_end - start) as u64) {
+            log_once(format!(
+                "GPU memory: the pool address {:#x} of {start:#x}.. is not a 48-bit address",
+                source.address()
+            ));
+            return Some(None);
+        }
+        for (s, _) in self.overlapping(start, span_end) {
+            if let Some(i) = self.imports.remove(&s) {
+                if !i.buffer.is_pool() {
+                    self.retired.push((s, i));
+                }
+            }
+        }
+        self.imports.insert(
+            start,
+            Import {
+                end: span_end,
+                buffer: source,
+                used: self.epoch,
+            },
+        );
+        profile::count(profile::Count::PoolSpans, 1);
+        Some(Some(()))
     }
 
     /// The bytes imported from title address `va` on, in the import holding it (0 if none):
@@ -466,6 +812,10 @@ impl<'g> GpuMemory<'g> {
                 if self.hit_quiet(at, end) {
                     return None;
                 }
+                // pool pages of device memory need no import
+                if crate::xmem::chunked() && crate::xmem::is_pool_backed(at) {
+                    return None;
+                }
                 self.plan(at, end)
             })
             .collect();
@@ -479,6 +829,7 @@ impl<'g> GpuMemory<'g> {
         let (&start, i) = self.imports.range_mut(..=at).next_back()?;
         if at < i.end && end <= i.end {
             i.used = self.epoch;
+            super::capture::note(start as u64, (i.end - start) as u64);
             return Some(Self::mapped(start, i, at));
         }
         None
@@ -586,7 +937,7 @@ impl<'g> GpuMemory<'g> {
                     8,
                 );
                 std::ptr::copy_nonoverlapping(
-                    i.buffer.address.to_le_bytes().as_ptr(),
+                    i.buffer.address().to_le_bytes().as_ptr(),
                     (at + 16) as *mut u8,
                     8,
                 );
@@ -647,6 +998,9 @@ impl<'g> GpuMemory<'g> {
         // a scene's imports add up to a host stall (`nativ64::stall`)
         let _busy = nativ64::stall::busy();
         let (start, end) = self.widen(start, end);
+        if self.refused.contains(&(start, end)) {
+            return None;
+        }
         let old: Vec<usize> = self
             .overlapping(start, end)
             .into_iter()
@@ -674,15 +1028,27 @@ impl<'g> GpuMemory<'g> {
         let buffer = match imported {
             Ok(b) => b,
             Err(e) => {
-                log_once(format!(
-                    "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
-                ));
+                if crate::xmem::is_pool_backed(start) {
+                    log_once(
+                        "GPU memory: RADV refuses host-pointer import of shared memfd memory \
+                         (driver limit): draws reading pool memory are skipped"
+                            .to_string(),
+                    );
+                } else {
+                    log_once(format!(
+                        "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
+                    ));
+                }
+                if self.refused.len() >= 4096 {
+                    self.refused.clear();
+                }
+                self.refused.insert((start, end));
                 return None;
             }
         };
-        if (buffer.address + buffer.len as u64) >= ADDRESS_LIMIT {
+        if !address_fits(buffer.address, buffer.len as u64) {
             log_once(format!(
-                "GPU memory: the device address {:#x} of {start:#x}.. is above 2^48",
+                "GPU memory: the device address {:#x} of {start:#x}.. does not fit 48 bits",
                 buffer.address
             ));
             return None;
@@ -697,7 +1063,7 @@ impl<'g> GpuMemory<'g> {
             start,
             Import {
                 end,
-                buffer,
+                buffer: Source::Host(buffer),
                 used: self.epoch,
             },
         );
@@ -723,9 +1089,9 @@ impl<'g> GpuMemory<'g> {
     fn mapped(start: usize, i: &Import<'_>, at: usize) -> Mapped {
         let offset = (at - start) as u64;
         Mapped {
-            buffer: i.buffer.buffer,
+            buffer: i.buffer.handle(),
             offset,
-            address: i.buffer.address + offset,
+            address: i.buffer.address() + offset,
         }
     }
 }
@@ -806,6 +1172,60 @@ mod tests {
         );
         table::release(a).unwrap();
         m.sync();
+    }
+
+    #[test]
+    fn a_span_is_imported_even_where_the_title_never_wrote() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let size = 0x40000;
+        let a = table::alloc(0, size, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x1000);
+        // one byte: the written page only
+        m.translate(a as u64 + 0x100, 1).unwrap();
+        assert!(m.reach(a as u64 + 0x100) < 0x10000);
+        // a span of a buffer only the GPU writes: the pages after the address come in
+        let span = m.translate_span(a as u64 + 0x100, 0x20000).unwrap();
+        assert!(m.reach(a as u64 + 0x100) >= 0x20000);
+        assert_eq!(
+            span.address,
+            m.translate(a as u64 + 0x100, 1).unwrap().address
+        );
+        // a span running past the committed run is cut at its end
+        let near = (a + size - 0x2000) as u64;
+        m.translate_span(near, 1 << 20).unwrap();
+        assert_eq!(m.reach(near), 0x2000);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_root_descriptor_in_the_pool_asks_what_is_held_then_the_run_then_the_span() {
+        const M: usize = 1 << 20;
+        // what is asked, when `ok` is the only request that succeeds
+        let asked = |span: usize, run: usize, ok: Option<Ask>| {
+            let mut asked = Vec::new();
+            let got = pool_root(span, run, |a| {
+                asked.push(a);
+                (Some(a) == ok).then_some(a)
+            });
+            assert_eq!(got, ok);
+            asked
+        };
+        // an import holding enough: nothing grows
+        let held = Ask::Held(4 * M);
+        assert_eq!(asked(M, 8 * M, Some(held)), [held]);
+        // else the run
+        let whole = Ask::Import(8 * M);
+        assert_eq!(asked(M, 8 * M, Some(whole)), [held, whole]);
+        // the run cannot be imported: the span, then the paths outside the pool
+        let part = Ask::Import(M);
+        assert_eq!(asked(M, 8 * M, Some(part)), [held, whole, part]);
+        assert_eq!(asked(M, 8 * M, None), [held, whole, part]);
+        // a run shorter than the span is asked as it is, once
+        let short = [Ask::Held(M / 2), Ask::Import(M / 2)];
+        assert_eq!(asked(M, M / 2, None), short);
     }
 
     #[test]
@@ -1199,10 +1619,28 @@ mod tests {
     }
 
     #[test]
+    fn device_addresses_fit_a_48_bit_base_in_either_half() {
+        assert!(address_fits(0x1000, 0x1000));
+        assert!(address_fits((1 << 47) - 0x1000, 0x1000));
+        assert!(!address_fits((1 << 47) - 0x10, 0x20));
+        assert!(!address_fits(1 << 47, 0x10));
+        assert!(!address_fits(1 << 48, 0x10));
+        assert!(address_fits(0xffff_8001_0080_0000, 0x1000));
+        assert!(address_fits(0xffff_ffff_ffff_f000, 0x1000));
+        assert!(!address_fits(0xffff_7fff_ffff_f000, 0x10));
+        assert!(!address_fits(0xffff_ffff_ffff_f000, 0x2000));
+        assert!(address_fits(0xffff_ffff_ffff_f000, 0));
+    }
+
+    #[test]
     fn prepared_pool_windows_are_one_import() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         use crate::xmem::*;
         let Some(g) = gpu_or_skip() else { return };
+        if !g.imports_shared_memory() {
+            println!("skipped: the driver does not import shared memory (device-memory pool)");
+            return;
+        }
         let mut m = GpuMemory::new(&g);
         let n = 64; // 4 MiB of pool pages: 16 windows
         let mut count = n;
@@ -1217,6 +1655,9 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(base, n, pages.as_ptr()), base);
             base as usize
         } as u64;
+        if !pool_import_works(&g, base as usize) {
+            return;
+        }
         let w = POOL_WINDOW as u64;
         // windows 0, 1, 2 (touching), then 5: two imports
         let accesses = [
@@ -1291,6 +1732,28 @@ mod tests {
         assert!(m.translate(unmapped_page() as u64, 4).is_none());
     }
 
+    /// Whether the driver imports pool memory (a shared mapping of a memfd). RADV does not: the
+    /// kernel's userptr import is anonymous memory only, so `vkAllocateMemory` fails and a draw
+    /// that reads pool memory is skipped (a real limitation, see `docs/gpu.md`); a test that
+    /// needs such an import skips there instead of failing on the driver.
+    /// A skip line the test harness does not capture (a green skipped test must be seen).
+    fn skip_visible(why: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED (not tested here): {why}");
+    }
+
+    fn pool_import_works(g: &Gpu, base: usize) -> bool {
+        match g.import_host(base as *mut u8, 0x10000) {
+            Ok(_) => true,
+            Err(e) => {
+                skip_visible(&format!(
+                    "the driver cannot import pool (shared) memory ({e}); see docs/gpu.md"
+                ));
+                false
+            }
+        }
+    }
+
     fn rss_shmem_kb() -> u64 {
         std::fs::read_to_string("/proc/self/status")
             .unwrap()
@@ -1306,6 +1769,10 @@ mod tests {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         use crate::xmem::*;
         let Some(g) = gpu_or_skip() else { return };
+        if !g.imports_shared_memory() {
+            println!("skipped: the driver does not import shared memory (device-memory pool)");
+            return;
+        }
         let mut m = GpuMemory::new(&g);
         let n = 128; // 8 MiB of pool pages
         let mut count = n;
@@ -1319,6 +1786,9 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(base, n, pages.as_ptr()), base);
             base as usize
         };
+        if !pool_import_works(&g, base) {
+            return;
+        }
         assert!(is_pool_backed(base + 0x1000));
         assert!(!is_pool_backed(base + (n << 16)));
         let before = rss_shmem_kb();
@@ -1330,5 +1800,206 @@ mod tests {
             "import populated {} kB",
             after - before
         );
+    }
+
+    /// Runs `chunked_pool_child` in a process of its own with the pool forced into device
+    /// memory (the choice is made once per process).
+    #[test]
+    fn chunked_pool_end_to_end() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::vk::gpumem::tests::chunked_pool_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("NATIV64_XMEM_POOL", "vulkan")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "child failed:\n{text}");
+        println!("{text}");
+    }
+
+    /// The device-memory pool through `GpuMemory`: consecutive slots, scattered slots (a sparse
+    /// buffer), a free and its reuse, the growth cap and the return of idle chunks.
+    #[test]
+    #[ignore = "run by chunked_pool_end_to_end in a process of its own"]
+    fn chunked_pool_child() {
+        use crate::xmem::*;
+        const P: usize = 1 << 16;
+        // a driver whose dma-bufs cannot be mapped at an offset (NVIDIA) cannot run this
+        macro_rules! mapped {
+            ($e:expr) => {
+                if !$e {
+                    println!("skipped: the dma-buf cannot be mapped at a slot's offset");
+                    return;
+                }
+            };
+        }
+        let Some(g) = crate::backend::shared_gpu() else {
+            println!("skipped: no Vulkan device");
+            return;
+        };
+        if !g.can_export_pool() {
+            println!("skipped: no dma-buf export of a cached host type");
+            return;
+        }
+        let mut m = GpuMemory::new(g);
+        let alloc = |n: usize| -> Option<Vec<usize>> {
+            let mut count = n;
+            let mut pages = vec![0usize; n];
+            // SAFETY: the out buffer holds `n` page numbers.
+            let ok = unsafe { XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()) };
+            (ok == 1 && count == n).then_some(pages)
+        };
+        let free = |pages: &[usize]| unsafe {
+            assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        };
+        let reserve = |n: usize| unsafe {
+            XMemVirtualAlloc(std::ptr::null_mut(), n * P, 0x2000, 3, RW) as usize
+        };
+        let map = |at: usize, pages: &[usize]| unsafe {
+            !XMemMapPhysicalPages(at as *mut _, pages.len(), pages.as_ptr()).is_null()
+        };
+        let fill = |g: &Gpu, at: usize, len: u64, value: u32, m: &mut GpuMemory| {
+            let t = m.translate(at as u64, len).expect("translated");
+            g.submit_once(|d, cb| unsafe { d.cmd_fill_buffer(cb, t.buffer, t.offset, len, value) })
+                .unwrap();
+        };
+        let word = |at: usize| unsafe { (at as *const u32).read_volatile() };
+
+        // consecutive slots: one device range, the GPU's write shows in the guest view
+        let pages = alloc(16).expect("16 pages");
+        let base = reserve(16);
+        if !map(base, &pages) || !chunked() {
+            println!("skipped: the pool is not in device memory or its dma-buf cannot be mapped");
+            return;
+        }
+        fill(g, base + 5 * P + 0x40, 16, 0xA5A5_0001, &mut m);
+        assert_eq!(word(base + 5 * P + 0x40), 0xA5A5_0001);
+        assert_eq!(word(base + 5 * P + 0x4c), 0xA5A5_0001);
+        let spans = m.imports();
+        assert_eq!(spans, 1);
+
+        // scattered slots (mapped in reverse order): one sparse range
+        let four = alloc(4).expect("4 pages");
+        let base2 = reserve(4);
+        for (i, &page) in four.iter().rev().enumerate() {
+            mapped!(map(base2 + i * P, &[page]));
+        }
+        let t = m
+            .translate(base2 as u64 + 0x40, (4 * P - 0x80) as u64)
+            .expect("sparse range");
+        assert_eq!(t.offset, 0x40);
+        assert_eq!(m.imports(), 2, "the scattered range is one import");
+        for i in 0..4usize {
+            fill(g, base2 + i * P + 0x40, 16, 0xB000 + i as u32, &mut m);
+            assert_eq!(word(base2 + i * P + 0x40), 0xB000 + i as u32, "page {i}");
+            assert_eq!(word(base2 + i * P + 0x4c), 0xB000 + i as u32, "page {i}");
+        }
+        assert_eq!(m.imports(), 2, "the pages hit the sparse import");
+        // a span of unknown length reaches the last page that views the pool, not past it, and
+        // is the whole run even when it is longer than the pages left
+        let at = base2 as u64 + 0x40;
+        m.translate_span(at, 1 << 20)
+            .expect("a span cut at the end of the run");
+        assert_eq!(m.reach(at), (4 * P - 0x40) as u64);
+        // a range that runs from the pool into a page it does not hold is refused, not a hole
+        let three = alloc(3).expect("3 pages");
+        let base3 = reserve(3);
+        for (i, &page) in three.iter().enumerate() {
+            if i != 1 {
+                mapped!(map(base3 + i * P, &[page]));
+            }
+        }
+        assert!(
+            m.translate(base3 as u64, (3 * P) as u64).is_none(),
+            "a hole is not translated"
+        );
+        // the same slot viewed through the first range sees the write of the second
+        let slot_of_page0 = slot_of(four[3]);
+        assert!(slot_of_page0 < 1 << 20);
+
+        // a freed slot waits for the GPU before it is handed out again, zeroed
+        let one = alloc(1).expect("a page");
+        let at = reserve(1);
+        mapped!(map(at, &one));
+        unsafe { (at as *mut u32).write_volatile(0x1234_5678) };
+        free(&one);
+        let again = alloc(1).expect("a page");
+        assert_ne!(again[0], one[0], "reused before any GPU sync");
+        free(&again);
+        for _ in 0..3 {
+            m.sync();
+        }
+        let mut found = false;
+        let mut taken = Vec::new();
+        for _ in 0..4096 {
+            let q = alloc(1).expect("a page");
+            if q[0] == one[0] {
+                found = true;
+                let at = reserve(1);
+                mapped!(map(at, &q));
+                assert_eq!(word(at), 0, "a reused slot starts zeroed");
+            }
+            taken.push(q[0]);
+            if found {
+                break;
+            }
+        }
+        assert!(found, "the freed slot was never handed out again");
+        free(&taken);
+        for _ in 0..3 {
+            m.sync();
+        }
+
+        // fragmented free slots: the pool does not grow without bound looking for runs
+        let (chunks0, _, _) = chunk_stats();
+        let singles: Vec<Vec<usize>> = (0..8192).map(|_| alloc(1).expect("a page")).collect();
+        let mut kept = Vec::new();
+        for (i, p) in singles.into_iter().enumerate() {
+            if i % 2 == 0 {
+                free(&p);
+            } else {
+                kept.push(p[0]);
+            }
+        }
+        for _ in 0..3 {
+            m.sync();
+        }
+        let mut blocks = Vec::new();
+        for _ in 0..192 {
+            blocks.push(alloc(32).expect("32 pages"));
+        }
+        let (chunks1, in_use, _) = chunk_stats();
+        println!("chunks {chunks0} -> {chunks1} with {in_use} slots held");
+        assert!(
+            chunks1 * TEST_CHUNK_SLOTS <= in_use + 2 * TEST_CHUNK_SLOTS + 32,
+            "{chunks1} chunks for {in_use} slots"
+        );
+
+        // everything freed: idle chunks go back to the system, one stays
+        free(&kept);
+        for b in &blocks {
+            free(b);
+        }
+        for p in [&pages[..], &four[..], &three[..]] {
+            free(p);
+        }
+        for _ in 0..(2 + 64) {
+            m.sync();
+        }
+        let (chunks2, in_use2, _) = chunk_stats();
+        println!("after the frees: {chunks2} chunks, {in_use2} slots held");
+        assert_eq!(in_use2, 0);
+        assert_eq!(chunks2, 1, "idle chunks stay");
+        let again = alloc(64).expect("the pool works after its chunks went");
+        let at = reserve(64);
+        mapped!(map(at, &again));
+        fill(g, at + 3 * P, 16, 7, &mut m);
+        assert_eq!(word(at + 3 * P), 7);
     }
 }

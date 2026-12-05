@@ -2,7 +2,7 @@
 
 `crates/nativ64` reimplements, natively on Linux x86_64, the Windows host APIs the title's
 binaries import (kernel32, `api-ms-win-core-*`, `api-ms-win-crt-*`, ...). It does not depend on
-the compatibility layer ("base") that loads the game: VIctory today, possibly others later.
+the compatibility layer ("base") that loads the game: one today, possibly others later.
 
 ## Layout
 
@@ -130,9 +130,22 @@ serializes commits; callbacks run after it is released. Quota is the minimum of
 and copy directly into the caller's buffer; the provider keeps no payload cache.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
-`debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its
-dispatch starts (software ones too), `crt` prints each invalid parameter the C runtime rejects
-with the nativ64 function that raised it, `all` turns on every channel.
+`debug` echoes the strings passed to `OutputDebugString*` and the `LoadLibrary*` calls that fail, `seh` prints each exception as its
+dispatch starts (software ones too) with its callers (return addresses as `module+offset`; in
+`gameassembly.dll` also the nearest IL2CPP method, named through the runtime's own C API), `crt` prints each
+invalid parameter the C runtime rejects with the nativ64 function that raised it, `file` prints each
+`CreateDirectoryW` call and each failed `CreateFileW` with its path and error, `life` prints `PostQuitMessage`, `DestroyWindow`, host activation changes and the process end code, `all` turns on every channel.
+`NATIV64_KEY_SCRIPT` also takes `focus:0|1@s` (the window loses / gains the focus) and `size:min|restore@s`.
+
+`ntdll` (`src/ntdll.rs`) has `NtQueryDirectoryFile`, which a .NET runtime's directory enumeration P/Invokes: it
+lists the directory a `CreateFileW` handle opened (host entries of that directory, `.` and `..` first, the rest sorted),
+for information classes 1-3, synchronously (event and APC ignored), with the optional wildcard pattern of the first call.
+
+`steam_api64` (`src/steam_api64.rs`) is an offline Steamworks client: `SteamAPI_Init` succeeds, the title is
+reported as started by Steam, interface getters return a zeroed object, `GetSteamID` returns one fixed local account,
+name/language/country getters return text, and any other `Steam*` function `GetProcAddress` asks for is a no-op
+returning 0 (no result, false, empty). Callbacks never fire. A shipped `steam_api64.dll` is not mapped unless
+`NATIV64_PRELOAD_DLLS` names it.
 
 `NATIV64_OUTPUT=WxH` selects the virtual output size (default `1920x1080`), read once on
 the first display query. Both dimensions must be decimal integers in `1..=16384`, separated
@@ -158,8 +171,9 @@ the one profile (`nativ64::output::console`):
 
 The linked GDK device-type thunk reads HKLM's
 `Software\Microsoft\Windows NT\CurrentVersion\OEM`, DWORD `ConsoleMode`.
-`RegOpenKeyW` / `RegOpenKeyExW` and `RegQueryValueExW` / `RegGetValueW` serve that one value;
-the rest of the registry is empty. Direct `xgameruntime!XSystemGetDeviceType` imports answer
+The registry is in memory (create, open, set, query, enumerate and delete keys and values, `W` and `A`
+forms); HKLM's OEM key is the only seeded content. Changes under HKCU are written to
+`$XDG_DATA_HOME/nativ64/registry-hkcu.txt` so a title's preferences survive a restart. Direct `xgameruntime!XSystemGetDeviceType` imports answer
 the same model; no guessed COM slot is installed in the system provider.
 `GlobalMemoryStatusEx` caps physical RAM and available RAM to the profile's title allowance
 (and to the host's capacity). These are reported capacities, not allocation or residency
@@ -175,6 +189,15 @@ first reading query, default hold 0.3 s: `4@25,4@35` presses A twice; sticks and
 `rt` (0..1), e.g. `ry=-1@40+2` scrolls a focused panel down) and from
 `gameinput::set_keyboard_buttons`, which the Wayland window backend calls from its keyboard
 events (OR-ed with the script and physical gamepad).
+Keyboard and mouse (`src/keyboard.rs`): the Wayland backend turns `wl_keyboard` and `wl_pointer` events into
+`WM_KEYDOWN`/`WM_KEYUP` (repeats included), `WM_MOUSEMOVE`, the button and wheel messages, with the key table
+behind `GetKeyState`/`GetAsyncKeyState`, `GetCursorPos`, `MapVirtualKey*` and `ToUnicode` (US layout, evdev codes;
+the window sits at the screen origin). `TranslateMessage` posts `WM_CHAR`. A raw input registration
+(`RegisterRawInputDevices`, mouse and keyboard classes) also gets `WM_INPUT`, answered by `GetRawInputData`
+(`RIDEV_NOLEGACY` drops the legacy message); `GetRawInputDeviceList` reports one mouse and one keyboard.
+`NATIV64_KEY_SCRIPT` drives the same path unattended: comma-separated `<vk hex>@<seconds>[+<duration>]`,
+`click:<x>:<y>@<seconds>` and `move:<x>:<y>@<seconds>` entries, seconds from the first poll after the window
+exists (`0d@40`: Enter at 40 s).
 `NATIV64_INPUT_FIFO=<path>` injects presses live for unattended runs: the named pipe is created at
 startup if missing and read by a background thread. Each line is `<mask hex>[+<seconds>]` (the
 script syntax without `@time`, default hold 0.3 s); several events per line, space or comma
@@ -222,7 +245,8 @@ The host seam is the `WindowBackend` trait (`on_create`, `on_show`, `on_destroy`
 
 ## File paths (rule for the file APIs)
 
-`\` maps to `/`; a drive prefix (`G:`) is dropped. Reads search a list of directories: the package
+A Win32 namespace prefix before a drive (`\\?\C:\`, `\??\C:\`, `\\.\C:\`) is dropped first (devices and UNC
+paths keep theirs). `\` maps to `/`; a drive prefix (`G:`) is dropped. Reads search a list of directories: the package
 root (the exe's directory) first, then the extra directories set with
 `nativ64::paths::set_extra_package_dirs` (`nativ64-run --data DIR`, repeatable), then those of the
 environment variable `NATIV64_PACKAGE_DIRS` (colon-separated, empty entries ignored). The first

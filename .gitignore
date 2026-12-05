@@ -20,9 +20,6 @@ logs/
 
 # Rust
 target/
-/1/
 
-# Run dumps and logs (pipeline dumps, frame dumps, run logs): never version them
-*.spv
-*.log
-logs/
+# Frame captures hold title data: never commit them
+nativ64-capture-*/

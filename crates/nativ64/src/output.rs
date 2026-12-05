@@ -18,8 +18,7 @@ pub struct Console {
 }
 
 /// Series S (`XboxScarlettLockhart`): 7776 MiB in one standard pool.
-/// Facts: VIctory `modules/xsystem.rs` and `victory-gpu/src/console.rs`, XCL `hle/kernelx.rs`,
-/// X2W `console_mode.h`.
+/// Facts: several independent implementations [unverified].
 pub const SERIES_S: Console = Console {
     device_type: 6,
     console_mode: 0x60,
@@ -28,7 +27,7 @@ pub const SERIES_S: Console = Console {
 };
 
 /// Series X (`XboxScarlettAnaconda`): 13.5 GiB, of which 10 GiB GPU-optimal. Same sources;
-/// XCL also gives 13824 MiB.
+/// One of them also gives 13824 MiB.
 pub const SERIES_X: Console = Console {
     device_type: 7,
     console_mode: 0x64,

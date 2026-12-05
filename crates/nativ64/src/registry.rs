@@ -111,6 +111,7 @@ pub fn lookup_ordinal(module: &str, ordinal: u16) -> Option<&'static Export> {
     let m = normalize_module(module);
     let name = match m.as_str() {
         "ws2_32" => crate::ws2_32::ORDINALS.iter().find(|o| o.0 == ordinal)?.1,
+        "oleaut32" => crate::oleaut32::ORDINALS.iter().find(|o| o.0 == ordinal)?.1,
         "gameinput" => {
             crate::gameinput::ORDINALS
                 .iter()

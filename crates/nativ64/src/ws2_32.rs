@@ -3,7 +3,11 @@
 //! Sockets are the host's: a Win32 `SOCKET` is a Linux file descriptor, `sockaddr_in`,
 //! `SOCK_STREAM` and `IPPROTO_TCP` have the same values, and the calls that differ
 //! (`select`'s `fd_set`, `ioctlsocket`'s commands, the `SOL_SOCKET` option numbers, `errno`
-//! to `WSAE*`) are translated here.
+//! to `WSAE*`) are translated here. The calls this title never reaches (`WSASend`,
+//! `WSARecv`, the event notifications) are conservative answers, not stubs that pretend.
+//!
+//! Winsock events (`WSACreateEvent` ...) are plain manual-reset event objects of
+//! [`crate::handles`], so the generic wait functions see them.
 //!
 //! `WSAStartup` negotiates down to Winsock 2.2 (requested major 0 or above 2 is
 //! `WSAVERNOTSUPPORTED`), fills `WSADATA` (64-bit layout, 408 bytes) and counts the call;
@@ -47,7 +51,12 @@ pub const WSAETIMEDOUT: i32 = 10060;
 pub const WSAECONNREFUSED: i32 = 10061;
 pub const WSAEHOSTUNREACH: i32 = 10065;
 pub const WSAEMFILE: i32 = 10024;
+pub const WSA_INVALID_HANDLE: i32 = 6;
+pub const WSA_INVALID_PARAMETER: i32 = 87;
 const SOCKET_ERROR: i32 = -1;
+const WSA_WAIT_FAILED: u32 = 0xFFFF_FFFF;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 23;
 const WSADATA_SIZE: usize = 408;
 
 static STARTUPS: AtomicU32 = AtomicU32::new(0);
@@ -237,6 +246,38 @@ fn sockaddr(addr: *const u8, len: i32) -> Result<(*const libc::sockaddr, libc::s
 const FD_SET_MAX: usize = 64;
 const FD_SET_FIRST: usize = 8;
 
+/// Records `e` (also as the Win32 last error, which Winsock shares) and returns `SOCKET_ERROR`.
+fn fail(e: i32) -> i32 {
+    set_error(e);
+    crate::api_ms_win_core_errorhandling::set_last_error(e as u32);
+    SOCKET_ERROR
+}
+
+/// Whether a socket call can proceed to the socket lookup: Winsock must be started.
+fn no_such_socket() -> i32 {
+    fail(if STARTUPS.load(Ordering::SeqCst) == 0 {
+        WSANOTINITIALISED
+    } else {
+        WSAENOTSOCK
+    })
+}
+
+extern "C" {
+    #[link_name = "inet_pton"]
+    fn inet_pton_host(af: i32, src: *const u8, dst: *mut u8) -> i32;
+    #[link_name = "inet_ntop"]
+    fn inet_ntop_host(af: i32, src: *const u8, dst: *mut u8, size: u32) -> *const u8;
+}
+
+/// The host family of a Winsock one (`AF_INET6` is 23 there, 10 here).
+fn host_family(af: i32) -> Option<i32> {
+    match af {
+        AF_INET => Some(libc::AF_INET),
+        AF_INET6 => Some(libc::AF_INET6),
+        _ => None,
+    }
+}
+
 /// Ordinals of `ws2_32.dll` (stable since Windows 95): `(ordinal, name)`.
 pub static ORDINALS: &[(u16, &str)] = &[
     (1, "accept"),
@@ -355,6 +396,99 @@ win32! {
     }
     // Nothing is ever allocated by getaddrinfo, so there is nothing to free.
     Native fn freeaddrinfo(_res: *mut u8) {}
+    Native fn WSASendDisconnect(_s: usize, _d: *const u8) -> i32 { no_such_socket() }
+    Native fn WSAIoctl(_s: usize, _code: u32, _i: *const u8, _il: u32, _o: *mut u8, _ol: u32,
+        _ret: *mut u32, _ov: *mut u8, _cb: usize) -> i32 { no_such_socket() }
+    Native fn WSASend(_s: usize, _b: *const u8, _n: u32, _sent: *mut u32, _f: u32, _ov: *mut u8, _cb: usize) -> i32 {
+        no_such_socket()
+    }
+    Native fn WSARecv(_s: usize, _b: *mut u8, _n: u32, _got: *mut u32, _f: *mut u32, _ov: *mut u8, _cb: usize) -> i32 {
+        no_such_socket()
+    }
+    // A machine with no network: no socket can be created.
+    Native fn WSASocketA(_af: i32, _ty: i32, _proto: i32, _info: *const u8, _group: u32, _flags: u32) -> u64 {
+        fail(WSAENETDOWN);
+        INVALID_SOCKET
+    }
+    Native fn WSASocketW(_af: i32, _ty: i32, _proto: i32, _info: *const u8, _group: u32, _flags: u32) -> u64 {
+        fail(WSAENETDOWN);
+        INVALID_SOCKET
+    }
+    Native fn WSAPoll(fds: *mut u8, n: u32, _timeout: i32) -> i32 {
+        if fds.is_null() || n == 0 {
+            return fail(WSAEINVAL);
+        }
+        // WSAPOLLFD { SOCKET fd; SHORT events; SHORT revents } = 16 bytes: POLLNVAL (0x4) each
+        for i in 0..n as usize {
+            (fds.add(i * 16 + 10) as *mut i16).write_unaligned(0x4);
+        }
+        n as i32
+    }
+    // ---- events: manual-reset event objects
+    Native fn WSACreateEvent() -> usize {
+        crate::handles::create_event(None, true, false)
+    }
+    Native fn WSACloseEvent(ev: usize) -> i32 {
+        if crate::handles::close_handle(ev) == 0 {
+            fail(WSA_INVALID_HANDLE);
+            return 0;
+        }
+        1
+    }
+    Native fn WSASetEvent(ev: usize) -> i32 {
+        if crate::handles::set_event(ev) == 0 {
+            fail(WSA_INVALID_HANDLE);
+            return 0;
+        }
+        1
+    }
+    Native fn WSAResetEvent(ev: usize) -> i32 {
+        if crate::handles::reset_event(ev) == 0 {
+            fail(WSA_INVALID_HANDLE);
+            return 0;
+        }
+        1
+    }
+    // 1..=64 events; returns WSA_WAIT_EVENT_0 + index, WSA_WAIT_TIMEOUT (0x102) or WSA_WAIT_FAILED.
+    Native fn WSAWaitForMultipleEvents(count: u32, events: *const usize, wait_all: i32, ms: u32, _alertable: i32) -> u32 {
+        if events.is_null() || count == 0 || count > crate::handles::MAXIMUM_WAIT_OBJECTS {
+            fail(WSA_INVALID_PARAMETER);
+            return WSA_WAIT_FAILED;
+        }
+        let list = std::slice::from_raw_parts(events, count as usize);
+        let r = crate::handles::wait(list, wait_all != 0, ms);
+        if r == WSA_WAIT_FAILED {
+            fail(WSA_INVALID_HANDLE);
+        }
+        r
+    }
+    // Event notification needs a socket, and none exists.
+    Native fn WSAEventSelect(_s: usize, _ev: usize, _mask: i32) -> i32 { no_such_socket() }
+    Native fn WSAEnumNetworkEvents(_s: usize, _ev: usize, _out: *mut u8) -> i32 { no_such_socket() }
+    // ---- byte order and address text
+    Native fn inet_pton(af: i32, src: *const u8, dst: *mut u8) -> i32 {
+        let Some(af) = host_family(af) else { return fail(WSAEAFNOSUPPORT) };
+        if src.is_null() || dst.is_null() {
+            return fail(WSAEFAULT);
+        }
+        inet_pton_host(af, src.cast(), dst.cast())
+    }
+    // Returns `dst`, or NULL with WSAEAFNOSUPPORT / WSAEFAULT.
+    Native fn inet_ntop(af: i32, src: *const u8, dst: *mut u8, size: usize) -> *const u8 {
+        let Some(af) = host_family(af) else {
+            fail(WSAEAFNOSUPPORT);
+            return std::ptr::null();
+        };
+        if src.is_null() || dst.is_null() {
+            fail(WSAEFAULT);
+            return std::ptr::null();
+        }
+        if inet_ntop_host(af, src.cast(), dst.cast(), size.min(u32::MAX as usize) as u32).is_null() {
+            fail(WSAEFAULT);
+            return std::ptr::null();
+        }
+        dst
+    }
     Native fn WSAGetLastError() -> i32 {
         LAST_ERROR.with(|c| c.get())
     }
@@ -875,6 +1009,7 @@ mod tests {
         assert_eq!(lookup_ordinal("ws2_32.dll", 1).unwrap().name, "accept");
         // an ordinal nobody maps resolves to nothing
         assert!(lookup_ordinal("ws2_32.dll", 9998).is_none());
+        assert_eq!(lookup_ordinal("ws2_32.dll", 23).unwrap().name, "socket");
     }
 
     #[test]
@@ -1070,6 +1205,70 @@ mod tests {
         unsafe {
             assert_eq!(WSAStartup(0x0202, [0u8; WSADATA_SIZE].as_mut_ptr()), 0);
             assert_eq!(WSACleanup(), 0);
+        }
+    }
+
+    #[test]
+    fn events_are_manual_reset_objects() {
+        unsafe {
+            let ev = WSACreateEvent();
+            assert_ne!(ev, 0);
+            assert_eq!(WSAWaitForMultipleEvents(1, &ev, 0, 0, 0), 0x102);
+            assert_eq!(WSASetEvent(ev), 1);
+            // manual reset: stays signaled
+            assert_eq!(WSAWaitForMultipleEvents(1, &ev, 0, 0, 0), 0);
+            assert_eq!(WSAWaitForMultipleEvents(1, &ev, 1, 0, 0), 0);
+            let list = [ev, WSACreateEvent()];
+            assert_eq!(WSAWaitForMultipleEvents(2, list.as_ptr(), 0, 0, 0), 0);
+            assert_eq!(WSAWaitForMultipleEvents(2, list.as_ptr(), 1, 0, 0), 0x102);
+            assert_eq!(WSAResetEvent(ev), 1);
+            assert_eq!(WSAWaitForMultipleEvents(1, &ev, 0, 10, 0), 0x102);
+            assert_eq!(WSACloseEvent(list[1]), 1);
+            assert_eq!(WSACloseEvent(ev), 1);
+            assert_eq!(WSACloseEvent(ev), 0);
+            assert_eq!(WSAGetLastError(), WSA_INVALID_HANDLE);
+            assert_eq!(WSASetEvent(ev), 0);
+            assert_eq!(WSAWaitForMultipleEvents(1, &ev, 0, 0, 0), WSA_WAIT_FAILED);
+            assert_eq!(WSAGetLastError(), WSA_INVALID_HANDLE);
+            assert_eq!(WSAWaitForMultipleEvents(0, &ev, 0, 0, 0), WSA_WAIT_FAILED);
+            assert_eq!(WSAGetLastError(), WSA_INVALID_PARAMETER);
+            assert_eq!(WSAWaitForMultipleEvents(65, &ev, 0, 0, 0), WSA_WAIT_FAILED);
+        }
+    }
+
+    // This fork implements the sockets on the host's descriptors, so upstream's no-network test
+    // (which asserted socket() fails with WSAENETDOWN) does not apply and is not kept.
+
+    #[test]
+    fn byte_order_and_address_text() {
+        unsafe {
+            assert_eq!(htons(0x1234), 0x3412);
+            assert_eq!(ntohl(htonl(0xDEADBEEF)), 0xDEADBEEF);
+            let mut a = [0u8; 4];
+            assert_eq!(
+                inet_pton(AF_INET, c"10.1.2.3".as_ptr().cast(), a.as_mut_ptr()),
+                1
+            );
+            assert_eq!(a, [10, 1, 2, 3]);
+            assert_eq!(
+                inet_pton(AF_INET, c"nope".as_ptr().cast(), a.as_mut_ptr()),
+                0
+            );
+            assert_eq!(
+                inet_pton(99, c"1".as_ptr().cast(), a.as_mut_ptr()),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEAFNOSUPPORT);
+            let mut t = [0u8; 16];
+            let r = inet_ntop(AF_INET, a.as_ptr(), t.as_mut_ptr(), 16);
+            assert_eq!(r, t.as_ptr());
+            assert_eq!(&t[..9], b"10.1.2.3\0");
+            let mut v6 = [0u8; 16];
+            v6[15] = 1;
+            let mut t6 = [0u8; 46];
+            assert!(!inet_ntop(AF_INET6, v6.as_ptr(), t6.as_mut_ptr(), 46).is_null());
+            assert_eq!(&t6[..4], b"::1\0");
+            assert!(inet_ntop(AF_INET, a.as_ptr(), t.as_mut_ptr(), 4).is_null());
         }
     }
 

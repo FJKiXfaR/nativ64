@@ -480,7 +480,7 @@ fn raw_lock(w: &AtomicU32) {
         return;
     }
     while w.swap(2, Ordering::Acquire) != 0 {
-        futex(w, libc::FUTEX_WAIT, 2);
+        crate::handles::suspend::blocking(|| futex(w, libc::FUTEX_WAIT, 2));
     }
 }
 

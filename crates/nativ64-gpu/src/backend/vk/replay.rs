@@ -22,7 +22,7 @@ use super::imgheap::{ImageHeap, ImageMem};
 use super::readback::Written;
 use super::rgb9e5;
 use super::textures::TexState;
-use super::{log_once, vk_try, Gpu, Result, VkError};
+use super::{log_once, log_once_pattern, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
 use crate::d3d12::descriptor::{view, View};
 use crate::d3d12::resource::{info_of, ResourceDesc};
@@ -31,9 +31,45 @@ use crate::texture::Layout;
 use ash::{vk, Device};
 use std::mem::Discriminant;
 
+/// `NATIV64_WAIT_TRACE` probe: a `Wait{32,64}BitValueX` met at record time (the GPU thread),
+/// with the value its address holds then (first 60, then every 2000th).
+fn trace_wait_value(address: u64, comparison: u32, reference: u64, mask: u64, wide: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("NATIV64_WAIT_TRACE").is_some()) {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 60 && !n.is_multiple_of(2000) {
+        return;
+    }
+    let len = if wide { 8 } else { 4 };
+    let now = if address != 0 && committed(address as usize, len) {
+        // SAFETY: committed title memory, read once as plain bytes
+        let v = unsafe {
+            if wide {
+                (address as *const u64).read_volatile()
+            } else {
+                u64::from((address as *const u32).read_volatile())
+            }
+        };
+        format!("{v:#x}")
+    } else {
+        "not committed".into()
+    };
+    eprintln!(
+        "nativ64-gpu: wait value #{n}: address {address:#x} comparison {comparison} reference \
+         {reference:#x} mask {mask:#x} wide {wide} now {now}"
+    );
+}
+
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
 pub(super) fn committed(at: usize, size: usize) -> bool {
-    size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size)
+    let ok = size == 0 || nativ64::api_ms_win_core_memory::is_committed(at, size);
+    if ok {
+        super::capture::note(at as u64, size as u64);
+    }
+    ok
 }
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER` and `..._TEXTURE2D`.
@@ -41,8 +77,32 @@ const BUFFER: u32 = 1;
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
+
+/// Check the depth/array field before any image allocation. A volume has one array
+/// layer; its depth is limited independently of maxImageArrayLayers.
+fn image_depth(desc: &ResourceDesc, limits: &vk::PhysicalDeviceLimits) -> Result<u32> {
+    let n = u32::from(desc.depth_or_array_size).max(1);
+    let (dimension, device_max) = if desc.dimension == TEXTURE3D {
+        ("3D depth", limits.max_image_dimension3_d)
+    } else {
+        ("array layers", limits.max_image_array_layers)
+    };
+    // D3D12 bounds both array size and 3D depth at 2048.
+    let max = device_max.min(2048);
+    if n > max {
+        return Err(VkError::ImageLimit {
+            dimension,
+            requested: n,
+            max,
+        });
+    }
+    Ok(n)
+}
+
 /// The most evicted addresses `VkBackend::evicted_at` remembers.
 const EVICTED_CAP: usize = 1 << 16;
+/// How long a submission's recording runs before it counts as holding the title up.
+const LONG_RECORD: std::time::Duration = std::time::Duration::from_millis(500);
 /// `TitleImage::frame` of an image no draw used.
 pub(super) const NEVER: u64 = u64::MAX;
 /// The resource flags of what the GPU writes: render target, depth stencil, unordered access.
@@ -86,6 +146,8 @@ pub(super) struct TitleImage {
     pub(super) views: HashMap<super::textures::TexKey, vk::ImageView>,
     /// The image has `STORAGE` usage (unordered access, chunk 10c).
     pub(super) storage: bool,
+    /// The colour image that stands for a depth plane in unordered access (`twin.rs`).
+    pub(super) twin: Option<super::twin::Twin>,
     /// An image at the same address was evicted before this one was made (upload counters).
     pub(super) reborn: bool,
 }
@@ -239,6 +301,10 @@ pub struct ReplayStats {
     pub dispatches: u64,
     /// Compute dispatches recorded into Vulkan (the rest are in `dispatch_skips`, or mesh).
     pub dispatched: u64,
+    /// Candidate records passed through GPU sanitization; actual modifications stay on GPU.
+    pub indirect_sanitized: u64,
+    /// Peak scratch bytes allocated within a submission, without mapping or readback.
+    pub indirect_scratch_peak: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
     /// Mesh commands seen (also included in `dispatches`), replayed and skipped.
     pub mesh_dispatches: u64,
@@ -260,6 +326,15 @@ pub struct ReplayStats {
     /// Released resources drained, and host-owned images freed to make room.
     pub released: u64,
     pub evictions: u64,
+    /// Registry indices the whole-heap shaders reported sampling (`feedback.rs`): all
+    /// submissions, and the last one.
+    pub feedback_reported: u64,
+    pub feedback_last: u64,
+    /// Textures that got a view because the feedback reported them, not a root table.
+    pub lazy_made: u64,
+    /// Draw submissions (record and GPU wait, texture sync excluded) and their time.
+    pub draw_submits: u64,
+    pub draw_submit_ns: u64,
 }
 
 /// A read-back image: `bytes` are rows of `width * bytes_per_texel`, top row first.
@@ -287,6 +362,7 @@ pub struct VkBackend<'g> {
     no_staging: bool,
     /// The device memory of `images` and `placed`.
     heap: ImageHeap,
+    pub(super) twins: super::twin::Twins,
     pub(super) tex: TexState,
     pub(super) draw: super::draw::DrawState<'g>,
     pub stats: ReplayStats,
@@ -298,6 +374,8 @@ pub struct VkBackend<'g> {
     pub(super) times: Option<super::gputime::GpuTimes>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
+    /// `NATIV64_DEBUG_VIEW`: the images shown in place of the title's; None when unset.
+    pub(super) view: Option<Box<super::debugview::DebugView>>,
     /// `NATIV64_PASS_MAP`: the map of the frame being recorded.
     pub(super) pm: super::passmap::PassMap,
     /// The addresses of evicted images not made again since (upload counters): at most one
@@ -305,13 +383,15 @@ pub struct VkBackend<'g> {
     pub(super) evicted_at: HashSet<u64>,
     /// When the last `NATIV64_MEM_REPORT` line was printed.
     mem_report: Option<std::time::Instant>,
+    /// When the last memory line was made, the frame, draw submissions and their time then.
+    line_prev: Option<(std::time::Instant, u64, u64, u64)>,
     /// Device bytes of the images alive (`images` and `placed`), kept up to date.
     pub(super) image_live: u64,
-    /// The most `image_live` may reach, read at the start of each execute
+    /// The most live image and indirect scratch bytes may reach, read at each execute
     /// (`Gpu::image_budget`).
     alloc_budget: u64,
-    /// The most `image_live` may reach for an image the GPU writes, when nothing is left to
-    /// evict under `alloc_budget` (`Gpu::device_budget`).
+    /// The most live image and scratch bytes may reach for an image the GPU writes, when
+    /// nothing is left to evict under `alloc_budget` (`Gpu::device_budget`).
     hard_budget: u64,
     /// While the textures only a whole-heap shader could read are made: they take the room
     /// under `extra_budget` and evict nothing.
@@ -319,6 +399,7 @@ pub struct VkBackend<'g> {
     /// The compositor of multi-plane presents: None before the first, Some(None) if it
     /// could not be made.
     pub(super) compositor: Option<Option<super::composite::Compositor>>,
+    pub(super) sanitizer: Option<std::result::Result<super::sanitize::Sanitizer<'g>, String>>,
     /// An image found no room in this round of extras.
     pub(super) extra_full: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
@@ -529,8 +610,10 @@ impl<'g> VkBackend<'g> {
             swapchains: HashMap::default(),
             dump: None,
             frames: 0,
+            line_prev: None,
             times: super::gputime::GpuTimes::from_env(gpu),
             dd: Default::default(),
+            view: super::debugview::DebugView::from_env(),
             pm: Default::default(),
             evicted_at: HashSet::default(),
             mem_report: None,
@@ -539,11 +622,13 @@ impl<'g> VkBackend<'g> {
             hard_budget: u64::MAX,
             extra: false,
             compositor: None,
+            sanitizer: None,
             extra_full: false,
             full_at: None,
             #[cfg(test)]
             budget: None,
             heap: ImageHeap::default(),
+            twins: Default::default(),
             #[cfg(test)]
             trim_budget: None,
         }
@@ -552,12 +637,17 @@ impl<'g> VkBackend<'g> {
     /// Replay `lists` in order and wait for the GPU to be idle.
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
         let gpu = self.gpu;
+        // no remap of the title's pages between the imports and the submissions that use them
+        let _remaps = crate::xmem::gpu_submission();
         let t0 = std::time::Instant::now();
+        super::capture::execute_begin(lists);
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
         let t = super::profile::exec_timer(super::profile::Exec::ReapNs);
         self.reap();
+        // SAFETY: the GPU is idle between submissions.
+        unsafe { self.twins.reap(&self.gpu.device) };
         drop(t);
         // draws and dispatches: each needs a root block, and the resources they read
         let draws = lists
@@ -606,6 +696,11 @@ impl<'g> VkBackend<'g> {
             let scan = super::residency::scan(lists, &mut self.tex.reads);
             self.tex.wanted = scan.wanted;
             self.tex.whole = scan.whole;
+            let lazy = if self.tex.whole.is_empty() {
+                Vec::new()
+            } else {
+                self.want_sampled()
+            };
             drop(prep);
             // The textures are synced in passes of at most `UPLOAD_CAP` staged bytes, each
             // submitted and waited for, so that the staging of a scene change's textures
@@ -629,6 +724,7 @@ impl<'g> VkBackend<'g> {
                 }
             }
             self.tex.capped = false;
+            self.stats.lazy_made += self.viewed(&lazy) as u64;
         }
         super::profile::stop(super::profile::Phase::Sync, ts);
         let sync = t_sync.elapsed();
@@ -637,24 +733,46 @@ impl<'g> VkBackend<'g> {
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
         self.draw.prefetch_pipelines(lists);
+        // the buffer the whole-heap shaders report in, made before the recording starts (it
+        // submits once to clear itself); not for a submission with nothing to sample
+        let feedback = draws > 0 && self.draw.feedback().is_some();
+        let stamp = (self.frames as u32).wrapping_add(1).max(1);
+        let patience = &super::device::PATIENCE_RAN_OUT;
+        let waited = patience.load(std::sync::atomic::Ordering::Relaxed);
+        let t_submit = std::time::Instant::now();
         let r = gpu.submit_once(|d, cb| {
+            // Recording that goes on for seconds is host work the title waits for, as a compile
+            // is (`nativ64::stall`); the wait for the GPU after it is not marked.
+            let mut long = nativ64::stall::busy_after(LONG_RECORD);
             if let Some(t) = self.times.as_mut() {
                 t.begin(d, cb);
+            }
+            if let Some(f) = self
+                .draw
+                .feedback
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|_| feedback)
+            {
+                f.begin(d, cb, stamp);
             }
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
                 for c in list {
+                    long.check();
                     self.stats.commands += 1;
                     if self.inspecting() {
                         self.inspect_command(c);
                     }
                     let tc = super::profile::start();
+                    self.view_before(d, cb, c);
                     self.pass_map_before(d, cb, c);
                     self.record(d, cb, c, &mut staging);
                     super::profile::stop(super::profile::Phase::Cmds, tc);
                     self.snap_after(d, cb, c);
                     self.pass_map_after(d, cb, c);
+                    self.view_after(d, cb, c);
                     if matches!(c, Command::Dispatch { .. }) {
                         super::profile::stop(super::profile::Phase::Disp, tc);
                     }
@@ -674,8 +792,18 @@ impl<'g> VkBackend<'g> {
                         global_barrier(d, cb);
                     }
                 }
+                self.view_flush(d, cb);
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
+            }
+            if let Some(f) = self
+                .draw
+                .feedback
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|_| feedback)
+            {
+                f.end(d, cb);
             }
             host_barrier(d, cb);
             if let Some(t) = self.times.as_ref() {
@@ -683,11 +811,41 @@ impl<'g> VkBackend<'g> {
             }
         });
         let done = r.is_ok();
+        if draws > 0 {
+            self.stats.draw_submits += 1;
+            self.stats.draw_submit_ns += t_submit.elapsed().as_nanos() as u64;
+        }
+        // RADV ends the wait of the submission that faulted as a success, after its reset of
+        // the GPU (about 10 s): only the next one fails
+        let waited = patience.load(std::sync::atomic::Ordering::Relaxed) - waited;
+        if !done || waited >= 3 {
+            static LOST: std::sync::Once = std::sync::Once::new();
+            LOST.call_once(|| self.draw.log_lost());
+        }
         match r {
             Err(e) => log_once(format!("replay submission failed: {e}")),
             Ok(()) => {
                 if let Some(t) = self.times.as_mut() {
                     t.collect(&gpu.device);
+                }
+                if feedback {
+                    let reported = self
+                        .draw
+                        .feedback
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .map(|f| f.collect());
+                    if let Some((indices, overflow)) = reported {
+                        self.stats.feedback_reported += indices.len() as u64;
+                        self.stats.feedback_last = indices.len() as u64;
+                        if overflow {
+                            log_once(format!(
+                                "the feedback list overflowed ({} indices kept)",
+                                super::feedback::LIST_CAP
+                            ));
+                        }
+                        self.note_sampled(&indices);
+                    }
                 }
             }
         }
@@ -695,6 +853,9 @@ impl<'g> VkBackend<'g> {
         self.finish_draw_dump();
         self.pass_map_resolve();
         self.draw.end();
+        if let Some(Ok(s)) = self.sanitizer.as_mut().filter(|_| done) {
+            s.reset();
+        }
         free_staging(gpu, staging);
         self.tex.ring.end_submission(gpu);
         self.refresh_stats();
@@ -710,6 +871,7 @@ impl<'g> VkBackend<'g> {
                 super::profile::slow_line(total, sync, passes, record, draws, took)
             );
         }
+        super::capture::execute_end(lists);
     }
 
     /// Image of `res`, made (and moved to `GENERAL`) at first use; None when the resource is
@@ -732,7 +894,11 @@ impl<'g> VkBackend<'g> {
         if let Some(Some(t)) = self.images.get_mut(&res) {
             if t.desc == desc {
                 (t.touched, t.frame) = (submission, frames);
-                return Some(t.img());
+                let img = t.img();
+                if t.twin.is_some() {
+                    self.take_depth(d, cb, res);
+                }
+                return Some(img);
             }
         }
         if let Some(Some(old)) = self.images.remove(&res) {
@@ -769,36 +935,39 @@ impl<'g> VkBackend<'g> {
     ) -> Option<TitleImage> {
         let _t = super::profile::exec_timer(super::profile::Exec::ImageNs);
         super::profile::exec_add(super::profile::Exec::Images, 1);
-        if desc.dimension == TEXTURE1D {
-            log_once("no image for a 1D texture".into());
-            return None;
-        }
-        if desc.dimension != TEXTURE2D && desc.dimension != TEXTURE3D {
+        if !matches!(desc.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) {
             log_once(format!(
-                "no image for resource dimension {}",
+                "no image for resource dimension {}: {desc:?}",
                 desc.dimension
             ));
             return None;
         }
         let Some(info) = format::lookup(desc.format, desc.flags) else {
-            log_once(format!("no Vulkan format for DXGI format {}", desc.format));
+            log_once(format!(
+                "no Vulkan format for DXGI format {}: {desc:?}",
+                desc.format
+            ));
             return None;
         };
         if info.compressed && !self.gpu.caps.bc {
-            log_once("no image in a BC format: the device lacks textureCompressionBC".into());
+            log_once(format!(
+                "no image in a BC format (the device lacks textureCompressionBC): {desc:?}"
+            ));
             return None;
         }
         if desc.sample_count > 1 {
             log_once(format!(
-                "no image for a multisampled texture ({} samples)",
+                "no image for a multisampled texture ({} samples): {desc:?}",
                 desc.sample_count
             ));
             return None;
         }
         let (Ok(w), h) = (u32::try_from(desc.width), desc.height) else {
+            log_once(format!("no image for a texture too wide: {desc:?}"));
             return None;
         };
         if w == 0 || h == 0 {
+            log_once(format!("no image for an empty texture: {desc:?}"));
             return None;
         }
         let mut usage = vk::ImageUsageFlags::TRANSFER_SRC
@@ -819,14 +988,52 @@ impl<'g> VkBackend<'g> {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
         }
         let volume = desc.dimension == TEXTURE3D;
+        let line = desc.dimension == TEXTURE1D;
+        if line && desc.height != 1 {
+            log_once(format!(
+                "no image for a 1D texture taller than one row: {desc:?}"
+            ));
+            return None;
+        }
+        if line {
+            // SAFETY: a query on a physical device of this instance.
+            let max = unsafe {
+                self.gpu
+                    .instance
+                    .get_physical_device_properties(self.gpu.phys)
+            }
+            .limits
+            .max_image_dimension1_d;
+            if w > max {
+                log_once(format!(
+                    "no image for a 1D texture wider than {max}: {desc:?}"
+                ));
+                return None;
+            }
+        }
         let image_type = if volume {
             vk::ImageType::TYPE_3D
         } else {
+            // a 1D texture is a 2D image of one row: the shaders declare 2D images for it
+            // (`image_dim`), and a 1D view in a 2D descriptor slot is invalid
             vk::ImageType::TYPE_2D
         };
-        let n = u32::from(desc.depth_or_array_size).max(1);
+        // SAFETY: a query on a physical device of this instance.
+        let limits = unsafe {
+            self.gpu
+                .instance
+                .get_physical_device_properties(self.gpu.phys)
+        }
+        .limits;
+        let n = match image_depth(&desc, &limits) {
+            Ok(n) => n,
+            Err(e) => {
+                log_once(format!("no image: {e}: {desc:?}"));
+                return None;
+            }
+        };
         // Keep the query and creation flags identical, including cube compatibility.
-        if !volume && n % 6 == 0 && u64::from(h) == desc.width {
+        if !volume && !line && n % 6 == 0 && u64::from(h) == desc.width {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         // The device may not offer every usage the title asks for with this format: a usage
@@ -862,7 +1069,7 @@ impl<'g> VkBackend<'g> {
         }
         if !usable(usage, flags) {
             log_once(format!(
-                "no image in {:?} with usage {usage:?} on this device",
+                "no image in {:?} with usage {usage:?} on this device: {desc:?}",
                 info.format
             ));
             return None;
@@ -896,6 +1103,9 @@ impl<'g> VkBackend<'g> {
             let full = self.full_at == Some(self.tex.submission);
             let written = desc.flags & GPU_WRITABLE != 0;
             if full && !written {
+                log_once(format!(
+                    "no image, the memory is full this submission: {desc:?}"
+                ));
                 d.destroy_image(image, None);
                 return None;
             }
@@ -908,7 +1118,10 @@ impl<'g> VkBackend<'g> {
             if self.budget.is_none() {
                 (self.alloc_budget, self.hard_budget) = (u64::MAX, u64::MAX);
             }
-            let limit = if self.extra {
+            let limit = if self.extra && super::restore::replay_mode() {
+                // a replay has all its textures in its first round: the device is the limit
+                self.hard_budget
+            } else if self.extra {
                 extra_budget(self.alloc_budget)
             } else {
                 self.alloc_budget
@@ -933,6 +1146,7 @@ impl<'g> VkBackend<'g> {
             }
             let Some(memory) = mem else {
                 if self.extra {
+                    log_once(format!("no room for an extra image: {desc:?}"));
                     self.extra_full = true;
                     d.destroy_image(image, None);
                     return None;
@@ -945,6 +1159,7 @@ impl<'g> VkBackend<'g> {
             if d.bind_image_memory(image, memory.memory, memory.offset)
                 .is_err()
             {
+                log_once(format!("vkBindImageMemory failed for {desc:?}"));
                 d.destroy_image(image, None);
                 self.heap.free(d, memory);
                 return None;
@@ -997,13 +1212,42 @@ impl<'g> VkBackend<'g> {
                 watched: Default::default(),
                 views: HashMap::default(),
                 storage,
+                twin: None,
                 reborn: self.evicted_at.remove(&address),
             })
         }
     }
 
-    /// Device-local memory for an image, None when the device has none or the images would
-    /// pass `budget` bytes.
+    pub(super) fn scratch_bytes(&self) -> u64 {
+        self.twins.bytes()
+            + self
+                .sanitizer
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .map_or(0, |s| s.bytes())
+    }
+
+    /// Memory for an image the GPU writes: within the device budget.
+    pub(super) fn allocate_written_memory(
+        &mut self,
+        d: &Device,
+        req: &vk::MemoryRequirements,
+    ) -> Option<ImageMem> {
+        self.allocate_image_memory(d, req, self.hard_budget)
+    }
+
+    /// # Safety
+    /// No image bound to `m` is in use.
+    pub(super) unsafe fn free_image_memory(&mut self, d: &Device, m: ImageMem) {
+        self.heap.free(d, m);
+    }
+
+    pub(super) fn scratch_budget(&self) -> u64 {
+        self.hard_budget.saturating_sub(self.image_live)
+    }
+
+    /// Device-local memory for an image, None when the device has none or images and scratch
+    /// would pass `budget` bytes.
     fn allocate_image_memory(
         &mut self,
         d: &Device,
@@ -1011,7 +1255,12 @@ impl<'g> VkBackend<'g> {
         budget: u64,
     ) -> Option<ImageMem> {
         let _t = super::profile::exec_timer(super::profile::Exec::AllocNs);
-        if self.image_live.saturating_add(req.size) > budget {
+        if self
+            .image_live
+            .saturating_add(self.scratch_bytes())
+            .saturating_add(req.size)
+            > budget
+        {
             return None;
         }
         let Some(ty) = self
@@ -1095,7 +1344,7 @@ impl<'g> VkBackend<'g> {
         let ours = format!(
             "heap blocks {blocks} ({} MiB), staging {} MiB, imports {} ({} MiB, retired {}), \
              view registry {} (~{} MiB), tex entries {}, bound {}+{}, evicted addresses {}, \
-             pipelines {}, image views {}",
+             pipelines {}, queued compiles {} ({} MiB), image views {}",
             block_bytes >> 20,
             self.tex.ring.cap() >> 20,
             self.draw.mem.imports(),
@@ -1110,6 +1359,8 @@ impl<'g> VkBackend<'g> {
             self.tex.bound_len().1,
             self.evicted_at.len(),
             self.draw.pipelines.len(),
+            super::pipeline::queued().0,
+            super::pipeline::queued().1 >> 18,
             self.draw.image_view_count(),
         );
         let absent = format!(
@@ -1125,10 +1376,40 @@ impl<'g> VkBackend<'g> {
         let keys = self.tex.placed_keys();
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();
         let s = &self.stats;
+        let now = std::time::Instant::now();
+        let (fps, avg_ms) = match self.line_prev {
+            Some((t, f, n, ns)) => {
+                let secs = now.duration_since(t).as_secs_f64().max(1e-6);
+                let n = s.draw_submits.saturating_sub(n).max(1);
+                let ns = s.draw_submit_ns.saturating_sub(ns);
+                (
+                    self.frames.saturating_sub(f) as f64 / secs,
+                    ns as f64 / n as f64 / 1e6,
+                )
+            }
+            None => (0.0, 0.0),
+        };
+        self.line_prev = Some((now, self.frames, s.draw_submits, s.draw_submit_ns));
+        let feedback = format!(
+            "feedback reported {} (last {}), recent {}, lazily made {}, pixel modules with \
+             marks early {} late {} (discard {} depth {} write {}); {fps:.1} fps, draw submission {avg_ms:.2} ms since the \
+             last line",
+            s.feedback_reported,
+            s.feedback_last,
+            self.tex.sampled.len(),
+            s.lazy_made,
+            super::pipeline::FEEDBACK_EARLY.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE_DISCARD.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE_DEPTH.load(std::sync::atomic::Ordering::Relaxed),
+            super::pipeline::FEEDBACK_LATE_WRITE.load(std::sync::atomic::Ordering::Relaxed),
+        );
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
              released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
-             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); {ours}; {absent}; {host}",
+             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); \
+             {feedback}; \
+             indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -1147,6 +1428,8 @@ impl<'g> VkBackend<'g> {
             s.mesh_skips.memory,
             s.mesh_skips.target,
             s.mesh_skips.state,
+            s.indirect_sanitized,
+            s.indirect_scratch_peak >> 10,
         )
     }
 
@@ -1155,6 +1438,11 @@ impl<'g> VkBackend<'g> {
     pub(super) unsafe fn destroy(&mut self, t: TitleImage) {
         for v in t.views.values() {
             self.gpu.device.destroy_image_view(*v, None);
+        }
+        if let Some(twin) = t.twin {
+            self.gpu.device.destroy_image(twin.image, None);
+            self.heap.free(&self.gpu.device, twin.memory);
+            self.twins.live = self.twins.live.saturating_sub(1);
         }
         self.gpu.device.destroy_image(t.image, None);
         self.image_live = self.image_live.saturating_sub(t.size);
@@ -1458,8 +1746,17 @@ impl<'g> VkBackend<'g> {
                 flags,
                 ..
             } => self.write_bottom(d, cb, c, *address, *value, *wide, *flags),
+            C::WaitValue {
+                address,
+                comparison,
+                reference,
+                mask,
+                wide,
+            } => {
+                // the GPU thread held the list until it was reached (`backend::worker`)
+                trace_wait_value(*address, *comparison, *reference, *mask, *wide);
+            }
             C::ResolveSubresource { .. }
-            | C::WaitValue { .. }
             | C::BeginQuery { .. }
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),
@@ -1896,6 +2193,7 @@ impl<'g> VkBackend<'g> {
                 if len < u64::from(row_pitch) * u64::from(h - 1) + u64::from(w * bpp) {
                     return self.skip(c, "footprint outside the buffer");
                 }
+                super::capture::note(base + boff, len);
                 // SAFETY: the range is inside a buffer backed by title memory.
                 let bytes =
                     unsafe { std::slice::from_raw_parts((base + boff) as *const u8, len as usize) };
@@ -2015,8 +2313,18 @@ impl<'g> VkBackend<'g> {
     /// Mip 0, layer 0 of the colour image made for `resource`, read back to the CPU. None when
     /// the resource has no colour image yet.
     pub fn read_back(&mut self, resource: usize) -> Option<Readback> {
-        let t = self.images.get(&resource)?.as_ref()?;
+        let Some(t) = self.images.get(&resource).and_then(Option::as_ref) else {
+            log_once_pattern(format!(
+                "frame {}: no dump, resource {resource} has no image",
+                self.frames
+            ));
+            return None;
+        };
         if t.info.aspect != vk::ImageAspectFlags::COLOR {
+            log_once_pattern(format!(
+                "frame {}: no dump, resource {resource} is not a colour image ({:?})",
+                self.frames, t.info.aspect
+            ));
             return None;
         }
         let (w, h, bytes) = (t.desc.width as u32, t.desc.height, t.info.bytes);
@@ -2035,17 +2343,25 @@ impl<'g> VkBackend<'g> {
         let g = self.gpu;
         let size = u64::from(w) * u64::from(h) * u64::from(bytes);
         let d = &g.device;
+        let frame = self.frames;
+        let fail = |why: &str| {
+            log_once_pattern(format!("frame {frame}: no dump of a {w}x{h} image: {why}"));
+        };
         // SAFETY: the buffer and its memory are destroyed before returning; the copy has
         // completed when `submit_once` returns.
         unsafe {
-            let buffer = d
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(size)
-                        .usage(vk::BufferUsageFlags::TRANSFER_DST),
-                    None,
-                )
-                .ok()?;
+            let buffer = match d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    fail(&format!("the readback buffer: {e}"));
+                    return None;
+                }
+            };
             let req = d.get_buffer_memory_requirements(buffer);
             let flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -2059,6 +2375,7 @@ impl<'g> VkBackend<'g> {
                 .ok()
             });
             let Some(memory) = memory else {
+                fail("no host-visible memory for the readback buffer");
                 d.destroy_buffer(buffer, None);
                 return None;
             };
@@ -2081,19 +2398,25 @@ impl<'g> VkBackend<'g> {
                 let done = g.submit_once(|d, cb| {
                     d.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, buffer, &region)
                 });
-                if done.is_ok() {
-                    if let Ok(p) = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
-                        let mut v = vec![0u8; size as usize];
-                        std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), v.len());
-                        d.unmap_memory(memory);
-                        out = Some(Readback {
-                            width: w,
-                            height: h,
-                            format,
-                            bytes: v,
-                        });
-                    }
+                match done {
+                    Ok(()) => match d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) {
+                        Ok(p) => {
+                            let mut v = vec![0u8; size as usize];
+                            std::ptr::copy_nonoverlapping(p.cast::<u8>(), v.as_mut_ptr(), v.len());
+                            d.unmap_memory(memory);
+                            out = Some(Readback {
+                                width: w,
+                                height: h,
+                                format,
+                                bytes: v,
+                            });
+                        }
+                        Err(e) => fail(&format!("mapping the readback buffer: {e}")),
+                    },
+                    Err(e) => fail(&format!("the copy submission: {e}")),
                 }
+            } else {
+                fail("binding the readback buffer memory");
             }
             d.destroy_buffer(buffer, None);
             d.free_memory(memory, None);
@@ -2111,6 +2434,10 @@ impl Drop for VkBackend<'_> {
             if let Some(Some(c)) = self.compositor.take() {
                 c.destroy(&self.gpu.device);
             }
+            self.sanitizer.take();
+            if let Some(mut v) = self.view.take() {
+                v.destroy(&self.gpu.device);
+            }
             for (_, t) in std::mem::take(&mut self.images) {
                 if let Some(t) = t {
                     self.destroy(t);
@@ -2121,6 +2448,7 @@ impl Drop for VkBackend<'_> {
                     self.destroy(t);
                 }
             }
+            self.twins.destroy(&self.gpu.device);
             self.heap.destroy(&self.gpu.device);
             if let Some(t) = self.times.take() {
                 t.destroy(&self.gpu.device);
@@ -3168,6 +3496,56 @@ pub(super) mod tests {
             },
             source_box: None,
             flags: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod image_limit_tests {
+    use super::*;
+
+    #[test]
+    fn image_depth_checks_d3d12_and_device_limits() {
+        for dimension in [TEXTURE1D, TEXTURE2D, TEXTURE3D] {
+            for device_max in [16, 2048, 4096] {
+                let limits = vk::PhysicalDeviceLimits {
+                    max_image_array_layers: if dimension == TEXTURE3D {
+                        1
+                    } else {
+                        device_max
+                    },
+                    max_image_dimension3_d: if dimension == TEXTURE3D {
+                        device_max
+                    } else {
+                        1
+                    },
+                    ..Default::default()
+                };
+                let max = device_max.min(2048);
+                let mut desc = ResourceDesc {
+                    dimension,
+                    depth_or_array_size: max as u16,
+                    ..Default::default()
+                };
+                assert_eq!(image_depth(&desc, &limits).unwrap(), max);
+                desc.depth_or_array_size += 1;
+                let error = image_depth(&desc, &limits).unwrap_err();
+                let expected_dimension = if dimension == TEXTURE3D {
+                    "3D depth"
+                } else {
+                    "array layers"
+                };
+                assert!(matches!(error, VkError::ImageLimit {
+                    dimension: d, requested, max: m
+                } if d == expected_dimension && requested == max + 1 && m == max));
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "image {expected_dimension} {} exceeds the limit {max}",
+                        max + 1
+                    )
+                );
+            }
         }
     }
 }

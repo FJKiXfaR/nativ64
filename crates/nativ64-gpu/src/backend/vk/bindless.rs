@@ -38,6 +38,8 @@ use ash::vk;
 const MAX_BINDLESS: u32 = 1 << 20;
 /// Bytes of one view record.
 pub const RECORD: usize = 32;
+/// Where record 0 keeps the address of the feedback buffer (`ViewTable::set_feedback`).
+const FEEDBACK_AT: usize = 24;
 
 /// A host-visible buffer with a device address, mapped for its whole life.
 pub struct HostBuf<'g> {
@@ -61,7 +63,8 @@ impl<'g> HostBuf<'g> {
                     &vk::BufferCreateInfo::default().size(size as u64).usage(
                         vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                             | vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::INDEX_BUFFER,
+                            | vk::BufferUsageFlags::INDEX_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST,
                     ),
                     None,
                 ),
@@ -499,9 +502,9 @@ fn image_record(view: &View) -> Option<[u8; RECORD]> {
 /// `(dxgi format, image descriptor words 1 to 4)` of a 1D, 2D, 3D or cube
 /// texture view: word 1 bits 30-31 and word 2 bits 0-13 are the width - 1, word 2 bits 14-29 the
 /// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (8 1D, 9 2D,
-/// 10 3D, 11 cube, 12 1D array, 13 2D array). Console dimension widths are layout facts documented in
-/// VIctory-mirror `victory-shader/src/emit/mod.rs`, matching the corpus's 16-bit extracts;
-/// xcl-mirror `gpu/desc.rs` has the narrower generic GFX10 dimension fields. Other bits
+/// 10 3D, 11 cube, 12 1D array, 13 2D array). Console dimension widths are layout facts reported by an
+/// independent implementation [unverified], matching the corpus's 16-bit extracts;
+/// another one has the narrower generic GFX10 dimension fields. Other bits
 /// (native address, format, swizzle, tiling) are opaque and numeric reads are refused.
 fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
     let (rd, desc, unordered) = match view {
@@ -529,13 +532,14 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
             };
             (rd.format, ty, 0, if unordered { 1 } else { mips })
         }
-        // `{format, view dimension, mapping, most detailed mip, mip levels, ...}`
+        // `{format, view dimension, mapping, padding, most detailed mip, mip levels, ...}`
         Some(w) => {
             let ty = match w[1] {
                 2 => 8,
                 3 => 12,
                 4 => 9,
                 5 => 13,
+                7 if !unordered => 15,
                 8 => 10,
                 9 | 10 if !unordered => 11,
                 _ => return None,
@@ -543,12 +547,20 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
             if unordered {
                 // UAV: format, dimension, mip slice, then any array/depth range.
                 (w[0], ty, w[2].min(mips - 1), 1)
+            } else if w[1] == 7 {
+                // TEXTURE2DMSARRAY has no mip range. LAST_LEVEL holds log2(samples).
+                (w[0], ty, 0, rd.sample_count.max(1).ilog2() + 1)
             } else {
-                (w[0], ty, w[3].min(mips - 1), w[4])
+                let (base, levels) = super::textures::srv_mips(&w);
+                (w[0], ty, base.min(mips - 1), levels)
             }
         }
     };
-    let last = base.saturating_add(levels.max(1) - 1).min(mips - 1);
+    let last = if ty == 15 {
+        levels - 1
+    } else {
+        base.saturating_add(levels.max(1) - 1).min(mips - 1)
+    };
     // Word 4: DEPTH (bits 12:0) is the last array slice of an array or cube view, depth - 1 at
     // the base mip of a volume, else 0; BASE_ARRAY (bits 31:16) the first slice. The slice
     // range is clamped to the resource as `textures.rs` clamps the Vulkan view.
@@ -560,9 +572,10 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
     let (first, count) = match desc {
         None if matches!(ty, 12 | 13) => (0, all_layers),
         Some(w) => match (w[1], unordered) {
-            (3 | 5, false) => (w[5], w[6]),
+            (3 | 5, false) => (w[6], w[7]),
+            (7, false) => (w[4], w[5]),
             (3 | 5, true) => (w[3], w[4]),
-            (10, false) => (w[5], w[6].saturating_mul(6)),
+            (10, false) => (w[6], w[7].saturating_mul(6)),
             (9, false) => (0, 6),
             _ => (0, 1),
         },
@@ -578,7 +591,7 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
             0,
         ),
         10 => (u32::from(rd.depth_or_array_size).max(1) - 1, 0),
-        11..=13 => (first + count - 1, first),
+        11..=13 | 15 => (first + count - 1, first),
         _ => (0, 0),
     };
     let width = (rd.width.max(1) - 1) as u32;
@@ -624,15 +637,10 @@ pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                 return None;
             }
             match desc {
-                // `{format, dimension (1: buffer), mapping, first element (u64), count, stride,
-                // flags (1: raw)}`
+                // `{format, dimension (1: buffer), mapping, padding, first element (u64), count,
+                // stride, flags (1: raw)}`: the union starts 8-aligned, at word 4
                 Some(w) if w[1] == 1 => {
-                    let (first, count, stride, raw) = (
-                        u64::from(w[3]) | u64::from(w[4]) << 32,
-                        w[5],
-                        w[6],
-                        w[7] & 1 != 0,
-                    );
+                    let (first, count, stride, raw) = srv_buffer_words(w);
                     let (elem, stride) = element(w[0], stride, raw);
                     (w[0], base + first * elem, u64::from(count) * elem, stride)
                 }
@@ -670,17 +678,52 @@ pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                 return None;
             }
             let width = u64::from(rd[4]) | u64::from(rd[5]) << 32;
-            let (first, stride, raw) = (
-                u64::from(vd[3]) | u64::from(vd[4]) << 32,
-                vd[6],
-                vd[7] & 1 != 0,
-            );
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&vd[..10]);
+            let (first, _, stride, raw) = srv_buffer_words(&w);
             let (elem, stride) = element(vd[0], stride, raw);
             let skip = first.saturating_mul(elem).min(width);
             (vd[0], address + skip, width - skip, stride)
         }
+        // A buffer UAV of memory without a resource object (device slot 71): the view words
+        // follow the unordered description (first element 2-3, count 4, stride 5, flags 8),
+        // the address in words 10 and 11. Without a record, the console programs' stores
+        // through it were dropped and their loads read 0 (the culling's dispatch arguments).
+        View::Placed(true, rd, vd) if rd[0] == BUFFER_DIMENSION => {
+            let address = u64::from(vd[10]) | u64::from(vd[11]) << 32;
+            if address == 0 {
+                return None;
+            }
+            let width = u64::from(rd[4]) | u64::from(rd[5]) << 32;
+            let (first, count, stride, raw) = (
+                u64::from(vd[2]) | u64::from(vd[3]) << 32,
+                u64::from(vd[4]),
+                vd[5],
+                vd[8] & 1 != 0,
+            );
+            let (elem, stride) = element(vd[0], stride, raw);
+            let skip = first.saturating_mul(elem).min(width);
+            let size = match count.saturating_mul(elem) {
+                0 => width - skip,
+                n => n.min(width - skip),
+            };
+            (vd[0], address + skip, size, stride)
+        }
         _ => return None,
     })
+}
+
+/// `(first element, count, stride, raw)` of a buffer SRV description. Its union is 8-aligned
+/// (the first element is a u64), so the buffer fields start at word 4, after a padding word:
+/// the title's views have the count in word 6 and the stride in word 7 (count × stride, or
+/// count × 4 for raw views, is the resource's width).
+fn srv_buffer_words(w: &[u32; 10]) -> (u64, u32, u32, bool) {
+    (
+        u64::from(w[4]) | u64::from(w[5]) << 32,
+        w[6],
+        w[7],
+        w[8] & 1 != 0,
+    )
 }
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
@@ -698,6 +741,9 @@ pub struct ViewTable<'g> {
     retry: Vec<usize>,
     /// Per index, the title address span its record points into (empty when it has none).
     spans: Vec<(u64, u64)>,
+    /// The device address of the feedback buffer, kept in bytes 24..32 of record 0 (kind 0,
+    /// whose words 6 and 7 no reader looks at): 0 when there is none.
+    feedback: u64,
 }
 
 impl<'g> ViewTable<'g> {
@@ -710,7 +756,14 @@ impl<'g> ViewTable<'g> {
             changes: crate::d3d12::descriptor::Consumer::new(),
             retry: Vec::new(),
             spans: vec![(0, 0); capacity],
+            feedback: 0,
         })
+    }
+
+    /// Publishes the feedback buffer to the shaders (`feedback.rs`), 0 to withdraw it.
+    pub fn set_feedback(&mut self, address: u64) {
+        self.feedback = address;
+        self.buf.write(FEEDBACK_AT, &address.to_le_bytes());
     }
 
     /// The device address of record 0.
@@ -741,6 +794,23 @@ impl<'g> ViewTable<'g> {
         }
     }
 
+    /// The buffer records `(index, device address, bytes, title address)` whose memory no range
+    /// of `ranges` (device `(start, end)`, sorted) holds: with all a submission may use, those
+    /// that name freed memory.
+    pub fn stale(&self, ranges: &[(u64, u64)]) -> Vec<(usize, u64, u64, u64)> {
+        let mut out = Vec::new();
+        for (index, &(a, b)) in self.spans.iter().enumerate().filter(|(_, s)| s.0 < s.1) {
+            let r = self.buf.read(index * RECORD + 8, 8);
+            let at = u64::from_le_bytes(r[..8].try_into().expect("8 bytes"));
+            // pool spans overlap on the device, so any range before `at` may hold it
+            let n = ranges.partition_point(|&(s, _)| s <= at);
+            if !ranges[..n].iter().rev().any(|&(_, e)| at + (b - a) <= e) {
+                out.push((index, at, b - a, a));
+            }
+        }
+        out
+    }
+
     /// Per title range `(start, end)` (in address order, not overlapping), whether a record
     /// points into it.
     pub fn points_into(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
@@ -758,6 +828,7 @@ impl<'g> ViewTable<'g> {
         let mut new = HostBuf::new(self.gpu, capacity * RECORD)?;
         let old = self.buf.read(0, self.capacity * RECORD);
         new.write(0, &old);
+        new.write(FEEDBACK_AT, &self.feedback.to_le_bytes());
         self.buf = new;
         self.capacity = capacity;
         self.spans.resize(capacity, (0, 0));
@@ -766,6 +837,13 @@ impl<'g> ViewTable<'g> {
 
     /// Stores the record of `index`; a record that went (None, memory lost) is zeroed: kind 0.
     fn put(&mut self, index: usize, rec: Rec) {
+        self.put_record(index, rec);
+        if index == 0 {
+            self.buf.write(FEEDBACK_AT, &self.feedback.to_le_bytes());
+        }
+    }
+
+    fn put_record(&mut self, index: usize, rec: Rec) {
         self.spans[index] = (0, 0);
         match rec {
             Rec::Buffer(r, span) => {
@@ -887,7 +965,7 @@ mod tests {
 
     #[test]
     fn a_placed_buffer_view_is_a_buffer_record() {
-        // From the title's trace: a 128-byte buffer, stride 32, at 0x10b7de20.
+        // From the title's trace: a raw view of 32 dwords (128 bytes) at 0x10b7de20.
         let rd = [1, 0, 0, 0, 128, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
         let vd = [
             39,
@@ -909,30 +987,92 @@ mod tests {
         ];
         assert_eq!(
             buffer_view(&View::Placed(false, rd, vd)),
-            Some((39, 0x10b7_de20, 128, 32))
+            Some((39, 0x10b7_de20, 128, 0))
         );
-        // first element 1 of 32 bytes
+        // first element 8 (word 4) of 4 bytes
         let mut skip = vd;
-        skip[3] = 1;
+        skip[4] = 8;
         assert_eq!(
             buffer_view(&View::Placed(false, rd, skip)),
-            Some((39, 0x10b7_de40, 96, 32))
+            Some((39, 0x10b7_de40, 96, 0))
         );
-        // a texture, an unordered view and an address of 0 are not buffer records
+        // a structured view: 6 elements (word 6) of 32 bytes (word 7)
+        let small = [1, 0, 0, 0, 192, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let mut structured = [0u32; 16];
+        (structured[1], structured[2], structured[6], structured[7]) = (1, 0x1688, 6, 32);
+        (structured[10], structured[11]) = (0xd71d_5ec0, 9);
+        assert_eq!(
+            buffer_view(&View::Placed(false, small, structured)),
+            Some((0, 0x9_d71d_5ec0, 192, 32))
+        );
+        // a texture and an address of 0 are not buffer records
         let mut tex = rd;
         tex[0] = 3;
         assert_eq!(buffer_view(&View::Placed(false, tex, vd)), None);
-        assert_eq!(buffer_view(&View::Placed(true, rd, vd)), None);
         let mut none = vd;
         (none[10], none[11]) = (0, 0);
         assert_eq!(buffer_view(&View::Placed(false, rd, none)), None);
     }
 
     #[test]
+    fn srv_buffer_fields_start_after_a_padding_word() {
+        // The title's descriptions, with the width of their buffer: structured 4092 × 48,
+        // raw 5261440 dwords, typed R16G16B16A16_FLOAT 496 × 8.
+        for (w, width) in [
+            ([0, 1, 0x1688, 0, 0, 0, 4092, 48, 0, 0], 196_416),
+            ([39, 1, 0x1688, 0, 0, 0, 5_261_440, 0, 1, 0], 21_045_760),
+            ([10, 1, 0x1688, 0, 0, 0, 496, 0, 0, 0], 3968),
+        ] {
+            let (first, count, stride, raw) = srv_buffer_words(&w);
+            let (elem, _) = element(w[0], stride, raw);
+            assert_eq!((first, u64::from(count) * elem), (0, width), "{w:?}");
+        }
+        let (first, ..) = srv_buffer_words(&[0, 1, 0x1688, 0, 5, 1, 0, 0, 0, 0]);
+        assert_eq!(first, 5 | 1 << 32);
+    }
+
+    #[test]
+    fn a_placed_unordered_buffer_view_is_a_buffer_record() {
+        // From the title's trace: the culling's dispatch arguments, one 32-byte element at
+        // 0x134fdc80, and its list of 679 R32_UINT at 0x134fdd00.
+        let args_rd = [1, 0, 0, 0, 32, 0, 1, 0x10001, 0, 1, 0, 1, 0x20004, 0];
+        let mut args = [0u32; 16];
+        (args[1], args[4], args[5], args[10]) = (1, 1, 32, 0x134f_dc80);
+        assert_eq!(
+            buffer_view(&View::Placed(true, args_rd, args)),
+            Some((0, 0x134f_dc80, 32, 32))
+        );
+        let list_rd = [1, 0, 0, 0, 2716, 0, 1, 0x10001, 0, 1, 0, 1, 0x20004, 0];
+        let mut list = [0u32; 16];
+        (list[0], list[1], list[4], list[10], list[15]) = (42, 1, 679, 0x134f_dd00, 9);
+        assert_eq!(
+            buffer_view(&View::Placed(true, list_rd, list)),
+            Some((42, 0x134f_dd00, 2716, 4))
+        );
+        // first element 600 of the list: 79 left; a count past the resource is cut at its end
+        let mut tail = list;
+        (tail[2], tail[4]) = (600, 1000);
+        assert_eq!(
+            buffer_view(&View::Placed(true, list_rd, tail)),
+            Some((42, 0x134f_dd00 + 2400, 316, 4))
+        );
+        // a raw view counts 4-byte words
+        let mut raw = list;
+        (raw[0], raw[4], raw[8]) = (1, 10, 1);
+        assert_eq!(
+            buffer_view(&View::Placed(true, list_rd, raw)),
+            Some((1, 0x134f_dd00, 40, 0))
+        );
+        let mut none = args;
+        none[10] = 0;
+        assert_eq!(buffer_view(&View::Placed(true, args_rd, none)), None);
+    }
+
+    #[test]
     fn a_texture_view_gives_the_size_words_of_its_image_descriptor() {
         // a 1920x1080 2D texture of 11 mips, viewed from mip 2 on
         let res = texture_with(1920, 1080, 11);
-        let view = View::Shader(res, Some([28, 4, 0x1688, 2, u32::MAX, 0, 0, 0, 0, 0]));
+        let view = View::Shader(res, Some([28, 4, 0x1688, 0, 2, u32::MAX, 0, 0, 0, 0]));
         let (format, w) = texture_words(&view).unwrap();
         assert_eq!(format, 28);
         let width = (w[0] >> 30 | (w[1] & 0x3fff) << 2) + 1;
@@ -941,6 +1081,25 @@ mod tests {
         assert_eq!((w[2] >> 12 & 0xf, w[2] >> 16 & 0xf, w[2] >> 28), (2, 10, 9));
         // a buffer is not a texture
         assert_eq!(texture_words(&View::Constant(0x1000, 16)), None);
+    }
+
+    #[test]
+    fn srv_texture_mips_start_after_a_padding_word() {
+        // The title's views of a 640x360 R16_FLOAT chain of 5 mips: one per mip 1 to 4
+        // (`{0, mip, 1}` in words 3-5) and the whole chain (`{0, 0, 5}`).
+        let res = texture_with(640, 360, 5);
+        let levels = |w: [u32; 10]| {
+            let (_, words) = texture_words(&View::Shader(res, Some(w))).unwrap();
+            (words[2] >> 12 & 0xf, words[2] >> 16 & 0xf)
+        };
+        for mip in 1..5 {
+            assert_eq!(levels([26, 4, 0x1688, 0, mip, 1, 0, 0, 0, 0]), (mip, mip));
+        }
+        assert_eq!(levels([26, 4, 0x1688, 0, 0, 5, 0, 0, 0, 0]), (0, 4));
+        assert_eq!(
+            super::super::textures::srv_mips(&[26, 4, 0x1688, 0, 3, 1, 0, 0, 0, 0]),
+            (3, 1)
+        );
     }
 
     #[test]
@@ -975,8 +1134,8 @@ mod tests {
         let res = resource_at(0x1000, rd);
         for (desc, kind) in [
             (None, 12),
-            (Some([28, 2, 0x1688, 2, 3, 0, 0, 0, 0, 0]), 8),
-            (Some([28, 3, 0x1688, 2, 3, 1, 2, 0, 0, 0]), 12),
+            (Some([28, 2, 0x1688, 0, 2, 3, 0, 0, 0, 0]), 8),
+            (Some([28, 3, 0x1688, 0, 2, 3, 1, 2, 0, 0]), 12),
         ] {
             let (_, w) = texture_words(&View::Shader(res, desc)).unwrap();
             assert_eq!(((w[1] & 0x3fff) << 2 | w[0] >> 30) + 1, 513);
@@ -1097,7 +1256,7 @@ mod tests {
         assert_eq!(word4(View::Shader(layered(TEXTURE3D, 16, 5), None)), 15);
         // 2D array views: slices 3..3+4, an unbounded size clamped to the resource
         let view =
-            |dim: u32, first: u32, size: u32| Some([28, dim, 0x1688, 0, 4, first, size, 0, 0, 0]);
+            |dim: u32, first: u32, size: u32| Some([28, dim, 0x1688, 0, 0, 4, first, size, 0, 0]);
         assert_eq!(word4(View::Shader(arr, view(5, 3, 4))), d(3, 6));
         assert_eq!(word4(View::Shader(arr, view(5, 3, u32::MAX))), d(3, 9));
         assert_eq!(word4(View::Shader(arr, view(5, 40, 2))), d(9, 9));
@@ -1112,11 +1271,11 @@ mod tests {
         assert_eq!(
             word4(View::Shader(
                 vol,
-                Some([28, 8, 0x1688, 2, 3, 0, 0, 0, 0, 0])
+                Some([28, 8, 0x1688, 0, 2, 3, 0, 0, 0, 0])
             )),
             15
         );
-        // unordered views: the array range sits one word earlier in the description
+        // unordered views: the array range sits three words earlier in the description
         let uav = |dim: u32, mip: u32, first: u32, size: u32| {
             Some([28, dim, mip, first, size, 0, 0, 0, 0, 0])
         };
@@ -1128,6 +1287,60 @@ mod tests {
         assert_eq!(u32_at(&rec, 20), d(3, 6));
         let rec = image_record(&View::Unordered(arr, 0, uav(5, 1, 2, 3))).unwrap();
         assert_eq!((u32_at(&rec, 0), u32_at(&rec, 20)), (3, d(2, 4)));
+    }
+
+    #[test]
+    fn multisampled_array_srv_words_keep_the_selected_slices() {
+        // Numeric descriptor metadata only: MSAA images are not created by this backend.
+        let rd = crate::d3d12::resource::ResourceDesc {
+            dimension: TEXTURE2D,
+            alignment: 0,
+            width: 256,
+            height: 128,
+            depth_or_array_size: 10,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 4,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let res = resource_at(0x1000, rd);
+        for (first, count, base, last) in [
+            (3, 4, 3, 6),
+            (3, u32::MAX, 3, 9),
+            (40, 2, 9, 9),
+            (2, 0, 2, 2),
+            (0, 1, 0, 0),
+        ] {
+            // MSAA array range is in words 4-5, unlike the ordinary array's words 5-6.
+            // Poison words 3 and 6 so neither can silently substitute for a range or mip.
+            let desc = [28, 7, 0x1688, 99, first, count, 88, 0, 0, 0];
+            let view = View::Shader(res, Some(desc));
+            let (format, words) = texture_words(&view).unwrap();
+            assert_eq!(format, 28);
+            assert_eq!(words[2], 15 << 28 | 2 << 16);
+            assert_eq!(words[3], last | base << 16);
+            let record = image_record(&view).unwrap();
+            assert_eq!(u32_at(&record, 20), last | base << 16);
+
+            // Placed SRVs take the same reader and description layout.
+            let mut placed_rd = [0; 14];
+            placed_rd[0] = TEXTURE2D;
+            placed_rd[4] = 256;
+            placed_rd[6] = 128;
+            placed_rd[7] = 10 | 1 << 16;
+            placed_rd[8] = 28;
+            placed_rd[9] = 4;
+            let mut placed_desc = [0; 16];
+            placed_desc[..10].copy_from_slice(&desc);
+            assert_eq!(
+                texture_words(&View::Placed(false, placed_rd, placed_desc)),
+                Some((format, words))
+            );
+            // Dimension 7 is not a UAV dimension.
+            assert_eq!(texture_words(&View::Unordered(res, 0, Some(desc))), None);
+        }
     }
 
     fn texture_with(width: u64, height: u32, mips: u16) -> usize {
@@ -1184,7 +1397,7 @@ mod tests {
         // SAFETY: valid descriptions and 64-byte slots.
         unsafe {
             // structured: first element 2, 8 elements of 16 bytes
-            let desc = [0u32, 1, 0x1688, 2, 0, 8, 16, 0, 0, 0];
+            let desc = [0u32, 1, 0x1688, 0, 2, 0, 8, 16, 0, 0];
             create_shader_resource_view(
                 std::ptr::null_mut(),
                 res as *mut _,
@@ -1276,7 +1489,10 @@ mod tests {
             );
         }
         table.update(&mut mem);
+        assert_eq!(table.stale(&mem.device_ranges()), []);
         mem.forget(&[(a as usize, 1)]);
+        let stale = table.stale(&mem.device_ranges());
+        assert_eq!((stale.len(), stale[0].0), (1, index_of(sa)));
         table.invalidate(mem.dropped());
         assert!(table.retry.contains(&index_of(sa)));
         assert!(!table.retry.contains(&index_of(sb)));

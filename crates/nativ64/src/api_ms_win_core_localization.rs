@@ -729,7 +729,7 @@ mod tests {
                 "Hello world! 100%"
             );
             assert_eq!(
-                crate::api_ms_win_core_heap::LocalFree(p.cast()),
+                crate::api_ms_win_core_heap::obsolete::LocalFree(p.cast()),
                 std::ptr::null_mut()
             );
         }

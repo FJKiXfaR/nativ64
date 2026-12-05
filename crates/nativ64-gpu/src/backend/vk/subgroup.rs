@@ -10,10 +10,10 @@
 //!   the declaration is removed from the modules, whose subgroup operations then act on
 //!   whatever invocations the driver's own reconvergence leaves together in divergent flow.
 //!
-//! No feature bit, and `VK_EXT_subgroup_size_control` is not used: nothing asks for a size or
-//! for full subgroups, so an operation covers at most `subgroupSize` invocations, and a device
-//! with several sizes may run a stage narrower (Intel: 16 of 32 seen). A console wave of 64 is
-//! therefore not one subgroup on such hosts (`docs/shaders.md`, As built (7c)).
+//! Ordinary subgroup operations retain their existing width policy. A wave32 EXEC rank
+//! additionally requires full subgroups of 32 and maximal reconvergence: its logical thread
+//! IDs follow subgroup order. Size control selects 32 where available; missing launch
+//! capabilities are explicit pipeline refusals. Wave64 exchanges retain their own policy.
 
 use super::log_once;
 use ash::{khr, vk, Instance};
@@ -44,19 +44,29 @@ const MAX_RECONVERGENCE: &[u8] = b"SPV_KHR_maximal_reconvergence";
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Subgroups {
     pub size: u32,
+    pub full_compute: bool,
     stages: vk::ShaderStageFlags,
     operations: vk::SubgroupFeatureFlags,
     quad_in_all_stages: bool,
     /// `VK_KHR_shader_maximal_reconvergence` and its feature are there.
     pub max_reconvergence: bool,
+    /// The sizes a stage of `sized_stages` may be made to run at (`VK_EXT_subgroup_size_control`,
+    /// core in Vulkan 1.3): `(min, max)`.
+    sizes: (u32, u32),
+    /// The stages whose size can be asked (empty without the feature).
+    sized_stages: vk::ShaderStageFlags,
 }
 
 impl Subgroups {
-    /// `phys` must be a Vulkan 1.2 device or later.
+    /// `phys` must be a Vulkan 1.3 device or later.
     pub(crate) fn query(instance: &Instance, phys: vk::PhysicalDevice) -> Subgroups {
         let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut p11)
+            .push_next(&mut p13);
         let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         // SAFETY: queries on a physical device of this instance; the feature struct is only
         // chained when the device has its extension.
         unsafe {
@@ -68,18 +78,58 @@ impl Subgroups {
                 .any(|e| {
                     e.extension_name_as_c_str() == Ok(khr::shader_maximal_reconvergence::NAME)
                 });
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
             if ext {
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mr);
-                instance.get_physical_device_features2(phys, &mut f2);
+                f2 = f2.push_next(&mut mr);
             }
+            instance.get_physical_device_features2(phys, &mut f2);
         }
         Subgroups {
             size: p11.subgroup_size,
+            full_compute: f13.compute_full_subgroups != 0,
             stages: p11.subgroup_supported_stages,
             operations: p11.subgroup_supported_operations,
             quad_in_all_stages: p11.subgroup_quad_operations_in_all_stages != 0,
             max_reconvergence: mr.shader_maximal_reconvergence != 0,
+            sizes: (p13.min_subgroup_size, p13.max_subgroup_size),
+            sized_stages: if f13.subgroup_size_control != 0 {
+                p13.required_subgroup_size_stages
+            } else {
+                vk::ShaderStageFlags::empty()
+            },
         }
+    }
+
+    /// Whether a `stage` can be made to run at exactly `size` invocations per subgroup (a
+    /// wave32 program on a host whose default is 64: AMD RDNA runs both).
+    pub(crate) fn can_require(&self, stage: vk::ShaderStageFlags, size: u32) -> bool {
+        let (min, max) = self.sizes;
+        self.sized_stages.contains(stage)
+            && min != 0
+            && (min..=max).contains(&size)
+            && size.is_power_of_two()
+    }
+
+    /// Full subgroups of `width` (the console wave) are a shader contract, never an
+    /// assumption about the default size. The size to request, 0 for the default.
+    pub(crate) fn full_size(&self, width: u32) -> Result<u32, String> {
+        if !self.max_reconvergence {
+            return Err(format!(
+                "wave{width} rank requires shaderMaximalReconvergence"
+            ));
+        }
+        if !self.full_compute {
+            return Err(format!("wave{width} rank requires computeFullSubgroups"));
+        }
+        if self.can_require(vk::ShaderStageFlags::COMPUTE, width) {
+            return Ok(width);
+        }
+        if self.size == width {
+            return Ok(0);
+        }
+        Err(format!(
+            "wave{width} rank requires full subgroups of {width}"
+        ))
     }
 
     /// The first requirement the device does not meet.
@@ -186,11 +236,48 @@ mod tests {
     fn all() -> Subgroups {
         Subgroups {
             size: 32,
+            full_compute: true,
             stages: vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT,
             operations: OPERATIONS.iter().fold(Default::default(), |a, o| a | o.0),
             quad_in_all_stages: false,
             max_reconvergence: true,
+            sizes: (0, 0),
+            sized_stages: vk::ShaderStageFlags::empty(),
         }
+    }
+
+    #[test]
+    fn full_wave32_contract_requires_the_enabled_feature_and_exact_width() {
+        let mut s = all();
+        assert_eq!(s.full_size(32).unwrap(), 0);
+        s.full_compute = false;
+        assert!(s.full_size(32).is_err());
+        s.full_compute = true;
+        s.max_reconvergence = false;
+        assert!(s.full_size(32).is_err());
+        s.max_reconvergence = true;
+        s.size = 64;
+        assert!(s.full_size(32).is_err());
+        s.sizes = (32, 64);
+        s.sized_stages = vk::ShaderStageFlags::COMPUTE;
+        assert_eq!(s.full_size(32).unwrap(), 32);
+    }
+
+    #[test]
+    fn a_compute_size_can_be_required_only_inside_the_device_range() {
+        let mut s = all();
+        let c = vk::ShaderStageFlags::COMPUTE;
+        assert!(!s.can_require(c, 32), "no range: cannot be asked");
+        s.sizes = (32, 64);
+        s.sized_stages = c | vk::ShaderStageFlags::MESH_EXT;
+        assert!(s.can_require(c, 32));
+        assert!(s.can_require(c, 64));
+        assert!(s.can_require(vk::ShaderStageFlags::MESH_EXT, 32));
+        assert!(!s.can_require(vk::ShaderStageFlags::TASK_EXT, 32));
+        assert!(!s.can_require(c, 16));
+        assert!(!s.can_require(c, 128));
+        s.sizes = (64, 64);
+        assert!(!s.can_require(c, 32));
     }
 
     fn inst(op: Op, operands: &[u32]) -> Vec<u32> {

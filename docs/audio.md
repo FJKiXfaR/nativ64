@@ -10,8 +10,8 @@ The goal for now is that the engine starts and never waits forever on hardware t
 
 ## Facts
 
-Two reference projects document these interfaces; they agree on most of it. Facts only, no code
-shared. "VI" and "XCL" below name them.
+Two independent implementations document these interfaces (unverified: not measured on
+hardware); they agree on most of it. Facts only, no code shared. "A" and "B" below name them.
 
 - Imports used by the title: AcpHal `AcpHalAllocateShapeContexts`, `AcpHalCreate`,
   `AcpHalReleaseShapeContexts`, `ApuAlloc`, `ApuCreateHeap`, `ApuFree`,
@@ -21,7 +21,7 @@ shared. "VI" and "XCL" below name them.
   non-zero); `ApuAlloc(&va, &apu, size, align, flags)` returns zeroed memory; `ApuFree(va)`;
   `ApuMapApuAddress(apu) -> va`. Observed allocations: 0x5780 (align 0x100), 0x222E00 (0x800,
   flags 2), 0x1913AFA0 (0x800, flags 1).
-- SHAPE contexts: a request of counts, then host pointers from +24 (both references), then (VI)
+- SHAPE contexts: a request of counts, then host pointers from +24 (both references), then (A)
   device addresses from +72. Kinds: rate conversion, EQ/compression, filter/volume, DMA, XMA, PCM.
 - HAL object from `AcpHalCreate(&hal)`: no IUnknown, vtable = Connect(commands, messages),
   Disconnect, SubmitCommand(type, id, frame, data, last), PopMessage(&msg) -> bool,
@@ -38,27 +38,27 @@ shared. "VI" and "XCL" below name them.
 
 ## Where the references disagree, and the choice
 
-- Message layout: VI is 28 bytes (kind, dropped, usec, then a 16-byte payload: command, id, frame);
-  XCL is 24 (kind, reserved, value u64, id u64). Both put the id at +16. Chosen: 24 bytes, VI's
+- Message layout: A is 28 bytes (kind, dropped, usec, then a 16-byte payload: command, id, frame);
+  B is 24 (kind, reserved, value u64, id u64). Both put the id at +16. Chosen: 24 bytes, A's
   fields minus the frame, so a title with the smaller buffer is never overrun.
-- Kind 2: XCL calls it an audio frame, VI a flowgraph completion. Chosen: audio frame (task and
-  XCL's observation). VI's message mask (command 2 registers kinds) is ignored: all are delivered.
-- `ApuMapVirtualAddress`: XCL `(&apu, va, size) -> HRESULT`, VI `(ptr) -> u32`. Chosen XCL, which
-  says it was observed on retail titles; the VI form cannot report errors.
-- `ApuFree`: void in VI, HRESULT in XCL. Chosen HRESULT (a void caller ignores it).
-- `ApuIsVirtualAddressValid(va, x)`: XCL always true, VI checks the heap and treats x as alignment.
+- Kind 2: B calls it an audio frame, A a flowgraph completion. Chosen: audio frame (task and
+  B's observation). A's message mask (command 2 registers kinds) is ignored: all are delivered.
+- `ApuMapVirtualAddress`: B `(&apu, va, size) -> HRESULT`, A `(ptr) -> u32`. Chosen B, which
+  says it was observed on retail titles; the A form cannot report errors.
+- `ApuFree`: void in A, HRESULT in B. Chosen HRESULT (a void caller ignores it).
+- `ApuIsVirtualAddressValid(va, x)`: B always true, A checks the heap and treats x as alignment.
   Chosen: true if a region holds the address, x ignored.
-- `ApuCreateHeap`: VI fails a second call (0x8ACA0001); XCL always succeeds. Chosen: idempotent,
+- `ApuCreateHeap`: A fails a second call (0x8ACA0001); B always succeeds. Chosen: idempotent,
   because a failure made one title drop all its audio and nothing shows a retail check.
-- SHAPE structure: five counts and a reserved word (XCL) or six counts (VI, one more kind and the
-  device addresses). Chosen: VI's, but the sixth pointer and the addresses are written only if the
+- SHAPE structure: five counts and a reserved word (B) or six counts (A, one more kind and the
+  device addresses). Chosen: A's, but the sixth pointer and the addresses are written only if the
   sixth count is non-zero. A second request replaces the first; release without one succeeds.
-- `SubmitCommand`'s last argument: VI a device address of a notification word (set to 1), XCL a
+- `SubmitCommand`'s last argument: A a device address of a notification word (set to 1), B a
   size. Chosen: store 1 only when it falls in a region (regions start at 256 MB, sizes do not).
-- `XApuGetResultCount` and `XApuEnqueueCommand` `total`: counts so far (VI) or results waiting
-  (XCL). Chosen: VI's (commands queued, results dequeued); the return value is results waiting.
-- Process on an inactive stream: VI reports an invalid-stream error in the result, XCL answers
-  silence. Chosen VI's.
+- `XApuGetResultCount` and `XApuEnqueueCommand` `total`: counts so far (A) or results waiting
+  (B). Chosen: A's (commands queued, results dequeued); the return value is results waiting.
+- Process on an inactive stream: A reports an invalid-stream error in the result, B answers
+  silence. Chosen A's.
 
 ## Design
 
@@ -147,6 +147,26 @@ implemented is a named trap (`unimplemented IAudioClient slot N (+0xOFF)`, then 
   and a bounded ring; the title's audio thread never waits for the audio server, and a missing
   server only makes the mix silent. Measured on the title: its render stream carries signal and a
   capture of the default sink records it (peak 0.58, RMS 0.062 over 9 s).
+- `IAudioClient` (shared mode, real output): `Initialize` takes PCM 16/24/32 or float32, 1 to 8
+  channels, 8 to 192 kHz (the host server converts); exclusive mode answers
+  `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`; a second call `ALREADY_INITIALIZED`; calls before it
+  `NOT_INITIALIZED`. Buffer = the requested duration, at least two 10 ms periods. `GetMixFormat` is
+  float32 48 kHz stereo (mask 3); `NATIV64_AUDIO_CHANNELS=6|8` makes it 5.1 / 7.1. `IsFormatSupported`:
+  `S_OK`, or `S_FALSE` with the mix format as closest. `GetCurrentPadding` = frames written and not
+  yet played; `GetBuffer` fails `BUFFER_TOO_LARGE` above the free space and `OUT_OF_ORDER` with a
+  buffer already out; `ReleaseBuffer` queues the frames (or silence with the SILENT flag).
+  `Start` needs the event in event-driven mode (`EVENTHANDLE_NOT_SET`), `Reset` only when stopped.
+  `GetService`: `IAudioRenderClient`, `IAudioClock` (position = frames played minus what the host
+  still holds, never backwards), `ISimpleAudioVolume`, `IAudioStreamVolume`, `IAudioSessionControl`
+  (state, empty names, notifications accepted and dropped).
+- Output (`audio_sink.rs`): a thread `n64-audio` takes 10 ms from the ring each period (silence on
+  underrun, counted), applies master / mute / per-channel volume (float32 and PCM16), writes it to
+  PulseAudio through `libpulse-simple.so.0` loaded at run time (PulseAudio or `pipewire-pulse`; ~40 ms
+  server buffer; the blocking write paces the thread) and signals the event. No library or no server:
+  the thread follows a deadline and the title runs silent. `NATIV64_AUDIO=null` forces that;
+  `NATIV64_AUDIO_LOG=1` prints rate, channels, frames played, underruns, padding and peak every 5 s.
+- Device: friendly name (`PKEY_Device_FriendlyName`, `DeviceDesc`, `DeviceInterface_FriendlyName`) =
+  "Speakers (nativ64)", `PKEY_AudioEngine_DeviceFormat` / `OEMFormat` = the mix format.
 - `ISpatialAudioClient`: static position (guessed unit vectors per speaker bit), static mask 3,
   16 dynamic objects, format enumerator (one format, the mix format), `GetMaxFrameCount` 480,
   `IsAudioObjectFormatSupported` (float32 48 kHz only, else `AUDCLNT_E_UNSUPPORTED_FORMAT`),
@@ -157,5 +177,5 @@ implemented is a named trap (`unimplemented IAudioClient slot N (+0xOFF)`, then 
   `ActivateSpatialAudioObject` returns an object whose `GetBuffer` is a 480-frame scratch buffer
   that is never read. Slot orders are from the public headers as remembered; unverified against
   a real device.
-- Shortcuts: no real clock accuracy (a plain sleep), no object count limit, no call-order errors
-  (Begin without End, buffer after End), `IAudioClient` beyond `GetMixFormat` untested.
+- Shortcuts: the spatial stream is still silent (a plain sleep), no object count limit, no call-order errors
+  (Begin without End, buffer after End), `IAudioClient2/3` and exclusive mode are not offered.

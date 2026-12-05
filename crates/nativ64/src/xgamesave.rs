@@ -2,8 +2,8 @@
 //!
 //! Public signatures and structures: Microsoft Learn, XGameSave API reference:
 //! https://learn.microsoft.com/gaming/gdk/docs/reference/system/xgamesave/xgamesave_members
-//! Provider GUIDs and slot numbers were inspected as ABI facts in
-//! `victory-hle/src/modules/xgamesave.rs` (GPL reference); implementation is independent.
+//! Provider GUIDs and slot numbers are ABI facts reported by an independent
+//! implementation [unverified]; this implementation is independent.
 //!
 //! Payloads stay on disk, including pending writes and async read snapshots. A commit
 //! builds a complete sibling directory, syncs it, then publishes it with renameat2.

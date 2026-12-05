@@ -34,6 +34,8 @@
 //! other than the gamepad are logged once and answer 0 / `E_NOTIMPL`. `GetCurrentTimestamp` is
 //! microseconds on `CLOCK_MONOTONIC`.
 
+mod evdev;
+
 use crate::com::{add_ref, ComObject, Guid, IUnknownVtbl, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::xgameruntime::{table, Table};
 use std::ffi::c_void;
@@ -206,6 +208,39 @@ pub fn set_keyboard_buttons(mask: u32) {
 /// The buttons a gamepad in keyboard mode holds (`NATIV64_GAMEPAD_EVDEV` reads its evdev node):
 /// pads that send key codes instead of `BTN_*`/ABS gamepad events show up only this way.
 static EVDEV_BUTTONS: AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The physical pad as a plain struct, for other input APIs (XInput): `None` when no pad is
+/// selected. Starts the reader thread on first use. Keyboard and script input are not included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+pub fn physical_pad() -> Option<PhysicalPad> {
+    evdev::start();
+    if !evdev::connected() {
+        return None;
+    }
+    let p = evdev::snapshot();
+    Some(PhysicalPad {
+        buttons: p.buttons,
+        left_trigger: p.left_trigger,
+        right_trigger: p.right_trigger,
+        left_x: p.left_x,
+        left_y: p.left_y,
+        right_x: p.right_x,
+        right_y: p.right_y,
+    })
+}
+
+/// Frames presented so far, set by the graphics side at each present (0 before the first).
+static PRESENTED_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// The D-pad bits a pad holds on its evdev node as `ABS_HAT0X`/`ABS_HAT0Y` axes (the common form:
 /// a pad's js node often carries only the sticks and triggers, so the hat exists only here).
@@ -1253,7 +1288,7 @@ static DEVICE_VTBL: Table<DEVICE_SLOTS> = table!(DEVICE_SLOTS, DeviceInfo;
 
 /// A gamepad reading as `GetGamepadState` gives it (sticks and triggers stay at rest).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PadState {
     buttons: u32,
     left_trigger: f32,

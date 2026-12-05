@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Turn VIctory's source into import-map status files.
+"""Turn a reference layer's source into import-map status files.
 
-VIctory resolves every function the game imports in this order
-(see its docs/architecture.md):
-  1. its own implementation (crates/victory-hle/src/modules, registered with
+The reference layer resolves every function the game imports in this order:
+  1. its own implementation (crates/<name>-hle/src/modules, registered with
      hle_export! or HleExport), some of it compiled on Windows only;
   2. the host's own Windows DLL, if HostPolicy allows that DLL
-     (crates/victory-hle/src/host.rs);
+     (crates/<name>-hle/src/host.rs);
   3. a DLL shipped with the game (import_map's "shipped"; the windows view
      sets "shipped": "fallback" so rules 1-2 win over it);
   4. nothing: a generated stub that traps when called.
@@ -14,19 +13,19 @@ VIctory resolves every function the game imports in this order
 This script reads those two places (it never builds or runs anything) and
 writes status files for tools/import_map.py:
 
-  --view windows   what VIctory itself implements on Windows
-      native  implemented by VIctory (the only "done" status)
+  --view windows   what the reference layer itself implements on Windows
+      native  implemented by the reference layer (the only "done" status)
       host    borrowed from the host's Windows DLL (exports unchecked)
       crash   not resolved: traps if the game calls it
   --view linux     what a Linux-native port still needs
-      native  VIctory code that does not touch Windows (portable)
-      stub    VIctory code that is registered on Windows only, or whose
+      native  reference code that does not touch Windows (portable)
+      stub    reference code that is registered on Windows only, or whose
               body calls Windows (host!, windows_sys, windows::): needs porting
-      todo    Windows API VIctory borrows from the host (must be written)
+      todo    Windows API the reference layer borrows from the host (must be written)
       crash   not resolved even on Windows
 
-    python -I tools/victory_status.py --victory ../VIctory --view linux \
-        --out reports/status-victory-linux.json
+    python -I tools/reference_status.py --reference ../reference --view linux \
+        --out reports/status-reference-linux.json
 """
 
 from __future__ import annotations
@@ -39,11 +38,11 @@ from pathlib import Path
 
 VIEWS = {
     "windows": {
-        "tab": "Windows · VIctory",
-        "title": "VIctory coverage on Windows",
-        "headline": "functions implemented by VIctory itself",
+        "tab": "Windows · reference layer",
+        "title": "Reference-layer coverage on Windows",
+        "headline": "functions implemented by the reference layer itself",
         "labels": {
-            "native": "Implemented by VIctory",
+            "native": "Implemented by the reference layer",
             "host": "Borrowed from host Windows",
             "crash": "Unresolved (traps)",
             "todo": "Not started",
@@ -57,8 +56,8 @@ VIEWS = {
         "title": "Linux-native port: what's left",
         "headline": "functions with portable code",
         "labels": {
-            "native": "Portable VIctory code",
-            "stub": "VIctory code tied to Windows",
+            "native": "Portable reference code",
+            "stub": "Reference code tied to Windows",
             "crash": "Unresolved even on Windows",
             "todo": "Host Windows API to write",
             "shipped": "Shipped with the game",
@@ -88,7 +87,7 @@ def blocks(src: str, opener: str):
 
 
 def to_module_glob(pattern: str) -> str:
-    """VIctory DLL pattern -> import_map module glob.
+    """Reference DLL pattern -> import_map module glob.
 
     'kernel32.dll' -> 'kernel32'; 'api-ms-win-core-libraryloader-*' ->
     'api-ms-win-core-libraryloader*' (import_map drops API-set versions).
@@ -176,14 +175,15 @@ def host_allow(host_rs: Path) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--victory", type=Path, required=True, help="path to a VIctory checkout")
+    ap.add_argument("--reference", type=Path, required=True, help="path to a reference-layer checkout")
     ap.add_argument("--view", choices=sorted(VIEWS), required=True)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
-    hle_dir = args.victory / "crates" / "victory-hle" / "src"
+    hle_crates = sorted((args.reference / "crates").glob("*-hle"))
+    hle_dir = (hle_crates[0] if hle_crates else args.reference / "crates" / "hle") / "src"
     if not (hle_dir / "modules" / "mod.rs").exists():
-        raise SystemExit(f"{args.victory}: not a VIctory checkout (no crates/victory-hle)")
+        raise SystemExit(f"{args.reference}: not a reference-layer checkout (no crates/*-hle)")
 
     mods = hle_modules(hle_dir / "modules")
     allow = host_allow(hle_dir / "host.rs")
@@ -206,7 +206,7 @@ def main() -> int:
                     rules[key] = status
 
     out = {
-        "_comment": f"Generated by tools/victory_status.py from {args.victory.resolve().name}. "
+        "_comment": f"Generated by tools/reference_status.py from {args.reference.resolve().name}. "
                     "Do not edit by hand: re-run the script.",
         "tab": view["tab"],
         "title": view["title"],
@@ -216,7 +216,7 @@ def main() -> int:
         **({"shipped": view["shipped"]} if "shipped" in view else {}),
         "default": "crash",
         "functions": dict(sorted(rules.items())),
-        "victory": {
+        "reference": {
             "hle_modules": [{k: m[k] for k in ("name", "file", "windows_only", "dlls")}
                             | {"exports": len(m["exports"])} for m in mods],
             "host_allow": allow,
@@ -226,7 +226,7 @@ def main() -> int:
     args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
     n_exp = sum(len(m["exports"]) for m in mods)
     n_win = sum(1 for m in mods for w in m["exports"].values() if m["windows_only"] or w)
-    print(f"{len(mods)} VIctory modules, {n_exp} implemented functions "
+    print(f"{len(mods)} reference modules, {n_exp} implemented functions "
           f"({n_win} tied to Windows), {len(allow)} host DLL patterns -> {args.out}")
     return 0
 

@@ -23,12 +23,11 @@ pub struct LoadOptions {
     pub search_dirs: Vec<PathBuf>,
     /// Modules nativ64 provides even when the package ships a file of that name.
     pub native_modules: Vec<String>,
-    /// Package DLLs to map at load time even when the image does not import them. A title may
-    /// load a plug-in DLL with `LoadLibrary` after start (an upscaler backend, for example);
-    /// mapping and registering it here makes that `LoadLibrary` find it (the runtime's
-    /// `LoadLibrary` only hands out modules the loader has already mapped). `*` maps every DLL
-    /// found in the search directories, so a plug-in whose name the title does not import is
-    /// covered too.
+    /// Package DLLs to map at start although nothing imports or names them, so that a later
+    /// `LoadLibrary` finds them (a plug-in the title names only at run time, an upscaler
+    /// backend, a managed runtime resolving its native plug-ins by name). `*` maps every DLL
+    /// the search directories hold. One that is not in the search directories is skipped; one
+    /// that fails to map is reported.
     pub preload: Vec<String>,
 }
 
@@ -147,6 +146,11 @@ impl Image {
         // an EXE may export too (the title's `__XMemAllocationHooks__`)
         img.resolve_exports(&pe, ctx)?;
         img.setup_tls(&pe, ctx, is_dll)?;
+        let patches = crate::patch::from_env();
+        if !patches.is_empty() {
+            let module = is_dll.then(|| img.name.clone());
+            crate::patch::apply(img.mem(), module.as_deref(), patches);
+        }
         img.protect(&pe)?;
         Ok(img)
     }
@@ -590,6 +594,7 @@ impl Image {
             .name("nativ64-main".into())
             .stack_size(64 << 20)
             .spawn(move || -> Result<u32, LoadError> {
+                nativ64::handles::mark_main_thread();
                 crate::fault::setup_thread();
                 let (lo, hi) = current_stack()?;
                 crate::teb::set_image_base(base)?;

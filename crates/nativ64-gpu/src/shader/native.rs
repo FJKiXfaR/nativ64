@@ -75,7 +75,7 @@ fn short(what: &str, at: usize, have: usize) -> ShaderError {
 /// One root-layout table entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootLayout {
-    /// 0 constants, 1 root descriptor, 3 table, 4 static sampler, 5/6 heaps (VIctory).
+    /// 0 constants, 1 root descriptor, 3 table, 4 static sampler, 5/6 heaps (independent implementation, unverified).
     pub root_type: u32,
     /// Table offset in dwords.
     pub table_offset: u32,
@@ -243,7 +243,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// Wave32 (flags bit 5; clear = wave64) **[VIctory]**.
+    /// Wave32 (flags bit 5; clear = wave64) **[independent implementation, unverified]**.
     pub fn wave32(&self) -> bool {
         self.flags & 0x20 != 0
     }

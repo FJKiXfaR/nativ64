@@ -1240,6 +1240,55 @@ win32! {
             }
         }
     }
+
+    // ---- proxy settings and WebSockets: a client that speaks only through a direct connection.
+    // The host has no proxy and no script to fetch, so the proxy queries answer "direct" and a
+    // WebSocket upgrade (which needs a response) is refused like any request that did not run.
+    Native fn WinHttpGetIEProxyConfigForCurrentUser(cfg: *mut u8) -> i32 {
+        if cfg.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { std::ptr::write_bytes(cfg, 0, 32) };
+        1
+    }
+    Native fn WinHttpGetDefaultProxyConfiguration(info: *mut u8) -> i32 {
+        if info.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        unsafe { std::ptr::write_bytes(info, 0, 24) };
+        unsafe { (info as *mut u32).write_unaligned(1) }; // WINHTTP_ACCESS_TYPE_NO_PROXY
+        1
+    }
+    Native fn WinHttpGetProxyForUrl(session: usize, url: *const u16, _opts: *const u8, _info: *mut u8) -> i32 {
+        if session == 0 || url.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        set_last_error(12180); // ERROR_WINHTTP_AUTODETECTION_FAILED: no script to find
+        0
+    }
+    Native fn WinHttpWebSocketCompleteUpgrade(_req: usize, _ctx: usize) -> usize {
+        set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        0
+    }
+    Native fn WinHttpWebSocketSend(_s: usize, _ty: u32, _buf: *const u8, _n: u32) -> u32 {
+        12001 // ERROR_WINHTTP_INVALID_HANDLE
+    }
+    Native fn WinHttpWebSocketReceive(_s: usize, _buf: *mut u8, _n: u32, _read: *mut u32, _ty: *mut u32) -> u32 {
+        12001
+    }
+    Native fn WinHttpWebSocketShutdown(_s: usize, _status: u16, _reason: *const u8, _n: u32) -> u32 {
+        12001
+    }
+    Native fn WinHttpWebSocketClose(_s: usize, _status: u16, _reason: *const u8, _n: u32) -> u32 {
+        12001
+    }
+    Native fn WinHttpWebSocketQueryCloseStatus(_s: usize, _status: *mut u16, _reason: *mut u8, _n: u32, _len: *mut u32) -> u32 {
+        12001
+    }
+
 }
 
 #[cfg(test)]

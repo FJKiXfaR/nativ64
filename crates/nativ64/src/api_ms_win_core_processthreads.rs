@@ -5,9 +5,14 @@ use crate::slots::{SlotTable, Values};
 use std::cell::RefCell;
 use std::ffi::c_void;
 
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_GEN_FAILURE: u32 = 31;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ATTR_LIST_HEADER: usize = 32;
+const ATTR_ENTRY: usize = 24;
+
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INVALID_HANDLE: u32 = 6;
 static PRIORITY_BOOST_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -106,33 +111,45 @@ fn processor_features() -> u64 {
 
 // ---------------------------------------------------------------- proc-thread attributes
 
-/// `InitializeProcThreadAttributeList` writes this into the caller's buffer; the values of the
-/// attributes live in the registry below (the caller's buffer only has to be `size` bytes).
-const ATTRIBUTE_LIST_MAGIC: u64 = 0x4E_41_54_36_34_41_54_54; // "NAT64ATT"
-
-#[derive(Clone)]
-struct Attribute {
-    attribute: usize,
-    value: Vec<u8>,
-}
-
-#[derive(Default)]
-struct AttributeList {
-    capacity: usize,
-    attributes: Vec<Attribute>,
-}
-
-/// One entry per initialized attribute list (keyed by the caller's buffer address): Windows keeps
-/// the values in the list itself, but a registry keeps this portable for any attribute size.
-static ATTRIBUTE_LISTS: std::sync::Mutex<Vec<(usize, AttributeList)>> =
-    std::sync::Mutex::new(Vec::new());
-
-fn attribute_lists() -> std::sync::MutexGuard<'static, Vec<(usize, AttributeList)>> {
-    ATTRIBUTE_LISTS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// The `GROUP_AFFINITY` attribute the OpenMP runtime sets (`PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY`).
+/// The attribute list itself keeps its values in the caller's buffer, as on Windows: the header
+/// is `ATTR_LIST_HEADER` bytes and each `ATTR_ENTRY` entry is (attribute, size, value).
 const PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY: usize = 0x30003;
+
+static EXIT_HOOKS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `hook` to run, once, before `ExitProcess` / `TerminateProcess` end the process
+/// (they skip `atexit` callbacks). Hooks must be idempotent: a normal `exit` may run them too.
+pub fn add_exit_hook(hook: fn()) {
+    EXIT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs and clears the registered exit hooks.
+pub fn run_exit_hooks() {
+    let hooks = std::mem::take(&mut *EXIT_HOOKS.lock().unwrap_or_else(|e| e.into_inner()));
+    for h in hooks {
+        h();
+    }
+}
+
+/// Ends the process at once with `code`, without host exit handlers or atexit callbacks (guest
+/// threads may still run): what buffered output nativ64 holds is flushed first.
+pub(crate) fn terminate(code: i32) -> ! {
+    use std::io::Write;
+    if crate::log::on(crate::log::LIFE) {
+        eprintln!("nativ64: process ends with code {code}");
+    }
+    run_exit_hooks();
+    let _ = std::io::stdout().flush();
+    // SAFETY: flushes every open C stream, then ends the process.
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        libc::_exit(code)
+    }
+}
 
 win32! {
     module "api-ms-win-core-processthreads" => "kernel32";
@@ -192,106 +209,28 @@ win32! {
             return 0;
         };
         // Apply what the attribute list says: only the group affinity is meaningful for a thread.
-        let affinity = {
-            let lists = attribute_lists();
-            lists
-                .iter()
-                .find(|(address, _)| *address == attribute_list)
-                .and_then(|(_, list)| {
-                    list.attributes
-                        .iter()
-                        .find(|a| a.attribute == PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY)
-                        .map(|a| a.value.clone())
-                })
+        // The list keeps its values in the caller's buffer (see `ATTR_LIST_HEADER`), as Windows
+        // does, so a title that built the list with Initialize/Update is read here.
+        let affinity = if attribute_list == 0 {
+            None
+        } else {
+            let list = attribute_list as *mut u8;
+            let used = unsafe { (list.add(8) as *const u32).read_unaligned() };
+            (0..used).find_map(|i| {
+                let e = unsafe { list.add(ATTR_LIST_HEADER + ATTR_ENTRY * i as usize) } as *const usize;
+                let attr = unsafe { e.read_unaligned() };
+                let size = unsafe { e.add(1).read_unaligned() };
+                let value = unsafe { e.add(2).read_unaligned() };
+                (attr == PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY && size >= 16).then_some(value)
+            })
         };
         if let Some(value) = affinity {
-            if value.len() >= 16 {
-                unsafe { handles::set_group_affinity(h, value.as_ptr(), std::ptr::null_mut()) };
-            }
+            let _ = unsafe { handles::set_group_affinity(h, value as *const u8, std::ptr::null_mut()) };
         }
         if !id.is_null() {
             *id = tid;
         }
         h
-    }
-    // BOOL InitializeProcThreadAttributeList(list, count, flags, size).
-    Native fn InitializeProcThreadAttributeList(
-        list: *mut u8,
-        count: u32,
-        flags: u32,
-        size: *mut usize
-    ) -> i32 {
-        if size.is_null() || flags != 0 || count == 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        // 16-byte header plus one 32-byte slot per attribute; the values themselves are kept in
-        // the registry, so any value size fits.
-        let required = std::mem::size_of::<u64>() * 2 + count as usize * 32;
-        unsafe { *size = required };
-        if list.is_null() {
-            set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        // SAFETY: the caller allocated `required` bytes (as the size query told it).
-        unsafe {
-            (list as *mut u64).write_unaligned(ATTRIBUTE_LIST_MAGIC);
-            (list as *mut u64).add(1).write_unaligned(count as u64);
-        }
-        let mut lists = attribute_lists();
-        lists.retain(|(address, _)| *address != list as usize);
-        lists.push((
-            list as usize,
-            AttributeList {
-                capacity: count as usize,
-                attributes: Vec::new(),
-            },
-        ));
-        1
-    }
-    // BOOL UpdateProcThreadAttribute(list, flags, attribute, value, size, previous, return_size).
-    Native fn UpdateProcThreadAttribute(
-        list: usize,
-        flags: u32,
-        attribute: usize,
-        value: *const c_void,
-        size: usize,
-        _previous: *mut c_void,
-        return_size: *mut usize
-    ) -> i32 {
-        if list == 0 || value.is_null() || size == 0 || flags != 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let mut lists = attribute_lists();
-        let Some((_, entry)) = lists.iter_mut().find(|(address, _)| *address == list) else {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        };
-        if entry.attributes.len() >= entry.capacity {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        // SAFETY: the caller passes `size` readable bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) }.to_vec();
-        entry
-            .attributes
-            .push(Attribute { attribute, value: bytes });
-        if !return_size.is_null() {
-            unsafe { *return_size = 0 };
-        }
-        1
-    }
-    Native fn DeleteProcThreadAttributeList(list: *mut u8) {
-        if list.is_null() {
-            return;
-        }
-        attribute_lists().retain(|(address, _)| *address != list as usize);
-    }
-    // ExitProcess: the CRT's exit handlers run, then the process ends (the module's imports are
-    // the OpenMP runtime's, which calls this only on a fatal path).
-    Native fn ExitProcess(code: u32) -> ! {
-        unsafe { crate::api_ms_win_crt_runtime::exit(code as i32) }
     }
     // FlushProcessWriteBuffers: a full barrier; the host kernel's own memory model needs no more
     // for the cross-thread publication this is used for.
@@ -309,10 +248,16 @@ win32! {
             0
         }
     }
+    // Ends the process like `TerminateProcess` does (other threads may still be running guest
+    // code, which host exit handlers must not race with); stdio is flushed first.
+    Native fn ExitProcess(code: u32) -> ! {
+        terminate(code as i32)
+    }
+    Native fn ExitThread(code: u32) -> ! { crate::handles::end_current_thread(code) }
     // Ends the process at once, without the CRT's exit handlers, as the real call does.
     Native fn TerminateProcess(h: usize, code: u32) -> i32 {
         if h == usize::MAX {
-            libc::_exit(code as i32)
+            terminate(code as i32)
         }
         set_last_error(ERROR_INVALID_HANDLE);
         0
@@ -354,8 +299,11 @@ win32! {
     }
     Native fn OpenThread(_access: u32, _inherit: i32, id: u32) -> usize { handles::open_thread(id) }
     Native fn ResumeThread(h: usize) -> u32 { handles::resume_thread(h) }
-    // Only threads that have not entered their start routine can be suspended.
+    // A running thread is stopped by signal; see `handles/suspend.rs`.
     Native fn SuspendThread(h: usize) -> u32 { handles::suspend_thread(h) }
+    // Only on a thread SuspendThread stopped.
+    Native fn GetThreadContext(h: usize, ctx: *mut u8) -> i32 { handles::get_thread_context(h, ctx) as i32 }
+    Native fn SetThreadContext(h: usize, ctx: *const u8) -> i32 { handles::set_thread_context(h, ctx) as i32 }
     Native fn SetThreadPriority(h: usize, p: i32) -> i32 { handles::set_priority(h, p) }
     // Returns an HRESULT; the description only becomes the Linux thread name (15 ASCII chars).
     Native fn SetThreadDescription(h: usize, desc: *const u16) -> i32 {
@@ -426,6 +374,69 @@ win32! {
     Native fn GetStartupInfoA(info: *mut u8) {
         GetStartupInfoW(info)
     }
+    // PROC_THREAD_ATTRIBUTE_LIST: a 32-byte header (flags, capacity, count, reserved, a pointer)
+    // followed by 24-byte entries (attribute, size, value pointer). No process is ever created
+    // here, so the entries are only recorded.
+    Native fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, _flags: u32, size: *mut usize) -> i32 {
+        if size.is_null() || count == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let need = ATTR_LIST_HEADER + ATTR_ENTRY * count as usize;
+        let have = size.read_unaligned();
+        size.write_unaligned(need);
+        if list.is_null() || have < need {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        std::ptr::write_bytes(list, 0, ATTR_LIST_HEADER);
+        (list.add(4) as *mut u32).write_unaligned(count);
+        1
+    }
+    Native fn DeleteProcThreadAttributeList(list: *mut u8) {
+        if !list.is_null() {
+            // forget the capacity and the entries: a later Update must not write into it
+            (list.add(4) as *mut u32).write_unaligned(0);
+            (list.add(8) as *mut u32).write_unaligned(0);
+        }
+    }
+    Native fn UpdateProcThreadAttribute(
+        list: *mut u8, _flags: u32, attr: usize, value: usize, size: usize,
+        _previous: *mut c_void, _return_size: *mut usize
+    ) -> i32 {
+        if list.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let capacity = (list.add(4) as *const u32).read_unaligned();
+        let used = (list.add(8) as *const u32).read_unaligned();
+        if used >= capacity {
+            set_last_error(ERROR_GEN_FAILURE);
+            return 0;
+        }
+        let e = list.add(ATTR_LIST_HEADER + ATTR_ENTRY * used as usize) as *mut usize;
+        e.write_unaligned(attr);
+        e.add(1).write_unaligned(size);
+        e.add(2).write_unaligned(value);
+        (list.add(8) as *mut u32).write_unaligned(used + 1);
+        1
+    }
+    // A title cannot start other programs here (its helper executables are Windows ones that
+    // need the full OS): the call fails the way a sandboxed process sees it.
+    Native fn CreateProcessW(
+        _app: *const u16, _cmd: *mut u16, _pa: *const c_void, _ta: *const c_void, _inherit: i32,
+        _flags: u32, _env: *const c_void, _dir: *const u16, _si: *const c_void, _pi: *mut c_void
+    ) -> i32 {
+        set_last_error(ERROR_ACCESS_DENIED);
+        0
+    }
+    Native fn CreateProcessA(
+        _app: *const u8, _cmd: *mut u8, _pa: *const c_void, _ta: *const c_void, _inherit: i32,
+        _flags: u32, _env: *const c_void, _dir: *const u8, _si: *const c_void, _pi: *mut c_void
+    ) -> i32 {
+        set_last_error(ERROR_ACCESS_DENIED);
+        0
+    }
     Native fn TlsSetValue(index: u32, value: *mut c_void) -> i32 {
         if TLS.set(index, value as usize, &TLS_VALUES) {
             1
@@ -441,6 +452,72 @@ mod tests {
     use super::*;
 
     use crate::api_ms_win_core_errorhandling::GetLastError;
+
+    #[test]
+    fn proc_thread_attribute_list() {
+        unsafe {
+            let mut size = 0usize;
+            assert_eq!(
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size),
+                0
+            );
+            assert_eq!(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(size, 32 + 2 * 24);
+            let mut buf = vec![0u64; size / 8];
+            let list = buf.as_mut_ptr() as *mut u8;
+            assert_eq!(InitializeProcThreadAttributeList(list, 2, 0, &mut size), 1);
+            let up = |a| {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    a,
+                    0x1000,
+                    8,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!((up(0x20007), up(0x60001)), (1, 1));
+            assert_eq!(up(3), 0);
+            assert_eq!(GetLastError(), ERROR_GEN_FAILURE);
+            assert_eq!(buf[4], 0x20007);
+            assert_eq!(buf[6], 0x1000);
+            DeleteProcThreadAttributeList(list);
+        }
+    }
+
+    #[test]
+    fn create_process_is_refused() {
+        unsafe {
+            let n = std::ptr::null::<c_void>();
+            let w = std::ptr::null::<u16>();
+            let r = CreateProcessW(
+                w,
+                std::ptr::null_mut(),
+                n,
+                n,
+                0,
+                0,
+                n,
+                w,
+                n,
+                std::ptr::null_mut(),
+            );
+            assert_eq!((r, GetLastError()), (0, ERROR_ACCESS_DENIED));
+        }
+    }
+
+    #[test]
+    fn exit_hooks_run_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        add_exit_hook(|| {
+            N.fetch_add(1, Ordering::SeqCst);
+        });
+        run_exit_hooks();
+        run_exit_hooks();
+        assert_eq!(N.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn processor_features_match_the_host() {
@@ -610,14 +687,14 @@ mod tests {
         // GROUP_AFFINITY: mask u64 = 1, group u16 = 0, three reserved u16
         let mut affinity = [0u8; 16];
         affinity[0] = 1;
-        let list = buffer.as_mut_ptr() as usize;
+        let list = buffer.as_mut_ptr();
         unsafe {
             assert_eq!(
                 UpdateProcThreadAttribute(
                     list,
                     0,
                     PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY,
-                    affinity.as_ptr().cast(),
+                    affinity.as_ptr() as usize,
                     affinity.len(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut()
@@ -635,7 +712,7 @@ mod tests {
                 Some(attribute_thread_start),
                 std::ptr::null_mut(),
                 0,
-                list,
+                list as usize,
                 &mut id,
             )
         };
@@ -673,7 +750,7 @@ mod tests {
                     list,
                     0,
                     PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY,
-                    affinity.as_ptr().cast(),
+                    affinity.as_ptr() as usize,
                     affinity.len(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut()
@@ -683,5 +760,31 @@ mod tests {
             // and this is a plain barrier that must be callable
             FlushProcessWriteBuffers();
         }
+    }
+
+    #[test]
+    fn exit_process_flushes_and_ends_without_exit_handlers() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the child only redirects stdout, prints and ends.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                libc::dup2(fds[1], 1);
+                libc::printf(c"flushed".as_ptr());
+            }
+            terminate(7);
+        }
+        let mut status = 0;
+        unsafe {
+            libc::waitpid(pid, &mut status, 0);
+            libc::close(fds[1]);
+        }
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 7);
+        let mut buf = [0u8; 16];
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), 16) };
+        assert_eq!(&buf[..n.max(0) as usize], b"flushed");
+        unsafe { libc::close(fds[0]) };
     }
 }

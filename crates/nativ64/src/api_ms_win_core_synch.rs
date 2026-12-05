@@ -32,6 +32,7 @@ use std::time::Duration;
 
 const ERROR_TIMEOUT: u32 = 1460;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_GEN_FAILURE: u32 = 31;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 1;
 
@@ -51,7 +52,7 @@ pub(crate) fn futex_wait(addr: &AtomicU32, expected: u32, timeout: Option<Durati
         tv_nsec: d.subsec_nanos() as _,
     });
     let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
-    let r = unsafe {
+    let r = crate::handles::suspend::blocking(|| unsafe {
         libc::syscall(
             libc::SYS_futex,
             addr.as_ptr(),
@@ -61,7 +62,7 @@ pub(crate) fn futex_wait(addr: &AtomicU32, expected: u32, timeout: Option<Durati
             std::ptr::null::<u32>(),
             0u32,
         )
-    };
+    });
     if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT) {
         Wait::TimedOut
     } else {
@@ -437,8 +438,13 @@ win32! {
         } else if milliseconds == 1000 {
             // what hang detectors tick with (`stall`)
             crate::stall::sleep(std::time::Duration::from_secs(1));
+        } else if milliseconds < 1000 {
+            // a title polling between short sleeps may be polling for the GPU thread (`stall`)
+            crate::stall::short_sleep(std::time::Duration::from_millis(milliseconds as u64));
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64));
+            crate::handles::suspend::blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64))
+            });
         }
     }
 
@@ -540,6 +546,73 @@ win32! {
         }
     }
 
+    Native fn InitOnceInitialize(once: *mut usize) {
+        srw(once).store(0, Release);
+    }
+
+    // Begins a one-time initialization the caller completes itself: `*pending` is TRUE when
+    // the caller must initialize (and then call `InitOnceComplete`), FALSE when it is done.
+    Native fn InitOnceBeginInitialize(once: *mut usize, flags: u32, pending: *mut Bool, context: *mut *mut ()) -> Bool {
+        const CHECK_ONLY: u32 = 1;
+        const ASYNC: u32 = 2;
+        if pending.is_null() || flags & !(CHECK_ONLY | ASYNC) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let a = srw(once);
+        loop {
+            let s = a.load(Acquire);
+            if s & ONCE_DONE != 0 {
+                *pending = 0;
+                if !context.is_null() {
+                    *context = (s & !3) as *mut ();
+                }
+                return 1;
+            }
+            if flags & CHECK_ONLY != 0 {
+                *pending = 1;
+                set_last_error(ERROR_GEN_FAILURE);
+                return 0;
+            }
+            if s == 0 {
+                if a.compare_exchange(0, ONCE_RUNNING, Acquire, Relaxed).is_err() {
+                    continue;
+                }
+                *pending = 1;
+                return 1;
+            }
+            if flags & ASYNC != 0 {
+                // another initializer runs: several may race, the first to complete wins
+                *pending = 1;
+                return 1;
+            }
+            if s == ONCE_WAITERS || a.compare_exchange(s, ONCE_WAITERS, Relaxed, Relaxed).is_ok() {
+                futex_wait(low32(a), ONCE_WAITERS as u32, None);
+            }
+        }
+    }
+
+    Native fn InitOnceComplete(once: *mut usize, flags: u32, context: *mut ()) -> Bool {
+        const FAILED: u32 = 4;
+        let a = srw(once);
+        let s = a.load(Acquire);
+        if s & ONCE_DONE != 0 || s == 0 || flags & !(FAILED | 2) != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let failed = flags & FAILED != 0;
+        if !failed && (context as usize) & 3 != 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let new = if failed { 0 } else { (context as usize) | ONCE_DONE };
+        let old = a.swap(new, Release);
+        if old == ONCE_WAITERS {
+            futex_wake(low32(a), i32::MAX);
+        }
+        1
+    }
+
     Native fn WaitOnAddress(address: *const u8, compare: *const u8, size: usize, ms: u32) -> Bool {
         if !matches!(size, 1 | 2 | 4 | 8) || address.is_null() || compare.is_null() {
             set_last_error(ERROR_INVALID_PARAMETER);
@@ -585,6 +658,34 @@ win32! {
     Native fn CreateEventExW(_attrs: *const (), name: *const u16, flags: u32, _access: u32) -> usize {
         handles::create_event(handles::name_w(name), flags & 1 != 0, flags & 2 != 0)
     }
+    Native fn CreateWaitableTimerW(_attrs: *const (), manual: Bool, name: *const u16) -> usize {
+        handles::create_timer(handles::name_w(name), manual != 0)
+    }
+    Native fn CreateWaitableTimerA(_attrs: *const (), manual: Bool, name: *const u8) -> usize {
+        handles::create_timer(handles::name_a(name), manual != 0)
+    }
+    Native fn CreateWaitableTimerExW(_attrs: *const (), name: *const u16, flags: u32, _access: u32) -> usize {
+        handles::create_timer(handles::name_w(name), flags & handles::CREATE_WAITABLE_TIMER_MANUAL_RESET != 0)
+    }
+    // (timer, due time, period in ms, completion routine, its argument, resume from suspend):
+    // a negative due time is relative (100 ns), a positive one an absolute FILETIME. The
+    // completion routine is never called (no APCs).
+    Native fn SetWaitableTimer(h: usize, due: *const i64, period: i32, _routine: usize, _arg: usize, _resume: Bool) -> Bool {
+        if due.is_null() {
+            crate::api_ms_win_core_errorhandling::set_last_error(87);
+            return 0;
+        }
+        handles::set_timer(h, *due, period) as Bool
+    }
+    // (timer, due time, period, routine, argument, wake context, tolerable delay)
+    Native fn SetWaitableTimerEx(h: usize, due: *const i64, period: i32, _routine: usize, _arg: usize, _ctx: *const (), _delay: u32) -> Bool {
+        if due.is_null() {
+            crate::api_ms_win_core_errorhandling::set_last_error(87);
+            return 0;
+        }
+        handles::set_timer(h, *due, period) as Bool
+    }
+    Native fn CancelWaitableTimer(h: usize) -> Bool { handles::cancel_timer(h) as Bool }
     Native fn SetEvent(h: usize) -> Bool { handles::set_event(h) }
     Native fn ResetEvent(h: usize) -> Bool { handles::reset_event(h) }
 
@@ -661,6 +762,9 @@ mod tests {
             "EnterCriticalSection",
             "SleepConditionVariableSRW",
             "InitOnceExecuteOnce",
+            "InitOnceBeginInitialize",
+            "InitOnceComplete",
+            "InitOnceInitialize",
             "WaitOnAddress",
             "WakeByAddressAll",
         ] {
@@ -1049,5 +1153,46 @@ mod tests {
             assert_eq!(ctx as usize, 0x2000);
         }
         assert_eq!(RUNS.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn init_once_begin_complete() {
+        unsafe {
+            let once = Mem::new(0usize);
+            let (mut pending, mut ctx) = (0, std::ptr::null_mut());
+            // check-only before any initialization fails and reports pending
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 1, &mut pending, &mut ctx),
+                0
+            );
+            assert_eq!(pending, 1);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!(pending, 1);
+            // failure resets, a new begin initializes again
+            assert_eq!(InitOnceComplete(once.p(), 4, std::ptr::null_mut()), 1);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!(pending, 1);
+            assert_eq!(InitOnceComplete(once.p(), 0, 0x3000 as *mut ()), 1);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!((pending, ctx as usize), (0, 0x3000));
+            // completing twice, or a misaligned context, is refused
+            assert_eq!(InitOnceComplete(once.p(), 0, 0x4000 as *mut ()), 0);
+            InitOnceInitialize(once.p());
+            assert_eq!(*once.p(), 0);
+            assert_eq!(
+                InitOnceBeginInitialize(once.p(), 0, &mut pending, &mut ctx),
+                1
+            );
+            assert_eq!(InitOnceComplete(once.p(), 0, 0x4001 as *mut ()), 0);
+        }
     }
 }

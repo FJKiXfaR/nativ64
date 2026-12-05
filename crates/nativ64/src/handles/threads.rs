@@ -8,15 +8,15 @@
 //!   first time it asks for its pseudo handle (`-2`); a thread-local guard signals it on exit.
 //!   Such threads can only be opened by id from themselves.
 //! * `CREATE_SUSPENDED`: the new thread parks before the start routine until its suspend count
-//!   is 0. `SuspendThread` only works on a thread that has not started its routine yet: stopping
-//!   a running thread would need signals, which is deliberately not done, so it fails with
-//!   `ERROR_NOT_SUPPORTED`.
+//!   is 0. `SuspendThread` of a thread that is running stops it with a signal (`suspend.rs`).
 //! * Priorities are validated and stored, not applied to the Linux scheduler.
 
 use super::*;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Condvar;
+
+use super::suspend::{self, Parked};
 
 /// `GetCurrentThread()`: the pseudo handle (-2).
 pub const CURRENT_THREAD: Handle = usize::MAX - 1;
@@ -39,12 +39,19 @@ pub struct ThreadState {
     suspend: u32,
     /// The start routine has been entered (or the thread was not made by `CreateThread`).
     started: bool,
+    /// Start routine and parameter of a thread that has not run yet (`GetThreadContext` shows
+    /// them, `SetThreadContext` changes them).
+    entry: usize,
+    arg: usize,
 }
 
 pub struct ThreadObj {
     pub(super) state: Mutex<ThreadState>,
     pub(super) waiters: Waiters,
     resume: Condvar,
+    /// Serializes the suspension and resumption of a running thread.
+    transition: Mutex<()>,
+    park: Parked,
 }
 
 fn new_thread(tid: u32, suspend: u32, started: bool) -> Arc<Object> {
@@ -56,9 +63,13 @@ fn new_thread(tid: u32, suspend: u32, started: bool) -> Arc<Object> {
             priority: 0,
             suspend,
             started,
+            entry: 0,
+            arg: 0,
         }),
         waiters: Waiters::default(),
         resume: Condvar::new(),
+        transition: Mutex::new(()),
+        park: Parked::new(),
     }))
 }
 
@@ -163,10 +174,70 @@ pub fn end_current_thread(code: u32) -> ! {
     let o = current_thread();
     finish(&o, code);
     drop(o);
-    if tid() == std::process::id() {
-        unsafe { libc::exit(code as i32) }
+    if tid() == std::process::id() || IS_MAIN.with(|c| c.get()) {
+        leave_main_thread(code);
     }
     unsafe { libc::pthread_exit(std::ptr::null_mut()) }
+}
+
+/// Which threads are left, for "the last thread to leave ends the process".
+struct Departures {
+    /// Threads made by `CreateThread` that have not ended.
+    live: std::sync::atomic::AtomicUsize,
+    /// The main thread called `ExitThread`.
+    main_left: std::sync::atomic::AtomicBool,
+}
+
+impl Departures {
+    const fn new() -> Departures {
+        Departures {
+            live: std::sync::atomic::AtomicUsize::new(0),
+            main_left: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn thread_created(&self) {
+        self.live.fetch_add(1, SeqCst);
+    }
+
+    /// A created thread ended; true when it was the last one and the main thread had left.
+    fn thread_ended(&self) -> bool {
+        self.live.fetch_sub(1, SeqCst) == 1 && self.main_left.load(SeqCst)
+    }
+
+    /// The main thread ended; true when no other thread is left (it ends the process).
+    fn main_ended(&self) -> bool {
+        self.main_left.store(true, SeqCst);
+        self.live.load(SeqCst) == 0
+    }
+}
+
+static DEPARTURES: Departures = Departures::new();
+
+thread_local! {
+    static IS_MAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread as the one that runs the title's entry point (the process's main
+/// thread, or a thread the base made for it): `ExitThread` there leaves the process alive until
+/// the last other thread ends.
+pub fn mark_main_thread() {
+    IS_MAIN.with(|c| c.set(true));
+}
+
+/// Ends the guest main thread without unwinding its frames: the process goes on while other
+/// threads run, and ends with the code of the last thread to leave.
+fn leave_main_thread(code: u32) -> ! {
+    if DEPARTURES.main_ended() {
+        unsafe { libc::exit(code as i32) }
+    }
+    let never = AtomicU32::new(0);
+    loop {
+        // Parked for good, but a collector may still stop it (it holds nothing).
+        suspend::blocking(|| {
+            let _ = crate::api_ms_win_core_synch::futex_wait(&never, 0, None);
+        });
+    }
 }
 
 /// Signals a thread that was not made by `CreateThread` when it ends.
@@ -195,8 +266,16 @@ pub(super) fn current_thread() -> Arc<Object> {
     let o = new_thread(me, 0, true);
     k.threads.insert(me, Arc::downgrade(&o));
     drop(k);
+    suspend::register_current(&as_thread(&o).park);
     GUARD.with(|c| *c.borrow_mut() = Some(ExitGuard(o.clone())));
     o
+}
+
+/// The stack pointer the thread `tid` had when `SuspendThread` stopped it; `None` when it is not
+/// stopped.
+pub fn parked_rsp(tid: u32) -> Option<usize> {
+    let o = kernel().threads.get(&tid).and_then(Weak::upgrade)?;
+    as_thread(&o).park.parked_rsp()
 }
 
 /// Resolves a thread handle (or the pseudo handle); sets `ERROR_INVALID_HANDLE` otherwise.
@@ -215,18 +294,11 @@ fn thread_arg(h: Handle) -> Option<Arc<Object>> {
 
 struct Boot {
     obj: Arc<Object>,
-    start: ThreadStart,
-    param: usize,
     tx: std::sync::mpsc::Sender<u32>,
 }
 
 extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
-    let Boot {
-        obj,
-        start,
-        param,
-        tx,
-    } = *unsafe { Box::from_raw(arg as *mut Boot) };
+    let Boot { obj, tx } = *unsafe { Box::from_raw(arg as *mut Boot) };
     let me = tid();
     set_comm(&format!("g{me}"));
     {
@@ -234,16 +306,22 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
         k.threads.insert(me, Arc::downgrade(&obj));
         lock(&as_thread(&obj).state).tid = me;
     }
+    suspend::register_current(&as_thread(&obj).park);
     let _ = tx.send(me);
     drop(tx);
-    {
+    let (start, param) = {
         let t = as_thread(&obj);
-        let mut s = lock(&t.state);
+        // The plain lock: a thread waiting on the condvar may be stopped (it holds nothing).
+        let mut s = t.state.lock().unwrap_or_else(|e| e.into_inner());
         while s.suspend > 0 {
-            s = t.resume.wait(s).unwrap_or_else(|e| e.into_inner());
+            s = suspend::blocking(|| t.resume.wait(s)).unwrap_or_else(|e| e.into_inner());
         }
         s.started = true;
-    }
+        // SAFETY: `entry` is the `ThreadStart` `create_thread` stored, possibly replaced by
+        // `SetThreadContext`.
+        let start: ThreadStart = unsafe { std::mem::transmute(s.entry) };
+        (start, s.arg)
+    };
     let hooks = crate::process::thread_hooks();
     let guard = hooks.map_or(std::ptr::null_mut(), |h| (h.attach)());
     let slot = RESUME_SP.with(|c| c.as_ptr());
@@ -254,7 +332,12 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
         (h.detach)(guard);
     }
     abandon_owned();
+    suspend::register_current(std::ptr::null());
     finish(&obj, code);
+    if DEPARTURES.thread_ended() {
+        // The main thread left earlier: this was the last thread.
+        unsafe { libc::exit(code as i32) }
+    }
     std::ptr::null_mut()
 }
 
@@ -292,12 +375,16 @@ pub fn create_thread(
     let suspended = flags & CREATE_SUSPENDED != 0;
     let obj = new_thread(0, suspended as u32, false);
     let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut s = lock(&as_thread(&obj).state);
+        s.entry = start as usize;
+        s.arg = param as usize;
+    }
     let boot = Box::into_raw(Box::new(Boot {
         obj: obj.clone(),
-        start,
-        param: param as usize,
         tx,
     }));
+    DEPARTURES.thread_created();
     // A raw detached pthread (not `std::thread`), whose trampoline `end_current_thread` jumps back to.
     let spawned = unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
@@ -310,6 +397,7 @@ pub fn create_thread(
         r == 0
     };
     if !spawned {
+        DEPARTURES.thread_ended();
         drop(unsafe { Box::from_raw(boot) });
         set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         return None;
@@ -403,18 +491,40 @@ pub fn open_thread(id: u32) -> Handle {
     }
 }
 
-/// Increments the suspend count; only possible before the start routine runs.
+/// `SuspendThread`: increments the suspend count. A thread that has not entered its start routine
+/// only gets the count; a running one is also stopped by signal (see [`suspend`]) when the count
+/// leaves 0. A thread suspending itself waits until another thread resumes it, as on Windows. A
+/// finished thread cannot be suspended.
 pub fn suspend_thread(h: Handle) -> u32 {
     let Some(o) = thread_arg(h) else {
         return SUSPEND_ERROR;
     };
-    let mut s = lock(&as_thread(&o).state);
-    if s.started || s.exited {
+    let t = as_thread(&o);
+    let tr = lock(&t.transition);
+    let (prev, started, target) = {
+        let mut s = lock(&t.state);
+        if s.exited {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            return SUSPEND_ERROR;
+        }
+        s.suspend += 1;
+        (s.suspend - 1, s.started, s.tid)
+    };
+    if started && target == tid() {
+        drop(tr);
+        // The plain lock: waiting on the condvar holds nothing, so a stop may land.
+        let mut s = t.state.lock().unwrap_or_else(|e| e.into_inner());
+        while s.suspend > 0 {
+            s = suspend::blocking(|| t.resume.wait(s)).unwrap_or_else(|e| e.into_inner());
+        }
+        return prev;
+    }
+    if prev == 0 && started && !suspend::stop(&t.park, target) {
+        lock(&t.state).suspend -= 1;
         set_last_error(ERROR_NOT_SUPPORTED);
         return SUSPEND_ERROR;
     }
-    s.suspend += 1;
-    s.suspend - 1
+    prev
 }
 
 pub fn resume_thread(h: Handle) -> u32 {
@@ -422,15 +532,73 @@ pub fn resume_thread(h: Handle) -> u32 {
         return SUSPEND_ERROR;
     };
     let t = as_thread(&o);
+    let _tr = lock(&t.transition);
     let mut s = lock(&t.state);
     let prev = s.suspend;
     if prev > 0 {
         s.suspend -= 1;
         if s.suspend == 0 {
+            if s.started {
+                suspend::go(&t.park);
+            }
+            // A thread not started yet, or one that suspended itself, waits on this.
             t.resume.notify_all();
         }
     }
     prev
+}
+
+/// `GetThreadContext`: fills `ctx` (a `CONTEXT`) from a thread this process suspended, from the
+/// calling thread's own registers, or from the start routine of a thread not started yet.
+///
+/// # Safety
+/// `ctx` must be writable for a whole `CONTEXT`.
+pub unsafe fn get_thread_context(h: Handle, ctx: *mut u8) -> bool {
+    let Some(o) = thread_arg(h) else { return false };
+    if ctx.is_null() {
+        set_last_error(ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    let t = as_thread(&o);
+    let (started, target, entry, arg) = {
+        let s = lock(&t.state);
+        (s.started, s.tid, s.entry, s.arg)
+    };
+    let ok = if !started {
+        suspend::initial_context(ctx, entry, arg);
+        true
+    } else if target == tid() {
+        suspend::get_context_self(ctx)
+    } else {
+        suspend::get_context(&t.park, ctx)
+    };
+    if !ok {
+        set_last_error(ERROR_NOT_SUPPORTED);
+    }
+    ok
+}
+
+/// `SetThreadContext` on a suspended thread; the thread continues from `ctx` once resumed (a
+/// thread not started yet takes the new start routine and parameter).
+///
+/// # Safety
+/// `ctx` must be readable for a whole `CONTEXT`.
+pub unsafe fn set_thread_context(h: Handle, ctx: *const u8) -> bool {
+    let Some(o) = thread_arg(h) else { return false };
+    let t = as_thread(&o);
+    if !ctx.is_null() {
+        let mut s = lock(&t.state);
+        if !s.started {
+            let s = &mut *s;
+            suspend::edit_initial(ctx, &mut s.entry, &mut s.arg);
+            return true;
+        }
+    }
+    if ctx.is_null() || !suspend::set_context(&t.park, ctx) {
+        set_last_error(ERROR_NOT_SUPPORTED);
+        return false;
+    }
+    true
 }
 
 fn valid_priority(p: i32) -> bool {
@@ -680,9 +848,6 @@ mod tests {
             SetLastError(0);
             assert_eq!(SuspendThread(h), u32::MAX);
             assert_eq!(GetLastError(), ERROR_NOT_SUPPORTED);
-            SetLastError(0);
-            assert_eq!(SuspendThread(GetCurrentThread()), u32::MAX);
-            assert_eq!(GetLastError(), ERROR_NOT_SUPPORTED);
             CloseHandle(h);
             SetLastError(0);
             assert_eq!(ResumeThread(h), u32::MAX);
@@ -690,6 +855,185 @@ mod tests {
             SetLastError(0);
             assert_eq!(SuspendThread(0x1234), u32::MAX);
             assert_eq!(GetLastError(), 6);
+        }
+    }
+
+    static SPIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SPIN_STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    unsafe extern "win64" fn spinner(_: *mut c_void) -> u32 {
+        suspend::code_is_guest();
+        while SPIN_STOP.load(SeqCst) == 0 {
+            SPIN.fetch_add(1, SeqCst);
+        }
+        3
+    }
+
+    #[test]
+    fn running_thread_is_stopped_read_and_resumed() {
+        use crate::seh::{CONTEXT_FLAGS_OFF, CONTEXT_RIP_OFF, CONTEXT_RSP_OFF, CONTEXT_SIZE};
+        #[repr(align(16))]
+        struct C([u8; CONTEXT_SIZE]);
+        unsafe {
+            let (h, _) = spawn(spinner, 0, 0);
+            while SPIN.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(SuspendThread(h), 0);
+            let mut c = C([0; CONTEXT_SIZE]);
+            c.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                .copy_from_slice(&0x10_0003u32.to_le_bytes());
+            assert!(get_thread_context(h, c.0.as_mut_ptr()));
+            let rip = u64::from_le_bytes(
+                c.0[CONTEXT_RIP_OFF..CONTEXT_RIP_OFF + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let rsp = u64::from_le_bytes(
+                c.0[CONTEXT_RSP_OFF..CONTEXT_RSP_OFF + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!(rip != 0 && rsp != 0);
+            let stopped = SPIN.load(SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(
+                SPIN.load(SeqCst),
+                stopped,
+                "a suspended thread does not run"
+            );
+            // A second suspension nests; the thread runs again only at count 0.
+            assert_eq!(SuspendThread(h), 1);
+            assert_eq!(ResumeThread(h), 2);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(SPIN.load(SeqCst), stopped);
+            assert_eq!(ResumeThread(h), 1);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while SPIN.load(SeqCst) == stopped && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(SPIN.load(SeqCst) > stopped, "a resumed thread runs again");
+            // Stop and resume again, with an unchanged context written back.
+            assert_eq!(SuspendThread(h), 0);
+            assert!(get_thread_context(h, c.0.as_mut_ptr()));
+            assert!(set_thread_context(h, c.0.as_ptr()));
+            assert_eq!(ResumeThread(h), 1);
+            SPIN_STOP.store(1, SeqCst);
+            assert_eq!(wait(&[h], false, 5000), WAIT_OBJECT_0);
+            let mut code = 0;
+            GetExitCodeThread(h, &mut code);
+            assert_eq!(code, 3);
+            // Not suspended: no context.
+            SetLastError(0);
+            assert!(!get_thread_context(h, c.0.as_mut_ptr()));
+            CloseHandle(h);
+        }
+    }
+
+    static SELF_STAGE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "win64" fn self_suspender(_: *mut c_void) -> u32 {
+        SELF_STAGE.store(1, SeqCst);
+        assert_eq!(SuspendThread(GetCurrentThread()), 0);
+        SELF_STAGE.store(2, SeqCst);
+        6
+    }
+
+    #[test]
+    fn a_thread_may_suspend_itself() {
+        unsafe {
+            let (h, _) = spawn(self_suspender, 0, 0);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            // Resume answers 1 once the thread is suspended.
+            while ResumeThread(h) == 0 && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                assert_ne!(SELF_STAGE.load(SeqCst), 2, "it ran on without waiting");
+            }
+            assert_eq!(wait(&[h], false, 5000), WAIT_OBJECT_0);
+            assert_eq!(SELF_STAGE.load(SeqCst), 2);
+            CloseHandle(h);
+        }
+    }
+
+    unsafe extern "win64" fn ret_seven(_: *mut c_void) -> u32 {
+        7
+    }
+
+    #[test]
+    fn context_of_a_thread_not_started_and_of_the_caller() {
+        use crate::seh::CONTEXT_SIZE;
+        use crate::seh::{CONTEXT_FLAGS_OFF, CONTEXT_RAX_OFF, CONTEXT_RIP_OFF, CONTEXT_RSP_OFF};
+        #[repr(align(16))]
+        struct C([u8; CONTEXT_SIZE]);
+        let u64_at = |c: &C, o: usize| u64::from_le_bytes(c.0[o..o + 8].try_into().unwrap());
+        unsafe {
+            let (h, _) = spawn(ret_param, 5, CREATE_SUSPENDED);
+            let mut c = C([0; CONTEXT_SIZE]);
+            // CONTEXT_FULL | CONTEXT_XSTATE
+            c.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                .copy_from_slice(&0x10_002bu32.to_le_bytes());
+            assert!(get_thread_context(h, c.0.as_mut_ptr()));
+            assert_eq!(u64_at(&c, CONTEXT_RIP_OFF), ret_param as *const () as u64);
+            assert_eq!(u64_at(&c, CONTEXT_RAX_OFF + 8), 5);
+            let flags = u32::from_le_bytes(
+                c.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(flags & 0x20, 0, "XSTATE is not filled, so not reported");
+            // Redirect it before it runs.
+            c.0[CONTEXT_RIP_OFF..CONTEXT_RIP_OFF + 8]
+                .copy_from_slice(&(ret_seven as *const () as u64).to_le_bytes());
+            c.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                .copy_from_slice(&0x10_0001u32.to_le_bytes());
+            assert!(set_thread_context(h, c.0.as_ptr()));
+            assert_eq!(ResumeThread(h), 1);
+            assert_eq!(wait(&[h], false, 5000), WAIT_OBJECT_0);
+            let mut code = 0;
+            GetExitCodeThread(h, &mut code);
+            assert_eq!(code, 7);
+            CloseHandle(h);
+            // The calling thread, through the pseudo handle.
+            let mut me = C([0; CONTEXT_SIZE]);
+            me.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                .copy_from_slice(&0x10_0023u32.to_le_bytes());
+            assert!(get_thread_context(GetCurrentThread(), me.0.as_mut_ptr()));
+            assert!(u64_at(&me, CONTEXT_RIP_OFF) != 0 && u64_at(&me, CONTEXT_RSP_OFF) != 0);
+            let flags = u32::from_le_bytes(
+                me.0[CONTEXT_FLAGS_OFF..CONTEXT_FLAGS_OFF + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(flags, 0x10_0003);
+        }
+    }
+
+    static KERNEL_SPIN_STOP: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "win64" fn kernel_user(p: *mut c_void) -> u32 {
+        let ev = p as usize;
+        while KERNEL_SPIN_STOP.load(SeqCst) == 0 {
+            set_event(ev);
+            wait(&[ev], false, 0);
+        }
+        0
+    }
+
+    #[test]
+    fn a_thread_is_never_stopped_holding_the_kernel_lock() {
+        unsafe {
+            let ev = create_event(None, false, false);
+            let (h, _) = spawn(kernel_user, ev, 0);
+            // Each stop and resume takes the kernel lock; a target stopped inside it would
+            // deadlock the next one.
+            for _ in 0..300 {
+                assert_eq!(SuspendThread(h), 0);
+                assert_eq!(ResumeThread(h), 1);
+            }
+            KERNEL_SPIN_STOP.store(1, SeqCst);
+            assert_eq!(wait(&[h], false, 5000), WAIT_OBJECT_0);
+            CloseHandle(h);
+            CloseHandle(ev);
         }
     }
 
@@ -962,5 +1306,30 @@ mod tests {
                 assert!(crate::registry::lookup(m, f).is_some(), "{m}!{f}");
             }
         }
+    }
+
+    #[test]
+    fn the_last_thread_to_leave_ends_the_process() {
+        // The main thread leaves first: the process lives on until the other thread ends.
+        let d = Departures::new();
+        d.thread_created();
+        assert!(!d.main_ended());
+        assert!(d.thread_ended());
+        // The other thread leaves first: the main thread's exit ends the process.
+        let d = Departures::new();
+        d.thread_created();
+        assert!(!d.thread_ended());
+        assert!(d.main_ended());
+        // Two threads: only the last one counts.
+        let d = Departures::new();
+        d.thread_created();
+        d.thread_created();
+        assert!(!d.main_ended());
+        assert!(!d.thread_ended());
+        assert!(d.thread_ended());
+        // Without the main thread gone, the last thread ending ends nothing.
+        let d = Departures::new();
+        d.thread_created();
+        assert!(!d.thread_ended());
     }
 }

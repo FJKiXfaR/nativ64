@@ -938,3 +938,19 @@ fn a_failed_outer_load_undoes_a_successful_nested_load() {
     nativ64::process::unregister_module("failinner.dll");
     nativ64::process::unregister_image_range(inner);
 }
+
+#[test]
+fn a_preloaded_dll_is_mapped_without_an_import() {
+    let dir = temp_dir("preload");
+    std::fs::write(dir.join("plugin.dll"), build_dll(&DllSpec::default())).unwrap();
+    let exe = build_exe("KERNEL32.dll", Imp::Name("GetCurrentProcessId"));
+    assert!(Image::load(&exe, &opts(&dir)).unwrap().dlls().is_empty());
+    let o = LoadOptions {
+        preload: vec!["Plugin".into(), "absent.dll".into()],
+        ..opts(&dir)
+    };
+    let img = Image::load(&exe, &o).unwrap();
+    assert_eq!(img.dlls().len(), 1);
+    assert_eq!(img.dlls()[0].name(), "plugin.dll");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

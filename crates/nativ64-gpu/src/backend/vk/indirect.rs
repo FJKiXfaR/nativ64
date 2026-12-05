@@ -1,8 +1,11 @@
 //! `ExecuteIndirect` replay: a command signature of one draw, indexed draw, dispatch or mesh
 //! dispatch argument runs as the matching Vulkan indirect call over the title's argument buffer
 //! (`vkCmdDraw(Indexed)Indirect(Count)`, `vkCmdDispatchIndirect`,
-//! `vkCmdDrawMeshTasksIndirect(Count)EXT`). The arguments stay where the GPU wrote them: the
-//! buffers are translated (`GpuMemory::translate`), never read on the CPU. D3D12 argument records
+//! `vkCmdDrawMeshTasksIndirect(Count)EXT`). A GPU compute pass copies and sanitizes records
+//! into pooled scratch first; `NATIV64_INDIRECT_RAW=1` bypasses it for A/B runs.
+//! Sanitizer setup/allocation refusals fall back to the original records.
+//! The buffers are translated (`GpuMemory::translate`), never read on the CPU by this pass.
+//! D3D12 argument records
 //! have the Vulkan layouts (draw 16 bytes, indexed draw 20, dispatch and mesh dispatch 12).
 //!
 //! Console argument type 105 (`DispatchX`) is a plain dispatch: the console's single-pass
@@ -10,8 +13,7 @@
 //!
 //! shortcuts: signatures with more than one argument (root constants, views, vertex or index
 //! buffer changes) are not replayed; a dispatch signature with a count buffer is not replayed
-//! (Vulkan has no counted indirect dispatch); the group counts are not checked against the
-//! device limits (they are on the GPU).
+//! (Vulkan has no counted indirect dispatch).
 
 use super::compute::Groups;
 use super::gpumem::GpuMemory;
@@ -76,12 +78,34 @@ pub(super) struct Indirect {
     pub kind: Kind,
     /// The title address of the first record (read on the CPU by diagnostics only).
     pub address: u64,
+    /// Device addresses of the source records and optional count (zero when absent).
+    pub device_address: u64,
+    pub count_address: u64,
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub stride: u32,
     /// The records run (all of them without a count buffer, at most this many with one).
     pub max: u32,
     pub count: Option<(vk::Buffer, u64)>,
+}
+
+/// Counted draws keep their single GPU count. Uncounted draws split at the device limit
+/// (or at one record without multiDrawIndirect), including raw sanitizer fallbacks.
+fn draw_calls(i: Indirect, multi: bool, limit: u32) -> impl Iterator<Item = (u64, u32)> {
+    let chunk = if i.count.is_some() {
+        i.max
+    } else if multi {
+        limit
+    } else {
+        1
+    }
+    .max(1);
+    (0..i.max).step_by(chunk as usize).map(move |k| {
+        (
+            i.offset + u64::from(k) * u64::from(i.stride),
+            chunk.min(i.max - k),
+        )
+    })
 }
 
 /// The kind a signature's arguments run as, given its record stride.
@@ -180,6 +204,7 @@ pub(super) fn resolve(
     let Some(m) = mem.translate(at, bytes) else {
         return Err(format!("argument buffer {at:#x}"));
     };
+    let mut count_address = 0;
     let count = if count == 0 {
         None
     } else {
@@ -190,11 +215,14 @@ pub(super) fn resolve(
         let Some(c) = mem.translate(at, 4) else {
             return Err(format!("count buffer {at:#x}"));
         };
+        count_address = c.address;
         Some((c.buffer, c.offset))
     };
     Ok(Some(Indirect {
         kind,
         address: at,
+        device_address: m.address,
+        count_address,
         buffer: m.buffer,
         offset: m.offset,
         stride: s.stride,
@@ -230,7 +258,8 @@ impl VkBackend<'_> {
             }
             Some(i) if skipped_by_env(i.kind) => Err("NATIV64_INDIRECT_SKIP".into()),
             i => Ok(i),
-        });
+        })
+        .map(|i| i.map(|i| self.sanitize_indirect(d, cb, i)));
         match resolved {
             Err(why) => {
                 self.stats.draws += 1;
@@ -276,14 +305,11 @@ impl VkBackend<'_> {
         i: Indirect,
         index: Option<(vk::Buffer, u64, vk::IndexType)>,
     ) {
-        // Without `multiDrawIndirect` a call runs at most one record.
-        let calls = if self.gpu.caps.multi_draw_indirect || i.count.is_some() {
-            vec![(i.offset, i.max)]
-        } else {
-            (0..u64::from(i.max))
-                .map(|k| (i.offset + k * u64::from(i.stride), 1))
-                .collect()
-        };
+        let calls = draw_calls(
+            i,
+            self.gpu.caps.multi_draw_indirect,
+            self.gpu.caps.max_draw_indirect_count,
+        );
         // SAFETY: `cb` is recording inside the rendering instance with the pipeline and state
         // bound; the buffers are live title memory imports.
         unsafe {
@@ -318,6 +344,62 @@ impl VkBackend<'_> {
 }
 
 impl VkBackend<'_> {
+    fn sanitize_indirect(&mut self, d: &Device, cb: vk::CommandBuffer, i: Indirect) -> Indirect {
+        static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *RAW.get_or_init(|| std::env::var("NATIV64_INDIRECT_RAW").as_deref() == Ok("1")) {
+            return i;
+        }
+        let elements = self.draw.list.index.map_or(0, |v| match v.format {
+            57 => v.size / 2,
+            42 => v.size / 4,
+            _ => 0,
+        });
+        let ptr = self.draw.list.pipeline;
+        // SAFETY: the recorded pipeline object is checked by pipeline_data before access.
+        let task = ptr != 0
+            && unsafe { super::draw::pipeline_data(ptr) }
+                .is_some_and(|p| p.stages.iter().any(|s| s.name == "amplification"));
+        // The sanitizer's first global barrier also closes the attachment dependencies;
+        // ending rendering here must not insert a redundant third barrier.
+        let closed = self.close_rendering(d, cb);
+        let budget = self.scratch_budget();
+        let result: Result<Indirect, String> = (|| {
+            let s = self
+                .sanitizer
+                .get_or_insert_with(|| super::sanitize::Sanitizer::new(self.gpu));
+            let s = s
+                .as_mut()
+                .map_err(|why| format!("no indirect sanitizer: {why}"))?;
+            s.budget = budget;
+            let sanitized = s.record(cb, i, elements, task)?;
+            self.stats.indirect_sanitized += u64::from(i.max);
+            self.stats.indirect_scratch_peak = self.stats.indirect_scratch_peak.max(s.bytes());
+            Ok(sanitized)
+        })();
+        if result.is_err() && closed {
+            // A setup/allocation refusal recorded no sanitizer barrier. Preserve the
+            // attachment dependency that end_rendering would ordinarily have supplied.
+            super::replay::global_barrier(d, cb);
+        }
+        let sanitized = match result {
+            Ok(sanitized) => sanitized,
+            Err(why) => {
+                log_once(format!(
+                    "GPU indirect sanitizer {:?} refused: {why}; replaying raw arguments",
+                    i.kind
+                ));
+                return i;
+            }
+        };
+        // Stable key: once per pipeline/kind, without a count or frame number in the key.
+        log_once(format!(
+            "GPU indirect sanitizer {:?}: {}",
+            i.kind,
+            self.describe_bound_pipeline()
+        ));
+        sanitized
+    }
+
     /// `NATIV64_INDIRECT_PIPES=<hashes>` (diagnostic): logs each indirect dispatch pipeline
     /// with its first record's group counts as the CPU sees them (at the 1st, 2nd, 4th...
     /// execution), and skips those whose stage hashes contain one of the comma-separated
@@ -341,6 +423,7 @@ impl VkBackend<'_> {
             .split([',', ' '])
             .any(|h| !h.is_empty() && h != "log" && stages.contains(h));
         if n.is_power_of_two() {
+            super::capture::note(i.address, 12);
             // SAFETY: diagnostic read of title memory the GPU reads too (translated above).
             let g: [u32; 3] = std::array::from_fn(|k| unsafe {
                 std::ptr::read_volatile((i.address + 4 * k as u64) as *const u32)
@@ -427,5 +510,32 @@ pub(super) mod tests {
         assert_eq!(span(Kind::Draw, 16, 1), 16);
         assert_eq!(span(Kind::DrawIndexed, 32, 3), 64 + 20);
         assert_eq!(span(Kind::Mesh, 12, 0), 12);
+    }
+
+    #[test]
+    fn raw_draw_calls_split_at_the_device_limit_and_advance_padded_records() {
+        let mut i = Indirect {
+            kind: Kind::DrawIndexed,
+            address: 0,
+            device_address: 0,
+            count_address: 0,
+            buffer: vk::Buffer::null(),
+            offset: 12,
+            stride: 32,
+            max: 5,
+            count: None,
+        };
+        assert_eq!(
+            draw_calls(i, true, 2).collect::<Vec<_>>(),
+            [(12, 2), (76, 2), (140, 1)]
+        );
+        assert_eq!(
+            draw_calls(i, false, 2).collect::<Vec<_>>(),
+            [(12, 1), (44, 1), (76, 1), (108, 1), (140, 1)]
+        );
+        i.count = Some((vk::Buffer::null(), 0));
+        assert_eq!(draw_calls(i, true, 2).collect::<Vec<_>>(), [(12, 5)]);
+        i.max = 0;
+        assert_eq!(draw_calls(i, true, 2).count(), 0);
     }
 }

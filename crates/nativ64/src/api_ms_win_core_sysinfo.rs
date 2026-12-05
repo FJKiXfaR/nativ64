@@ -238,9 +238,127 @@ fn large_page_minimum() -> usize {
     }
     2 << 20
 }
+/// The Windows version `VerifyVersionInfoW` compares against: Windows 10 22H2, workstation.
+const EMULATED: [(u32, u32); 8] = [
+    (1, 0),     // VER_MINORVERSION
+    (2, 10),    // VER_MAJORVERSION
+    (4, 19045), // VER_BUILDNUMBER
+    (8, 2),     // VER_PLATFORMID: VER_PLATFORM_WIN32_NT
+    (0x10, 0),  // VER_SERVICEPACKMINOR
+    (0x20, 0),  // VER_SERVICEPACKMAJOR
+    (0x40, 0),  // VER_SUITENAME
+    (0x80, 1),  // VER_PRODUCT_TYPE: VER_NT_WORKSTATION
+];
+
+/// Condition codes of the mask.
+const VER_EQUAL: u8 = 1;
+const VER_GREATER: u8 = 2;
+const VER_GREATER_EQUAL: u8 = 3;
+const VER_LESS: u8 = 4;
+const VER_LESS_EQUAL: u8 = 5;
+
+/// `VerSetConditionMask`: sets the 3-bit condition of each field named in `types`.
+fn set_condition_mask(mask: u64, types: u32, condition: u8) -> u64 {
+    let mut m = mask;
+    for bit in 0..8 {
+        if types & (1 << bit) != 0 {
+            m = m & !(7u64 << (3 * bit)) | (u64::from(condition & 7) << (3 * bit));
+        }
+    }
+    m
+}
+
+fn condition_holds(have: u32, want: u32, cond: u8) -> bool {
+    match cond {
+        VER_EQUAL => have == want,
+        VER_GREATER => have > want,
+        VER_GREATER_EQUAL => have >= want,
+        VER_LESS => have < want,
+        VER_LESS_EQUAL => have <= want,
+        _ => false,
+    }
+}
+
+/// `VerifyVersionInfoW` core over the fields of an `OSVERSIONINFOEXW`
+/// (`major`, `minor`, `build`, `platform`, `sp_major`, `sp_minor`, `product`).
+/// Windows rule: major, minor and service-pack fields are compared in that order, the first one
+/// that differs from the emulated value decides when its condition is not `VER_EQUAL`.
+fn verify_version(want: [u32; 8], types: u32, mask: u64) -> bool {
+    let cond = |bit: usize| ((mask >> (3 * bit)) & 7) as u8;
+    let have = |bit: usize| EMULATED[bit].1;
+    let mut result = true;
+    // Hierarchical group: major (1), minor (0), service pack major (5), service pack minor (4).
+    for &bit in &[1usize, 0, 5, 4] {
+        if types & (1 << bit) == 0 {
+            continue;
+        }
+        let (h, w) = (have(bit), want[bit]);
+        if h == w {
+            if matches!(cond(bit), VER_GREATER | VER_LESS) {
+                result = false;
+                break;
+            }
+        } else {
+            result &= condition_holds(h, w, cond(bit));
+            break;
+        }
+    }
+    for bit in [2usize, 3, 7] {
+        if types & (1 << bit) != 0 {
+            result &= condition_holds(have(bit), want[bit], cond(bit));
+        }
+    }
+    result
+}
+
+/// UTF-16 copy with the `GetXxxDirectory` convention: the length without the NUL, or the size
+/// needed with it when `size` is too small.
+unsafe fn put_wide_str(s: &str, buf: *mut u16, size: u32) -> u32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if buf.is_null() || w.len() >= size as usize {
+        return w.len() as u32 + 1;
+    }
+    std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
+    buf.add(w.len()).write_unaligned(0);
+    w.len() as u32
+}
 
 win32! {
     module "api-ms-win-core-sysinfo" => "kernel32";
+    Native fn VerSetConditionMask(mask: u64, types: u32, condition: u8) -> u64 {
+        set_condition_mask(mask, types, condition)
+    }
+    // `info` is an OSVERSIONINFOEXW: major at 4, minor 8, build 12, platform 16, service pack
+    // 276 / 278, product type 282. Compared against Windows 10 22H2.
+    Native fn VerifyVersionInfoW(info: *const u8, types: u32, mask: u64) -> i32 {
+        if info.is_null() {
+            crate::api_ms_win_core_errorhandling::set_last_error(87);
+            return 0;
+        }
+        let r32 = |o: usize| (info.add(o) as *const u32).read_unaligned();
+        let r16 = |o: usize| u32::from((info.add(o) as *const u16).read_unaligned());
+        let want = [
+            r32(8),
+            r32(4),
+            r32(12),
+            r32(16),
+            r16(278),
+            r16(276),
+            r16(280),
+            u32::from(info.add(282).read()),
+        ];
+        let ok = verify_version(want, types, mask);
+        if !ok {
+            crate::api_ms_win_core_errorhandling::set_last_error(1150); // ERROR_OLD_WIN_VERSION
+        }
+        ok as i32
+    }
+    Native fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32 {
+        put_wide_str("C:\\Windows\\System32", buf, size)
+    }
+    Native fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32 {
+        put_wide_str("C:\\Windows", buf, size)
+    }
     Native fn GetLogicalProcessorInformation(buffer: *mut u8, length: *mut u32) -> i32 {
         copy_records(buffer, length, |f| topology::topology().for_each_legacy(|e| f(e)))
     }
@@ -357,6 +475,64 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_checks_compare_against_windows_10() {
+        unsafe {
+            let mut info = [0u8; 284];
+            info[4..8].copy_from_slice(&6u32.to_le_bytes()); // major 6 (Vista)
+            info[8..12].copy_from_slice(&0u32.to_le_bytes());
+            let mask = VerSetConditionMask(0, 2, VER_GREATER_EQUAL);
+            let mask = VerSetConditionMask(mask, 1, VER_GREATER_EQUAL);
+            assert_eq!(
+                VerifyVersionInfoW(info.as_ptr(), 3, mask),
+                1,
+                ">= 6.0 holds on 10.0"
+            );
+            info[4..8].copy_from_slice(&11u32.to_le_bytes());
+            assert_eq!(
+                VerifyVersionInfoW(info.as_ptr(), 3, mask),
+                0,
+                ">= 11.0 does not"
+            );
+            let eq = VerSetConditionMask(0, 2, VER_EQUAL);
+            assert_eq!(VerifyVersionInfoW(info.as_ptr(), 2, eq), 0);
+            info[4..8].copy_from_slice(&10u32.to_le_bytes());
+            assert_eq!(VerifyVersionInfoW(info.as_ptr(), 2, eq), 1);
+            // Major greater decides, whatever the minor.
+            info[4..8].copy_from_slice(&5u32.to_le_bytes());
+            info[8..12].copy_from_slice(&9u32.to_le_bytes());
+            assert_eq!(VerifyVersionInfoW(info.as_ptr(), 3, mask), 1);
+            assert_eq!(VerSetConditionMask(0, 3, 3), 0b011_011);
+        }
+    }
+
+    #[test]
+    fn system_directories_are_copied_with_the_size_convention() {
+        unsafe {
+            let mut b = [0u16; 64];
+            assert_eq!(GetSystemDirectoryW(b.as_mut_ptr(), 64), 19);
+            assert_eq!(String::from_utf16_lossy(&b[..19]), "C:\\Windows\\System32");
+            let mut small = [0u16; 4];
+            assert_eq!(GetWindowsDirectoryW(small.as_mut_ptr(), 4), 11);
+        }
+    }
+
+    #[test]
+    fn global_memory_status() {
+        let mut b = [0u8; 64];
+        unsafe {
+            assert_eq!(GlobalMemoryStatusEx(b.as_mut_ptr()), 0);
+            assert_eq!(GlobalMemoryStatusEx(std::ptr::null_mut()), 0);
+            b[0] = 64;
+            assert_eq!(GlobalMemoryStatusEx(b.as_mut_ptr()), 1);
+        }
+        let total = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let avail = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        assert!(total > 0 && avail <= total);
+        assert!(total <= 7776 << 20);
+        assert!(b[4] <= 100);
+    }
 
     #[test]
     fn systemtime_is_current_and_well_formed() {
@@ -585,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn global_memory_status() {
+    fn global_memory_status_host() {
         let mut b = [0u8; 64];
         unsafe {
             assert_eq!(GlobalMemoryStatusEx(b.as_mut_ptr()), 0);

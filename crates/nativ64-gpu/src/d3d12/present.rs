@@ -86,6 +86,7 @@ unsafe fn shown_planes(plane_count: u32, planes: *const u8) -> Vec<(usize, Optio
 /// `planes` is NULL or `plane_count` planes of 0x48 bytes; each plane's `resources` is NULL or
 /// holds `resource_count` pointers; `params` is NULL or readable for 0x40 bytes.
 pub(crate) unsafe fn present_x(
+    queue: usize,
     plane_count: u32,
     planes: *const u8,
     params: *const u8,
@@ -143,7 +144,7 @@ pub(crate) unsafe fn present_x(
         return S_OK;
     };
     if let Some(d) = desc_of(res as *mut c_void) {
-        crate::backend::worker::present(shown);
+        crate::backend::worker::present(queue, shown);
         if st.frames == 1 || st.frames.is_power_of_two() {
             eprintln!(
                 "nativ64: PresentX frame {} token {token}: {}x{} format {}, {} lists and \
@@ -242,7 +243,7 @@ mod tests {
             let base = frames();
             let p = plane(7, 1, res.as_mut_ptr());
             assert_eq!(
-                present_x(1, p.as_ptr().cast(), std::ptr::null(), 3, 9),
+                present_x(0, 1, p.as_ptr().cast(), std::ptr::null(), 3, 9),
                 S_OK
             );
             assert_eq!(frames(), base + 1);
@@ -254,18 +255,18 @@ mod tests {
             let mut foreign = [foreign_obj.as_ptr() as *mut c_void];
             let foreign_plane = plane(10, 1, foreign.as_mut_ptr());
             let zero = std::ptr::null();
-            assert_eq!(present_x(0, zero, zero, 0, 0), S_OK);
-            assert_eq!(present_x(2, zero, zero, 0, 0), S_OK);
-            assert_eq!(present_x(1, none.as_ptr().cast(), zero, 0, 0), S_OK);
-            assert_eq!(present_x(1, null_res.as_ptr().cast(), zero, 0, 0), S_OK);
+            assert_eq!(present_x(0, 0, zero, zero, 0, 0), S_OK);
+            assert_eq!(present_x(0, 2, zero, zero, 0, 0), S_OK);
+            assert_eq!(present_x(0, 1, none.as_ptr().cast(), zero, 0, 0), S_OK);
+            assert_eq!(present_x(0, 1, null_res.as_ptr().cast(), zero, 0, 0), S_OK);
             assert_eq!(
-                present_x(1, foreign_plane.as_ptr().cast(), zero, 0, 0),
+                present_x(0, 1, foreign_plane.as_ptr().cast(), zero, 0, 0),
                 S_OK
             );
             // The ring keeps the last 16.
             for t in 100..140 {
                 let p = plane(t, 1, res.as_mut_ptr());
-                present_x(1, p.as_ptr().cast(), zero, 0, 0);
+                present_x(0, 1, p.as_ptr().cast(), zero, 0, 0);
             }
             let tokens = recent_tokens();
             assert_eq!(tokens.len(), RING);

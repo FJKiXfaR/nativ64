@@ -294,6 +294,7 @@ pub fn build_all(
             .get(bl, &mut draw.samplers, &pd, rect, &formats);
         match outcome {
             super::pipeline::Outcome::Built(_) => built += 1,
+            super::pipeline::Outcome::Pending(_) => {}
             super::pipeline::Outcome::Failed(w) => {
                 failed += 1;
                 eprintln!("nativ64-precompile: pipeline {}: {w}", pd.serial);

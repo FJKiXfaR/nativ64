@@ -8,13 +8,14 @@
 //! u64 view_table      at 384   device address of the view table
 //! u32 table_reach[32] at 392   per table: the bytes imported from `table_base[n]` on (a slot
 //!                              past them was never written: the shader reads it as no view)
-//! u32 user_high[30]   at 520   user dwords 32..62: a compute program reads its parameters
+//! u32 user_high[30]   at 520   user dwords 32..61: a compute program reads its parameters
 //!                              past the 16 user SGPRs from memory, up to user dword 46 in
 //!                              the first title (`spill_loads`, `shader/spirv/emit/resource.rs`)
 //! u64 code_base[5]    at 640   per stage slot (vs, ps, cs, mesh, task): the device address of
 //!                              the stage's code buffer (the console's `s_getpc` value)
 //! u64 windows         at 680   the device address of the window table
 //! u32 window_count    at 688   how many `{start, end, device}` records of it are in use
+//!                              observed layouts (`shader/spirv/emit/user_data.rs`)
 //! ```
 //!
 //! A row of the layout (`first dword` = SGPR n, `user sgprs` = count, `slot` = root parameter)
@@ -162,16 +163,40 @@ pub enum FillError {
     Layout(String),
 }
 
-/// The root block for `rows`, or why it cannot be built. `translate` maps a title address to a
-/// device address (None: it is not memory we can import).
-#[allow(clippy::too_many_arguments)]
+/// The bytes after a root descriptor's address the import behind it must hold. The API gives
+/// the address and no size, a shader reaches the buffer through an unbounded V#, and the pages
+/// the title never wrote stay out of an import (`gpumem.rs` `resident_extent`): without a span a
+/// buffer only the GPU writes would be imported for the one page the address names, and a
+/// shader writing past it would fault the GPU.
+pub const ROOT_DESCRIPTOR_SPAN: u64 = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Test fixtures compiled from GLSL read the root block's address as a plain 64-bit pointer.
+    pub static FULL_ROOT_ADDRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The high dword of a root descriptor's address as the title sees it: bits 63:48 stay clear
+/// (the title ORs a stride into the high word to build a V# from the address, and RADV device
+/// addresses are `0xffff8...`), and the shader sign-extends bit 47 where it uses the address.
+fn root_high_word(address: u64) -> u32 {
+    #[cfg(test)]
+    if FULL_ROOT_ADDRESS.get() {
+        return (address >> 32) as u32;
+    }
+    ((address >> 32) & 0xffff) as u32
+}
+
+/// The root block for `rows`, or why it cannot be built. `translate` maps a title address and
+/// the number of bytes wanted from it (at least 1) to a device address and the bytes imported
+/// from there on (None: it is not memory we can import).
 pub fn fill(
     rows: &[RootLayout],
     args: &RootArgs,
     view_table: u64,
     code: &[u64; CODE_SLOTS],
     windows: (u64, u32),
-    translate: &mut dyn FnMut(u64) -> Option<(u64, u64)>,
+    translate: &mut dyn FnMut(u64, u64) -> Option<(u64, u64)>,
 ) -> Result<[u8; BLOCK], FillError> {
     let mut b = [0u8; BLOCK];
     for (k, &a) in code.iter().enumerate() {
@@ -185,11 +210,12 @@ pub fn fill(
         let at = user_offset(n);
         b[at..at + 4].copy_from_slice(&v.to_le_bytes())
     };
-    let mut tr = |a: u64, what: &str| -> Result<(u64, u64), FillError> {
+    let mut tr = |a: u64, span: u64, what: &str| -> Result<(u64, u64), FillError> {
         if a == 0 {
             return Ok((0, 0));
         }
-        translate(a).ok_or_else(|| FillError::Memory(format!("{what} at {a:#x} is not GPU memory")))
+        translate(a, span)
+            .ok_or_else(|| FillError::Memory(format!("{what} at {a:#x} is not GPU memory")))
     };
     for r in rows {
         let (n, count) = (usize::from(r.first_user_dword), r.user_sgprs as usize);
@@ -232,11 +258,12 @@ pub fn fill(
             1 => {
                 let (a, _) = tr(
                     args.views.get(&slot).copied().unwrap_or(0),
+                    ROOT_DESCRIPTOR_SPAN,
                     "a root descriptor",
                 )?;
                 user(&mut b, n, a as u32);
                 if count > 1 {
-                    user(&mut b, n + 1, (a >> 32) as u32);
+                    user(&mut b, n + 1, root_high_word(a));
                 }
             }
             3 | 5 | 6 => {
@@ -252,7 +279,7 @@ pub fn fill(
                 if from == 0 {
                     return Err(FillError::Memory(format!("{what} is not set")));
                 }
-                let (a, reach) = tr(from, what)?;
+                let (a, reach) = tr(from, 1, what)?;
                 user(&mut b, n, a as u32);
                 b[TABLE_BASE + 8 * n..TABLE_BASE + 8 * n + 8].copy_from_slice(&a.to_le_bytes());
                 let reach = u32::try_from(reach).unwrap_or(u32::MAX);
@@ -288,6 +315,33 @@ mod tests {
 
     fn u64_at(b: &[u8], at: usize) -> u64 {
         u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_root_descriptor_address_keeps_only_48_bits() {
+        let mut args = RootArgs::default();
+        assert!(args.apply(&Command::RootView {
+            compute: false,
+            slot: 0,
+            view: RootView::Srv,
+            address: 0x1_0000_1000,
+        }));
+        // RADV device addresses live in the upper half: 0xffff_8000_...
+        let mut tr = |_, _| Some((0xffff_8123_4567_9000u64, 0x40));
+        let b = fill(
+            &[row(1, 0, 2, 8, 0)],
+            &args,
+            0,
+            &[0; CODE_SLOTS],
+            (0, 0),
+            &mut tr,
+        )
+        .unwrap();
+        assert_eq!(u32_at(&b, 4 * 8), 0x4567_9000);
+        // the title ORs a stride at bit 16 of the high word: it must read as 1, not 0x3fff
+        let hi = u32_at(&b, 4 * 9);
+        assert_eq!(hi, 0x8123);
+        assert_eq!((hi | 0x10000) >> 16 & 0x3fff, 1);
     }
 
     #[test]
@@ -336,7 +390,7 @@ mod tests {
             row(4, 0, 0, 0, 3),
         ];
         // device = host + 0x100, 0x40 bytes imported from there on
-        let mut tr = |a: u64| Some((a + 0x100, 0x40));
+        let mut tr = |a: u64, _span: u64| Some((a + 0x100, 0x40));
         let mut code = [0u64; CODE_SLOTS];
         code[2] = 0x1234_5678_9abc;
         let b = fill(&rows, &args, 0xabc0, &code, (0xdead_0000, 7), &mut tr).unwrap();
@@ -375,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn a_root_descriptor_keeps_48_bits_of_an_upper_half_address() {
+        let mut args = RootArgs::default();
+        assert!(args.apply(&Command::RootView {
+            compute: false,
+            slot: 0,
+            view: RootView::Srv,
+            address: 0x1_0000_1000,
+        }));
+        // the device address a RADV import has: titles OR a stride into the high dword
+        let mut tr = |a: u64, _span: u64| Some((a - 0x1_0000_1000 + 0xffff_8001_0000_2000, 0x40));
+        let b = fill(
+            &[row(1, 0, 2, 8, 0)],
+            &args,
+            0,
+            &[0; CODE_SLOTS],
+            (0, 0),
+            &mut tr,
+        )
+        .unwrap();
+        assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x2000, 0x8001));
+    }
+
+    #[test]
     fn user_dwords_past_32_follow_the_reaches() {
         let mut args = RootArgs::compute();
         assert!(args.apply(&Command::RootConstants {
@@ -389,7 +466,7 @@ mod tests {
             0,
             &[0; CODE_SLOTS],
             (0, 0),
-            &mut |_| None,
+            &mut |_, _| None,
         )
         .unwrap();
         assert_eq!([u32_at(&b, 120), u32_at(&b, 124)], [1, 2]);
@@ -412,7 +489,7 @@ mod tests {
             0,
             &[0; CODE_SLOTS],
             (0, 0),
-            &mut |_| None,
+            &mut |_, _| None,
         ) else {
             panic!()
         };
@@ -424,7 +501,7 @@ mod tests {
             0,
             &[0; CODE_SLOTS],
             (0, 0),
-            &mut |_| None,
+            &mut |_, _| None,
         )
         .unwrap();
         assert_eq!(u32_at(&b, 520 + 4), 0);
@@ -434,7 +511,7 @@ mod tests {
             0,
             &[0; CODE_SLOTS],
             (0, 0),
-            &mut |_| None,
+            &mut |_, _| None,
         ) else {
             panic!()
         };
@@ -445,16 +522,21 @@ mod tests {
             0,
             &[0; CODE_SLOTS],
             (0, 0),
-            &mut |_| None,
+            &mut |_, _| None,
         ) else {
             panic!()
         };
         assert!(e.contains("past the root block"), "{e}");
         // two meanings for one user SGPR
         let both = [row(1, 0, 2, 8, 0), row(0, 0, 4, 8, 1)];
-        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &[0; CODE_SLOTS], (0, 0), &mut |a| {
-            Some((a, 1))
-        }) else {
+        let Err(FillError::Layout(e)) = fill(
+            &both,
+            &args,
+            0,
+            &[0; CODE_SLOTS],
+            (0, 0),
+            &mut |a, _span| Some((a, 1)),
+        ) else {
             panic!()
         };
         assert!(e.contains("user SGPR 8"), "{e}");

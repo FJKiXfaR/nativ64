@@ -18,6 +18,7 @@ use crate::shader::gfx10::{Enc, Operand, Slot};
 use crate::shader::io::{Class, HalfInput, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
 use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
+use crate::shader::structure::LaneUse;
 
 /// The root block's user dwords past the first 32 (`user_high`, `backend/vk/rootblock.rs`).
 pub(super) const USER_HIGH_DWORDS: u32 = 30;
@@ -27,6 +28,8 @@ type Mode = (bool, bool, bool, bool);
 
 /// One location and its typed export channels.
 type ParamExport = (u32, Class, Vec<(u32, u32)>);
+
+mod bary;
 
 /// The variables of the entry point, created on first use.
 pub(super) struct Stage<'a> {
@@ -41,7 +44,16 @@ pub(super) struct Stage<'a> {
     depth: Option<u32>,
     stencil: Option<u32>,
     mask_out: Option<u32>,
+    /// The program has a memory write of its own (`writes_memory`).
+    writes: bool,
+    /// A discard was emitted (`demote`).
+    discards: bool,
+    /// A feedback mark was emitted (`mark_sampled`).
+    pub(super) marked: bool,
     interps: BTreeMap<u32, (Mode, u32)>,
+    bary: bary::Analysis,
+    bary_inputs: BTreeMap<(bool, bool, bool), u32>,
+    per_vertex: BTreeMap<u32, u32>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
     /// A mesh program's outputs (chunk 9b).
@@ -61,7 +73,13 @@ impl<'a> Stage<'a> {
             depth: None,
             stencil: None,
             mask_out: None,
+            writes: false,
+            discards: false,
+            marked: false,
             interps: BTreeMap::new(),
+            bary: bary::Analysis::default(),
+            bary_inputs: BTreeMap::new(),
+            per_vertex: BTreeMap::new(),
             res: Res::new(analysis),
             mesh: MeshState::default(),
         }
@@ -69,6 +87,11 @@ impl<'a> Stage<'a> {
 
     pub(super) fn io(&self) -> &'a StageIo {
         self.io
+    }
+
+    /// Notes an instruction of the program for the early-tests decision (`exec_modes`).
+    pub(super) fn note(&mut self, i: &crate::shader::gfx10::Instr) {
+        self.writes |= writes_memory(i);
     }
 
     pub(super) fn interface(&self) -> Vec<u32> {
@@ -102,7 +125,40 @@ impl<'a> Stage<'a> {
             if self.stencil.is_some() {
                 m.exec_mode(main, ExecutionMode::StencilRefReplacingEXT, &[]);
             }
+            // The feedback marks are memory writes: without this mode the driver runs the
+            // depth and stencil tests after the shader (late Z), which costs the G-buffer
+            // passes their early rejection. With early tests the result is unchanged when
+            // the program has no other side effect and keeps every fragment (no discard, no
+            // depth, stencil or coverage output): the marks then come only from fragments
+            // that pass. Any doubt leaves the tests late.
+            if self.marked
+                && !self.writes
+                && !self.discards
+                && self.depth.is_none()
+                && self.stencil.is_none()
+                && self.mask_out.is_none()
+            {
+                m.exec_mode(main, ExecutionMode::EarlyFragmentTests, &[]);
+            }
         }
+    }
+}
+
+/// Whether the instruction may write memory other than LDS and scratch. Everything that is
+/// not a known read counts, so that a new encoding errs on the side of no early tests.
+fn writes_memory(i: &crate::shader::gfx10::Instr) -> bool {
+    let name = i.name();
+    match i.enc {
+        Enc::Mubuf | Enc::Mtbuf => !name.contains("_load"),
+        Enc::Flat => {
+            !(name.starts_with("scratch_")
+                || name.starts_with("flat_load")
+                || name.starts_with("global_load"))
+        }
+        Enc::Mimg => !["image_load", "image_sample", "image_gather4", "image_get_"]
+            .iter()
+            .any(|p| name.starts_with(p)),
+        _ => false,
     }
 }
 
@@ -192,6 +248,19 @@ impl<'a> Tr<'a> {
         }
     }
 
+    /// A colour channel for an unsigned HDR target (`io::hdr_max`): held to [0, `max`] as the
+    /// console's target holds it, so the host's half float never stores an infinity; a NaN is
+    /// written as it is (held at a bound it would bias the title's exposure average).
+    fn hdr_clamp(&mut self, bits: u32, max: f32) -> u32 {
+        let tf = self.g.t_f32();
+        let tb = self.g.t_bool();
+        let x = self.g.as_f32(bits);
+        let (lo, hi) = (self.g.fconst(0.0), self.g.fconst(max));
+        let held = self.g.ext(tf, GL::FClamp, &[x, lo, hi]);
+        let nan = self.g.op(Op::IsNan, tb, &[x]);
+        self.g.op(Op::Select, tf, &[nan, x, held])
+    }
+
     /// A register's bits as a `class` value.
     fn typed_from_bits(&mut self, c: Class, bits: u32) -> u32 {
         match c {
@@ -210,6 +279,9 @@ impl<'a> Tr<'a> {
         }
         let v = self.global(StorageClass::Input, ty);
         self.g.m.decorate(v, Decoration::BuiltIn, &[b as u32]);
+        if b == BuiltIn::SampleId {
+            self.g.m.decorate(v, Decoration::Flat, &[]);
+        }
         self.st().builtins.insert(b as u32, v);
         v
     }
@@ -220,21 +292,21 @@ impl<'a> Tr<'a> {
     }
 
     /// The value of an entry register, as a `Src` the program reads.
-    /// The console lane index of this invocation: `LocalInvocationIndex` modulo the wave size
-    /// in compute (0 in the probe). A vertex or pixel invocation cannot tell it: `None`.
+    /// The console index modulo the wave size: local index normally, logical subgroup-order
+    /// index for full-subgroup32 rank stages. Vertex/pixel invocations have no index: `None`.
     pub(super) fn lane_index(&mut self, wave32: bool) -> R<Option<u32>> {
         let tu = self.g.t_u32();
         match self.stage.as_ref().map(|s| s.io) {
             None => match self.wave_lanes {
                 None => Ok(Some(self.g.k(0))),
                 Some(_) => {
-                    let i = self.local_index();
+                    let i = self.console_index();
                     let mask = self.g.k(if wave32 { 31 } else { 63 });
                     Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
                 }
             },
             Some(StageIo::Compute(_) | StageIo::Mesh(_)) => {
-                let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
+                let i = self.console_index();
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
             }
@@ -253,6 +325,22 @@ impl<'a> Tr<'a> {
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
             }
         }
+    }
+
+    /// A pixel's place in its 2x2 quad, `(x & 1) | (y & 1) << 1`: the low two bits of its console
+    /// lane (`quad_lane_suffices`). From `FragCoord`, which helper invocations have too.
+    pub(super) fn pixel_quad_lane(&mut self) -> u32 {
+        let (tu, tf) = (self.g.t_u32(), self.g.t_f32());
+        let v4 = self.vec4(Class::Float);
+        let pos = self.load_builtin(BuiltIn::FragCoord, v4);
+        let one = self.g.k(1);
+        let [x, y] = [0, 1].map(|c| {
+            let f = self.g.op(Op::CompositeExtract, tf, &[pos, c]);
+            let n = self.g.op(Op::ConvertFToU, tu, &[f]);
+            self.g.op(Op::BitwiseAnd, tu, &[n, one])
+        });
+        let y = self.g.op(Op::ShiftLeftLogical, tu, &[y, one]);
+        self.g.op(Op::BitwiseOr, tu, &[x, y])
     }
 
     /// `LocalInvocationIndex` of a wave probe, which has no stage to hold it.
@@ -277,13 +365,14 @@ impl<'a> Tr<'a> {
     }
 
     /// `SubgroupLocalInvocationId`: the host lane, whose low two bits are the lane of the quad.
-    fn subgroup_id(&mut self) -> u32 {
+    pub(super) fn subgroup_id(&mut self) -> u32 {
         let tu = self.g.t_u32();
         let var = match self.sg_id {
             Some(v) => v,
             None => {
                 let p = self.g.t_ptr(StorageClass::Input, tu);
                 let v = self.g.m.global_var(p, StorageClass::Input, None);
+                self.g.m.capability(Capability::GroupNonUniform);
                 self.g.m.decorate(
                     v,
                     Decoration::BuiltIn,
@@ -345,11 +434,7 @@ impl<'a> Tr<'a> {
         exchange: bool,
     ) -> R<u32> {
         let id = if exchange {
-            let tu = self.g.t_u32();
-            match self.stage {
-                Some(_) => self.load_builtin(BuiltIn::LocalInvocationIndex, tu),
-                None => self.local_index(),
-            }
+            self.console_index()
         } else {
             self.subgroup_id()
         };
@@ -654,7 +739,7 @@ impl<'a> Tr<'a> {
     pub(super) fn begin_stage(&mut self) -> R<()> {
         let io = self.io();
         let tu = self.g.t_u32();
-        self.check_barycentrics()?;
+        self.analyze_interpolation()?;
         if let StageIo::Mesh(m) = io {
             self.check_mesh(m)?;
         }
@@ -708,9 +793,27 @@ impl<'a> Tr<'a> {
     }
 
     /// A pointer to the root block, from the push constant that holds its address.
-    fn root_pointer(&mut self) -> u32 {
+    pub(super) fn root_pointer(&mut self) -> u32 {
         self.g.m.capability(Capability::Int64);
         let t64 = self.g.m.global(Op::TypeInt, None, &[64, 0]);
+        let (var, root) = match self.st().res.root_var {
+            Some(known) => known,
+            None => {
+                let made = self.root_variable(t64);
+                self.st().res.root_var = Some(made);
+                made
+            }
+        };
+        let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
+        let zero = self.g.k(0);
+        let a = self.g.op(Op::AccessChain, pp, &[var, zero]);
+        let addr = self.g.load(t64, a);
+        let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
+        self.g.op(Op::ConvertUToPtr, pr, &[addr])
+    }
+
+    /// The push constant variable that holds the root block's address, and the root block type.
+    fn root_variable(&mut self, t64: u32) -> (u32, u32) {
         let pc = self.g.m.global(Op::TypeStruct, None, &[t64]);
         self.g.m.decorate(pc, Decoration::Block, &[]);
         self.g.m.member_decorate(pc, 0, Decoration::Offset, &[0]);
@@ -759,12 +862,7 @@ impl<'a> Tr<'a> {
             .m
             .member_decorate(root, 7, Decoration::Offset, &[688]);
         self.g.m.name(root, "RootBlock");
-        let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
-        let zero = self.g.k(0);
-        let a = self.g.op(Op::AccessChain, pp, &[var, zero]);
-        let addr = self.g.load(t64, a);
-        let pr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, root);
-        self.g.op(Op::ConvertUToPtr, pr, &[addr])
+        (var, root)
     }
 
     /// `user_data[n]` of the root block.
@@ -800,6 +898,15 @@ impl<'a> Tr<'a> {
                 if n >= c.thread_ids {
                     return unsupported(&format!("entry v{n}"));
                 }
+                if self.s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+                    let mut index = self.console_index();
+                    for axis in 0..n {
+                        let size = self.g.k(c.group[axis as usize]);
+                        index = self.g.op(Op::UDiv, tu, &[index, size]);
+                    }
+                    let size = self.g.k(c.group[n as usize]);
+                    return Ok(self.g.op(Op::UMod, tu, &[index, size]));
+                }
                 let v3 = self.g.m.global(Op::TypeVector, None, &[tu, 3]);
                 let id = self.load_builtin(BuiltIn::LocalInvocationId, v3);
                 Ok(self.g.op(Op::CompositeExtract, tu, &[id, u32::from(n)]))
@@ -811,7 +918,12 @@ impl<'a> Tr<'a> {
                 Ok(self.mesh_first_vertex(m))
             }
             StageIo::Pixel(p) => match p.vgprs.get(&n).copied() {
-                Some(PsVgpr::Bary { .. }) => Ok(self.g.k(0)),
+                Some(PsVgpr::Bary {
+                    linear,
+                    centroid,
+                    sample,
+                    pair,
+                }) => self.entry_bary(n, linear, centroid, sample, pair),
                 Some(PsVgpr::Pos(c)) => {
                     let tf = self.g.t_f32();
                     let v4 = self.vec4(Class::Float);
@@ -881,34 +993,6 @@ impl<'a> Tr<'a> {
         root
     }
 
-    /// A barycentric VGPR read other than by `v_interp` is an error (`docs/shaders.md`).
-    fn check_barycentrics(&self) -> R<()> {
-        let StageIo::Pixel(p) = self.io() else {
-            return Ok(());
-        };
-        let bary = |s: &Src| match s {
-            Src::Val(v) => self
-                .entry_root(*v)
-                .is_some_and(|n| matches!(p.vgprs.get(&n), Some(PsVgpr::Bary { .. }))),
-            _ => false,
-        };
-        let err = || unsupported("barycentric coordinates used outside v_interp");
-        for blk in &self.f.blocks {
-            for i in &blk.insts {
-                if i.instr.name().starts_with("v_interp") {
-                    continue;
-                }
-                // the implicit VGPR reads are the old values of the written registers
-                let imps = i.imps.iter().filter(|(r, _)| !matches!(r, Reg::V(_)));
-                let srcs = i.srcs.iter().flatten().chain(imps.map(|(_, s)| s));
-                if srcs.into_iter().any(bary) {
-                    return err();
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// The branch of a pixel discard no longer leaves: the lane is demoted and runs on.
     pub(super) fn demote_cond(&mut self, b: usize) -> Option<u32> {
         self.stage.as_ref()?;
@@ -966,6 +1050,7 @@ impl<'a> Tr<'a> {
                 self.g.op(Op::INotEqual, tb, &[v, z])
             }
         };
+        self.st().discards = true;
         self.g.m.capability(Capability::DemoteToHelperInvocation);
         self.g.m.extension("SPV_EXT_demote_to_helper_invocation");
         self.guarded(Some(kill), |t| {
@@ -1042,7 +1127,14 @@ impl<'a> Tr<'a> {
     // Pixel input
 
     /// The value of channel `chan` of a pixel input read in `mode`.
-    fn attr_value(&mut self, a: &PsAttr, mode: Mode, chan: u8, high: bool) -> R<u32> {
+    fn attr_value(
+        &mut self,
+        a: &PsAttr,
+        mode: Mode,
+        chan: u8,
+        high: bool,
+        offset: Option<[u32; 2]>,
+    ) -> R<u32> {
         let Some(loc) = a.location else {
             // no vertex output feeds it: the stage data's default (0,0,0,0 / 0,0,0,1 /
             // 1,1,1,0 / 1,1,1,1)
@@ -1107,7 +1199,18 @@ impl<'a> Tr<'a> {
             }
         };
         let (tf, v4) = (self.scalar(class), self.vec4(class));
-        let all = self.g.load(v4, var);
+        let all = if let Some([x, y]) = offset {
+            self.g.m.capability(Capability::InterpolationFunction);
+            let v2 = self.g.t_v2();
+            let (x, y) = (
+                self.g.fconst(f32::from_bits(x)),
+                self.g.fconst(f32::from_bits(y)),
+            );
+            let offset = self.g.op(Op::CompositeConstruct, v2, &[x, y]);
+            self.g.ext(v4, GL::InterpolateAtOffset, &[var, offset])
+        } else {
+            self.g.load(v4, var)
+        };
         let x = self.g.op(Op::CompositeExtract, tf, &[all, u32::from(chan)]);
         Ok(self.as_reg_bits(class, x))
     }
@@ -1130,7 +1233,18 @@ impl<'a> Tr<'a> {
         {
             return unsupported("f16 interpolation with source, clamp or output modifiers");
         }
-        if name == "v_interp_p2_f32" {
+        if !name.ends_with("_f16")
+            && (i.mods.abs != 0
+                || i.mods.neg != 0
+                || i.mods.opsel != 0
+                || i.mods.clamp
+                || i.mods.omod != 0)
+        {
+            return unsupported("f32 interpolation with source, clamp or output modifiers");
+        }
+        let manual =
+            attr_of(i).is_some_and(|(a, _)| self.stage.as_ref().unwrap().bary.manual.contains(&a));
+        if name == "v_interp_p2_f32" && !manual {
             let old = c.imps.iter().find(|(r, _)| Some(*r) == dst);
             return match old {
                 Some(&(_, o)) => Ok(o),
@@ -1199,7 +1313,22 @@ impl<'a> Tr<'a> {
         } else if a.half.is_some() {
             return unsupported("an f32 pixel input with a half-precision export link");
         }
-        let mode = if name == "v_interp_mov_f32" {
+        if manual && name == "v_interp_mov_f32" {
+            if i.intrp.vsrc != 2 {
+                return unsupported("v_interp_mov of p10 / p20");
+            }
+            return self.vertex_attr(a, chan, high, 0).map(Opd::V);
+        }
+        let offset = c
+            .inst
+            .dsts
+            .first()
+            .and_then(|(_, v)| self.stage.as_ref().unwrap().bary.offsets.get(v).copied());
+        let mode = if manual {
+            (a.flat, a.linear, false, false)
+        } else if offset.is_some() {
+            (false, true, false, false)
+        } else if name == "v_interp_mov_f32" {
             if i.intrp.vsrc != 2 {
                 return unsupported("v_interp_mov of p10 / p20");
             }
@@ -1224,7 +1353,11 @@ impl<'a> Tr<'a> {
                 _ => return unsupported("interpolation with computed barycentrics"),
             }
         };
-        let bits = self.attr_value(a, mode, chan, high)?;
+        let bits = if manual && !a.flat && name != "v_interp_mov_f32" {
+            self.manual_interp(c, a, chan, high)?
+        } else {
+            self.attr_value(a, mode, chan, high, offset)?
+        };
         if name != "v_interp_p2_f16" {
             // `p1ll` / `p1lv` only start the sum `p2_f16` completes
             return Ok(Opd::V(bits));
@@ -1422,10 +1555,21 @@ impl<'a> Tr<'a> {
                 let target = if ps.dual_source { 0 } else { e.target as usize };
                 let class = ps.targets.get(target).copied().unwrap_or(Class::Float);
                 let a8 = ps.a8.get(target).copied().unwrap_or(false);
+                // The second source of a dual-source blend is a blend factor, not a colour.
+                let hdr = (!(ps.dual_source && e.target == 1))
+                    .then(|| ps.hdr.get(target).copied().flatten())
+                    .flatten()
+                    .map(f32::from_bits);
                 let var = self.out_var(u32::from(e.target), class);
                 self.guarded(c.active, |t| {
                     let ty = t.scalar(class);
                     for &(ch, bits) in &chans {
+                        if let (Some(max), Class::Float, 0..=2) = (hdr, class, ch) {
+                            let p = t.out_chan(var, ty, ch);
+                            let x = t.hdr_clamp(bits, max);
+                            t.g.store(p, x);
+                            continue;
+                        }
                         // A8 is stored as R8: the exported alpha is the stored value, in red
                         // (and stays in alpha for the blend factors that read it).
                         let ch = if a8 && ch == 3 {

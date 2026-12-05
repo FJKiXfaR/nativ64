@@ -30,8 +30,83 @@ pub fn rgba8(rb: &Readback) -> Option<Vec<u8>> {
                 .for_each(|p| p.swap(0, 2));
             Some(v)
         }
+        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(
+            rb.bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| {
+                    let v = u32::from_le_bytes(*p);
+                    let c = |s: u32| (((v >> s) & 0x3ff) >> 2) as u8;
+                    [c(0), c(10), c(20), 255]
+                })
+                .collect(),
+        ),
+        vk::Format::R16G16B16A16_SFLOAT => Some(
+            rb.bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|p| {
+                    let c = |i: usize| {
+                        let v = f16_to_f32(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]]));
+                        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                    };
+                    [c(0), c(1), c(2), 255]
+                })
+                .collect(),
+        ),
         _ => None,
     }
+}
+
+/// An IEEE half as an f32.
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 1023) as f32);
+    let v = match exp {
+        0 => man * 2f32.powi(-24),
+        31 if man == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
+    };
+    if sign == 1 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// `rgba` (`w` x `h`) reduced by an integer box factor until it is at most `max_h` rows high
+/// (a 4K frame dumps as 1080p at most): the pixels, width and height.
+pub fn downscale(rgba: Vec<u8>, w: u32, h: u32, max_h: u32) -> (Vec<u8>, u32, u32) {
+    let f = h.div_ceil(max_h.max(1)).max(1);
+    if f == 1 {
+        return (rgba, w, h);
+    }
+    let (nw, nh) = (w / f, h / f);
+    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
+    for y in 0..nh {
+        for x in 0..nw {
+            for c in 0..4usize {
+                let mut sum = 0u32;
+                for dy in 0..f {
+                    for dx in 0..f {
+                        let i = ((y * f + dy) as usize * w as usize + (x * f + dx) as usize) * 4;
+                        sum += u32::from(rgba[i + c]);
+                    }
+                }
+                out.push((sum / (f * f)) as u8);
+            }
+        }
+    }
+    (out, nw, nh)
+}
+
+/// FNV-1a of `bytes`, to tell two dumps apart in the log.
+pub fn hash64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 /// Write `rgba` (`w` x `h`, 4 bytes per pixel) as a PNG file.
@@ -103,7 +178,7 @@ fn timed_due(
 }
 
 /// Picks the frame `frame` for a timed dump when the period has passed since the last one.
-fn note_timed_dump(frame: u64) {
+pub fn note_timed_dump(frame: u64) {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let Some(period) = timed_period() else { return };
     let now = std::time::Instant::now();
@@ -121,6 +196,9 @@ fn note_timed_dump(frame: u64) {
 /// `NATIV64_DUMP_EVERY_S=<s>` the 1, 2, 4, ... and every 60th frame schedule gives way to one
 /// frame every `s` seconds of wall time (runs on a hidden workspace still get pictures).
 pub fn dump_wanted(frame: u64) -> bool {
+    if super::restore::replay_mode() {
+        return true;
+    }
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("NATIV64_DUMP_EVERY")
@@ -201,7 +279,14 @@ impl<'g> VkBackend<'g> {
         } else {
             planes
         };
+        self.present_counted(planes, window);
+        self.capture_present_end(planes);
+    }
+
+    fn present_counted(&mut self, planes: &[(usize, Option<Rect>)], window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
+        let remaps = crate::xmem::gpu_submission();
+        self.draw.mem.drop_changed();
         self.frames += 1;
         self.draw.mem.end_frame();
         note_present_time(self.frames);
@@ -234,7 +319,10 @@ impl<'g> VkBackend<'g> {
         // Alone, the first plane that has an image (not always plane 0) and its rectangle.
         let (resource, rect) = first_drawn(planes, |r| self.colour_image(r).is_some());
         let Some((image, w, h)) = composed.or_else(|| self.colour_image(resource)) else {
-            log_once("PresentX of a resource nothing rendered to: nothing shown".into());
+            drop(remaps);
+            if !self.debug_view_present(window) {
+                log_once("PresentX of a resource nothing rendered to: nothing shown".into());
+            }
             return;
         };
         let source_format = match composed {
@@ -253,31 +341,35 @@ impl<'g> VkBackend<'g> {
                 Some(_) => self.dump_image(image, w, h, source_format, &dir),
                 None => self.dump_frame(resource, &dir),
             }
+            // Every plane on its own too (`frame_N_p0.png` is the 3D scene, `_p1` the UI).
+            for (i, &(res, rect)) in planes.iter().enumerate() {
+                if let Some(rb) = self.read_back(res) {
+                    eprintln!(
+                        "dump frame {} plane {i} res {res:#x} rect {rect:?}",
+                        self.frames
+                    );
+                    self.write_dump(&rb, &dir, &format!("_p{i}"));
+                } else {
+                    eprintln!(
+                        "dump frame {} plane {i} res {res:#x}: no colour image",
+                        self.frames
+                    );
+                }
+            }
             super::profile::stop(super::profile::Phase::Dump, t);
         }
         if self.inspecting_at_present() {
             self.dump_targets();
         }
-        let Some(win) = window else { return };
-        if !self.swapchains.contains_key(&win.hwnd) {
-            let sc =
-                match self
-                    .gpu
-                    .create_swapchain_for_format(win.surface, win.size, source_format)
-                {
-                    Ok(sc) => Some(sc),
-                    Err(e) => {
-                        log_once(format!("no swapchain for the window: {e}"));
-                        None
-                    }
-                };
-            self.swapchains.insert(win.hwnd, sc);
+        // the blit's own submission takes the gate again (`present_with`), not acquire or vsync
+        drop(remaps);
+        if self.debug_view_present(window) {
+            return;
         }
-        let Some(Some(sc)) = self.swapchains.get_mut(&win.hwnd) else {
+        let Some(win) = window else { return };
+        let Some(sc) = self.window_swapchain(win, source_format) else {
             return;
         };
-        sc.set_source_format(source_format);
-        sc.resize(win.size.0, win.size.1);
         // The source region: the rectangle clamped to the image, or all of it (the composed
         // image is already the planes' windows).
         let rect = if composed.is_some() { None } else { rect };
@@ -331,27 +423,71 @@ impl<'g> VkBackend<'g> {
         let _ = write_png(&path, rb.width, rb.height, &rgba);
     }
 
+    /// `NATIV64_DEBUG_VIEW`: its grid in place of the title's image. False without it, without
+    /// a window, or when the frame had nothing it asks for.
+    fn debug_view_present(&mut self, window: Option<Window>) -> bool {
+        if self.view.is_none() {
+            return false;
+        }
+        let dir = self.dump.clone().filter(|_| dump_wanted(self.frames));
+        self.view_present(window, dir.as_deref())
+    }
+
+    /// The swapchain of `win` (made on first use), set up for images of `format`.
+    pub(super) fn window_swapchain(
+        &mut self,
+        win: Window,
+        format: vk::Format,
+    ) -> Option<&mut super::Swapchain<'g>> {
+        if !self.swapchains.contains_key(&win.hwnd) {
+            let sc = match self
+                .gpu
+                .create_swapchain_for_format(win.surface, win.size, format)
+            {
+                Ok(sc) => Some(sc),
+                Err(e) => {
+                    log_once(format!("no swapchain for the window: {e}"));
+                    None
+                }
+            };
+            self.swapchains.insert(win.hwnd, sc);
+        }
+        let sc = self.swapchains.get_mut(&win.hwnd)?.as_mut()?;
+        sc.set_source_format(format);
+        sc.resize(win.size.0, win.size.1);
+        Some(sc)
+    }
+
     fn dump_frame(&mut self, resource: usize, dir: &Path) {
         let Some(rb) = self.read_back(resource) else {
             return;
         };
-        self.write_dump(&rb, dir);
+        self.write_dump(&rb, dir, "");
     }
 
     /// Dumps the composed image (4 bytes per pixel).
     fn dump_image(&mut self, image: vk::Image, w: u32, h: u32, format: vk::Format, dir: &Path) {
         if let Some(rb) = self.read_back_image(image, w, h, 4, format) {
-            self.write_dump(&rb, dir);
+            self.write_dump(&rb, dir, "");
         }
     }
 
-    fn write_dump(&self, rb: &Readback, dir: &Path) {
+    pub(super) fn write_dump(&self, rb: &Readback, dir: &Path, suffix: &str) {
         let Some(rgba) = rgba8(rb) else {
             log_once(format!("the dump does not convert {:?}", rb.format));
             return;
         };
-        let path = dir.join(format!("frame_{:05}.png", self.frames));
-        if let Err(e) = write_png(&path, rb.width, rb.height, &rgba) {
+        let (rgba, w, h) = downscale(rgba, rb.width, rb.height, 1080);
+        eprintln!(
+            "dump frame {}{suffix}: {:?} {}x{} hash {:016x}",
+            self.frames,
+            rb.format,
+            rb.width,
+            rb.height,
+            hash64(&rb.bytes)
+        );
+        let path = dir.join(format!("frame_{:05}{suffix}.png", self.frames));
+        if let Err(e) = write_png(&path, w, h, &rgba) {
             log_once(format!("cannot write {}: {e}", path.display()));
         }
     }
@@ -360,6 +496,32 @@ impl<'g> VkBackend<'g> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downscale_halves_a_4k_frame_to_1080p() {
+        let (w, h) = (8, 4);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+        let (out, nw, nh) = downscale(rgba.clone(), w, h, 2);
+        assert_eq!((nw, nh, out.len()), (4, 2, 32));
+        assert_eq!(downscale(rgba.clone(), w, h, 4).1, w);
+        // The first output pixel averages indices 0, 1, 8, 9.
+        assert_eq!(out[0], 4);
+    }
+
+    #[test]
+    fn halves_and_hashes_convert() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_ne!(hash64(&[1, 2]), hash64(&[2, 1]));
+        let rb = Readback {
+            width: 1,
+            height: 1,
+            format: vk::Format::R16G16B16A16_SFLOAT,
+            bytes: vec![0, 0x3c, 0, 0, 0, 0x38, 0, 0],
+        };
+        assert_eq!(rgba8(&rb).unwrap(), vec![255, 0, 128, 255]);
+    }
 
     #[test]
     fn alone_falls_back_to_the_first_drawn_plane() {

@@ -16,9 +16,9 @@ own implementation in `crates/nativ64-gpu/src/texture/` and `xg_xs.rs`.
   generated Rust file carries addrlib's MIT notice (also listed in a `THIRD_PARTY.md`). The
   algorithms (block dimensions, mip tail, equations) are written by us from its
   `core/addrlib2.cpp` and `gfx10/gfx10addrlib.cpp`.
-- **VIctory** and **XCL** (GPL, read only, facts): which modes the title uses, the `xg_xs`
-  interface, the console's pipe configuration. XCL checked its sizes against the console's own
-  library on sample textures; where the two differ, XCL wins.
+- **Two independent implementations, A and B** (read only, facts, unverified): which modes the
+  title uses, the `xg_xs` interface, the console's pipe configuration. B checked its sizes
+  against the console's own library on sample textures; where the two differ, B wins.
 
 ## Facts
 
@@ -52,7 +52,7 @@ own implementation in `crates/nativ64-gpu/src/texture/` and `xg_xs.rs`.
   and 8x with an even block size, where it goes to y (addrlib's `ComputeThinBlockDimension`).
   Example: 64 KiB, 4-byte elements: 2x 64 x 128, 4x 64 x 64,
   8x 32 x 64. Sizes are the one-sample size times the sample count (whole blocks); the
-  alignment is at least 4 MiB. No FMASK plane (as VIctory); CMASK/HTILE are reserved as for one
+  alignment is at least 4 MiB. No FMASK plane (as A); CMASK/HTILE are reserved as for one
   sample. UNVERIFIED against the console library: FMASK, and the CMASK/HTILE sizes with
   samples. `tile`/`detile` and texel offsets refuse MSAA (`TileError::Multisampled`, E_NOTIMPL
   at the XG copy slots) until a sample-aware equation exists. Errors: sample count other than
@@ -80,7 +80,7 @@ own implementation in `crates/nativ64-gpu/src/texture/` and `xg_xs.rs`.
   3 size, 4 base alignment, 5 mip offset, 6 `GetTexelElementOffsetBytes(plane, mip, x, y,
   z_or_slice, sample, u32 *bit)`, 7 texel coordinate (stub), 8 `CopyIntoSubresource`,
   9 `CopyFromSubresource`, 10 `GetResourceTiling` (64 KiB modes), 11-12 stubs. The title calls
-  1, 2, 6, 8, 9, 10. VIctory and XCL disagree on slot 9's arguments: confirm at a call site.
+  1, 2, 6, 8, 9, 10. A and B disagree on slot 9's arguments: confirm at a call site.
 
 ## Design
 
@@ -120,7 +120,7 @@ into `E_INVALIDARG`/`E_NOTIMPL` at the API, with one stderr line naming what is 
 ### T2 notes (facts settled while implementing)
 
 - Slot 9 `CopyFromSubresource(linear_out, plane, subresource, tiled, row_pitch, slice_pitch)`
-  has the same shape as slot 8 (XCL, checked against the console's library). VIctory's extra
+  has the same shape as slot 8 (B, checked against the console's library). A's extra
   `sample` argument is not used. Unconfirmed at a call site of the title.
 - Both copies pin the title's memory (`pin_copy`) while they run and return `E_INVALIDARG`
   when it is not accessible: source and destination of `CopyFromSubresource` (a decommit or a
@@ -133,9 +133,9 @@ into `E_INVALIDARG`/`E_NOTIMPL` at the API, with one stderr line naming what is 
   every depth slice in storage (T1), so a thin 3D level `i` copies `depth >> i` of them.
 - The computer addresses with base 0 (no pipe/bank XOR); `tile`/`detile` take the base address.
 - The layout struct lists the metadata planes after the colour/stencil planes (usage 2 CMASK,
-  4 HTILE). XCL puts HTILE first; unchecked, kept as T1 laid them out.
-- Mip fields at +0x50/+0x58 are 0x8000 outside the tail for modes 24-27 (XCL); a tail level
+  4 HTILE). B puts HTILE first; unchecked, kept as T1 laid them out.
+- Mip fields at +0x50/+0x58 are 0x8000 outside the tail for modes 24-27 (B); a tail level
   reports the 256-byte mode of its kind (`mode % 4`, Z unchanged), alignment 0x100.
-- `GetResourceTiling` follows XCL: `count` in = room, out = standard subresources among the
+- `GetResourceTiling` follows B: `count` in = room, out = standard subresources among the
   asked ones, written at their index from `first`; only 64 KiB 2D modes (else `E_FAIL`, volumes
   `E_NOTIMPL`). Slots 7, 11, 12 return `E_NOTIMPL` (and say so on stderr).

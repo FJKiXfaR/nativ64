@@ -8,7 +8,7 @@
 //! values, to ask whether an opcode is supported.
 
 use crate::shader::gfx10::{Enc, Instr, Mods, Operand, Sdwa, Slot};
-use crate::shader::ir::{Inst, Reg};
+use crate::shader::ir::{Inst, Reg, Src};
 use crate::shader::native::MODE_FP16_OVFL;
 
 /// An instruction the translator does not emit yet: `chunk` is the plan chunk that adds it
@@ -230,8 +230,10 @@ pub fn non_alu_chunk(i: &Instr) -> Option<u8> {
 }
 
 /// The wave instructions the structurer vets and `exec` runs per lane: a `v_readfirstlane` /
-/// `v_readlane` of a uniform value or a waterfall index is a copy, `v_mbcnt` of -1 is the
-/// console lane index. (Spill slots are handled by the emitter, before the table.)
+/// `v_readlane` of a uniform value or a waterfall index is a copy. `v_mbcnt` reads a
+/// 32-bit word and the console lane index; abstract masks must first be reconstructed
+/// by the emitter. It never reads another lane's registers. (Spill slots are handled
+/// by the emitter, before the table.)
 fn is_wave_exempt(name: &str) -> bool {
     name.starts_with("v_readfirstlane")
         || name.starts_with("v_readlane")
@@ -845,12 +847,10 @@ impl<K: Backend> X<'_, K> {
         Ok(a)
     }
 
-    fn half_src(&mut self, i: usize) -> R<K::V> {
-        let o = self.src(i, 0)?;
-        let mut a = self.as_v(o);
-        // IR stores inline float selectors as f32 bits. Register values and literals
-        // instead carry the raw half bits, even if SSA has folded them to a constant.
-        let inline = self
+    /// The f16 bits of source `i` when it is an inline float constant (codes 240..=248), which
+    /// the IR holds as f32 bits; `None` for registers, integer constants and literals.
+    fn inline_half(&self, i: usize) -> Option<u32> {
+        let code = self
             .i
             .info
             .slots
@@ -865,14 +865,25 @@ impl<K: Backend> X<'_, K> {
             .nth(i)
             .and_then(|(_, op)| match op {
                 Operand::Reg {
-                    code: 240..=248, ..
-                } => Some(*op),
+                    code: c @ 240..=248,
+                    ..
+                } => Some(*c),
                 _ => None,
-            });
-        if let Some(Operand::Reg { code, .. }) = inline {
-            a = self.k([
+            })?;
+        Some(
+            [
                 0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000, 0x4400, 0xc400, 0x3118,
-            ][usize::from(code - 240)]);
+            ][usize::from(code - 240)],
+        )
+    }
+
+    fn half_src(&mut self, i: usize) -> R<K::V> {
+        let o = self.src(i, 0)?;
+        let mut a = self.as_v(o);
+        // IR stores inline float selectors as f32 bits. Register values and literals
+        // instead carry the raw half bits, even if SSA has folded them to a constant.
+        if let Some(h) = self.inline_half(i) {
+            a = self.k(h);
         }
         Ok(match self.i.sdwa {
             Some(sd) if i < 2 => self.sdwa_src(a, sd, i),
@@ -1653,23 +1664,7 @@ impl<K: Backend> X<'_, K> {
     /// `v_min_f32` / `v_max_f32` (IEEE mode): a NaN operand gives the other one, and -0 is
     /// below +0.
     fn fminmax(&mut self, a: K::V, b: K::V, max: bool) -> K::V {
-        let (lt, eq) = if max {
-            (self.fc(FCmp::OGt, a, b), self.fc(FCmp::OEq, a, b))
-        } else {
-            (self.fc(FCmp::OLt, a, b), self.fc(FCmp::OEq, a, b))
-        };
-        // equal values: the zero of the right sign wins
-        let sa = self.and_k(a, SIGN);
-        let zero = self.k(0);
-        let a_neg = self.ic(ICmp::Ne, sa, zero);
-        let a_wins_tie = if max { self.b.bnot(a_neg) } else { a_neg };
-        let tie = self.b.band(eq, a_wins_tie);
-        let take_a = self.b.bor(lt, tie);
-        let r = self.sel(take_a, a, b);
-        let na = self.is_nan(a);
-        let nb = self.is_nan(b);
-        let r = self.sel(nb, a, r);
-        self.sel(na, b, r)
+        float_minmax(self.b, a, b, max)
     }
 
     fn fmed3(&mut self, a: K::V, b: K::V, c: K::V) -> K::V {
@@ -1827,7 +1822,10 @@ impl<K: Backend> X<'_, K> {
         let m = self.mods;
         let raw = self.v(i)?;
         let mut a = if m.opsel_hi >> i & 1 != 0 {
-            let h = if m.opsel >> i & 1 != 0 {
+            // an inline float constant read as f16 is its f16 value, in either half
+            let h = if let Some(h) = self.inline_half(i) {
+                self.k(h)
+            } else if m.opsel >> i & 1 != 0 {
                 self.shr_k(raw, 16)
             } else {
                 raw
@@ -2167,6 +2165,24 @@ fn float_result(n: &str) -> bool {
                 | "v_pk_fma_f16"
                 | "v_pk_fmac_f16"
         )
+}
+
+/// Shared bit-preserving min/max semantics for ordinary ALU and ordered wave trees.
+pub(super) fn float_minmax<K: Backend>(b: &mut K, a: K::V, rhs: K::V, max: bool) -> K::V {
+    let lt = b.fcmp(if max { FCmp::OGt } else { FCmp::OLt }, a, rhs);
+    let eq = b.fcmp(FCmp::OEq, a, rhs);
+    let sign = b.k(SIGN);
+    let sa = b.ibin(IBin::And, a, sign);
+    let zero = b.k(0);
+    let negative = b.icmp(ICmp::Ne, sa, zero);
+    let wins = if max { b.bnot(negative) } else { negative };
+    let tie = b.band(eq, wins);
+    let take = b.bor(lt, tie);
+    let r = b.select(take, a, rhs);
+    let na = b.fcmp(FCmp::Uno, a, a);
+    let nb = b.fcmp(FCmp::Uno, rhs, rhs);
+    let r = b.select(nb, a, r);
+    b.select(na, rhs, r)
 }
 
 macro_rules! f1 {
@@ -2895,6 +2911,76 @@ impl<K: Backend> X<'_, K> {
         self.fout(r)
     }
 
+    /// The M0-relative moves (`ir.rs`, `lower_movrel`): `v[S + M0]` is a select chain over the
+    /// registers the IR reads from S up, and a relative write gives every register from D up
+    /// the value where M0 selects it, else its old one. An index past them reads 0 and writes
+    /// nothing. `v_movrelsd_2` takes the source index from M0[9:0], the destination's from
+    /// M0[25:16].
+    fn movrel(&mut self) -> R<Res<K>> {
+        if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
+            return Err(self.un());
+        }
+        let Some(m0) = self.c.imps.iter().find(|(r, _)| *r == Reg::M0).map(|p| p.1) else {
+            return Err(self.un());
+        };
+        let m0 = self.as_v(m0);
+        let (src_index, dst_index) = if self.name == "v_movrelsd_2_b32" {
+            let s = self.and_k(m0, 0x3ff);
+            let k16 = self.k(16);
+            let high = self.ib(IBin::Shr, m0, k16);
+            (s, self.and_k(high, 0x3ff))
+        } else {
+            (m0, m0)
+        };
+        let value = if self.name == "v_movreld_b32" {
+            self.v(0)?
+        } else {
+            let base = match self.i.operands.last() {
+                Some(Operand::Reg { code, .. }) if *code >= 256 => *code - 256,
+                _ => return Err(self.un()),
+            };
+            let mut regs: Vec<(u16, Opd<K>)> = self
+                .c
+                .imps
+                .iter()
+                .filter_map(|(r, o)| match r {
+                    Reg::V(n) if *n > base => Some((*n - base, *o)),
+                    _ => None,
+                })
+                .collect();
+            regs.sort_by_key(|r| r.0);
+            regs.dedup_by_key(|r| r.0);
+            let first = self.v(0)?;
+            let mut out = self.k(0);
+            for (k, o) in std::iter::once((0, Opd::V(first))).chain(regs) {
+                let v = self.as_v(o);
+                let hit = self.ick(ICmp::Eq, src_index, u32::from(k));
+                out = self.b.select(hit, v, out);
+            }
+            out
+        };
+        if self.name == "v_movrels_b32" {
+            return Ok(Res::v(value));
+        }
+        let dsts: Vec<Reg> = self.c.inst.dsts.iter().map(|d| d.0).collect();
+        let Some(&Reg::V(first)) = dsts.first() else {
+            return Err(self.un());
+        };
+        let mut data = Vec::with_capacity(dsts.len());
+        for reg in dsts {
+            let Reg::V(n) = reg else {
+                return Err(self.un());
+            };
+            let Some(old) = self.c.imps.iter().find(|(r, _)| *r == reg).map(|p| p.1) else {
+                return Err(self.un());
+            };
+            let old = self.as_v(old);
+            let hit = self.ick(ICmp::Eq, dst_index, u32::from(n - first));
+            data.push(Opd::V(self.b.select(hit, value, old)));
+        }
+        Ok(Res { data, scc: None })
+    }
+
     fn vector(&mut self) -> R<Res<K>> {
         if let Some(r) = self.vcmp()? {
             return Ok(r);
@@ -2903,93 +2989,55 @@ impl<K: Backend> X<'_, K> {
         match name {
             // -- moves and bit operations
             "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => Ok(Res::v(self.v(0)?)),
-            // `v[S + M0]`: the IR reads v[S] as the source and v[S+1..] as implicit reads
-            // (`ir.rs`); an index past them reads 0
-            "v_movrels_b32" => {
-                if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
-                    return Err(self.un());
-                }
-                let base = match self.c.inst.srcs[0].first() {
-                    Some(_) => match self.i.operands.last() {
-                        Some(Operand::Reg { code, .. }) if *code >= 256 => *code - 256,
-                        _ => return Err(self.un()),
-                    },
-                    None => return Err(self.un()),
-                };
-                let Some(m0) = self.c.imps.iter().find(|(r, _)| *r == Reg::M0).map(|p| p.1) else {
-                    return Err(self.un());
-                };
-                let index = self.as_v(m0);
-                let mut regs: Vec<(u16, Opd<K>)> = self
-                    .c
-                    .imps
-                    .iter()
-                    .filter_map(|(r, o)| match r {
-                        Reg::V(n) if *n > base => Some((*n - base, *o)),
-                        _ => None,
-                    })
-                    .collect();
-                regs.sort_by_key(|r| r.0);
-                regs.dedup_by_key(|r| r.0);
-                let mut out = self.k(0);
-                let first = self.v(0)?;
-                for (k, o) in std::iter::once((0, Opd::V(first))).chain(regs) {
-                    let v = self.as_v(o);
-                    let at = self.k(u32::from(k));
-                    let hit = self.b.icmp(ICmp::Eq, index, at);
-                    out = self.b.select(hit, v, out);
-                }
-                Ok(Res::v(out))
+            "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" => {
+                self.movrel()
             }
             // the destination gets the source and the source the destination's old value
             "v_swap_b32" => Ok(Res {
                 data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],
                 scc: None,
             }),
-            // the console lane index: `mbcnt(mask, x)` counts the bits of `mask` below this
-            // lane and adds the carry-in `x`. `mbcnt(-1, x)` is the lane index itself (the
-            // mask is all ones); a real mask is a ballot-free prefix count, so no reduction is
-            // needed.
+            // Count source bits below the console lane, independently for each half.
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
+                    return Err(self.un());
+                }
+                let (Opd::V(mask), Opd::V(x)) = (self.src(0, 0)?, self.src(1, 0)?) else {
+                    return Err(Unsupported {
+                        chunk: 7,
+                        op: format!("{name} (mask word or accumulator was not reconstructed)"),
+                    });
+                };
                 let Some(lane) = self.c.lane else {
                     return Err(Unsupported {
                         chunk: 7,
                         op: format!("{name} (the lane index of a vertex or pixel program)"),
                     });
                 };
-                let carry = self.v(1)?;
-                // a mask source is a per-lane bit in this translation: ballot it into the
-                // dwords the console's mask number has
-                let mask = match self.src(0, 0)? {
-                    Opd::B(bit) => {
-                        let (lo, hi) = self.b.ballot_words(bit);
-                        if name == "v_mbcnt_lo_u32_b32" {
-                            lo
-                        } else {
-                            hi
-                        }
-                    }
-                    Opd::V(v) => v,
-                };
                 let c32 = self.k(32);
-                let one = self.k(1);
-                let low = name == "v_mbcnt_lo_u32_b32";
-                // the width of the prefix counted in this word: `min(lane, 32)` for the low
-                // word, `max(lane, 32) - 32` for the high one.
-                let width = if low {
+                let count = if name == "v_mbcnt_lo_u32_b32" {
                     self.b.ibin(IBin::UMin, lane, c32)
                 } else {
                     let l = self.b.ibin(IBin::UMax, lane, c32);
                     self.b.ibin(IBin::Sub, l, c32)
                 };
-                let wide = self.b.icmp(ICmp::UGe, width, c32);
-                let shifted = self.shift(IBin::Shl, one, width);
-                let short = self.ib(IBin::Sub, shifted, one);
-                let all = self.k(u32::MAX);
-                let below = self.b.select(wide, all, short);
-                let bits = self.ib(IBin::And, mask, below);
+                // Keep the common lane-index idiom as cheap as before.
+                if self.c.inst.srcs[0].first() == Some(&Src::Const(u32::MAX)) {
+                    return Ok(Res::v(self.ib(IBin::Add, count, x)));
+                }
+                // Avoid a shift by 32 even in an unselected SPIR-V expression. At
+                // count=32 the shift is zero; at count=0 select the empty prefix.
+                let shift = self.ib(IBin::Sub, c32, count);
+                let shift = self.and_k(shift, 31);
+                let ones = self.k(u32::MAX);
+                let prefix = self.ib(IBin::Shr, ones, shift);
+                let empty = self.ick(ICmp::Eq, count, 0);
+                let zero = self.k(0);
+                let prefix = self.sel(empty, zero, prefix);
+                let bits = self.ib(IBin::And, mask, prefix);
                 let count = self.b.iun(IUn::BitCount, bits);
-                Ok(Res::v(self.ib(IBin::Add, count, carry)))
+                let r = self.ib(IBin::Add, count, x);
+                Ok(Res::v(r))
             }
             "v_not_b32" => {
                 let a = self.v(0)?;
