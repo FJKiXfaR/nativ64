@@ -643,9 +643,17 @@ fn only_old_value(
     let old_in_section = |rb: BlockId, rk: usize, p: Val| {
         // an instruction outside any section keeps it the same way: a vector write under a
         // partial EXEC leaves the lanes it skips with the temporary the allocator put in the
-        // register, which the program never reads as data (it was dead before the section)
-        let _ = spans;
+        // register, which the program never reads as data (it was dead before the section).
+        // `v_writelane` is no such write: it fills one lane whatever EXEC is, to be read by
+        // lane, so a later `v_readlane` of another lane would see the temporary
         let i = &f.blocks[rb].insts[rk];
+        if i.instr.name() == "v_writelane_b32"
+            && !spans
+                .iter()
+                .any(|&(sb, sa, se)| sb == rb && rk > sa && rk < se)
+        {
+            return false;
+        }
         let as_old = i.imps.iter().any(|(r, s)| {
             matches!(r, Reg::V(_)) && *s == Src::Val(p) && i.dsts.iter().any(|d| d.0 == *r)
         });
