@@ -3595,3 +3595,24 @@ own group is that small, and group 48 and 96 keep their refusal, which
 `crosslane_counts_and_reductions_allow_converged_multiwave_stores` now pins together with the
 agreement it buys: the host run at 32 lanes and the console run at 64 lanes, the upper half
 given the identity, produce the same `v3` in every lane.
+
+### Why the mask words of 50819 are refused, measured
+
+`50819` builds a mask out of three vector compares and counts its bits (`v_cmp_eq_u32_e64 s3,
+s7, v20` three times into `s0`/`s1`/`vcc`, `v_mov_b32 v21, s3`, `v_or3_b32`, `s_bcnt1`). The
+refusal is at the `v_mov_b32`, and the debug dump (`NATIV64_DEBUG_MASK`) shows why: the value
+is a mask (`mask true`), its console half is proved (`half Some(0)`), and the instruction is
+inside a block the structurer marks divergent, so `lane_uses` wants `ExecMaskWord` and asks
+`within_current_exec_at` whether the word holds a bit outside the current EXEC.
+
+A VALU compare sets the bits of the lanes it runs for and leaves the rest as the register held.
+`bounded_by_exec` only proves an `s_and` with EXEC, so a compare's result never qualifies on its
+own; the tree is right to refuse it, because the stale bits are what the count would include.
+The proof this shader does carry is elsewhere: `s3` is zeroed before the loop (`s_mov_b32 s3,
+0`) and only compares write it inside. A rule that walks the compare chain back through the
+block to that zeroing would accept it; a first version that only looked at the previous write
+in the same block did not fire (the previous write is another compare, and the chain leaves the
+block), and it was withdrawn rather than left in the tree unused.
+
+`NATIV64_DEBUG_MASK=1` prints the refusing instruction, its lane use, and each source's typing,
+so the next attempt starts from the same measurement.

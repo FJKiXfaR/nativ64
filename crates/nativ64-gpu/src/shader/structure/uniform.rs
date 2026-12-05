@@ -242,6 +242,10 @@ pub(super) fn rank_use(f: &Func, m: &Masks, inst: &Inst) -> Option<LaneUse> {
 /// copies, bitwise operations and phis. Each query is conjunctive: revisiting a value
 /// closes a loop, while every external input and every operation must still preserve
 /// the same half. Keep successful visits too, bounding shared phi graphs to one visit.
+pub(crate) fn mask_half_pub(f: &Func, m: &Masks, v: Val) -> Option<u8> {
+    mask_half(f, m, v, &mut HashSet::default())
+}
+
 fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8> {
     mask_half_with_scc(f, m, v, seen, false)
 }
@@ -2758,7 +2762,7 @@ fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, opera
     })
 }
 
-/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
+/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
 /// of its operands is EXEC, or is itself such a word made earlier, with no EXEC write since.
 fn bounded_by_exec(
     f: &Func,

@@ -475,6 +475,33 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                     name: format!("{} (incoherent wave64 mask pair)", inst.instr.name()),
                 });
             } else if let Some(name) = cross_lane_use(&m, inst) {
+                if std::env::var_os("NATIV64_DEBUG_MASK").is_some() {
+                    let srcs: Vec<String> = inst
+                        .srcs
+                        .iter()
+                        .flatten()
+                        .map(|s| match s {
+                            Src::Val(v) => format!(
+                                "V{}(mask {} unif {:?} half {:?} def {:?})",
+                                v.0,
+                                m.masks.contains(v),
+                                m.uniform.get(v),
+                                uniform::mask_half_pub(f, &m, *v),
+                                f.vals[v.0 as usize].def
+                            ),
+                            other => format!("{other:?}"),
+                        })
+                        .collect();
+                    eprintln!(
+                        "MASKUSE at {:#x} {} lane {:?} sdwa {:?} mods {:?} srcs {:?}",
+                        inst.instr.at,
+                        inst.instr.name(),
+                        m.lanes.get(&inst.instr.at),
+                        inst.instr.sdwa,
+                        inst.instr.mods,
+                        srcs
+                    );
+                }
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
                     name: uniform::mask_use_refusal(f, &m, inst).unwrap_or(name),
