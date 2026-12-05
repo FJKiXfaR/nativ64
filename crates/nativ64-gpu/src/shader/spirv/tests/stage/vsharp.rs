@@ -519,6 +519,12 @@ fn a_compare_with_another_value_still_reads_the_descriptor_bits() {
 /// `v_readfirstlane` and compared with `v_cmp_eq_u64`. `guarded` copies the words only in a
 /// lane branch, so the registers join the copy with an undefined value.
 fn waterfall_sampler(guarded: bool) -> ParsedShader {
+    waterfall_sampler_with(guarded, false, false)
+}
+
+/// `computed` writes numbers in the registers first (so the join has a computed input);
+/// `read` reads one of them as a number after the join.
+fn waterfall_sampler_with(guarded: bool, computed: bool, read: bool) -> ParsedShader {
     let mut lines: Vec<String> = [
         "s_mov_b32 s9, 0",
         "s_load_dwordx8 s[16:23], s[8:9], 0x20",
@@ -529,6 +535,11 @@ fn waterfall_sampler(guarded: bool) -> ParsedShader {
     .chain(&VREGS)
     .map(|l| l.to_string())
     .collect();
+    if computed {
+        for k in 0..4 {
+            lines.push(format!("v_add_f32 v{}, v2, v3", 10 + k));
+        }
+    }
     if guarded {
         lines.extend(
             [
@@ -561,6 +572,9 @@ fn waterfall_sampler(guarded: bool) -> ParsedShader {
     let words: usize = lines[start..].iter().map(|l| encoding(l).len() / 4).sum();
     lines.push(format!("s_cbranch_execnz {}", -(words as i32 + 1)));
     lines.push("[w64] s_mov_b64 exec, s[44:45]".into());
+    if read {
+        lines.push("v_add_f32 v7, v7, v10".into());
+    }
     lines.push("exp mrt0, v4, v5, v6, v7 done".into());
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     ps_tables(&refs)
@@ -578,6 +592,21 @@ fn a_waterfall_over_a_sampler_copied_in_a_lane_branch_reads_none_of_its_bits() {
     // with its own first-lane read
     let t = translate_full(&waterfall_sampler(true), None);
     assert!(!t.words.is_empty());
+}
+
+#[test]
+fn a_sampler_joined_with_computed_numbers_indexes_the_null_view_in_their_lanes() {
+    // v10..v13 hold numbers, a lane branch replaces them with the sampler's words, and the
+    // waterfall after the join only compares them with their own first-lane read
+    let t = translate_full(&waterfall_sampler_with(true, true, false), None);
+    assert!(!t.words.is_empty());
+}
+
+#[test]
+fn a_sampler_joined_with_computed_numbers_that_are_read_as_numbers_is_refused() {
+    let (chunk, op) = refused(&waterfall_sampler_with(true, true, true));
+    assert_eq!(chunk, 9);
+    assert!(op.contains("neither constant nor loaded"), "{op}");
 }
 
 /// A vector write whose old value is the copy of a loaded descriptor word. `lane_branch`

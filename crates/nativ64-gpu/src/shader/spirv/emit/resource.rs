@@ -48,6 +48,10 @@ pub(in crate::shader::spirv) struct Analysis {
     loaded: HashSet<Val>,
     /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
+    /// The inputs of a phi that joins a table index with a number the code computed and that
+    /// only a descriptor operand reads, `(predecessor block, phi value)`: they are stored as 0
+    /// (the null view), so no lane indexes a descriptor array with a computed number.
+    zero_edges: HashSet<(usize, Val)>,
     /// Four-word table loads of a V# the program uses as numbers, proven by a buffer operand
     /// or an exact four-dword SRV/UAV used row. They yield the whole V# of the view record
     /// (base, stride, `num_records`, selectors, format)
@@ -379,7 +383,15 @@ fn is_copy(i: &Inst) -> bool {
 /// least fixed point alone cannot enter a loop-carried phi. First find values reachable
 /// from a table index, then remove every value with any unproved input, including its
 /// dependent cycles. Thus neither a rootless cycle nor a mixed numeric phi is an index.
-fn index_closure(roots: &HashSet<Val>, flow: &HashMap<Val, Vec<Src>>) -> HashSet<Val> {
+///
+/// A `lenient` phi keeps its place with unproved inputs as long as one input is proved: the
+/// register joins a table index with a number the code computed (a register the compiler
+/// reused), and only the descriptor reads the join.
+fn index_closure(
+    roots: &HashSet<Val>,
+    flow: &HashMap<Val, Vec<Src>>,
+    lenient: &HashSet<Val>,
+) -> HashSet<Val> {
     let mut users: HashMap<Val, Vec<Val>> = HashMap::default();
     for (&dst, srcs) in flow {
         for src in srcs {
@@ -404,10 +416,15 @@ fn index_closure(roots: &HashSet<Val>, flow: &HashMap<Val, Vec<Src>>) -> HashSet
         }
         // an undefined edge is a register no path before the join wrote (emitted as 0): no value
         // to prove
-        if !flow[&v]
-            .iter()
-            .all(|s| matches!(s, Src::Undef) || matches!(s, Src::Val(src) if indices.contains(src)))
-        {
+        let proved = |s: &Src| matches!(s, Src::Val(src) if indices.contains(src));
+        let kept = if lenient.contains(&v) {
+            flow[&v].iter().any(proved)
+        } else {
+            flow[&v]
+                .iter()
+                .all(|s| matches!(s, Src::Undef) || proved(s))
+        };
+        if !kept {
             indices.remove(&v);
             work.extend(users.get(&v).into_iter().flatten().copied());
         }
@@ -996,6 +1013,7 @@ pub(in crate::shader::spirv) fn analyze(
         origin: HashMap::default(),
         loaded: HashSet::default(),
         numeric_loads: HashSet::default(),
+        zero_edges: HashSet::default(),
         numeric_buffers: HashSet::default(),
         device_words: HashSet::default(),
         memory_addresses: false,
@@ -1160,8 +1178,75 @@ pub(in crate::shader::spirv) fn analyze(
     // loads it joins with go the same way, and the program's arithmetic and its use as a
     // built buffer then agree. Loop until no further load switches.
     let mut seeds = a.loaded.clone();
+    // A phi that joins an index with a computed number, in a register a waterfall loop reads,
+    // is an index when no number is read from it. The loop compares and samples with the
+    // register in every active lane, so the lanes of the computed input iterate on a value the
+    // program cannot depend on: the compiler reused the register, and only the lanes of the
+    // loaded input have a descriptor. Without a waterfall the computed value is a descriptor
+    // the code built, which has no table index.
+    let mut lenient: HashSet<Val> = HashSet::default();
+    {
+        let phis: HashSet<Val> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .filter(|p| !p.args.is_empty())
+            .map(|p| p.dst)
+            .collect();
+        let mut work: Vec<Val> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                i.instr.name() == "v_readfirstlane_b32"
+                    && lanes.get(&i.instr.at) == Some(&LaneUse::Waterfall)
+            })
+            .filter_map(|i| match i.srcs.first().and_then(|s| s.first()) {
+                Some(Src::Val(v)) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        let mut seen = HashSet::default();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if phis.contains(&v) {
+                lenient.insert(v);
+            }
+            for s in flow.get(&v).into_iter().flatten() {
+                if let Src::Val(u) = s {
+                    work.push(*u);
+                }
+            }
+        }
+    }
     let demand = loop {
-        a.loaded = index_closure(&seeds, &flow);
+        a.loaded = index_closure(&seeds, &flow, &lenient);
+        // The join of an index with a computed number is a descriptor word too: the number
+        // read after a further join with computed values is the computed one.
+        let mut words = image_words.clone();
+        loop {
+            let before = words.len();
+            for p in lenient.iter().filter(|p| a.loaded.contains(p)) {
+                if words.contains_key(p) {
+                    continue;
+                }
+                let masks: Vec<u32> = flow[p]
+                    .iter()
+                    .filter_map(|s| match s {
+                        Src::Val(v) => words.get(v).copied(),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(keep) = masks.into_iter().reduce(|x, y| x & y) {
+                    words.insert(*p, keep);
+                }
+            }
+            if words.len() == before {
+                break;
+            }
+        }
         let demand = numeric_demand(
             f,
             &a.loaded,
@@ -1169,10 +1254,16 @@ pub(in crate::shader::spirv) fn analyze(
             guards,
             cooperative,
             &slot_flow,
-            &image_words,
+            &words,
             &constants,
         );
         let mut grew = false;
+        let strict = index_closure(&seeds, &flow, &HashSet::default());
+        let read = |p: &Val| !strict.contains(p) && demand.get(p).copied().unwrap_or(0) != 0;
+        if lenient.iter().any(read) {
+            lenient.retain(|p| !read(p));
+            grew = true;
+        }
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {
                 if !a.table_loads.contains_key(&(b, k))
@@ -1210,6 +1301,20 @@ pub(in crate::shader::spirv) fn analyze(
             break demand;
         }
     };
+    let strict = index_closure(&seeds, &flow, &HashSet::default());
+    for blk in &f.blocks {
+        for p in blk
+            .phis
+            .iter()
+            .filter(|p| a.loaded.contains(&p.dst) && !strict.contains(&p.dst))
+        {
+            for (pred, s) in &p.args {
+                if !matches!(s, Src::Undef) && !matches!(s, Src::Val(v) if a.loaded.contains(v)) {
+                    a.zero_edges.insert((*pred, p.dst));
+                }
+            }
+        }
+    }
     // A table index may have several origins. Keep an exact table offset only when
     // all inputs agree; a cyclic or disagreeing origin can still use the run-time view.
     loop {
@@ -1390,6 +1495,12 @@ const FEEDBACK_HEADER: u64 = 16;
 impl<'a> Tr<'a> {
     fn res(&mut self) -> &mut Res {
         &mut self.st().res
+    }
+
+    /// Whether the input of phi `dst` from block `pred` is a computed number the descriptor
+    /// that joins it must not index with (`Analysis::zero_edges`).
+    pub(super) fn zero_phi_edge(&mut self, pred: usize, dst: Val) -> bool {
+        self.stage.is_some() && self.res().analysis.zero_edges.contains(&(pred, dst))
     }
 
     pub(super) fn t64(&mut self) -> u32 {
@@ -5292,7 +5403,7 @@ mod index_tests {
         .into_iter()
         .collect();
         assert_eq!(
-            index_closure(&roots, &flow),
+            index_closure(&roots, &flow, &HashSet::default()),
             [Val(0), Val(1), Val(2), Val(3), Val(7), Val(8), Val(9)]
                 .into_iter()
                 .collect()

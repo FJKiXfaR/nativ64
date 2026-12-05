@@ -1781,6 +1781,11 @@ impl Tr<'_> {
                     if self.code_phi(phi.reg, phi.dst, *s)? {
                         continue;
                     }
+                    if self.zero_phi_edge(b, phi.dst) {
+                        let zero = Opd::V(self.g.k(0));
+                        self.write(phi.reg, phi.dst, zero)?;
+                        continue;
+                    }
                     if matches!(s, Src::Const(_)) {
                         let o = self.read(*s)?;
                         self.write(phi.reg, phi.dst, o)?;

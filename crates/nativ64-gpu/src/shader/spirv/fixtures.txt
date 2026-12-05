@@ -2550,3 +2550,4 @@ f3ff89bf	s_cbranch_execnz -13
 2e04febe	[w64] s_mov_b64 exec, s[46:47]
 040088bf	[w64] s_cbranch_execz 4
 7e2efe88	[w64] s_or_b64 exec, exec, s[46:47]
+07150e06	v_add_f32 v7, v7, v10
