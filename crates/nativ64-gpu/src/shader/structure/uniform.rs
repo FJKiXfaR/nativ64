@@ -2225,6 +2225,26 @@ fn lane_use(
     {
         return Some(LaneUse::MaskDword);
     }
+    // a lane mask as data of a bitwise operation: the operation on the reassembled word
+    if matches!(n, "v_and_b32" | "v_or_b32" | "v_xor_b32")
+        && i.sdwa.is_none()
+        && i.mods == Default::default()
+        && inst.srcs.len() == 2
+        && inst.srcs.iter().all(|s| s.len() == 1)
+    {
+        let masked: Vec<Val> = (0..2)
+            .filter_map(|k| match src(k) {
+                Some(Src::Val(v)) if m.masks.contains(&v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        return match masked[..] {
+            [v] => {
+                mask_half(f, m, v, &mut HashSet::default()).map(|half| LaneUse::MaskWord { half })
+            }
+            _ => None,
+        };
+    }
     if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {
         if let Some(Src::Val(v)) = src(0) {
             if m.masks.contains(&v) {

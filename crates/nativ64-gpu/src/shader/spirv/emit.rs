@@ -1442,10 +1442,28 @@ impl Tr<'_> {
                 }
                 Some(LaneUse::WaveSkip) => continue,
                 Some(u @ (LaneUse::MaskFirst | LaneUse::MaskWord { .. })) => {
-                    let words = self.mask_words(i)?;
-                    let r = match u {
-                        LaneUse::MaskWord { half } => words[half as usize],
-                        _ => self.first_mask_bit(words),
+                    let bitwise = match i.instr.name() {
+                        "v_and_b32" => Some(IBin::And),
+                        "v_or_b32" => Some(IBin::Or),
+                        "v_xor_b32" => Some(IBin::Xor),
+                        _ => None,
+                    };
+                    let r = match (u, bitwise) {
+                        // the lane mask as data of a bitwise operation
+                        (LaneUse::MaskWord { half }, Some(op)) => {
+                            let at = usize::from(
+                                !matches!(i.srcs[0][0], Src::Val(v) if self.s.masks.is_mask(v)),
+                            );
+                            let word = self.mask_words_at(i, at, Some(half))?[half as usize];
+                            let other = self.read(i.srcs[1 - at][0])?;
+                            let other = self.bits_of(other);
+                            self.g.ibin(op, other, word)
+                        }
+                        (LaneUse::MaskWord { half }, None) => self.mask_words(i)?[half as usize],
+                        _ => {
+                            let words = self.mask_words(i)?;
+                            self.first_mask_bit(words)
+                        }
                     };
                     let (reg, val) = i.dsts[0];
                     let pred = self.exec_pred(b, k, i)?;

@@ -532,6 +532,11 @@ fn interp_wave(
                     } else {
                         host
                     };
+                    // the lane mask as data of a bitwise operation is operand 1 or 0
+                    let bitwise = matches!(i.instr.name(), "v_and_b32" | "v_or_b32" | "v_xor_b32");
+                    let opd = usize::from(
+                        bitwise && !matches!(i.srcs[0][0], Src::Val(v) if s.masks.is_mask(v)),
+                    );
                     let positions: Vec<usize> = sts
                         .iter()
                         .enumerate()
@@ -549,7 +554,7 @@ fn interp_wave(
                             let half = lane / 32;
                             let src = match u {
                                 LaneUse::MaskWord { half: wanted } if half == wanted as usize => {
-                                    i.srcs[0].first()
+                                    i.srcs[opd].first()
                                 }
                                 LaneUse::BallotCount if count_half.is_some() => {
                                     (count_half == Some(half as u8)).then(|| &i.srcs[0][0])
@@ -561,7 +566,7 @@ fn interp_wave(
                                 words[half] |= 1 << (lane % 32);
                             }
                         }
-                        for (half, src) in i.srcs[0].iter().enumerate() {
+                        for (half, src) in i.srcs[opd].iter().enumerate() {
                             if matches!(src, Src::Val(v) if s.masks.uniform.get(v) == Some(&None)) {
                                 let half = match u {
                                     LaneUse::MaskWord { half } => half as usize,
@@ -576,6 +581,15 @@ fn interp_wave(
                             }
                         }
                         results.push(match u {
+                            LaneUse::MaskWord { half } if bitwise => {
+                                let w = words[half as usize];
+                                let o = as_u32(rd(&sts[n].env, i.srcs[1 - opd][0])?);
+                                match i.instr.name() {
+                                    "v_and_b32" => w & o,
+                                    "v_or_b32" => w | o,
+                                    _ => w ^ o,
+                                }
+                            }
                             LaneUse::MaskWord { half } => words[half as usize],
                             LaneUse::BallotCount => words[0].count_ones() + words[1].count_ones(),
                             _ => {
@@ -4960,6 +4974,32 @@ fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
         ]),
         "v_mov_b32 (mask dword provenance is not proved)"
     );
+}
+
+#[test]
+fn a_lane_mask_as_data_of_a_bitwise_operation_is_the_ballot_word() {
+    // the bit of the lane named by a per-lane index, as the console's `1 << k & mask`
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "v_and_b32 v2, vcc_lo, v1",
+        "v_or_b32 v3, vcc_lo, v1",
+        "v_xor_b32 v4, vcc_lo, v1",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for host in [32, 64] {
+        for (l, out) in lock(&fun, &st, 32, host, |l| {
+            vec![(V0, l), (V1, 0x1234_5678 ^ l)]
+        })
+        .iter()
+        .enumerate()
+        {
+            let v1 = 0x1234_5678 ^ l as u32;
+            assert_eq!(get(out, Reg::V(2)), 0xffff_fff0 & v1);
+            assert_eq!(get(out, Reg::V(3)), 0xffff_fff0 | v1);
+            assert_eq!(get(out, Reg::V(4)), 0xffff_fff0 ^ v1);
+        }
+    }
 }
 
 #[test]
