@@ -1354,9 +1354,9 @@ fn pc_relative_address_construction_refusal_edges() {
         32,
     );
     assert!(module_of(&f).is_ok());
-    // A code/numeric phi and a loop-carried code recurrence cannot establish a proof.
-    for lines in [
-        vec![
+    // A number merged with an address leaves a value that is either: the read clamps.
+    let f = pc_func(
+        &[
             "[w64] s_cmp_eq_u32 s8, 0",
             "[w64] s_cbranch_scc0 3",
             "[w64] s_add_u32 s0, s0, 4",
@@ -1365,14 +1365,18 @@ fn pc_relative_address_construction_refusal_edges() {
             "[w64] s_mov_b32 s0, s8",
             "[w64] s_mov_b32 s1, 0",
         ],
-        vec![
-            mask,
-            add,
-            carry,
-            "[w64] s_cmp_eq_u32 s8, 0",
-            "[w64] s_cbranch_scc1 -4",
-        ],
-    ] {
+        &[load],
+        32,
+    );
+    assert!(module_of(&f).is_ok());
+    // A loop-carried code recurrence still cannot establish a proof.
+    for lines in [vec![
+        mask,
+        add,
+        carry,
+        "[w64] s_cmp_eq_u32 s8, 0",
+        "[w64] s_cbranch_scc1 -4",
+    ]] {
         let f = pc_func(&lines, &[load], 32);
         let e = module_of(&f).unwrap_err();
         assert!(e.to_string().contains("PC-relative phi"), "{e}");

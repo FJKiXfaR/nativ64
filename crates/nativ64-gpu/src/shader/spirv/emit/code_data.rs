@@ -1324,9 +1324,16 @@ impl CodeValues {
             ValDef::Phi { block, index } => {
                 let mut merged = None;
                 for (_, a) in &f.blocks[block].phis[index].args {
-                    let k = self.prove(f, *a, depth + 1)?;
+                    // A number merged with an address leaves a value that is either of the
+                    // two; the read then clamps. Only a tainted incoming value must prove.
+                    let k = if self.has(*a) {
+                        self.prove(f, *a, depth + 1)?
+                    } else {
+                        CodeKind::Any
+                    };
                     merged = Some(match (merged, k) {
                         (None, k) => k,
+                        (Some(CodeKind::Any), _) | (_, CodeKind::Any) => CodeKind::Any,
                         (Some(CodeKind::Low(a, b)), CodeKind::Low(c, d)) => {
                             CodeKind::Low(a.min(c), b.max(d))
                         }
