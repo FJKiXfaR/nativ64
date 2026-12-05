@@ -3294,6 +3294,20 @@ impl<'a> Tr<'a> {
 
     fn flat(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let name = c.inst.instr.name();
+        // the 32-bit read-modify-write atomics, as `buffer_atomic_*` emits them
+        let atomic = match name {
+            "global_atomic_add" => Some(Op::AtomicIAdd),
+            "global_atomic_sub" => Some(Op::AtomicISub),
+            "global_atomic_smin" => Some(Op::AtomicSMin),
+            "global_atomic_umin" => Some(Op::AtomicUMin),
+            "global_atomic_smax" => Some(Op::AtomicSMax),
+            "global_atomic_umax" => Some(Op::AtomicUMax),
+            "global_atomic_and" => Some(Op::AtomicAnd),
+            "global_atomic_or" => Some(Op::AtomicOr),
+            "global_atomic_xor" => Some(Op::AtomicXor),
+            "global_atomic_swap" => Some(Op::AtomicExchange),
+            _ => None,
+        };
         let (load, n): (bool, usize) = match name {
             "global_load_dword" => (true, 1),
             "global_load_dwordx2" => (true, 2),
@@ -3303,6 +3317,7 @@ impl<'a> Tr<'a> {
             "global_store_dwordx2" => (false, 2),
             "global_store_dwordx3" => (false, 3),
             "global_store_dwordx4" => (false, 4),
+            _ if atomic.is_some() => (false, 1),
             _ => return Ok(None),
         };
         // srcs: [FlatAddr (1 or 2 dwords)] then, for a store, Vdata (n), then FlatSaddr (1 or 2).
@@ -3339,6 +3354,32 @@ impl<'a> Tr<'a> {
         base = self.add_k64(base, u64::from(c.inst.instr.mem.offset as u32));
         let tb = self.g.t_bool();
         let zero64 = self.k64(0);
+        if let Some(op) = atomic {
+            let Some(&data) = c.srcs.get(1).and_then(|d| d.first()) else {
+                return bad("a flat atomic without data");
+            };
+            let data = self.bits_of(data);
+            let dev = self.window_lookup(base)?;
+            // an address no window holds is not the title's memory: the atomic is dropped and
+            // the old value it would have read is 0
+            let valid = self.g.op(Op::INotEqual, tb, &[dev, zero64]);
+            let tu = self.g.t_u32();
+            let tmp = self.tmp_var();
+            let zero = self.g.k(0);
+            self.g.store(tmp, zero);
+            let ok = self.and(valid, c.active);
+            self.guarded(Some(ok), |t| {
+                let old = t.bda_atomic_u32(op, dev, data);
+                t.g.store(tmp, old);
+                Ok(())
+            })?;
+            let mut out = Vec::new();
+            if !c.inst.dsts.is_empty() {
+                let old = self.g.load(tu, tmp);
+                out.push(self.lane_result(c, 0, old));
+            }
+            return Ok(Some(out));
+        }
         if load {
             let mut out = Vec::new();
             for j in 0..n {

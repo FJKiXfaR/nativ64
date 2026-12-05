@@ -101,6 +101,21 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
             (!uniform).then_some("a vote on a mask")
         }
         LaneUse::WaveOut { op, scan, leaf } => {
+            if std::env::var_os("NATIV64_DEBUG_WAVE").is_some() {
+                eprintln!(
+                    "WAVEOUT at {:#x}: op {op:?} scan {scan:?} leaf {:?} dom {:?} whole {}",
+                    inst.instr.at,
+                    leaf,
+                    m.uniform_vals.get(leaf.0 as usize),
+                    m.uniform_vals
+                        .get(leaf.0 as usize)
+                        .is_some_and(|d| match d {
+                            Some(Dom::Full) => true,
+                            Some(Dom::Exec(e)) => whole_exec(f, *e),
+                            None => false,
+                        })
+                );
+            }
             // a minimum, maximum, and, or of one value every lane holds is that value on any
             // number of lanes (an exclusive scan is not: its first lane gets the identity)
             let same = op.idempotent()
