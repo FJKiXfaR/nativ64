@@ -2634,3 +2634,5 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 07800782	s_addc_u32 s7, s7, 0
 030400f4000000fa	s_load_dword s16, s[6:7], null
 06ff068000010000	s_add_u32 s6, s6, 0x100
+0003067e	v_mov_b32_e32 v3, v0
+0003047e	v_mov_b32_e32 v2, v0

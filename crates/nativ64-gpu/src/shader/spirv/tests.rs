@@ -13804,6 +13804,25 @@ fn a_register_the_next_section_overwrites_in_every_lane_is_not_a_result() {
     assert!(out.iter().skip(4).all(|o| get(o, Reg::V(4)) == total));
 }
 
+#[test]
+fn a_section_temporary_kept_as_old_value_by_a_partial_exec_write_is_not_a_result() {
+    // the allocator reuses v2 after the section: the write under the narrowed EXEC names the
+    // section's v2 as the old value of the lanes it skips, which nothing reads as data
+    let mut lines = SUM_SECTION.to_vec();
+    lines.extend([
+        "v_mov_b32_e32 v4, s6",
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s5, vcc_lo",
+        "s_cbranch_execz 1",
+        "v_mov_b32_e32 v2, v0",
+        "s_mov_b32 exec_lo, s5",
+        "v_mov_b32_e32 v3, v0",
+    ]);
+    // the branch makes the old v1 a phi at the join; the lock-step interpreter has no
+    // divergent branches, so the section is checked to translate and validate
+    let (fun, _) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+}
 /// A wave32 bitwise or the way a compiler lowers it: zero the inactive lanes, or the quads,
 /// the half rows and the rows by DPP, the two rows by `v_permlanex16`; the result is read at
 /// lane 31 once EXEC is back.
