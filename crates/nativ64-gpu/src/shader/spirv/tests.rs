@@ -1544,8 +1544,19 @@ fn pc_relative_two_add_loops_with_equality_exits_read_their_table() {
     let f = pc_func(&pc_two_add_loop(zero, eq, back), &[], 4);
     let p = translate(&f, &structure(&f).unwrap()).unwrap();
     validate(&p.words);
-    // words 0x80000000 | k for k in 0..4
-    let want = [((Reg::S(4), false), 0x80000006)].into();
+    // words 0x80000000 | k for k in 0..4: the four high bits cancel in the sum (4 * 2^31
+    // wraps to 0), so the last word read, left in s5, shows the table's high bit came through
+    let want: Out = [
+        ((Reg::S(4), false), 0x00000006),
+        ((Reg::S(5), false), 0x80000003),
+    ]
+    .into();
+    // `on_gpu` skips a wanted register the module does not output
+    assert!(
+        want.keys().all(|k| p.outputs.contains(k)),
+        "{:?}",
+        p.outputs
+    );
     on_gpu(&runner(&p), &p, &[], &[], &want);
     // the same exit written as a `!=` loop back
     let f = pc_func(
