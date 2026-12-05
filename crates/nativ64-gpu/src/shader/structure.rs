@@ -31,6 +31,8 @@ pub use dependence::{
     console_exchanges, promote_uniform_first_lanes, wave_dependence, wave_exchanges,
     wave_votes_only, workgroup_flow, WaveDependence,
 };
+pub(crate) use dependence::identity_filled;
+pub(crate) use dependence::wave_exchanges_within;
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
 pub use uniform::{mask_bitwise, mask_count_half, Dom, ExecClass, LaneUse};

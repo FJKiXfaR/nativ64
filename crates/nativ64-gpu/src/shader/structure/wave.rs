@@ -60,7 +60,7 @@ impl WaveOp {
 
     /// The operand that changes nothing, and what a lane the DPP reads out of range gives
     /// with `bound_ctrl` (0).
-    fn identity(self) -> u32 {
+    pub(super) fn identity(self) -> u32 {
         match self {
             Self::IAdd | Self::FAdd | Self::UMax | Self::Or | Self::Xor => 0,
             Self::UMin | Self::And => u32::MAX,

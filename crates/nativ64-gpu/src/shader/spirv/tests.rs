@@ -12942,7 +12942,26 @@ pub(crate) mod stage {
             // A multi-wave store cannot use the read-only cooperative scheduler.
             assert!(count_op(&t.words, OP_CONTROL_BARRIER) >= 2);
         }
-        for lanes in [32, 48, 96] {
+        // One console wave with 32 invocations: the upper half has no work, and the identity
+        // the program filled it with leaves the sum over the low 32 lanes unchanged, so the
+        // subgroup reduction is the answer and no exchange is needed.
+        let p = cs_blob(&reduction, &CsSpec::new(4 << 1, [32, 1, 1]));
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        validate(&t.words);
+        let (fun, st) = wave_ok(&reduction);
+        let host = lock(&fun, &st, 32, 32, |l| vec![(Reg::V(0), l + 1)]);
+        let console = lock(&fun, &st, 64, 64, |l| {
+            vec![(Reg::V(0), if l < 32 { l + 1 } else { 0 })]
+        });
+        for l in 0..32 {
+            assert_eq!(
+                get(&host[l as usize], Reg::V(3)),
+                get(&console[l as usize], Reg::V(3)),
+                "lane {l}"
+            );
+        }
+        // A workgroup that spills into a second console wave does have work there.
+        for lanes in [48, 96] {
             let p = cs_blob(&reduction, &CsSpec::new(4 << 1, [lanes, 1, 1]));
             assert!(matches!(io::translate_stage(&p, &[], None, 32),
                 Err(io::StageError::Spirv(SpirvError::Unsupported(u)))

@@ -3582,12 +3582,16 @@ does run writes real registers, so a compiler that fills the lanes outside the e
 the operation's identity (the `v_cndmask` after `s_or_saveexec ..., -1`) makes those lanes
 contribute nothing to a sum.
 
-That is enough to accept the reduction when the workgroup launches 32 invocations or fewer:
-the console wave's upper half is then not work the title ever wanted. It is not enough in
-general, and the difference is measurable. Accepting any identity-filled reduction as a
-subgroup reduce was tried and the suite refused it in seven places, among them
-`a_whole_wave_reduction_refuses_a_host_subgroup_that_is_not_the_wave`: with a workgroup of 64
-or more, the console wave's other half is real work, the host's subgroup covers half of it, and
-one subgroup reduce is then the wrong answer. The rule has to be gated on the workgroup size,
-which neither `refuse_wave` nor `dependences` is given today; threading it in, and having the
-section translation agree, is the work the 32-invocation serials wait on.
+Accepting any identity-filled reduction as a subgroup reduce is not enough, and the suite says
+so: with a workgroup of 64 or more the console wave's other half is real work, the host's
+subgroup covers half of it, and one subgroup reduce is then the wrong answer. Tried without a
+gate, it was refused in seven places, among them
+`a_whole_wave_reduction_refuses_a_host_subgroup_that_is_not_the_wave`.
+
+The gate is the workgroup: a launch of 32 invocations or fewer fills one console wave and
+leaves the other half without work. `refuse_stage_wave` drops the exchange for a
+`WaveOut` reduce whose lanes outside the mask hold the operation's identity when the stage's
+own group is that small, and group 48 and 96 keep their refusal, which
+`crosslane_counts_and_reductions_allow_converged_multiwave_stores` now pins together with the
+agreement it buys: the host run at 32 lanes and the console run at 64 lanes, the upper half
+given the identity, produce the same `v3` in every lane.

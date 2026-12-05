@@ -1009,6 +1009,19 @@ pub fn refuse_wave(
     subgroup_size: u32,
     host_composed: bool,
 ) -> Result<HashSet<usize>, SpirvError> {
+    refuse_wave_within(func, st, subgroup_size, host_composed, false)
+}
+
+/// As `refuse_wave`, for a workgroup that fits in one console wave: a reduction whose lanes
+/// outside the mask hold the identity needs no exchange, because the wave's other half has no
+/// work in it.
+pub fn refuse_wave_within(
+    func: &ir::Func,
+    st: &structure::Structured,
+    subgroup_size: u32,
+    host_composed: bool,
+    one_wave: bool,
+) -> Result<HashSet<usize>, SpirvError> {
     if subgroup_size < 16
         && st
             .masks
@@ -1066,7 +1079,7 @@ pub fn refuse_wave(
         return Ok(console);
     }
     let d = if halves {
-        match structure::wave_exchanges(func, st) {
+        match structure::wave_exchanges_within(func, st, one_wave) {
             Ok(mut at) => {
                 at.extend(console);
                 return Ok(at);
@@ -1133,7 +1146,32 @@ pub fn refuse_stage_wave(
                 .into(),
         }));
     }
-    let exchange = refuse_wave(func, st, subgroup_size, host_composes_waves(rec))?;
+    // A workgroup that fits in one console wave leaves the wave's other half without work:
+    // the lanes outside the exec mask hold the identity the program filled them with, so the
+    // reduction over the mask is the subgroup reduction over the active invocations and needs
+    // no exchange. A larger workgroup has real work in that half and keeps its exchange.
+    let one_wave = match &rec.data {
+        StageData::Compute(c) => c.group.iter().product::<u32>() <= 32,
+        StageData::Mesh(m) => u32::from(m.group_lanes) <= 32,
+        _ => false,
+    };
+    let mut exchange = refuse_wave_within(
+        func,
+        st,
+        subgroup_size,
+        host_composes_waves(rec),
+        one_wave,
+    )?;
+    if one_wave {
+        exchange.retain(|at| {
+            !matches!(
+                st.masks.lanes.get(at),
+                Some(structure::LaneUse::WaveOut { op, scan, leaf })
+                    if *scan != structure::Scan::Exclusive
+                        && structure::identity_filled(func, *leaf, *op)
+            )
+        });
+    }
     if partial {
         if let Some(at) = exchange
             .iter()

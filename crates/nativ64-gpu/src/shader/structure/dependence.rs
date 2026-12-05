@@ -140,6 +140,26 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
     }
 }
 
+/// The instruction that defines `v` fills every lane outside its mask with `op`'s identity,
+/// and the mask is an EXEC the program itself holds full: the lanes it leaves out contribute
+/// nothing to the combination, so the combination over the lanes it names is the whole answer.
+pub(crate) fn identity_filled(f: &Func, v: Val, op: WaveOp) -> bool {
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let i = &f.blocks[block].insts[index];
+    if !i.instr.name().starts_with("v_cndmask_b32") {
+        return false;
+    }
+    let (Some(ident), Some(mask)) = (
+        i.srcs.first().and_then(|d| d.first()),
+        i.srcs.get(2).and_then(|d| d.first()),
+    ) else {
+        return false;
+    };
+    matches!((ident, mask), (Src::Const(c), Src::Val(e)) if *c == op.identity() && whole_exec(f, *e))
+}
+
 /// The EXEC values (and their scalar copies) that hold every lane of the wave: the entry
 /// EXEC, a restore or move of one, the saved copy of one, an `s_or_saveexec ..., -1`, a phi of
 /// them. Under such an EXEC a vector instruction writes every lane, so the old values of its
@@ -605,6 +625,7 @@ fn dependences<'a>(
     f: &'a Func,
     s: &'a Structured,
     flow: Option<&'a [bool]>,
+    one_wave: bool,
 ) -> impl Iterator<Item = (WaveDependence, bool)> + 'a {
     let m = &s.masks;
     f.blocks.iter().enumerate().flat_map(move |(b, blk)| {
@@ -614,6 +635,16 @@ fn dependences<'a>(
             let Some(&u) = m.lanes.get(&at) else {
                 continue;
             };
+            // A workgroup inside one console wave leaves the wave's other half without work,
+            // and the program itself filled those lanes with the operation's identity, so a
+            // reduction over the active lanes is the answer there.
+            if one_wave {
+                if let LaneUse::WaveOut { op, scan, leaf } = u {
+                    if scan != Scan::Exclusive && identity_filled(f, leaf, op) {
+                        continue;
+                    }
+                }
+            }
             if let Some(what) = needs_the_wave(f, m, inst, u) {
                 let exchangeable = matches!(
                     u,
@@ -655,13 +686,13 @@ fn dependences<'a>(
 
 /// The first operation of `f` that needs the whole wave in one subgroup, in block order.
 pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
-    dependences(f, s, None).next().map(|(d, _)| d)
+    dependences(f, s, None, false).next().map(|(d, _)| d)
 }
 
 /// True when every operation of `f` that needs the whole wave in one subgroup is a wave-wide
 /// branch (the vote of the console wave can then be taken on its own lanes of a wider subgroup).
 pub fn wave_votes_only(f: &Func, s: &Structured) -> bool {
-    dependences(f, s, None).all(|(d, _)| d.what == "a wave-wide branch")
+    dependences(f, s, None, false).all(|(d, _)| d.what == "a wave-wide branch")
 }
 
 /// Numeric mask words/indices and non-quad DS addressing use console lane order.
@@ -705,11 +736,21 @@ pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, Wav
 /// The byte offsets of the wave-dependent operations of `f` when the two halves of its waves
 /// can exchange all of them; otherwise the first one they cannot.
 pub fn wave_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
+    wave_exchanges_within(f, s, false)
+}
+
+/// As `wave_exchanges`, for a workgroup the stage states fits in one console wave: a reduction
+/// whose lanes outside the mask hold the identity needs no exchange there.
+pub fn wave_exchanges_within(
+    f: &Func,
+    s: &Structured,
+    one_wave: bool,
+) -> Result<HashSet<usize>, WaveDependence> {
     if wave_dependence(f, s).is_none() {
         return Ok(HashSet::default());
     }
     let flow = workgroup_flow(f, s);
-    dependences(f, s, Some(&flow))
+    dependences(f, s, Some(&flow), one_wave)
         .map(|(mut d, exchange)| {
             if exchange {
                 Ok(d.at)
