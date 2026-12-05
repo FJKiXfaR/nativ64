@@ -2568,3 +2568,11 @@ f7ff84bf	[w64] s_cbranch_scc0 -9
 001030e002060280	[w64] buffer_load_dword v6, v2, s[8:11], 0 offen
 f6ff84bf	[w64] s_cbranch_scc0 -10
 8004227d	[w64] v_cmpx_lt_i32 0, v2
+# A table of nine-dword records selected by a byte field.
+08ff869318000600	[w64] s_bfe_u32 s6, s8, 0x60018
+03000bd506120102	[w64] v_mul_u32_u24 v3, s6, 9
+020048d508301902	[w64] v_bfe_u32 v2, s8, 24, 6
+89040616	[w64] v_mul_u32_u24 v3, 9, v2
+020048d508302500	[w64] v_bfe_u32 v2, s8, 24, s9
+03000bd508120102	[w64] v_mul_u32_u24 v3, s8, 9
+82060634	[w64] v_lshlrev_b32 v3, 2, v3

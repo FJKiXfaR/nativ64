@@ -1874,6 +1874,56 @@ fn pc_relative_global_loads_overwrite_the_address_with_whole_mix_and_buffer_resu
     assert!(module_of(&f).is_err());
 }
 
+#[test]
+fn pc_relative_global_loads_bound_a_byte_field_record_index() {
+    let tail = [
+        "[w64] v_lshlrev_b32 v3, 2, v3",
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+    ];
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    // a six-bit field times nine dwords: records 0..=63, the last at dword 567
+    for head in [
+        [
+            "[w64] s_bfe_u32 s6, s8, 0x60018",
+            "[w64] v_mul_u32_u24 v3, s6, 9",
+        ],
+        [
+            "[w64] v_bfe_u32 v2, s8, 24, 6",
+            "[w64] v_mul_u32_u24 v3, 9, v2",
+        ],
+    ] {
+        let lines = [&head[..], &tail[..]].concat();
+        let f = pc_func(&lines, &[load], 568);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        let run = runner(&p);
+        for (s8, word) in [(0, 0), (0x02ff_ffff, 18), (0xffff_ffff, 567)] {
+            on_gpu(
+                &run,
+                &p,
+                &[],
+                &[(Reg::S(8), s8)],
+                &[((Reg::V(7), false), 0x8000_0000 | word)].into(),
+            );
+        }
+        assert!(module_of(&pc_func(&lines, &[load], 567)).is_err());
+    }
+    // an unknown field width, and a 24-bit factor of an unknown value
+    for head in [
+        &[
+            "[w64] v_bfe_u32 v2, s8, 24, s9",
+            "[w64] v_mul_u32_u24 v3, 9, v2",
+        ][..],
+        &["[w64] v_mul_u32_u24 v3, s8, 9"][..],
+    ] {
+        let lines = [head, &tail[..]].concat();
+        let e = module_of(&pc_func(&lines, &[load], 568)).expect_err("unbounded index");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+}
+
 /// An index masked by an unknown SGPR but cut to a byte (or word) by the SDWA select of the
 /// shift that scales it.
 const PC_SDWA_INDEX: [&str; 7] = [

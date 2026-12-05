@@ -1312,8 +1312,10 @@ one computed value) to a `Source`:
 
 **PC-relative constants.** Literal-offset `s_load_dword*` already fold in the IR.
 The emitter also proves inclusive unsigned bounds for scalar offsets from constants,
-copies, unions of phi ranges, constant masks, non-overflowing left shifts/adds and logical
-right shifts. It accepts these additional address constructions:
+copies, unions of phi ranges, constant masks, non-overflowing left shifts/adds, logical
+right shifts and unsigned bit fields of constant width (`s_bfe_u32`, `v_bfe_u32`). A
+per-lane offset may also scale such a value with `v_mul_u32_u24` by a constant, when the
+product of the 24-bit factors cannot wrap. It accepts these additional address constructions:
 
 | Construction after `s_getpc_b64` | Required proof |
 |---|---|

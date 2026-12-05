@@ -70,6 +70,11 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
                 return bounds(f, a, depth + 1);
             }
             let b = *i.srcs.get(1)?.first()?;
+            // a field of constant position: bits [22:16] are its width
+            if i.instr.name() == "s_bfe_u32" {
+                let Src::Const(k) = b else { return None };
+                return field((k >> 16) & 0x7f);
+            }
             if i.instr.name() == "s_and_b32" {
                 return match (a, b) {
                     (Src::Const(k), _) | (_, Src::Const(k)) => Some((0, k)),
@@ -91,6 +96,11 @@ pub(super) fn bounds(f: &Func, s: Src, depth: u32) -> Option<(u32, u32)> {
             }
         }
     }
+}
+
+/// The values of an unsigned field of `width` bits, under the full register's width.
+fn field(width: u32) -> Option<(u32, u32)> {
+    (width < 32).then(|| (0, (1u32 << width) - 1))
 }
 
 /// The bounds of a loop counter, when `v` is a phi on a cycle (`None` when it is on none).
@@ -937,6 +947,27 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
                 return None;
             }
             return Some(((a << k).checked_add(c)?, (b << k).checked_add(d)?));
+        }
+        // the width is the low five bits of the third operand
+        "v_bfe_u32" if dst == 0 => {
+            let Src::Const(width) = src(2, 0)? else {
+                return None;
+            };
+            return field(width & 31);
+        }
+        // the low 32 bits of the product of both operands' low 24 bits, when it cannot wrap
+        "v_mul_u32_u24" if dst == 0 => {
+            let (value, k) = match (src(0, 0)?, src(1, 0)?) {
+                (v, Src::Const(k)) | (Src::Const(k), v) => (v, k & 0xff_ffff),
+                _ => return None,
+            };
+            let (lo, hi) = sub(value)?;
+            let (lo, hi) = if hi > 0xff_ffff {
+                (0, 0xff_ffff)
+            } else {
+                (lo, hi)
+            };
+            return Some((lo.checked_mul(k)?, hi.checked_mul(k)?));
         }
         "v_cndmask_b32" if dst == 0 => {
             let (a, b) = sub(src(0, 0)?)?;
