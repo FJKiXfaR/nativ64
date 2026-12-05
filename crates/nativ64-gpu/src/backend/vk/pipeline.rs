@@ -165,11 +165,18 @@ pub fn queued() -> (usize, usize) {
 /// The threads that make the pipelines, the smallest module first: a 2M-word one takes RADV
 /// over ten minutes, and the many of a few hundred thousand words queued behind it would
 /// have their draws skipped all that time.
+/// A test-only gate that holds a taken job's compile at its start until released.
+#[cfg(test)]
+type CompileGate = Arc<(Mutex<bool>, Condvar)>;
+
 struct Worker {
     queue: Arc<Queue>,
     done: Receiver<Done>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// Test-only: when armed, the next taken job's compile waits here until released.
+    #[cfg(test)]
+    gate: Arc<Mutex<Option<CompileGate>>>,
 }
 
 impl Worker {
@@ -180,9 +187,13 @@ impl Worker {
         });
         let (sent, done) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let gate: Arc<Mutex<Option<CompileGate>>> = Arc::new(Mutex::new(None));
         let mut threads = Vec::new();
         for n in 0..count.max(1) {
             let (queue, sent, halt) = (queue.clone(), sent.clone(), stop.clone());
+            #[cfg(test)]
+            let gate = gate.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("nativ64-compile-{n}"))
                 .stack_size(16 << 20)
@@ -216,6 +227,18 @@ impl Worker {
                         // the owner left while this thread waited for the budget
                         if halt.load(Ordering::Acquire) {
                             return;
+                        }
+                        // test-only: hold the compile until the test releases the gate
+                        #[cfg(test)]
+                        {
+                            let held = gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if let Some(g) = held {
+                                let mut released = g.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while !*released {
+                                    released =
+                                        g.1.wait(released).unwrap_or_else(|e| e.into_inner());
+                                }
+                            }
                         }
                         let t0 = Instant::now();
                         let rss = resident_kib();
@@ -256,6 +279,8 @@ impl Worker {
             done,
             stop,
             threads,
+            #[cfg(test)]
+            gate,
         })
     }
 
@@ -2715,21 +2740,23 @@ mod tests {
         let _changes = gpu_changes_lock();
         let Some(gpu) = gpu_or_skip() else { return };
         let layout = test_layout(&gpu);
-        // OpNop padding: a module the driver takes a while to compile
-        let mut words = WRITER.to_vec();
-        words.resize(words.len() + (1 << 22), 0x0001_0000);
         let key: Key = (0xC0C0, false, Vec::new(), 0);
         let mut w = Worker::spawn(1).expect("a compile thread");
-        enqueue(&w, compute_job(&gpu, layout, key, words));
+        // hold the compile at its start until the halt has landed, whatever the load
+        let gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        *w.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        enqueue(&w, compute_job(&gpu, layout, key, WRITER.to_vec()));
         until_taken(&w);
-        // the 4 MiB module cannot be compiled this fast: the halt lands mid-compile
-        std::thread::sleep(Duration::from_millis(20));
         let before = TEST_DESTROYS.load(Ordering::Relaxed);
         w.stop.store(true, Ordering::Release);
         // like `Pipelines::drop`: close the queue and wake the worker so it sees the halt
         // even if it already went back to sleep after its compile
         w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         w.queue.wake.notify_all();
+        // the halt is set: let the compile run, it will finish after the halt
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
         let t0 = Instant::now();
         while !w.threads.iter().all(|t| t.is_finished()) {
             assert!(
