@@ -6614,6 +6614,81 @@ pub(crate) mod stage {
         }
     }
 
+    /// The VS half of [`half_pair`], with the export's `compr` bit set in the code: the
+    /// code itself proves the export packed fp16.
+    fn half_pair_compr_vs() -> ParsedShader {
+        let mut code = prog(&[
+            "s_swappc_b64 s[4:5], s[4:5]",
+            "exp param0, v4, v5, v4, v5 done",
+        ]);
+        code[24 + 4 + 1] |= 0x04; // compr bit (d0 bit 10) of the exp instruction
+        blob(
+            true,
+            &code,
+            sig(&[("POSITION", 0, 0, 1, 0xf)]),
+            sigs(),
+            |p, e| {
+                p[e + 0x24..e + 0x29].copy_from_slice(&[1, 1, 3, 4, 1]);
+                p[e + 0xc8..e + 0xce].copy_from_slice(&[6, 1, 0, 1, 0, 3]);
+                put32(p, e + 0x188, 1);
+            },
+        )
+    }
+
+    /// The PS half of the shared-signature-row case: two semantics share register 1, so
+    /// attr 0's row has no unambiguous half signature element.
+    fn shared_row_ps() -> ParsedShader {
+        blob(
+            false,
+            &prog(&[
+                "s_mov_b32 m0, s10",
+                "v_interp_p1ll_f16 v3, v0, attr0.x",
+                "v_interp_p2_f16 v3, v1, attr0.x, v3",
+                "exp mrt0, v3, v3, v3, v3 done",
+            ]),
+            sig(&[
+                ("SV_Position", 0, 1, 0, 0xf),
+                ("TEXCOORD", 0, 0, 1, 0xf),
+                ("COLOR", 0, 0, 1, 0xf),
+                ("COLOR", 0, 0, 2, 0xf),
+                ("NORMAL", 0, 0, 3, 0xf),
+                ("FOG", 0, 0, 4, 0xf),
+            ]),
+            sig(&[("SV_Target", 0, 64, 0, 0xf)]),
+            |p, e| {
+                let rows = [(1u8, 0u8, 8u8), (2, 1, 1), (4, 2, 0)];
+                for (k, (row, attr, flags)) in rows.into_iter().enumerate() {
+                    p[e + 0x24 + 8 * k..e + 0x24 + 8 * k + 8]
+                        .copy_from_slice(&[6, row, 0xf, attr, 0, 0, 1, flags]);
+                }
+                put32(p, e + 0x124, 3);
+                put32(p, e + 0x134, 2);
+                put32(p, e + 0x14c, u32::MAX); // no export patch: the code is as written
+                p[e + 0x24 + 5] = 2; // upper semantic COLOR0
+            },
+        )
+    }
+
+    #[test]
+    fn half_input_with_a_shared_signature_row_links_only_a_compr_export() {
+        let vs = half_pair_compr_vs();
+        let ps = shared_row_ps();
+        let link = io::link(&vs, &ps);
+        assert!(link.refusal.is_none(), "{:?}", link.refusal);
+        assert!(matches!(
+            link.halves[&0],
+            io::HalfInput::Interpolated { high: None }
+        ));
+    }
+
+    #[test]
+    fn half_input_with_a_shared_signature_row_refuses_a_32bit_export() {
+        let (vs, _) = half_pair(false, false, false, false);
+        let ps = shared_row_ps();
+        let link = io::link(&vs, &ps);
+        assert!(link.refusal.is_some(), "a 32-bit export must not link");
+    }
+
     #[test]
     fn flat_half_mov_preserves_the_exported_dword() {
         let (vs, _) = half_pair(true, true, false, false);

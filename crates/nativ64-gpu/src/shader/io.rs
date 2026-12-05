@@ -425,6 +425,26 @@ fn ps_semantics(inputs: &[PsInput], sig: Option<&Signature>) -> Vec<(u8, Option<
         .collect()
 }
 
+/// The parameters whose export the program's code proves packed fp16: an `exp paramN ... compr`.
+/// The signature alone cannot prove it when a side has no unambiguous half row, and a 32-bit
+/// export read as fp16 is silent garbage. `None` when the code cannot be decoded: no proof.
+fn packed_export_params(p: &ParsedShader, rec: &Record) -> Option<BTreeSet<u8>> {
+    let code = stage_code(p, rec);
+    let mut params = BTreeSet::new();
+    let mut at = gfx10::ENTRY;
+    while at + 4 <= code.len() {
+        let i = gfx10::decode_wave(&code, at, rec.wave32()).ok()?;
+        if i.enc == gfx10::Enc::Exp && i.exp.compr && (32..=63).contains(&i.exp.target) {
+            params.insert(i.exp.target - 32);
+        }
+        if i.len == 0 {
+            break;
+        }
+        at += i.len;
+    }
+    Some(params)
+}
+
 /// The signature row whose halves ride in the upper half of each packed fp16 export, by the
 /// export's own row. Export records do not name it (their second row repeats the first):
 /// the compiler gives each packed export, in row order, the next generic signature row that
@@ -474,6 +494,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
     };
     let outs = vs_params(outputs, vs.output_signature.as_ref());
     let uppers = packed_uppers(outputs, vs.output_signature.as_ref());
+    let mut packed: Option<BTreeSet<u8>> = None;
     let mut l = Link::default();
     for (attr, sem) in ps_semantics(&p.inputs, ps.input_signature.as_ref()) {
         let hit = sem.as_ref().and_then(|s| {
@@ -517,18 +538,26 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         let o = matches[0];
         let lower_in = half_element(ps.input_signature.as_ref(), i.row);
         let lower_out = half_element(vs.output_signature.as_ref(), o.row);
-        let agrees = |input: Option<&SigElement>, output: Option<&SigElement>| {
-            matches!((input, output), (Some(a), Some(b))
-                if semantic(a) == semantic(b) && b.mask & a.mask == a.mask)
+        // The export link is the unique record-level match above. Strict half rows
+        // corroborate it when both signatures name one; when a side has no unambiguous
+        // half row (a shared signature row, a missing signature), the vertex code must
+        // prove the export packed fp16 (`exp ... compr`), or the pixel input could read
+        // 32-bit floats as halves.
+        let corroborated = match (lower_in, lower_out) {
+            (Some(a), Some(b)) => semantic(a) == semantic(b) && b.mask & a.mask == a.mask,
+            _ => packed
+                .get_or_insert_with(|| {
+                    vs.record()
+                        .and_then(|r| packed_export_params(vs, r))
+                        .unwrap_or_default()
+                })
+                .contains(&o.param),
         };
+        let in_sem = element(ps.input_signature.as_ref(), i.row, i.mask).map(semantic);
         if i.usage != 6
             || i.flags & !0x1b != 0
-            || !agrees(lower_in, lower_out)
-            || outs
-                .iter()
-                .filter(|(_, sem)| *sem == lower_in.map(semantic))
-                .count()
-                != 1
+            || !corroborated
+            || outs.iter().filter(|(_, sem)| *sem == in_sem).count() != 1
         {
             refuse(
                 &mut l,
@@ -544,6 +573,10 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
             let upper_out = uppers
                 .get(&o.row)
                 .and_then(|&r| half_element(vs.output_signature.as_ref(), r));
+            let agrees = |input: Option<&SigElement>, output: Option<&SigElement>| {
+                matches!((input, output), (Some(a), Some(b))
+                    if semantic(a) == semantic(b) && b.mask & a.mask == a.mask)
+            };
             if !agrees(upper_in, upper_out) || upper_in.map(semantic) == lower_in.map(semantic) {
                 refuse(
                     &mut l,
