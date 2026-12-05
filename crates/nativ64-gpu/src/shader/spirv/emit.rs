@@ -1722,7 +1722,7 @@ impl Tr<'_> {
                 // or lanes the code value's own write left out too: they hold the value before
                 // it, as the register does there (a code value never writes the register)
                 let s = if self.code_values.has(a.1) {
-                    code_data::old_source(self.f, i, a)
+                    self.code_values.old_read(self.f, i, a)
                 } else {
                     a.1
                 };

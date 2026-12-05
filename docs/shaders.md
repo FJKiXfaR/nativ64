@@ -1367,6 +1367,14 @@ or a vector ALU operation without 16-bit halves, accumulators, lane access or
 interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
 the address would keep it.
 
+The older value may sit behind phis: a loop that reads the table into the address
+registers and rebuilds the address at the end of each trip. The walk then follows every
+incoming value, as long as each definition of the reading EXEC strictly dominates the phi
+(the same EXEC covers every trip's writes) and no incoming value is a constant. An EXEC
+computed again inside the loop stays refused. Code values never write the numeric
+register variable, so the emitter reads the older value from it. The walk is limited to
+1024 values; past that only the 16 nearest writes are followed.
+
 Kept refusals, because the index has no static bound: an index read from a root constant at
 run time (seen at byte offset 0x268 of the shader), and an index produced by
 `v_cvt_i32_f32` then `v_readfirstlane_b32` (offsets 0x608, 0x620 and 0x624). Bounding either

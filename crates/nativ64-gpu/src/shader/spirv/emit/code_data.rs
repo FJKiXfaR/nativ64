@@ -524,40 +524,107 @@ fn whole_write(i: &Inst) -> bool {
             .any(|p| n.contains(p))
 }
 
-/// The value the lanes `i` leaves out hold, for its old-value operand `a`: when `i` writes
+/// The old value of `reg` below `x`, when `x` was written by a vector instruction under an EXEC
+/// whose lanes are all lanes of `ei`: the lanes outside `ei` still hold it after that write.
+/// Writes that ignore EXEC are no such write.
+fn left_out(f: &Func, ei: Exec, reg: Reg, x: Val) -> Option<Src> {
+    let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
+        return None;
+    };
+    let j = &f.blocks[block].insts[index];
+    let masked = !matches!(
+        j.instr.enc,
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem
+    ) && !["writelane", "movrel", "swap"]
+        .iter()
+        .any(|p| j.instr.name().contains(p));
+    let ej = exec_src(j).filter(|_| masked)?;
+    if !j.dsts.contains(&(reg, x)) || ej != ei && !lineage(f, Some(ej)).within(Some(ei)) {
+        return None;
+    }
+    j.imps
+        .iter()
+        .find(|b| b.0 == reg && old_value(j, b))
+        .map(|b| b.1)
+}
+
+/// The EXEC `ei` cannot be computed again between a write that reaches a phi of `block` and a
+/// read past that phi: each of its definitions strictly dominates the block.
+fn settled(f: &Func, ei: Exec, block: usize) -> bool {
+    [ei.0, ei.1].iter().all(|s| {
+        let Src::Val(v) = s else { return true };
+        let def = match f.vals[v.0 as usize].def {
+            ValDef::Arg => return true,
+            ValDef::Phi { block, .. } | ValDef::Inst { block, .. } => block,
+        };
+        std::iter::successors(f.idom[block], |&d| f.idom[d]).any(|d| d == def)
+    })
+}
+
+/// Every value the lanes outside `ei` can hold when `reg` is at the phi value `start`: behind
+/// phis (while `ei` is settled there) and behind the writes that left those lanes out. `None`
+/// when that walk is too large, or meets a constant, which no register variable need hold.
+fn joined(f: &Func, ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
+    let mut seen = vec![start];
+    let mut ends = Vec::new();
+    let mut k = 0;
+    while let Some(&s) = seen.get(k) {
+        k += 1;
+        if seen.len() > 1024 {
+            return None;
+        }
+        let next: Vec<Src> = match s {
+            Src::Const(_) => return None,
+            Src::Val(x) => match f.vals[x.0 as usize].def {
+                ValDef::Phi { block, index } => {
+                    let phi = &f.blocks[block].phis[index];
+                    if phi.reg == reg
+                        && settled(f, ei, block)
+                        && !phi.args.iter().any(|a| matches!(a.1, Src::Const(_)))
+                    {
+                        phi.args.iter().map(|a| a.1).collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => left_out(f, ei, reg, x).into_iter().collect(),
+            },
+            _ => Vec::new(),
+        };
+        if next.is_empty() {
+            ends.push(s);
+        }
+        for n in next {
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+    }
+    (!ends.is_empty()).then_some(ends)
+}
+
+/// The values the lanes `i` leaves out can hold, for its old-value operand `a`: when `i` writes
 /// whole registers and the old value was itself written under an EXEC whose lanes are all
 /// lanes of `i`'s, the lanes `i` leaves out are ones that write left out too, so they hold
-/// the value before it (followed through such writes). A code address the old value held in
-/// the overwritten lanes is then no operand of `i`. Writes that ignore EXEC end the chain.
-pub(super) fn old_source(f: &Func, i: &Inst, a: &(Reg, Src)) -> Src {
+/// the value before it (followed through such writes, and through the phis joining them). A
+/// code address the old value held in the overwritten lanes is then no operand of `i`.
+pub(super) fn old_sources(f: &Func, i: &Inst, a: &(Reg, Src)) -> Vec<Src> {
     let Some(ei) = exec_src(i).filter(|_| old_value(i, a) && whole_write(i)) else {
-        return a.1;
+        return vec![a.1];
     };
+    if let Some(all) = joined(f, ei, a.0, a.1) {
+        return all;
+    }
+    // too large a history: the nearest writes alone
     let mut s = a.1;
     for _ in 0..16 {
         let Src::Val(x) = s else { break };
-        let ValDef::Inst { block, index } = f.vals[x.0 as usize].def else {
-            break;
-        };
-        let j = &f.blocks[block].insts[index];
-        let masked = !matches!(
-            j.instr.enc,
-            Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem
-        ) && !["writelane", "movrel", "swap"]
-            .iter()
-            .any(|p| j.instr.name().contains(p));
-        let Some(ej) = exec_src(j).filter(|_| masked) else {
-            break;
-        };
-        if !j.dsts.contains(&(a.0, x)) || !lineage(f, Some(ej)).within(Some(ei)) {
-            break;
-        }
-        let Some(&(_, old)) = j.imps.iter().find(|b| b.0 == a.0 && old_value(j, b)) else {
+        let Some(old) = left_out(f, ei, a.0, x) else {
             break;
         };
         s = old;
     }
-    s
+    vec![s]
 }
 
 /// A discarded inactive value must never be observed after EXEC widens. Follow phi
@@ -976,6 +1043,19 @@ impl CodeValues {
             })
     }
 
+    /// The operand to read for the old value `a` of `i` in the lanes it leaves out. Every value
+    /// they can hold is in the one register variable, which code values never write, so any
+    /// numeric one reads it; a code address among them is returned for the read to refuse.
+    pub(super) fn old_read(&self, f: &Func, i: &Inst, a: &(Reg, Src)) -> Src {
+        let all = old_sources(f, i, a);
+        all.iter()
+            .find(|s| self.has(**s))
+            .or_else(|| all.iter().find(|s| matches!(s, Src::Val(_))))
+            .or_else(|| all.first())
+            .copied()
+            .unwrap_or(a.1)
+    }
+
     pub(super) fn has(&self, s: Src) -> bool {
         match s {
             Src::CodeLo(_) | Src::CodeHi => true,
@@ -1062,7 +1142,7 @@ impl CodeValues {
                             i.imps
                                 .iter()
                                 .filter(|a| old_value(i, a) && !ignored(i, a))
-                                .map(|a| old_source(f, i, a))
+                                .flat_map(|a| old_sources(f, i, a))
                                 .collect(),
                         );
                     }
@@ -1079,7 +1159,7 @@ impl CodeValues {
                                 i.imps
                                     .iter()
                                     .filter(|a| !ignored(i, a))
-                                    .map(|a| old_source(f, i, a)),
+                                    .flat_map(|a| old_sources(f, i, a)),
                             )
                             .collect(),
                     );
@@ -1123,7 +1203,7 @@ impl CodeValues {
                         i.imps
                             .iter()
                             .filter(|a| !this.ignores_old(i, a))
-                            .map(|a| old_source(f, i, a)),
+                            .flat_map(|a| old_sources(f, i, a)),
                     )
                     .any(|s| this.has(s))
                 {
@@ -1206,7 +1286,9 @@ impl CodeValues {
                         || i.dsts.iter().any(|d| self.kind(Src::Val(d.1)).is_some());
                     for a in &i.imps {
                         if !self.ignores_old(i, a) && (!proven || old_value(i, a)) {
-                            kill(old_source(f, i, a), &mut dead);
+                            for s in old_sources(f, i, a) {
+                                kill(s, &mut dead);
+                            }
                         }
                     }
                 }
@@ -1806,7 +1888,7 @@ impl Tr<'_> {
                             self.g.k(0)
                         } else {
                             // lanes a code value's own write left out hold the value before it
-                            let s = old_source(self.f, i, &(reg, s));
+                            let s = self.code_values.old_read(self.f, i, &(reg, s));
                             let o = self.read(s)?;
                             self.bits_of(o)
                         };

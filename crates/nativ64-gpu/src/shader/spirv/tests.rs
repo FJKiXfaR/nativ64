@@ -1763,6 +1763,92 @@ fn pc_relative_global_loads_overwrite_the_address_under_its_own_exec() {
     }
 }
 
+/// A per-lane table address built before a loop and rebuilt at the end of each trip, which the
+/// table read at the loop's head overwrites: the lanes EXEC leaves out never held it, on any
+/// trip, so the old value of the read reaches back through the address phi to the register's
+/// numbers.
+fn pc_loop_rebuilt(narrow: &[&'static str], redefine: &[&'static str]) -> Vec<&'static str> {
+    let load = "[w64] global_load_dwordx2 v[5:6], v[5:6], off";
+    let body = [
+        narrow,
+        &[load, "[w64] v_mov_b32 v7, v5"],
+        redefine,
+        &["[w64] v_add_co_u32 v5, vcc, v3, s0", PC_LANE_CARRY],
+        &["[w64] s_add_i32 s10, s10, 1", "[w64] s_cmp_eq_u32 s10, 2"],
+    ]
+    .concat();
+    let back = if narrow.is_empty() && redefine.is_empty() {
+        "[w64] s_cbranch_scc0 -9"
+    } else {
+        "[w64] s_cbranch_scc0 -10"
+    };
+    [
+        &[
+            "[w64] s_mov_b64 s[12:13], exec",
+            "[w64] v_mov_b32 v5, s8",
+            "[w64] v_mov_b32 v6, s9",
+        ][..],
+        &PC_LANE_INDEX[..],
+        &[PC_LANE_CARRY, "[w64] s_mov_b32 s10, 0"],
+        &body,
+        &[
+            back,
+            load,
+            "[w64] s_mov_b64 exec, s[12:13]",
+            "[w64] v_mov_b32 v8, v5",
+            "[w64] v_mov_b32 v9, v6",
+        ],
+    ]
+    .concat()
+}
+
+#[test]
+fn pc_relative_global_loads_keep_numbers_in_lanes_a_loop_address_left_out() {
+    let lines = pc_loop_rebuilt(&[], &[]);
+    let f = pc_func(&lines, &[], 10);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 7), (Reg::S(9), 11)],
+        &[
+            ((Reg::V(7), false), 0x80000000),
+            ((Reg::V(8), false), 0x80000000),
+            ((Reg::V(9), false), 0x80000001),
+        ]
+        .into(),
+    );
+    // a lane the table EXEC leaves out (lane 0 here) holds the numbers from before the address
+    let mut without_first = lines.clone();
+    let at = without_first
+        .iter()
+        .position(|l| *l == PC_LANE_INDEX[2])
+        .unwrap();
+    without_first.insert(at, "[w64] v_cmpx_lt_i32 0, v2");
+    let f = pc_func(&without_first, &[], 10);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 7), (Reg::S(9), 11)],
+        &[((Reg::V(8), false), 7), ((Reg::V(9), false), 11)].into(),
+    );
+    // a read under a narrower EXEC than the address leaves lanes holding it
+    let narrow = ["[w64] v_cmpx_gt_i32 4, v2"];
+    // an EXEC computed again inside the loop is not proved to cover the earlier trip's
+    let again = ["[w64] v_cmpx_gt_i32 9, v2"];
+    for (narrow, redefine) in [(&narrow[..], &[][..]), (&[][..], &again[..])] {
+        let lines = pc_loop_rebuilt(narrow, redefine);
+        let f = pc_func(&lines, &[], 10);
+        let e = module_of(&f).expect_err("a lane may keep the address");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+}
+
 /// An index masked by an unknown SGPR but cut to a byte (or word) by the SDWA select of the
 /// shift that scales it.
 const PC_SDWA_INDEX: [&str; 7] = [
