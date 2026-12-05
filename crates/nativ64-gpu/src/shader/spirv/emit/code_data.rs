@@ -254,7 +254,7 @@ fn counted(f: &Func, v: Val, depth: u32) -> Option<Option<(u32, u32)>> {
 }
 
 /// An unsigned order `value <rel> n` an edge `pred -> succ` is taken under: `pred` ends on
-/// a branch on the SCC of `s_cmp_{gt,ge,lt,le}_u32` of `value` and a constant, in `pred`.
+/// a branch on the SCC of `s_cmp_{gt,ge,lt,le,eq,lg}_u32` of `value` and a constant, in `pred`.
 fn ordered_guard(f: &Func, value: Val, pred: usize, succ: usize) -> Option<Order> {
     let Term::Branch {
         op,
@@ -300,12 +300,14 @@ fn ordered_guard(f: &Func, value: Val, pred: usize, succ: usize) -> Option<Order
         ("ge", false) | ("le", true) => 1,
         ("lt", false) | ("gt", true) => 2,
         ("le", false) | ("ge", true) => 3,
+        ("eq", _) => 4,
+        ("lg", _) => 5,
         _ => return None,
     };
     Some(Order { rel, n, scc })
 }
 
-/// `value <rel> n` (0: `>`, 1: `>=`, 2: `<`, 3: `<=`) is `scc` on a guarded edge.
+/// `value <rel> n` (0: `>`, 1: `>=`, 2: `<`, 3: `<=`, 4: `==`, 5: `!=`) is `scc` on a guarded edge.
 #[derive(Clone, Copy)]
 struct Order {
     rel: u8,
@@ -319,7 +321,9 @@ impl Order {
             0 => x > self.n,
             1 => x >= self.n,
             2 => x < self.n,
-            _ => x <= self.n,
+            3 => x <= self.n,
+            4 => x == self.n,
+            _ => x != self.n,
         };
         holds == self.scc
     }

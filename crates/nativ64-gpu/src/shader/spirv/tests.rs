@@ -1407,11 +1407,13 @@ fn pc_relative_counted_loops_read_their_table() {
         lines[k] = line;
         lines
     };
+    // back to the loop only when the counter reaches the limit: it never does, the first
+    // read is the only one (the equality edge keeps no value but 4)
+    let f = pc_func(&edit(11, "[w64] s_cbranch_scc1 -11"), &[], 1);
+    assert!(module_of(&f).is_ok());
     for (lines, words) in [
         // the last iteration reads past a three-word table
         (PC_COUNTED_LOOP[..12].to_vec(), 3),
-        // back to the loop when the counter reaches the limit: nothing bounds it
-        (edit(11, "[w64] s_cbranch_scc1 -11"), 4),
         // a step of 3 jumps over the limit
         (edit_step(3), 4),
         // a step of 2 from 1 never meets the limit 4
@@ -1500,6 +1502,68 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
     let mut lines = pc_unrolled_loop(gt, back);
     lines[0] = "[w64] s_mov_b32 s9, s8";
     let e = module_of(&pc_func(&lines, &[], 9)).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+}
+
+/// A table loop unrolled twice: reads at the counter and at `counter + 1` (two chained adds,
+/// `counter += 2`), then back while the counter differs from the exit value `n` of an
+/// equality test. Counter starts at `start`.
+fn pc_two_add_loop(
+    start: &'static str,
+    guard: &'static str,
+    branch: &'static str,
+) -> Vec<&'static str> {
+    let read = |r: &'static str| -> Vec<&'static str> {
+        let leak = |l: String| -> &'static str { Box::leak(l.into_boxed_str()) };
+        vec![
+            leak(format!("[w64] s_mov_b32 s6, {r}")),
+            leak(format!("[w64] s_ashr_i32 s7, {r}, 31")),
+            "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+            "[w64] s_add_u32 s2, s6, s0",
+            "[w64] s_addc_u32 s3, s7, s1",
+            "[w64] s_load_dword s5, s[2:3], 0",
+            "[w64] s_add_u32 s4, s4, s5",
+        ]
+    };
+    [
+        vec![start, "[w64] s_mov_b32 s4, 0"],
+        read("s9"),
+        vec!["[w64] s_add_i32 s10, s9, 1"],
+        read("s10"),
+        vec!["[w64] s_add_i32 s9, s10, 1", guard, branch],
+    ]
+    .concat()
+}
+
+#[test]
+fn pc_relative_two_add_loops_with_equality_exits_read_their_table() {
+    let (zero, one) = ("[w64] s_mov_b32 s9, 0", "[w64] s_mov_b32 s9, 1");
+    let (eq, back) = ("[w64] s_cmp_eq_u32 s9, 4", "[w64] s_cbranch_scc0 -20");
+    // the counter takes 0 and 2 (and 1, 3 in the second read): words 0 to 3
+    let f = pc_func(&pc_two_add_loop(zero, eq, back), &[], 4);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    // words 0x80000000 | k for k in 0..4
+    let want = [((Reg::S(4), false), 0x80000006)].into();
+    on_gpu(&runner(&p), &p, &[], &[], &want);
+    // the same exit written as a `!=` loop back
+    let f = pc_func(
+        &pc_two_add_loop(
+            zero,
+            "[w64] s_cmp_lg_u32 s9, 4",
+            "[w64] s_cbranch_scc1 -20",
+        ),
+        &[],
+        4,
+    );
+    assert!(module_of(&f).is_ok());
+    // a table too short for the last read
+    let f = pc_func(&pc_two_add_loop(zero, eq, back), &[], 3);
+    let e = module_of(&f).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+    // an odd start never meets the exit value: the counter is unbounded
+    let f = pc_func(&pc_two_add_loop(one, eq, back), &[], 4);
+    let e = module_of(&f).unwrap_err();
     assert!(e.to_string().contains("PC-relative"), "{e}");
 }
 

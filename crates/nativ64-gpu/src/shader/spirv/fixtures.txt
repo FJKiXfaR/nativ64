@@ -2418,3 +2418,7 @@ f8ff82bf	[w64] s_branch -8
 187e968a	[w64] s_andn2_b64 s[22:23], s[24:25], exec
 f7ff82bf	[w64] s_branch -9
 f6ff82bf	[w64] s_branch -10
+# Two-add table counters that exit on an equality (gfx1013, wave64).
+098407bf	[w64] s_cmp_lg_u32 s9, 4
+ecff84bf	[w64] s_cbranch_scc0 -20
+ecff85bf	[w64] s_cbranch_scc1 -20

@@ -1325,12 +1325,14 @@ phis, `s_mov_b32` copies and constant `s_add` steps, and an add may read another
 loop unrolled into several reads per trip (`i`, `i + 1`, `i + 2`, then `i += 3`). The inputs
 from outside the cycle seed it: each is a bounded range of at most 1024 values. An add adds
 its step and must not wrap. An edge past an unsigned order test keeps only the values that
-take it: `s_cmp_{gt,ge,lt,le}_u32` of the value against a constant, either operand order,
-with `s_cbranch_scc0/1` in the same block. A counter that starts at 0, steps by 3 and loops
+take it: `s_cmp_{gt,ge,lt,le,eq,lg}_u32` of the value against a constant, either operand order,
+with `s_cbranch_scc0/1` in the same block. An equality edge keeps only `n` and an inequality
+edge every value but `n`, so a counter that steps 0, 2 (through an intermediate `+ 1`) and
+loops back while it differs from 4 takes 0 and 2; one that starts odd never meets 4 and
+grows past the cap. A counter that starts at 0, steps by 3 and loops
 back while it is `<= 8` takes 0, 3 and 6, so it reads words 0 to 8. Every value the program
 computes is in these sets, by induction over the execution. A set that grows past 1024
-values is unbounded and stays refused, and so are signed compares. An equality test bounds
-nothing here: only the exact form above uses it.
+values is unbounded and stays refused, and so are signed compares.
 
 A per-lane table address (`v_add_co_u32` / `v_add_co_ci_u32` under a `v_cmpx` bound) may be
 overwritten by a number, or by the table read itself, under an EXEC whose lanes include
