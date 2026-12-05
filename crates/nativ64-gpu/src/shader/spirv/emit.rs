@@ -883,7 +883,7 @@ pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Pro
 /// The probe for a host that may lack what the default one has.
 #[cfg(test)]
 pub(crate) fn translate_on(f: &Func, s: &Structured, host: Host) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _, _) = build(f, s, None, None, host)?;
+    let (words, inputs, outputs, _, _, _) = build(f, s, None, None, host, 0)?;
     Ok(Probe {
         words,
         inputs,

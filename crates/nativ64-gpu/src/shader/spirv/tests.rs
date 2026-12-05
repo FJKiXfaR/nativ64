@@ -1129,21 +1129,16 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             "{err}"
         );
     }
-    // A base the proof cannot bound keeps the address symbolic: the read clamps.
-    let f = pc_func(
-        &["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"],
-        &[load],
-        32,
-    );
-    assert!(module_of(&f).is_ok());
-    // A shift whose bound overflows leaves the offset unproved, and the address stays a
-    // symbolic number that the read clamps into the retained constant data.
-    let f = pc_func(
-        &["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"],
-        &[load],
-        32,
-    );
-    assert!(module_of(&f).is_ok());
+    // A base or an offset the proof cannot bound keeps the address symbolic, and the model
+    // refuses it here rather than guess which word the console would read.
+    for lines in [
+        &["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"][..],
+        &["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"][..],
+    ] {
+        let f = pc_func(lines, &[load], 32);
+        let e = module_of(&f).expect_err("an address nothing bounds");
+        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+    }
 }
 
 /// These synthetic programs are a fixture survey, not a frequency claim about the corpus.
@@ -1366,15 +1361,15 @@ fn pc_relative_address_construction_refusal_edges() {
         let f = pc_func(&lines, &loads, 32);
         pc_translates_or_refuses(&f, reason);
     }
-    // An offset nothing proves leaves the address symbolic: no range, clamped read.
-    let f = pc_func(&["[w64] s_add_u32 s0, s0, s8", carry], &[load], 32);
-    assert!(module_of(&f).is_ok());
-    let f = pc_func(
-        &[mask, "[w64] s_lshl_b32 s6, s6, 31", add, carry],
-        &[load],
-        32,
-    );
-    assert!(module_of(&f).is_ok());
+    // An offset nothing proves leaves the address symbolic, and the model refuses it.
+    for lines in [
+        &["[w64] s_add_u32 s0, s0, s8", carry][..],
+        &[mask, "[w64] s_lshl_b32 s6, s6, 31", add, carry][..],
+    ] {
+        let f = pc_func(lines, &[load], 32);
+        let e = module_of(&f).expect_err("an offset nothing proves");
+        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+    }
     // A number merged with an address leaves a value that is either: the read clamps.
     let f = pc_func(
         &[
@@ -1389,7 +1384,8 @@ fn pc_relative_address_construction_refusal_edges() {
         &[load],
         32,
     );
-    assert!(module_of(&f).is_ok());
+    let e = module_of(&f).expect_err("an address a branch rebuilds from a number");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
     // A loop-carried code recurrence still cannot establish a proof.
     for lines in [vec![
         mask,
@@ -1521,24 +1517,15 @@ fn pc_relative_counted_loops_read_their_table() {
         &[((Reg::S(4), false), 2)].into(),
     );
     let f = pc_func(&chained(1, 2), &[], 4);
-    // a step of three jumps over the limit of four: the loop never leaves it (the console
-    // spins there too) and the read clamps into the table
-    assert!(module_of(&f).is_ok());
+    // a step of three jumps over the limit of four: the loop never leaves it, and the model
+    // cannot say which word the console would read, so it refuses the program
+    let e = module_of(&f).expect_err("a loop that never leaves its limit");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
     let edit = |k: usize, line: &'static str| {
         let mut lines = PC_COUNTED_LOOP[..12].to_vec();
         lines[k] = line;
         lines
     };
-<<<<<<< HEAD
-    // The last iteration reads past a three-word table: the proof holds and the range itself
-    // leaves the retained data, which stays a refusal rather than a silent clamp.
-    let f = pc_func(&PC_COUNTED_LOOP[..12], &[], 3);
-    pc_translates_or_refuses(&f, "a loop that reads past a three-word table");
-    // A counter the proof cannot bound keeps the address symbolic: the read clamps.
-    for (lines, words) in [
-        // back to the loop when the counter reaches the limit: nothing bounds it
-        (edit(11, "[w64] s_cbranch_scc1 -11"), 4),
-=======
     // back to the loop only when the counter reaches the limit: it never does, the first
     // read is the only one (the equality edge keeps no value but 4)
     let f = pc_func(&edit(11, "[w64] s_cbranch_scc1 -11"), &[], 1);
@@ -1546,7 +1533,6 @@ fn pc_relative_counted_loops_read_their_table() {
     for (lines, words) in [
         // the last iteration reads past a three-word table
         (PC_COUNTED_LOOP[..12].to_vec(), 3),
->>>>>>> up/main
         // a step of 3 jumps over the limit
         (edit_step(3), 4),
         // a step of 2 from 1 never meets the limit 4
@@ -1563,10 +1549,8 @@ fn pc_relative_counted_loops_read_their_table() {
         (edit(0, "[w64] s_mov_b32 s9, s8"), 8),
     ] {
         let f = pc_func(&lines, &[], words);
-        assert!(
-            module_of(&f).is_ok(),
-            "an unproved counter keeps a clamped read: {lines:?}"
-        );
+        let e = module_of(&f).expect_err("an unproved counter");
+        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
     }
 }
 
@@ -1634,12 +1618,14 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
         ("[w64] s_cmp_eq_u32 s9, 8", back, 9),
     ] {
         let f = pc_func(&pc_unrolled_loop(guard, branch), &[], words);
-        assert!(module_of(&f).is_ok(), "{guard} {branch}");
+        let e = module_of(&f).expect_err("a guard the proof cannot read");
+        assert!(e.to_string().contains("PC-relative"), "{guard} {branch}: {e}");
     }
     // a start nothing bounds
     let mut lines = pc_unrolled_loop(gt, back);
     lines[0] = "[w64] s_mov_b32 s9, s8";
-    assert!(module_of(&pc_func(&lines, &[], 9)).is_ok());
+    let e = module_of(&pc_func(&lines, &[], 9)).expect_err("a start nothing bounds");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
 }
 
 /// A shape the PC-relative model does not follow to the end has two answers now: the module
@@ -1832,7 +1818,7 @@ fn pc_relative_global_loads_clamp_unproven_bounds() {
                 validate(&p.words);
             }
             Err(e) => assert!(
-                e.to_string().contains("complete load range"),
+                matches!(e, SpirvError::Unsupported(_)),
                 "{lines:?} {load}: {e}"
             ),
         }
@@ -15329,6 +15315,7 @@ fn global_loads_resolve_through_the_window_table() {
     let io = StageIo::Compute(CsIo {
         user: 0..0,
         tables: Default::default(),
+        constants: Default::default(),
         whole_heap: false,
         group: [64, 1, 1],
         group_ids: Vec::new(),

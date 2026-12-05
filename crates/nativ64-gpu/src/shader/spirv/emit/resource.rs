@@ -189,20 +189,10 @@ fn from_spill_address(f: &Func, s: Src, depth: u32) -> bool {
             .iter()
             .any(|(_, a)| *a != s && from_spill_address(f, *a, depth + 1)),
         ValDef::Inst { .. } => def_inst(f, v).is_some_and(|i| {
-            // a value loaded from memory is data the title put there (a pointer it stored),
-            // not a derivation of the user data's address
-            let n = i.instr.name();
-            let load = n.starts_with("s_load_dword")
-                || n.starts_with("s_buffer_load")
-                || n.starts_with("buffer_load")
-                || n.starts_with("image_load")
-                || n.starts_with("ds_read")
-                || n.starts_with("global_load");
-            !load
-                && i.srcs
-                    .iter()
-                    .flatten()
-                    .any(|a| from_spill_address(f, *a, depth + 1))
+            i.srcs
+                .iter()
+                .flatten()
+                .any(|a| from_spill_address(f, *a, depth + 1))
         }),
     }
 }

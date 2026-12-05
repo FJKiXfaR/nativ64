@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::container::ProgramKind;
 use super::io::{self, Link, StageError};
-use super::resource::{SamplerDesc, Translated};
+use super::resource::{PointerForm, RootPointer, SamplerDesc, Translated};
 use super::spirv::Host;
 use super::ParsedShader;
 
 const MAGIC: &[u8; 8] = b"N64SHDR1";
 /// The entry format. Bump with any field added to the encoding below.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// Bump whenever the translator's output changes for the same input (any change under
 /// `shader/io.rs`, `shader/spirv/`, `shader/structure/` or `shader/gfx10.rs`). A stale entry is
 /// then simply not found.
@@ -128,6 +128,15 @@ fn encode_stage(translated: &Translated, out: &mut Vec<u8>) {
         out.push(s.border);
         out.push(u8::from(s.depth));
     }
+    put_u32(out, translated.pointers.len() as u32);
+    for p in &translated.pointers {
+        let (kind, low) = match p.form {
+            PointerForm::Pair => (0u8, 0u8),
+            PointerForm::Page(low) => (1, low),
+        };
+        out.extend([p.dword, kind, low]);
+        put_u32(out, p.len);
+    }
     let flags = u8::from(translated.images)
         | u8::from(translated.storage_images) << 1
         | u8::from(translated.memory_addresses) << 2
@@ -183,6 +192,19 @@ fn decode_stage(data: &[u8], at: &mut usize) -> Option<Translated> {
             depth,
         });
     }
+    let pointer_count = take_u32(at)? as usize;
+    let mut pointers = Vec::with_capacity(pointer_count);
+    for _ in 0..pointer_count {
+        let [dword, kind, low]: [u8; 3] = data.get(*at..*at + 3)?.try_into().ok()?;
+        *at += 3;
+        let len = take_u32(at)?;
+        let form = match kind {
+            0 => PointerForm::Pair,
+            1 => PointerForm::Page(low),
+            _ => return None,
+        };
+        pointers.push(RootPointer { dword, form, len });
+    }
     let flags = *data.get(*at)?;
     *at += 1;
     Some(Translated {
@@ -192,6 +214,7 @@ fn decode_stage(data: &[u8], at: &mut usize) -> Option<Translated> {
         storage_images: flags & 2 != 0,
         memory_addresses: flags & 4 != 0,
         code: flags & 8 != 0,
+        pointers,
         full_subgroups: 0,
     })
 }
@@ -346,6 +369,7 @@ mod tests {
             storage_images: false,
             memory_addresses: true,
             code: true,
+            pointers: Vec::new(),
             full_subgroups: 0,
         }
     }
@@ -367,6 +391,7 @@ mod tests {
             storage_images: true,
             memory_addresses: false,
             code: false,
+            pointers: Vec::new(),
             full_subgroups: 0,
         };
         store(&path, &[&a, &b]);

@@ -2830,7 +2830,7 @@ pub(super) fn lane_uses(
     let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for (index, inst) in blk.insts.iter().enumerate() {
-            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, in_section, readers) {
+            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, in_section, &readers) {
                 // a read of a value the lanes of its loop agree on is a copy there
                 if matches!(u, LaneUse::FirstLane)
                     && inst.instr.name().starts_with("v_readfirstlane")
