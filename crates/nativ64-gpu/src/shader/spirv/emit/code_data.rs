@@ -553,7 +553,7 @@ fn left_out(f: &Func, ei: Exec, reg: Reg, x: Val) -> Option<Src> {
     ) && !["writelane", "movrel", "swap"]
         .iter()
         .any(|p| j.instr.name().contains(p));
-    let ej = exec_src(j).filter(|_| masked)?;
+    let ej = exec_src(f, j).filter(|_| masked)?;
     if !j.dsts.contains(&(reg, x)) || ej != ei && !lineage(f, Some(ej)).within(Some(ei)) {
         return None;
     }
@@ -624,7 +624,7 @@ fn joined(f: &Func, ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
 /// the value before it (followed through such writes, and through the phis joining them). A
 /// code address the old value held in the overwritten lanes is then no operand of `i`.
 pub(super) fn old_sources(f: &Func, i: &Inst, a: &(Reg, Src)) -> Vec<Src> {
-    let Some(ei) = exec_src(i).filter(|_| old_value(i, a) && whole_write(i)) else {
+    let Some(ei) = exec_src(f, i).filter(|_| old_value(i, a) && whole_write(i)) else {
         return vec![a.1];
     };
     if let Some(all) = joined(f, ei, a.0, a.1) {
@@ -689,7 +689,7 @@ fn discard_old(f: &Func) -> Vec<bool> {
             let ValDef::Inst { block, index } = info.def else {
                 return false;
             };
-            let produced = exec_src(&f.blocks[block].insts[index]);
+            let produced = exec_src(f, &f.blocks[block].insts[index]);
             let mut pending = vec![Val(n as u32)];
             let mut k = 0;
             while let Some(&v) = pending.get(k) {
@@ -700,7 +700,7 @@ fn discard_old(f: &Func) -> Vec<bool> {
                 for reader in &readers[v.0 as usize] {
                     match *reader {
                         Reader::Inst(b, k) => {
-                            if !lineage(f, exec_src(&f.blocks[b].insts[k])).within(produced) {
+                            if !lineage(f, exec_src(f, &f.blocks[b].insts[k])).within(produced) {
                                 return false;
                             }
                         }
@@ -718,7 +718,8 @@ fn discard_old(f: &Func) -> Vec<bool> {
         .collect()
 }
 
-fn exec_src(i: &Inst) -> Option<Exec> {
+/// The EXEC `i` runs under, each half named by the value it was saved or restored from.
+fn exec_src(f: &Func, i: &Inst) -> Option<Exec> {
     let lo = i.imps.iter().find(|a| a.0 == Reg::ExecLo)?.1;
     let hi = if i.instr.wave32 {
         Src::Const(u32::MAX)
@@ -728,7 +729,61 @@ fn exec_src(i: &Inst) -> Option<Exec> {
             .find(|a| a.0 == Reg::ExecHi)
             .map_or(Src::Undef, |a| a.1)
     };
-    Some((lo, hi))
+    Some((restored(f, lo), restored(f, hi)))
+}
+
+/// The value a mask dword is equal to by copies: `s_mov`, the dwords a `*_saveexec` saves,
+/// and phis whose every input is one value through those. The definition of the result
+/// dominates the source's, so it cannot be computed again while the source is live.
+fn restored(f: &Func, s: Src) -> Src {
+    // `None`: no single origin; a phi already on the walk adds none of its own
+    fn origin(f: &Func, s: Src, seen: &mut Vec<Val>) -> Option<Option<Src>> {
+        let Src::Val(v) = s else { return Some(Some(s)) };
+        if seen.contains(&v) {
+            return Some(None);
+        }
+        if seen.len() > 64 {
+            return None;
+        }
+        match f.vals[v.0 as usize].def {
+            ValDef::Arg => Some(Some(s)),
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                let Some(dst) = i.dsts.iter().position(|d| d.1 == v) else {
+                    return Some(Some(s));
+                };
+                let name = i.instr.name();
+                let from = if matches!(name, "s_mov_b32" | "s_mov_b64") {
+                    i.srcs.first().and_then(|a| a.get(dst)).copied()
+                } else if name.contains("_saveexec_") && dst < if i.instr.wave32 { 1 } else { 2 } {
+                    let half = if dst == 0 { Reg::ExecLo } else { Reg::ExecHi };
+                    i.imps.iter().find(|a| a.0 == half).map(|a| a.1)
+                } else {
+                    None
+                };
+                match from {
+                    Some(from) => {
+                        seen.push(v);
+                        origin(f, from, seen)
+                    }
+                    None => Some(Some(s)),
+                }
+            }
+            ValDef::Phi { block, index } => {
+                seen.push(v);
+                let mut one = None;
+                for (_, a) in &f.blocks[block].phis[index].args {
+                    match origin(f, *a, &mut seen.clone())? {
+                        None => {}
+                        Some(o) if one.is_none_or(|p| p == o) => one = Some(o),
+                        Some(_) => return Some(Some(s)),
+                    }
+                }
+                Some(one)
+            }
+        }
+    }
+    origin(f, s, &mut Vec::new()).flatten().unwrap_or(s)
 }
 
 fn plain(i: &Inst) -> bool {
@@ -808,7 +863,7 @@ pub(super) fn lineage(f: &Func, exec: Option<Exec>) -> Lineage {
                 // any compare only clears lanes; some also bound a value
                 if i.instr.name().starts_with("v_cmpx_") {
                     l.limits.extend(cmpx_limit(i));
-                    cur = exec_src(i);
+                    cur = exec_src(f, i);
                 }
             }
         }
@@ -837,7 +892,7 @@ pub(super) fn vbounds(f: &Func, s: Src, ex: &Lineage, depth: u32) -> Option<(u32
     let natural = match f.vals[v.0 as usize].def {
         ValDef::Inst { block, index } => {
             let i = &f.blocks[block].insts[index];
-            let produced = exec_src(i);
+            let produced = exec_src(f, i);
             if i.dsts.iter().all(|d| d.1 != v) {
                 return None;
             }
@@ -1342,7 +1397,7 @@ impl CodeValues {
     }
 
     fn check_vector_read(&self, f: &Func, i: &Inst, lo: Src, hi: Src) -> R<()> {
-        let ex = lineage(f, exec_src(i));
+        let ex = lineage(f, exec_src(f, i));
         if !ex.within(self.vexec_of(lo)) || !ex.within(self.vexec_of(hi)) {
             return Err(refusal(
                 i.instr.name(),
@@ -1363,14 +1418,14 @@ impl CodeValues {
     /// A vector instruction `i` that reads the code value `src` (itself proved) runs for lanes
     /// `src` holds; it holds `v` for its own lanes only.
     fn vector_over(&mut self, f: &Func, i: &Inst, src: &Src, v: Val) -> Option<()> {
-        let ex = lineage(f, exec_src(i));
+        let ex = lineage(f, exec_src(f, i));
         if let Src::Val(x) = src {
             if !ex.within(self.vexec[x.0 as usize]) {
                 return None;
             }
         }
         self.vexec[v.0 as usize] =
-            exec_src(i).or(Some((Src::Const(u32::MAX), Src::Const(u32::MAX))));
+            exec_src(f, i).or(Some((Src::Const(u32::MAX), Src::Const(u32::MAX))));
         Some(())
     }
 
@@ -1445,7 +1500,7 @@ impl CodeValues {
                         let src = *i.srcs.first()?.first()?;
                         let k = self.prove(f, src, depth + 1)?;
                         if let Src::Val(x) = src {
-                            if !lineage(f, exec_src(i)).within(self.vexec[x.0 as usize]) {
+                            if !lineage(f, exec_src(f, i)).within(self.vexec[x.0 as usize]) {
                                 return None;
                             }
                         }
@@ -1467,7 +1522,7 @@ impl CodeValues {
                         let CodeKind::Low(lo, hi) = self.prove(f, base, depth + 1)? else {
                             return None;
                         };
-                        let ex = lineage(f, exec_src(i));
+                        let ex = lineage(f, exec_src(f, i));
                         let (a, b) = if vector {
                             self.vector_over(f, i, &base, v)?;
                             vbounds(f, offset, &ex, 0)?
@@ -1489,7 +1544,7 @@ impl CodeValues {
                     }
                     "s_addc_u32" | "v_add_co_ci_u32" => {
                         let vector = i.instr.name() == "v_add_co_ci_u32";
-                        let ex = lineage(f, exec_src(i));
+                        let ex = lineage(f, exec_src(f, i));
                         let carries: Vec<Src> = if vector {
                             i.srcs.get(2)?.clone()
                         } else {
@@ -1586,8 +1641,8 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
             ) else {
                 return false;
             };
-            return exec_src(a).is_some()
-                && exec_src(a) == exec_src(b)
+            return exec_src(f, a).is_some()
+                && exec_src(f, a) == exec_src(f, b)
                 && paired_in(f, sa, sb, depth + 1, budget);
         }
         (None, None) => {}
@@ -1652,7 +1707,7 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
         _ => return false,
     };
     // the high addend that is not zero is the one the base's high half pairs with
-    let ex = lineage(f, exec_src(carry));
+    let ex = lineage(f, exec_src(f, carry));
     let zero = |s: Src| {
         if vector {
             vbounds(f, s, &ex, 0) == Some((0, 0))
@@ -2098,7 +2153,7 @@ mod tests {
                 .flat_map(|b| &b.insts)
                 .find(|i| i.dsts.iter().any(|d| d.0 == Reg::V(0)))
                 .unwrap();
-            let under = exec_src(producer);
+            let under = exec_src(&f, producer);
             let ex = lineage(&f, under);
             assert!(!ex.all, "a low all-ones word alone is not full EXEC");
             assert!(

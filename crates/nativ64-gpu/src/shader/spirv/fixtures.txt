@@ -2577,3 +2577,9 @@ f6ff84bf	[w64] s_cbranch_scc0 -10
 03000bd508120102	[w64] v_mul_u32_u24 v3, s8, 9
 82060634	[w64] v_lshlrev_b32 v3, 2, v3
 8004aa7d	[w64] v_cmpx_ne_u32 0, v2
+09020a7e	[w64] v_mov_b32 v5, s9
+0a020c7e	[w64] v_mov_b32 v6, s10
+8404887d	[w64] v_cmp_gt_u32 vcc, 4, v2
+0203107e	[w64] v_mov_b32 v8, v2
+080c0a7e	[w64] v_cvt_f32_u32 v5, s8
+070085bf	[w64] s_cbranch_scc1 7

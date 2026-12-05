@@ -1951,6 +1951,61 @@ fn pc_relative_global_loads_use_values_computed_before_any_compare_narrowed_exec
     assert!(module_of(&pc_func(&lines, &[], 567)).is_err());
 }
 
+#[test]
+fn pc_relative_global_loads_see_a_restored_exec_as_the_one_it_saved() {
+    // the address is built on one side of a scalar branch, which also narrows EXEC and restores
+    // it: past the join, EXEC and the register are phis, and numbers overwrite the register
+    let lines = [
+        &["[w64] s_mov_b64 s[12:13], exec"][..],
+        &PC_LANE_INDEX[..5],
+        &[
+            "[w64] v_mov_b32 v5, s9",
+            "[w64] v_mov_b32 v6, s10",
+            "[w64] s_cmp_eq_u32 s8, 0",
+            "[w64] s_cbranch_scc1 7",
+            "[w64] v_add_co_u32 v5, vcc, v3, s0",
+            PC_LANE_CARRY,
+            "[w64] v_cmp_gt_u32 vcc, 4, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "[w64] v_mov_b32 v8, v2",
+            "[w64] s_mov_b64 exec, s[2:3]",
+            "[w64] v_cvt_f32_u32 v5, s8",
+            "[w64] v_cvt_f32_u32 v6, s8",
+            "[w64] s_mov_b64 exec, s[12:13]",
+            "[w64] v_mov_b32 v8, v5",
+            "[w64] v_mov_b32 v9, v6",
+        ],
+    ]
+    .concat();
+    let f = pc_func(&lines, &[], 9);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let run = runner(&p);
+    for s8 in [0, 3] {
+        let want = (s8 as f32).to_bits();
+        on_gpu(
+            &run,
+            &p,
+            &[],
+            &[(Reg::S(8), s8), (Reg::S(9), 7), (Reg::S(10), 11)],
+            &[((Reg::V(8), false), want), ((Reg::V(9), false), want)].into(),
+        );
+    }
+    // a side that leaves EXEC narrowed: the join's EXEC does not cover the address's lanes
+    let kept: Vec<_> = lines
+        .iter()
+        .map(|&l| {
+            if l == "[w64] s_mov_b64 exec, s[2:3]" {
+                "[w64] v_mov_b32 v8, v2"
+            } else {
+                l
+            }
+        })
+        .collect();
+    let e = module_of(&pc_func(&kept, &[], 9)).expect_err("lanes keep the address");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+}
+
 /// An index masked by an unknown SGPR but cut to a byte (or word) by the SDWA select of the
 /// shift that scales it.
 const PC_SDWA_INDEX: [&str; 7] = [
