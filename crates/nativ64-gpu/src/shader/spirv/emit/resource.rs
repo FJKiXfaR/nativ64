@@ -2672,6 +2672,8 @@ impl<'a> Tr<'a> {
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
+            Enc::Mimg if c.inst.instr.name() == "image_bvh_intersect_ray" => self.bvh(c, false),
+            Enc::Mimg if c.inst.instr.name() == "image_bvh64_intersect_ray" => self.bvh(c, true),
             Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_resinfo(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
@@ -2683,6 +2685,437 @@ impl<'a> Tr<'a> {
     /// `global_load_dword*` / `global_store_dword*`: the flat (title virtual) address is the
     /// sum of the VGPR address, the SGPR base when given, and the immediate offset. The window
     /// table turns that into a device address in the shader (`window_lookup`).
+
+    /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: the console's ray-tracing
+    /// node test. The pointer's kind is a runtime value, so every kind the instruction reads
+    /// is computed and the result selected by that kind; `shader::bvh` says what each computes
+    /// and is what a device test compares against.
+    ///
+    /// Operand registers in order: the node pointer (two dwords in the 64-bit form), the ray's
+    /// extent, origin, direction and inverse direction. A node is 64-byte aligned and at most
+    /// 128 bytes, so one window lookup names every dword the test reads. Every value below is
+    /// a float's bit pattern; only the arithmetic bitcasts.
+    fn bvh(&mut self, c: &Ctx<Gen>, wide: bool) -> R<Option<Vec<Opd<Gen>>>> {
+        use crate::shader::bvh as spec;
+        let m = c.inst.instr.img;
+        if m.a16 || m.d16 || m.tfe || m.lwe || m.dmask != 0xf {
+            return refuse("a ray-tracing node test with 16-bit operands or a partial result");
+        }
+        let ns = c.srcs.len();
+        if ns < 2 || c.inst.dsts.len() != 4 {
+            return bad("a ray-tracing node test whose operands do not match its width");
+        }
+        // sources: the address vector, then the structure's descriptor (no sampler)
+        let addr = &c.srcs[0];
+        let rsrc = &c.srcs[ns - 1];
+        let need = if wide { 12 } else { 11 };
+        if addr.len() != need || rsrc.len() < 4 {
+            return bad("a ray-tracing node test whose pointer and ray do not match its width");
+        }
+        let pointer = self.bits_of(addr[0]);
+        let first = 1 + usize::from(wide);
+        let mut ray = BvhRay {
+            extent: 0,
+            origin: [0; 3],
+            direction: [0; 3],
+            inverse: [0; 3],
+        };
+        for k in 0..10 {
+            let bits = self.bits_of(addr[first + k]);
+            match k {
+                0 => ray.extent = bits,
+                1..=3 => ray.origin[k - 1] = bits,
+                4..=6 => ray.direction[k - 4] = bits,
+                _ => ray.inverse[k - 7] = bits,
+            }
+        }
+        // the descriptor: dword 0 and the low byte of dword 1 give the base in 256-byte units,
+        // dword 1 bit 31 asks for the boxes nearest first
+        let (tu, tb, t64) = (self.g.t_u32(), self.g.t_bool(), self.t64());
+        let w0 = self.bits_of(rsrc[0]);
+        let w1 = self.bits_of(rsrc[1]);
+        let (k_ff, k_32, k64_8, k64_0) = (
+            self.g.k(0xff),
+            self.g.k(32),
+            self.k64(8),
+            self.k64(0),
+        );
+        let byte = self.g.op(Op::BitwiseAnd, tu, &[w1, k_ff]);
+        let high = self.zext(byte);
+        let high = self.g.op(Op::ShiftLeftLogical, t64, &[high, k_32]);
+        let low = self.zext(w0);
+        let base = self.g.op(Op::BitwiseOr, t64, &[low, high]);
+        let base = self.g.op(Op::ShiftLeftLogical, t64, &[base, k64_8]);
+        let (k_3, k_6) = (self.g.k(3), self.g.k(6));
+        let off = self.g.op(Op::ShiftRightLogical, tu, &[pointer, k_3]);
+        let off = self.g.op(Op::ShiftLeftLogical, tu, &[off, k_6]);
+        let off = self.zext(off);
+        let title = self.g.op(Op::IAdd, t64, &[base, off]);
+        let device = self.window_lookup(title)?;
+        let valid = self.g.op(Op::INotEqual, tb, &[device, k64_0]);
+        let mut node = [0u32; 28];
+        for (k, w) in node.iter_mut().enumerate() {
+            // a physical storage buffer address is 64 bits wide, as Vulkan requires
+            let a = self.add_k64(device, 4 * k as u64);
+            *w = self.guarded_load(a, valid)?;
+        }
+        let (sort_bit, zero) = (self.g.k(spec::BOX_SORT), self.g.k(0));
+        let sort = self.g.op(Op::BitwiseAnd, tu, &[w1, sort_bit]);
+        let sort = self.g.op(Op::INotEqual, tb, &[sort, zero]);
+        let children = [node[0], node[1], node[2], node[3]];
+        // the 16-bit node packs its four boxes as twelve dwords of half floats from byte 16
+        let (k_ffff, k_16) = (self.g.k(0xffff), self.g.k(16));
+        let mut narrow = [[0u32; 6]; 4];
+        for (b, half_box) in narrow.iter_mut().enumerate() {
+            for (k, value) in half_box.iter_mut().enumerate() {
+                let n = 6 * b + k;
+                let word = node[4 + n / 2];
+                let half = if n % 2 == 0 {
+                    self.g.op(Op::BitwiseAnd, tu, &[word, k_ffff])
+                } else {
+                    self.g.op(Op::ShiftRightLogical, tu, &[word, k_16])
+                };
+                let wide_half = self.g.unpack_half(half);
+                *value = self.g.as_bits(wide_half);
+            }
+        }
+        let wide_boxes = std::array::from_fn(|b: usize| std::array::from_fn(|k| node[4 + 6 * b + k]));
+        let narrow = self.bvh_boxes(children, narrow, ray, sort);
+        let wide_boxes = self.bvh_boxes(children, wide_boxes, ray, sort);
+        let triangles: [[u32; 4]; 4] = [
+            self.bvh_triangle(&node, 0, ray),
+            self.bvh_triangle(&node, 1, ray),
+            self.bvh_triangle(&node, 2, ray),
+            self.bvh_triangle(&node, 3, ray),
+        ];
+        let (k_7, k_4, k_5, ones) = (
+            self.g.k(7),
+            self.g.k(4),
+            self.g.k(5),
+            self.g.k(spec::NONE),
+        );
+        let kind = self.g.op(Op::BitwiseAnd, tu, &[pointer, k_7]);
+        let is_narrow = self.g.op(Op::IEqual, tb, &[kind, k_4]);
+        let is_wide = self.g.op(Op::IEqual, tb, &[kind, k_5]);
+        let is_triangle = self.g.op(Op::ULessThan, tb, &[kind, k_4]);
+        let mut out = [0u32; 4];
+        for (j, slot) in out.iter_mut().enumerate() {
+            let tri = self.bvh_pick(
+                kind,
+                &[
+                    triangles[0][j],
+                    triangles[1][j],
+                    triangles[2][j],
+                    triangles[3][j],
+                ],
+            );
+            let v = self.g.select(is_wide, wide_boxes[j], tri);
+            let v = self.g.select(is_narrow, narrow[j], v);
+            let v = self.g.select(is_triangle, v, ones);
+            *slot = self.g.select(valid, v, ones);
+        }
+        let lanes: Vec<Opd<Gen>> = (0..4).map(|j| self.lane_result(c, j, out[j])).collect();
+        Ok(Some(lanes))
+    }
+
+    /// A float subtraction of two bit patterns.
+    fn bvh_sub(&mut self, a: u32, b: u32) -> u32 {
+        let tf = self.g.t_f32();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        let r = self.g.op(Op::FSub, tf, &[fa, fb]);
+        self.g.as_bits(r)
+    }
+
+    /// A float product of two bit patterns.
+    fn bvh_mul(&mut self, a: u32, b: u32) -> u32 {
+        let tf = self.g.t_f32();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        let r = self.g.op(Op::FMul, tf, &[fa, fb]);
+        self.g.as_bits(r)
+    }
+
+    /// A float sum of two bit patterns.
+    fn bvh_add(&mut self, a: u32, b: u32) -> u32 {
+        let tf = self.g.t_f32();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        let r = self.g.op(Op::FAdd, tf, &[fa, fb]);
+        self.g.as_bits(r)
+    }
+
+    /// One select out of a list by a runtime index the caller has clamped.
+    fn bvh_pick(&mut self, idx: u32, values: &[u32]) -> u32 {
+        let tb = self.g.t_bool();
+        let mut acc = values[0];
+        for (k, v) in values.iter().enumerate().skip(1) {
+            let k = self.g.k(k as u32);
+            let eq = self.g.op(Op::IEqual, tb, &[idx, k]);
+            acc = self.g.select(eq, *v, acc);
+        }
+        acc
+    }
+
+    /// The smaller of two floats as the reference computes it: the second operand when the
+    /// first is NaN, which `OpFMin` does not promise.
+    fn bvh_min(&mut self, a: u32, b: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        let lt = self.g.op(Op::FOrdLessThan, tb, &[fa, fb]);
+        self.g.select(lt, a, b)
+    }
+
+    /// The larger of two floats as the reference computes it.
+    fn bvh_max(&mut self, a: u32, b: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        let gt = self.g.op(Op::FOrdGreaterThan, tb, &[fa, fb]);
+        self.g.select(gt, a, b)
+    }
+
+    /// `a < b` for two bit patterns.
+    fn bvh_lt(&mut self, a: u32, b: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        self.g.op(Op::FOrdLessThan, tb, &[fa, fb])
+    }
+
+    /// `a > b` for two bit patterns.
+    fn bvh_gt(&mut self, a: u32, b: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        self.g.op(Op::FOrdGreaterThan, tb, &[fa, fb])
+    }
+
+    /// `a >= b` for two bit patterns.
+    fn bvh_ge(&mut self, a: u32, b: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        self.g.op(Op::FOrdGreaterThanEqual, tb, &[fa, fb])
+    }
+
+    /// `a <= b` for two bit patterns.
+    fn bvh_le(&mut self, a: u32, b: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let (fa, fb) = (self.g.as_f32(a), self.g.as_f32(b));
+        self.g.op(Op::FOrdLessThanEqual, tb, &[fa, fb])
+    }
+
+    /// The slab test: the child pointers of the boxes the ray enters before its extent, the
+    /// absent ones as all ones, sorted by entry distance when the descriptor asks for it.
+    fn bvh_boxes(
+        &mut self,
+        children: [u32; 4],
+        boxes: [[u32; 6]; 4],
+        ray: BvhRay,
+        sort: u32,
+    ) -> [u32; 4] {
+        use crate::shader::bvh as spec;
+        let (infinity, zero, none) = (
+            self.g.k(f32::INFINITY.to_bits()),
+            self.g.k(0),
+            self.g.k(spec::NONE),
+        );
+        // an infinite inverse would turn an origin on a box's face into NaN, so the reference
+        // clamps it to the largest finite float first
+        let (small, big) = (self.g.k((-f32::MAX).to_bits()), self.g.k(f32::MAX.to_bits()));
+        let mut inverse = [zero; 3];
+        for (k, x) in ray.inverse.iter().enumerate() {
+            let a = self.bvh_max(*x, small);
+            inverse[k] = self.bvh_min(a, big);
+        }
+        let mut ids = [none; 4];
+        let mut distances = [infinity; 4];
+        for n in 0..4 {
+            let mut near = [zero; 3];
+            let mut far = [zero; 3];
+            for a in 0..3 {
+                let lo = self.bvh_sub(boxes[n][a], ray.origin[a]);
+                let hi = self.bvh_sub(boxes[n][3 + a], ray.origin[a]);
+                let lo = self.bvh_mul(lo, inverse[a]);
+                let hi = self.bvh_mul(hi, inverse[a]);
+                near[a] = self.bvh_min(lo, hi);
+                far[a] = self.bvh_max(lo, hi);
+            }
+            let n01 = self.bvh_max(near[0], near[1]);
+            let enter = self.bvh_max(n01, near[2]);
+            let f01 = self.bvh_min(far[0], far[1]);
+            let leave = self.bvh_min(f01, far[2]);
+            let floor = self.bvh_max(enter, zero);
+            let c1 = self.bvh_ge(leave, floor);
+            let c2 = self.bvh_lt(enter, ray.extent);
+            let tb = self.g.t_bool();
+            let present = self.g.op(Op::INotEqual, tb, &[children[n], none]);
+            // a box whose minimum x is NaN is switched off
+            let nan = self.bvh_lt(boxes[n][0], boxes[n][0]);
+            let nan2 = self.bvh_gt(boxes[n][0], boxes[n][0]);
+            let nan = self.g.op(Op::LogicalOr, tb, &[nan, nan2]);
+            let not_nan = self.g.op(Op::LogicalNot, tb, &[nan]);
+            let ok = self.and(c1, Some(c2));
+            let ok = self.and(ok, Some(present));
+            let ok = self.and(ok, Some(not_nan));
+            ids[n] = self.g.select(ok, children[n], none);
+            distances[n] = self.g.select(ok, enter, infinity);
+        }
+        for (a, b) in [(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
+            let closer = self.bvh_lt(distances[b], distances[a]);
+            let swap = self.and(closer, Some(sort));
+            let (da, db) = (distances[a], distances[b]);
+            distances[a] = self.g.select(swap, db, da);
+            distances[b] = self.g.select(swap, da, db);
+            let (ia, ib) = (ids[a], ids[b]);
+            ids[a] = self.g.select(swap, ib, ia);
+            ids[b] = self.g.select(swap, ia, ib);
+        }
+        ids
+    }
+
+    /// One of the four triangles of a triangle node: the watertight test, sheared so the ray
+    /// runs along its largest axis, the result the distance and the two weights over the
+    /// denominator. The triangle's own index is known here, so its id byte shift and its
+    /// vertex map are constants; the three vertex numbers it names are not.
+    fn bvh_triangle(&mut self, node: &[u32; 28], kind: usize, ray: BvhRay) -> [u32; 4] {
+        use crate::shader::bvh as spec;
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let (k_2, k_3, k_4, k_f, k_7f) = (
+            self.g.k(2),
+            self.g.k(3),
+            self.g.k(4),
+            self.g.k(0xf),
+            self.g.k(0x7fff_ffff),
+        );
+        let (k_8, zero_k, one_k, two_k) = (
+            self.g.k(8 * kind as u32),
+            self.g.k(0),
+            self.g.k(1),
+            self.g.k(2),
+        );
+        let id = self.g.op(Op::ShiftRightLogical, tu, &[node[15], k_8]);
+        let i = self.g.op(Op::BitwiseAnd, tu, &[id, k_3]);
+        let j = self.g.op(Op::ShiftRightLogical, tu, &[id, k_2]);
+        let j = self.g.op(Op::BitwiseAnd, tu, &[j, k_3]);
+        // the vertex neither weight applies to
+        let first = self.g.op(Op::ISub, tu, &[k_3, i]);
+        let first = self.g.op(Op::ISub, tu, &[first, j]);
+        let first = self.g.op(Op::BitwiseAnd, tu, &[first, k_3]);
+        let map = self.g.k(spec::vertex_map(kind as u32));
+        let zero = self.g.k(0);
+        let mut vertex = [[zero; 3]; 3];
+        for (s, n) in [first, i, j].into_iter().enumerate() {
+            let at = self.g.op(Op::ShiftLeftLogical, tu, &[n, k_2]);
+            let v = self.g.op(Op::ShiftRightLogical, tu, &[map, at]);
+            let v = self.g.op(Op::BitwiseAnd, tu, &[v, k_f]);
+            let over = self.g.op(Op::UGreaterThan, tb, &[v, k_4]);
+            let v = self.g.select(over, k_4, v);
+            for c in 0..3 {
+                let values = [
+                    node[c],
+                    node[3 + c],
+                    node[6 + c],
+                    node[9 + c],
+                    node[12 + c],
+                ];
+                vertex[s][c] = self.bvh_pick(v, &values);
+            }
+        }
+        let mut r = [[zero; 3]; 3];
+        for (s, p) in vertex.iter().enumerate() {
+            for c in 0..3 {
+                r[s][c] = self.bvh_sub(p[c], ray.origin[c]);
+            }
+        }
+        // the largest axis of the direction, and the other two in an order that keeps the
+        // triangle's winding
+        let mut size = [zero; 3];
+        for c in 0..3 {
+            size[c] = self.g.op(Op::BitwiseAnd, tu, &[ray.direction[c], k_7f]);
+        }
+        let ge01 = self.bvh_ge(size[0], size[1]);
+        let ge02 = self.bvh_ge(size[0], size[2]);
+        let ge12 = self.bvh_ge(size[1], size[2]);
+        let kz = {
+            let a = self.g.select(ge02, zero_k, two_k);
+            let b = self.g.select(ge12, one_k, two_k);
+            self.g.select(ge01, a, b)
+        };
+        let is_kz2 = self.g.op(Op::IEqual, tb, &[kz, two_k]);
+        let is_kz1 = self.g.op(Op::IEqual, tb, &[kz, one_k]);
+        let kx = {
+            let plus = self.g.op(Op::IAdd, tu, &[kz, one_k]);
+            self.g.select(is_kz2, zero_k, plus)
+        };
+        let ky = {
+            let plus = self.g.op(Op::IAdd, tu, &[kz, two_k]);
+            let plus = self.g.select(is_kz1, zero_k, plus);
+            self.g.select(is_kz2, one_k, plus)
+        };
+        // a direction along the negative axis swaps the two
+        let dkz = self.bvh_pick(kz, &ray.direction);
+        let negative = self.bvh_lt(dkz, zero);
+        let kx = self.g.select(negative, ky, kx);
+        let ky = self.g.select(negative, kx, ky);
+        let sz = self.bvh_pick(kz, &ray.inverse);
+        let dx = self.bvh_pick(kx, &ray.direction);
+        let dy = self.bvh_pick(ky, &ray.direction);
+        let sx = self.bvh_mul(dx, sz);
+        let sy = self.bvh_mul(dy, sz);
+        let mut p = [[zero; 3]; 3];
+        for (s, r) in r.iter().enumerate() {
+            let rx = self.bvh_pick(kx, r);
+            let ry = self.bvh_pick(ky, r);
+            let rz = self.bvh_pick(kz, r);
+            let a = self.bvh_mul(sx, rz);
+            let b = self.bvh_mul(sy, rz);
+            let c = self.bvh_mul(sz, rz);
+            p[s][0] = self.bvh_sub(rx, a);
+            p[s][1] = self.bvh_sub(ry, b);
+            p[s][2] = c;
+        }
+        let (a, b, c) = (p[0], p[1], p[2]);
+        let e1 = self.bvh_mul(c[0], b[1]);
+        let e2 = self.bvh_mul(c[1], b[0]);
+        let u = self.bvh_sub(e1, e2);
+        let e1 = self.bvh_mul(a[0], c[1]);
+        let e2 = self.bvh_mul(a[1], c[0]);
+        let v = self.bvh_sub(e1, e2);
+        let e1 = self.bvh_mul(b[0], a[1]);
+        let e2 = self.bvh_mul(b[1], a[0]);
+        let w = self.bvh_sub(e1, e2);
+        let neg_u = self.bvh_lt(u, zero);
+        let neg_v = self.bvh_lt(v, zero);
+        let neg_w = self.bvh_lt(w, zero);
+        let pos_u = self.bvh_gt(u, zero);
+        let pos_v = self.bvh_gt(v, zero);
+        let pos_w = self.bvh_gt(w, zero);
+        let behind = self.and(neg_u, Some(neg_v));
+        let behind = self.and(behind, Some(neg_w));
+        let before = self.and(pos_u, Some(pos_v));
+        let before = self.and(before, Some(pos_w));
+        let split = self.and(behind, Some(before));
+        let whole = self.g.op(Op::LogicalNot, tb, &[split]);
+        let vw = self.bvh_add(v, w);
+        let det = self.bvh_add(u, vw);
+        let e1 = self.bvh_mul(u, a[2]);
+        let e2 = self.bvh_mul(v, b[2]);
+        let e3 = self.bvh_mul(w, c[2]);
+        let s = self.bvh_add(e1, e2);
+        let t = self.bvh_add(s, e3);
+        let dp = self.bvh_gt(det, zero);
+        let tp = self.bvh_ge(t, zero);
+        let dn = self.bvh_lt(det, zero);
+        let tn = self.bvh_le(t, zero);
+        let ahead_p = self.and(dp, Some(tp));
+        let ahead_n = self.and(dn, Some(tn));
+        let ahead = self.g.op(Op::LogicalOr, tb, &[ahead_p, ahead_n]);
+        let hit = self.and(whole, Some(ahead));
+        let miss = [
+            self.g.k(spec::MISS[0].to_bits()),
+            self.g.k(spec::MISS[1].to_bits()),
+            self.g.k(spec::MISS[2].to_bits()),
+            self.g.k(spec::MISS[3].to_bits()),
+        ];
+        let out = [t, det, v, w];
+        std::array::from_fn(|j| self.g.select(hit, out[j], miss[j]))
+    }
+
     fn flat(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let name = c.inst.instr.name();
         let (load, n): (bool, usize) = match name {
@@ -5874,4 +6307,13 @@ mod index_tests {
                 .collect()
         );
     }
+}
+
+// A ray as the node test takes it: SPIR-V ids of the float values.
+#[derive(Clone, Copy)]
+pub(super) struct BvhRay {
+    extent: u32,
+    origin: [u32; 3],
+    direction: [u32; 3],
+    inverse: [u32; 3],
 }
