@@ -2296,6 +2296,19 @@ impl Tr<'_> {
                     let x = self.g.select(bit, one, zero);
                     let vote = self.wave_first_lane(x, Some(bit))?;
                     self.g.op(Op::INotEqual, tb, &[vote, zero])
+                } else if self.s.vote_width != 0 {
+                    // The host subgroup holds several console waves: the lanes of this lane's
+                    // own group vote, by their word of the ballot.
+                    let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+                    let ballot = self.g.ballot(bit);
+                    let (id, five) = (
+                        self.subgroup_id(),
+                        self.g.k(self.s.vote_width.trailing_zeros()),
+                    );
+                    let word = self.g.op(Op::ShiftRightLogical, tu, &[id, five]);
+                    let mine = self.g.op(Op::VectorExtractDynamic, tu, &[ballot, word]);
+                    let zero = self.g.k(0);
+                    self.g.op(Op::INotEqual, tb, &[mine, zero])
                 } else {
                     self.g.any(bit)
                 };

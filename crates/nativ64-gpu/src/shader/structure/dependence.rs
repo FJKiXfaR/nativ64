@@ -640,6 +640,12 @@ pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
     dependences(f, s, None).next().map(|(d, _)| d)
 }
 
+/// True when every operation of `f` that needs the whole wave in one subgroup is a wave-wide
+/// branch (the vote of the console wave can then be taken on its own lanes of a wider subgroup).
+pub fn wave_votes_only(f: &Func, s: &Structured) -> bool {
+    dependences(f, s, None).all(|(d, _)| d.what == "a wave-wide branch")
+}
+
 /// Numeric mask words/indices and non-quad DS addressing use console lane order.
 /// Even equal subgroup widths do not prove Vulkan's local-index-to-subgroup mapping.
 /// Compute and mesh therefore exchange these values in converged workgroup flow.

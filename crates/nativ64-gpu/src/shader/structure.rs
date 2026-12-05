@@ -29,7 +29,7 @@ mod uniform;
 mod wave;
 pub use dependence::{
     console_exchanges, promote_uniform_first_lanes, wave_dependence, wave_exchanges,
-    workgroup_flow, WaveDependence,
+    wave_votes_only, workgroup_flow, WaveDependence,
 };
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
@@ -2383,6 +2383,11 @@ pub struct Structured {
     /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
     /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
+    /// Lanes of each console wave that vote together in a host subgroup of several whole waves
+    /// (a wave32 vertex or pixel program on 64 or 128 lanes), 0 when the subgroup votes as one:
+    /// a wave-wide branch then enters on its own 32-lane half's lanes only (`io::refuse_wave`
+    /// fills it).
+    pub vote_width: u32,
     /// Original ordered expressions for proved scalar floating reductions.
     pub ordered_reductions: HashMap<usize, OrderedReduction>,
     /// Execute one console wave at a time with the entire workgroup cooperating.
@@ -2452,6 +2457,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         demotes,
         tree,
         exchange: HashSet::default(),
+        vote_width: 0,
         ordered_reductions: HashMap::default(),
         cooperative: false,
         uniform_sgprs: HashSet::default(),

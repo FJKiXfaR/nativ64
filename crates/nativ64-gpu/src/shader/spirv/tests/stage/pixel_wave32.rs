@@ -1,0 +1,66 @@
+//! A wave32 pixel program whose branch enters a region when any lane of its wave does,
+//! on host subgroups that are whole multiples of the wave.
+use super::*;
+
+/// A scalar the region changes for the lanes that enter it: the branch is a wave-wide vote.
+const VOTED: [&str; 7] = [
+    "s_mov_b32 s4, 10",
+    "v_cmp_lt_u32 vcc_lo, 3, v0",
+    "s_and_saveexec_b32 s2, vcc_lo",
+    "s_cbranch_execz 1",
+    "s_add_u32 s4, s4, 1",
+    "s_mov_b32 exec_lo, s2",
+    "v_mov_b32_e32 v1, s4",
+];
+
+fn pixel(body: &[&str]) -> ParsedShader {
+    let mut p = ps_blob(0x100, body);
+    p.native.ps.as_mut().unwrap().flags = 0x20;
+    p
+}
+
+#[test]
+fn a_wave32_pixel_vote_runs_on_subgroups_of_two_console_waves() {
+    let p = pixel(&VOTED);
+    assert!(io::host_composes_waves(p.record().unwrap()));
+    let on32 = io::translate_stage(&p, &[], None, 32).unwrap().words;
+    validate(&on32);
+    // one subgroup is one console wave: the vote is the subgroup's
+    assert!(count_op(&on32, 335) >= 1, "Any");
+    for host in [64, 128] {
+        let w = io::translate_stage(&p, &[], None, host)
+            .unwrap_or_else(|e| panic!("{host}: {e}"))
+            .words;
+        validate(&w);
+        // the vote is each 32-lane half's own: its ballot word, picked by the host lane
+        assert!(count_op(&w, 339) >= 1, "Ballot");
+        assert!(count_op(&w, 77) >= 1, "VectorExtractDynamic");
+        assert_eq!(count(&w, BUILT_IN, &[41]), 1, "SubgroupLocalInvocationId");
+        assert_eq!(count_op(&w, 335), 0, "no subgroup-wide Any");
+    }
+}
+
+#[test]
+fn a_wave32_pixel_vote_stays_refused_where_a_wave_spans_subgroups() {
+    let p = pixel(&VOTED);
+    for host in [16, 48] {
+        let e = io::translate_stage(&p, &[], None, host)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("a wave32 program with a wave-wide branch"),
+            "{host}: {e}"
+        );
+    }
+}
+
+#[test]
+fn a_wave32_pixel_first_lane_read_stays_refused_on_subgroups_of_64() {
+    let mut body = VOTED.to_vec();
+    body.push("v_readfirstlane_b32 s5, v0");
+    let p = pixel(&body);
+    let e = io::translate_stage(&p, &[], None, 64)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("a wave32 program"), "{e}");
+}

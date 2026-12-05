@@ -855,6 +855,14 @@ The compute/mesh exchange does not apply to these host-composed waves; fragment 
 cannot synchronize through workgroup memory. The shader report uses the same stage check as
 pipeline translation.
 
+**Wave32 vertex and pixel on 64 or 128** (`io::votes_by_half`, `Structured::vote_width`). A host
+subgroup then holds two or four console waves, and a graphics stage may group any whole quads
+into one, so a speculated branch vote (7a) is taken on the 32 lanes around the invocation: its
+word of the ballot, picked by `SubgroupLocalInvocationId / 32`. A subgroup-wide `any` would run
+the region's scalar side for a wave in which no lane enters. This only applies when every
+wave-dependent operation of the program is such a vote; first-lane reads, lane reads and
+reductions stay refused, as do subgroups of 16 or 48 lanes, which cut a wave.
+
 **Compute and mesh on 32: first-lane and branch-vote exchange**
 (`structure::wave_exchanges`, `Tr::wave_first_lane`). A wave64 compute or mesh program runs
 on subgroups of 32 when every wave-dependent operation is a first active lane
