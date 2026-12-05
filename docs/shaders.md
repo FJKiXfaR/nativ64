@@ -3573,3 +3573,21 @@ partial-wave model, and it is what six of these need. The 64-lane and 256-lane g
 halves to exchange values, which needs a workgroup-uniform point (a barrier the two host
 subgroups reach together) or the split form that runs each console wave in turn; neither is
 implemented, and the serialized form is refused today because it may reorder stores and atomics.
+
+### What the ISA says about the halves, and the rule that does not follow
+
+RDNA2 ISA section 2.1: a wave64 instruction is issued twice, once for the low 32 workitems and
+once for the high 32, and either pass may be skipped when EXEC is 0 for that half. A pass that
+does run writes real registers, so a compiler that fills the lanes outside the exec mask with
+the operation's identity (the `v_cndmask` after `s_or_saveexec ..., -1`) makes those lanes
+contribute nothing to a sum.
+
+That is enough to accept the reduction when the workgroup launches 32 invocations or fewer:
+the console wave's upper half is then not work the title ever wanted. It is not enough in
+general, and the difference is measurable. Accepting any identity-filled reduction as a
+subgroup reduce was tried and the suite refused it in seven places, among them
+`a_whole_wave_reduction_refuses_a_host_subgroup_that_is_not_the_wave`: with a workgroup of 64
+or more, the console wave's other half is real work, the host's subgroup covers half of it, and
+one subgroup reduce is then the wrong answer. The rule has to be gated on the workgroup size,
+which neither `refuse_wave` nor `dependences` is given today; threading it in, and having the
+section translation agree, is the work the 32-invocation serials wait on.

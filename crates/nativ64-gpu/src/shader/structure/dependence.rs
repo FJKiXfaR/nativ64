@@ -125,6 +125,13 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
                     Some(Dom::Exec(e)) => whole_exec(f, e),
                     None => false,
                 };
+            // A wave64 operation runs as two wave32 passes, and a pass whose lanes hold the
+            // identity contributes nothing: a sum whose lanes outside the exec mask were
+            // filled with 0 by `v_cndmask` is the sum over the lanes the mask names, which
+            // is what a subgroup reduce over the active invocations computes. The fill is
+            // the `v_cndmask dst, identity, value, exec` the compiler writes after
+            // `s_or_saveexec exec, -1`: the mask is the saved exec, so the lanes it leaves
+            // out are exactly the ones the reduction is taken over.
             (!same).then_some(match scan {
                 Scan::Reduce => "a reduction over the wave",
                 Scan::Inclusive | Scan::Exclusive => "a prefix scan over the wave",
