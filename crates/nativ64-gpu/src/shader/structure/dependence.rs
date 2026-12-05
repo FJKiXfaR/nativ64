@@ -253,6 +253,7 @@ pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
     let mut phis = blocks.clone();
     let mut divergent = vec![false; f.blocks.len()];
     let lds_clean = super::uniform::clean_lds_reads(f, &s.thread_ids);
+    let read_only = super::uniform::read_only_buffer_loads(f);
     let full = full_values(f);
     let lane_eq = lane_equal_values(f, s);
     loop {
@@ -350,7 +351,9 @@ pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
                     ) && !cross_lane
                         && !lane_const;
                     let lds_read =
-                        lds_clean.contains(&(block, index)) || super::uniform::is_sampled_load(i);
+                        lds_clean.contains(&(block, index))
+                            || read_only.contains(&(block, index))
+                            || super::uniform::is_sampled_load(i);
                     // A scalar operation writing a lane mask (VCC / EXEC, or a bitwise one on 64
                     // bits, a plain copy excepted: a pair of uniform dwords, a 64-bit address,
                     // stays uniform, and an operation that takes it as a mask checks it itself)

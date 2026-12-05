@@ -2475,3 +2475,13 @@ c12594be	s_or_saveexec_b64 s[20:21], -1
 10464a4a	v_add_nc_u32 v37, s16, v35
 1403febe	s_mov_b32 exec_lo, s20
 150088bf	s_cbranch_execz 21
+
+# Barrier under a branch on a read-only buffer flag (LLVM gfx1013).
+020208f4200000fa	s_load_dwordx4 s[8:11], s[4:5], 0x20
+001030e006020280	buffer_load_dword v2, v6, s[8:11], 0 offen
+70008cbf	s_waitcnt vmcnt(0) lgkmcnt(0)
+001070e001000280	buffer_store_dword v0, v1, s[8:11], 0 offen
+020087bf	s_cbranch_vccnz 2
+8100064a	v_add_nc_u32 v3, 1, v0
+ff0606367f000000	v_and_b32 v3, 127, v3
+8004847d	[w64] v_cmp_eq_u32 vcc, 0, v2

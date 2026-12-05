@@ -900,6 +900,76 @@ pub(super) fn is_sampled_load(inst: &Inst) -> bool {
     explicit && !toks.iter().any(|t| matches!(*t, "b" | "cl" | "bias"))
 }
 
+/// The table slot a buffer descriptor was read from: the four dwords of one `s_load_dwordx4`,
+/// named by its base address and offset operands, so two loads of the same slot compare equal.
+/// `None` for a descriptor of any other origin.
+fn descriptor_slot(f: &Func, rsrc: &[Src]) -> Option<(Vec<Vec<Src>>, i32)> {
+    let Some(Src::Val(first)) = rsrc.first() else {
+        return None;
+    };
+    let ValDef::Inst { block, index } = f.vals[first.0 as usize].def else {
+        return None;
+    };
+    let load = &f.blocks[block].insts[index];
+    let same = rsrc.len() == 4
+        && load.instr.enc == Enc::Smem
+        && load.instr.name() == "s_load_dwordx4"
+        && load.dsts.len() >= 4
+        && rsrc
+            .iter()
+            .zip(&load.dsts)
+            .all(|(r, (_, d))| *r == Src::Val(*d));
+    same.then(|| (load.srcs.clone(), load.instr.mem.offset))
+}
+
+/// The buffer loads (block, index) of typed or raw buffers that nothing in the program writes:
+/// the load's descriptor is a table slot (`descriptor_slot`) that no buffer store or atomic
+/// uses, and the program has no scalar, flat or global store or atomic, nor a buffer write
+/// through a descriptor of unknown origin. Two descriptors of different slots are taken to
+/// name different resources, as the shader compiler itself assumes. The buffer is then
+/// read-only during the dispatch, so a load at an address every invocation holds gives every
+/// invocation the same value, as a sampled image does (`is_sampled_load`).
+pub(super) fn read_only_buffer_loads(f: &Func) -> HashSet<(BlockId, usize)> {
+    let mut written = HashSet::default();
+    let mut loads = Vec::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            let n = i.instr.name();
+            let writes = n.contains("store") || n.contains("atomic");
+            match i.instr.enc {
+                Enc::Mubuf | Enc::Mtbuf if writes => {
+                    // the resource is the operand before the scalar offset
+                    let rsrc = i.srcs.len().checked_sub(2).map(|r| &i.srcs[r][..]);
+                    match rsrc.and_then(|r| descriptor_slot(f, r)) {
+                        Some(slot) => {
+                            written.insert(slot);
+                        }
+                        None => return HashSet::default(),
+                    }
+                }
+                Enc::Mubuf | Enc::Mtbuf => {
+                    if n.contains("load") {
+                        loads.push((b, k));
+                    }
+                }
+                Enc::Flat | Enc::Smem if writes => return HashSet::default(),
+                _ => {}
+            }
+        }
+    }
+    loads
+        .into_iter()
+        .filter(|&(b, k)| {
+            let i = &f.blocks[b].insts[k];
+            i.srcs
+                .len()
+                .checked_sub(2)
+                .and_then(|r| descriptor_slot(f, &i.srcs[r]))
+                .is_some_and(|slot| !written.contains(&slot))
+        })
+        .collect()
+}
+
 /// A vector load whose result is the same for every lane that gives it the same address and
 /// resource: buffer and global loads, and image loads and fetches without derivatives.
 fn is_pure_load(inst: &Inst) -> bool {
