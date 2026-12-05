@@ -1073,7 +1073,7 @@ unsafe fn virtual_protect(addr: usize, size: usize, new: u32, old: *mut u32) -> 
     }
 }
 
-unsafe fn virtual_query(addr: usize, out: *mut u8, length: usize) -> usize {
+pub(crate) unsafe fn virtual_query(addr: usize, out: *mut u8, length: usize) -> usize {
     if length < MBI_SIZE {
         set_last_error(ERROR_BAD_LENGTH);
         return 0;

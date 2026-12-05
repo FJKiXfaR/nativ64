@@ -308,6 +308,40 @@ pub mod obsolete {
     }
 }
 
+/// `api-ms-win-core-heap-l2`: the `Local*` family lives here on Windows. The functions are the
+/// ones above; this table only adds the API set name the title imports them from.
+pub mod l2 {
+    use super::obsolete;
+    use crate::{Export, Status};
+
+    pub static EXPORTS: &[Export] = &[
+        Export {
+            module: "api-ms-win-core-heap",
+            name: "LocalAlloc",
+            addr: obsolete::LocalAlloc as *const (),
+            status: Status::Native,
+        },
+        Export {
+            module: "api-ms-win-core-heap",
+            name: "LocalFree",
+            addr: obsolete::LocalFree as *const (),
+            status: Status::Native,
+        },
+        Export {
+            module: "api-ms-win-core-heap",
+            name: "LocalReAlloc",
+            addr: obsolete::LocalReAlloc as *const (),
+            status: Status::Native,
+        },
+        Export {
+            module: "api-ms-win-core-heap",
+            name: "LocalSize",
+            addr: obsolete::LocalSize as *const (),
+            status: Status::Native,
+        },
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::obsolete::*;

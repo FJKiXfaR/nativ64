@@ -108,6 +108,7 @@ pub mod windowing;
 pub mod winhttp;
 pub mod winrt;
 pub mod ws2_32;
+pub mod xmem;
 pub mod xaccessibility;
 pub mod xapu;
 pub mod xasync;
@@ -150,6 +151,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_file_ext::l2::EXPORTS,
     api_ms_win_core_handle::EXPORTS,
     api_ms_win_core_heap::EXPORTS,
+    api_ms_win_core_heap::l2::EXPORTS,
     api_ms_win_core_heap::obsolete::EXPORTS,
     api_ms_win_core_interlocked::EXPORTS,
     api_ms_win_core_libraryloader::EXPORTS,
@@ -216,6 +218,7 @@ pub static TABLES: &[&[Export]] = &[
     msvcp140::EXPORTS,
     vcruntime140::EXPORTS,
     ws2_32::EXPORTS,
+    xmem::EXPORTS,
     dwmapi::EXPORTS,
     winhttp::EXPORTS,
     hid::EXPORTS,

@@ -44,6 +44,10 @@ win32! {
             echo(utf16_string(std::slice::from_raw_parts(text, len)).as_bytes());
         }
     }
+    // Raise a trap: a debugger sees the break, otherwise the process dies as on Windows.
+    Native fn DebugBreak() {
+        unsafe { libc::raise(libc::SIGTRAP) };
+    }
     Native fn IsDebuggerPresent() -> i32 {
         0
     }
