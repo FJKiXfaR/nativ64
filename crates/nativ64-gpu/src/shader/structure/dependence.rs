@@ -69,6 +69,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::Copy
         | LaneUse::Waterfall
         | LaneUse::SlotWrite { .. }
+        | LaneUse::WriteLane { .. }
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
         | LaneUse::Quad { .. }
@@ -79,11 +80,17 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip | LaneUse::Unused => None,
         LaneUse::FirstActive => Some("the first active lane"),
-        LaneUse::MaskWord { .. } => Some("a mask dword copied to a VGPR"),
-        LaneUse::BallotCount => Some("a lane count of a mask"),
-        LaneUse::FirstSet | LaneUse::MaskFirst => Some("the first lane of a mask"),
+        LaneUse::MaskWord { .. } | LaneUse::ExecMaskWord { .. } => {
+            Some("a mask dword copied to a VGPR")
+        }
+        LaneUse::BallotCount | LaneUse::EarlyCount => Some("a lane count of a mask"),
+        LaneUse::ExecMbcnt { .. } => Some("a rank in a mask"),
+        LaneUse::FirstSet | LaneUse::MaskFirst | LaneUse::ExecFirst => {
+            Some("the first lane of a mask")
+        }
         LaneUse::FirstLane => Some("the first active lane"),
-        LaneUse::ReadHostLane | LaneUse::ReadLane { .. } => Some("a read of another lane"),
+        LaneUse::Gather => Some("a gather of another lane"),
+        LaneUse::ReadHostLane | LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn => Some("a read of another lane"),
         LaneUse::Rank => Some("a rank in a mask"),
         LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. } => {
             let uniform = inst
@@ -252,6 +259,7 @@ pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
     let mut phis = blocks.clone();
     let mut divergent = vec![false; f.blocks.len()];
     let lds_clean = super::uniform::clean_lds_reads(f, &s.thread_ids);
+    let read_only = super::uniform::read_only_buffer_loads(f);
     let full = full_values(f);
     let lane_eq = lane_equal_values(f, s);
     loop {
@@ -348,8 +356,9 @@ pub fn workgroup_uniform(f: &Func, s: &Structured) -> (Vec<bool>, Vec<bool>) {
                         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
                     ) && !cross_lane
                         && !lane_const;
-                    let lds_read =
-                        lds_clean.contains(&(block, index)) || super::uniform::is_sampled_load(i);
+                    let lds_read = lds_clean.contains(&(block, index))
+                        || read_only.contains(&(block, index))
+                        || super::uniform::is_sampled_load(i);
                     // A scalar operation writing a lane mask (VCC / EXEC, or a bitwise one on 64
                     // bits, a plain copy excepted: a pair of uniform dwords, a 64-bit address,
                     // stays uniform, and an operation that takes it as a mask checks it itself)
@@ -526,27 +535,15 @@ fn same_in_every_lane(f: &Func, values: &[bool]) -> Vec<bool> {
 /// read taken as a copy and withdraws, to a fixed point, those whose source is then not the
 /// same in every lane. What is left holds by induction over the execution: each read's source
 /// was computed from earlier copies only. A read under an EXEC that holds at most one lane of
-/// the workgroup is a copy too (`uniform::lone_lane_copy`).
+/// the workgroup is a copy too (`uniform::lone_lane_copies`), and one of a value its EXEC agrees
+/// on (`uniform::exec_lane_copies`).
 pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
-    let lone: Vec<usize> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|i| {
-            s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
-                && i.instr.name() == "v_readfirstlane_b32"
-                && super::uniform::lone_lane_copy(
-                    f,
-                    &s.masks,
-                    i,
-                    &s.thread_ids,
-                    s.group,
-                    &s.branches,
-                )
-        })
-        .map(|i| i.instr.at)
-        .collect();
+    let lone = super::uniform::lone_lane_copies(f, &s.masks, &s.thread_ids, s.group, &s.branches);
     for at in lone {
+        s.masks.lanes.insert(at, LaneUse::Copy);
+    }
+    let held = super::uniform::exec_lane_copies(f, &s.masks, &s.thread_ids, s.group, &s.branches);
+    for at in held {
         s.masks.lanes.insert(at, LaneUse::Copy);
     }
     let mut assumed: Vec<&Inst> = f
@@ -637,6 +634,12 @@ fn dependences<'a>(
 /// The first operation of `f` that needs the whole wave in one subgroup, in block order.
 pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
     dependences(f, s, None).next().map(|(d, _)| d)
+}
+
+/// True when every operation of `f` that needs the whole wave in one subgroup is a wave-wide
+/// branch (the vote of the console wave can then be taken on its own lanes of a wider subgroup).
+pub fn wave_votes_only(f: &Func, s: &Structured) -> bool {
+    dependences(f, s, None).all(|(d, _)| d.what == "a wave-wide branch")
 }
 
 /// Numeric mask words/indices and non-quad DS addressing use console lane order.

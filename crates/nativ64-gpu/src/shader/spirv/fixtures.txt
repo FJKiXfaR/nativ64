@@ -420,6 +420,7 @@ bf00064c	v_sub_nc_u32 v3, 63, v0
 020060d708510102	[w64] v_readlane_b32 s2, v8, 40
 030060d708070102	[w64] v_readlane_b32 s3, v8, 3
 040060d7080f0102	[w64] v_readlane_b32 s4, v8, 7
+080060d700010002	v_readlane_b32 s8, v0, s0
 040060d7080b0002	[w64] v_readlane_b32 s4, v8, s5
 0803067e	[w64] v_mov_b32 v3, v8
 090065d7c1000102	[w64] v_mbcnt_lo_u32_b32 v9, -1, 0
@@ -2445,3 +2446,232 @@ f8ff82bf	[w64] s_branch -8
 187e968a	[w64] s_andn2_b64 s[22:23], s[24:25], exec
 f7ff82bf	[w64] s_branch -9
 f6ff82bf	[w64] s_branch -10
+# Two-add table counters that exit on an equality (gfx1013, wave64).
+098407bf	[w64] s_cmp_lg_u32 s9, 4
+ecff84bf	[w64] s_cbranch_scc0 -20
+ecff85bf	[w64] s_cbranch_scc1 -20
+
+# Whole-wave reduction in the subgroup-wide region of a compute sample (LLVM gfx1013, wave32).
+6a3c96be	s_and_saveexec_b32 s22, vcc_lo
+140088bf	s_cbranch_execz 20
+c13d94be	s_or_saveexec_b32 s20, -1
+070001d580005200	v_cndmask_b32_e64 v7, 0, v0, s20
+fa0e0e3807b104ff	v_or_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa0e0e38074e04ff	v_or_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa0e0e38074105ff	v_or_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa0e0e38074005ff	v_or_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1
+080078d707010102	v_permlanex16_b32 v8, v7, 0, 0
+080f0e38	v_or_b32_e32 v7, v8, v7
+150060d707010102	v_readlane_b32 s21, v7, 0
+1403febe	s_mov_b32 exec_lo, s20
+1502067e	v_mov_b32_e32 v3, s21
+1603febe	s_mov_b32 exec_lo, s22
+# The guarded region with extra instructions inside it, so a longer branch over it (LLVM gfx1013, wave32).
+150088bf	s_cbranch_execz 21
+160088bf	s_cbranch_execz 22
+010040f4000000fa	s_store_dword s0, s[2:3], 0x0
+# The whole-wave reduction on a wave64 console (LLVM gfx1013, wave64).
+6a2496be	s_and_saveexec_b64 s[22:23], vcc
+c12594be	s_or_saveexec_b64 s[20:21], -1
+070001d580005200	v_cndmask_b32_e64 v7, 0, v0, s[20:21]
+1404febe	s_mov_b64 exec, s[20:21]
+1604febe	s_mov_b64 exec, s[22:23]
+7e0399be	s_mov_b32 s25, exec_lo
+197e0087	s_and_b32 s0, s25, exec_lo
+001380be	s_ff1_i32_b32 s0, s0
+070060d700010002	v_readlane_b32 s7, v0, s0
+0702067e	v_mov_b32 v3, s7
+7e04d8be	[w64] s_mov_b64 s[88:89], exec
+587e8487	[w64] s_and_b64 s[4:5], s[88:89], exec
+041486be	[w64] s_ff1_i32_b64 s6, s[4:5]
+8002467e	v_mov_b32 v35, 0
+80024a7e	v_mov_b32 v37, 0
+6a3c94be	s_and_saveexec_b32 s20, vcc_lo
+280065d7c1000102	v_mbcnt_lo_u32_b32 v40, -1, 0
+197e1087	s_and_b32 s16, s25, exec_lo
+197e1187	s_and_b32 s17, s25, exec_lo
+101390be	s_ff1_i32_b32 s16, s16
+7e111f87	s_and_b32 s31, exec_lo, s17
+7e039dbe	s_mov_b32 s29, exec_lo
+1050247d	v_cmpx_eq_i32 s16, v40
+1f0f9fbe	s_bcnt1_i32_b32 s31, s31
+1f02467e	v_mov_b32 v35, s31
+1d03febe	s_mov_b32 exec_lo, s29
+7e111187	s_and_b32 s17, exec_lo, s17
+100060d723210002	v_readlane_b32 s16, v35, s16
+230065d711000102	v_mbcnt_lo_u32_b32 v35, s17, 0
+10464a4a	v_add_nc_u32 v37, s16, v35
+1403febe	s_mov_b32 exec_lo, s20
+150088bf	s_cbranch_execz 21
+
+# Barrier under a branch on a read-only buffer flag (LLVM gfx1013).
+020208f4200000fa	s_load_dwordx4 s[8:11], s[4:5], 0x20
+001030e006020280	buffer_load_dword v2, v6, s[8:11], 0 offen
+70008cbf	s_waitcnt vmcnt(0) lgkmcnt(0)
+001070e001000280	buffer_store_dword v0, v1, s[8:11], 0 offen
+020087bf	s_cbranch_vccnz 2
+8100064a	v_add_nc_u32 v3, 1, v0
+ff0606367f000000	v_and_b32 v3, 127, v3
+8004847d	[w64] v_cmp_eq_u32 vcc, 0, v2
+8702087e	v_mov_b32 v4, 7
+ff00887d64000000	[w64] v_cmp_gt_u32 vcc, 100, v0
+6a2490be	[w64] s_and_saveexec_b64 s[16:17], vcc
+001030e006050280	buffer_load_dword v5, v6, s[8:11], 0 offen
+0505247e	[w64] v_readfirstlane_b32 s18, v5
+128006bf	s_cmp_eq_u32 s18, 0
+8902087e	v_mov_b32 v4, 9
+1004febe	[w64] s_mov_b64 exec, s[16:17]
+090088bf	s_cbranch_execz 9
+e902022601c154de	v_min_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902022601126093	v_min_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902022601240900	v_min_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020226014009ff	v_min_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030226	v_min_u32_e32 v1, v2, v1
+e902022801c154de	v_max_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902022801126093	v_max_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902022801240900	v_max_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020228014009ff	v_max_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030228	v_max_u32_e32 v1, v2, v1
+e902023801c154de	v_or_b32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902023801126093	v_or_b32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902023801240900	v_or_b32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa020238014009ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+02030238	v_or_b32_e32 v1, v2, v1
+e902024a01c154de	v_add_nc_u32_dpp v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+e902024a01126093	v_add_nc_u32_dpp v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+e902024a01240900	v_add_nc_u32_dpp v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+fa02024a014009ff	v_add_nc_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+0203024a	v_add_nc_u32_e32 v1, v2, v1
+060060d701410102	[w64] v_readlane_b32 s6, v1, 32
+070060d701010102	[w64] v_readlane_b32 s7, v1, 0
+0403007e	v_mov_b32_e32 v0, v4
+
+# Wave64 first-lane broadcast and mask rank under a per-lane guard (LLVM gfx1013).
+6a2480be	[w64] s_and_saveexec_b64 s[0:1], vcc
+130088bf	s_cbranch_execz 19
+7e1482be	[w64] s_ff1_i32_b64 s2, exec
+7e0486be	[w64] s_mov_b64 s[6:7], exec
+8900827d	[w64] v_cmp_lt_u32 vcc, 9, v0
+050065d7c1000102	[w64] v_mbcnt_lo_u32_b32 v5, -1, 0
+6a7e8087	[w64] s_and_b64 s[0:1], vcc, exec
+070066d7c10a0202	[w64] v_mbcnt_hi_u32_b32 v7, -1, v5
+060065d700000102	[w64] v_mbcnt_lo_u32_b32 v6, s0, 0
+050066d7010c0202	[w64] v_mbcnt_hi_u32_b32 v5, s1, v6
+020e247d	[w64] v_cmpx_eq_i32 s2, v7
+87020c7e	v_mov_b32 v6, 7
+06050c7e	[w64] v_readfirstlane_b32 s6, v6
+060a0a4a	v_add_nc_u32 v5, s6, v5
+
+# Waterfall over a loaded sampler descriptor (LLVM gfx1013, wavefrontsize64).
+040608f4400000fa	s_load_dwordx4 s[24:27], s[8:9], 0x40
+1802147e	v_mov_b32 v10, s24
+1902167e	v_mov_b32 v11, s25
+1a02187e	v_mov_b32 v12, s26
+1b021a7e	v_mov_b32 v13, s27
+080f80f002040401	image_sample v[4:7], v[2:3], s[16:23], s[32:35] dmask:0xf dim:SQ_RSRC_IMG_2D
+f3ff89bf	s_cbranch_execnz -13
+6a24aebe	[w64] s_and_saveexec_b64 s[46:47], vcc
+02071606	v_add_f32 v11, v2, v3
+02071806	v_add_f32 v12, v2, v3
+02071a06	v_add_f32 v13, v2, v3
+2e04febe	[w64] s_mov_b64 exec, s[46:47]
+040088bf	[w64] s_cbranch_execz 4
+7e2efe88	[w64] s_or_b64 exec, exec, s[46:47]
+07150e06	v_add_f32 v7, v7, v10
+040408f4400000fa	s_load_dwordx4 s[16:19], s[8:9], 0x40
+002030e0010a0480	buffer_load_dword v10, v1, s[16:19], 0 idxen
+
+# A per-lane table read in a loop that rebuilds its address under the same EXEC.
+08020a7e	[w64] v_mov_b32 v5, s8
+09020c7e	[w64] v_mov_b32 v6, s9
+80038abe	[w64] s_mov_b32 s10, 0
+008034dc05007d05	[w64] global_load_dwordx2 v[5:6], v[5:6], off
+05030e7e	[w64] v_mov_b32 v7, v5
+0a8206bf	[w64] s_cmp_eq_u32 s10, 2
+f7ff84bf	[w64] s_cbranch_scc0 -9
+0503107e	[w64] v_mov_b32 v8, v5
+0603127e	[w64] v_mov_b32 v9, v6
+060020cc08e40102	[w64] v_fma_mix_f32 v6, s8, 1.0, 0
+001030e002060280	[w64] buffer_load_dword v6, v2, s[8:11], 0 offen
+f6ff84bf	[w64] s_cbranch_scc0 -10
+8004227d	[w64] v_cmpx_lt_i32 0, v2
+# A table of nine-dword records selected by a byte field.
+08ff869318000600	[w64] s_bfe_u32 s6, s8, 0x60018
+03000bd506120102	[w64] v_mul_u32_u24 v3, s6, 9
+020048d508301902	[w64] v_bfe_u32 v2, s8, 24, 6
+89040616	[w64] v_mul_u32_u24 v3, 9, v2
+020048d508302500	[w64] v_bfe_u32 v2, s8, 24, s9
+03000bd508120102	[w64] v_mul_u32_u24 v3, s8, 9
+82060634	[w64] v_lshlrev_b32 v3, 2, v3
+8004aa7d	[w64] v_cmpx_ne_u32 0, v2
+09020a7e	[w64] v_mov_b32 v5, s9
+0a020c7e	[w64] v_mov_b32 v6, s10
+8404887d	[w64] v_cmp_gt_u32 vcc, 4, v2
+0203107e	[w64] v_mov_b32 v8, v2
+080c0a7e	[w64] v_cvt_f32_u32 v5, s8
+070085bf	[w64] s_cbranch_scc1 7
+# A barrier region entered by every invocation.
+000034d801050000	ds_write_b32 v1, v5
+ff02047ee8030000	v_mov_b32 v2, 0x3e8
+a000a87d	[w64] v_cmpx_gt_u32 32, v0
+ff02047ed0070000	v_mov_b32 v2, 0x7d0
+050085bf	s_cbranch_scc1 5
+0201044a	v_add_nc_u32 v2, v2, v0
+a000063a	v_xor_b32 v3, 32, v0
+0e0088bf	s_cbranch_execz 14
+7e0488be	[w64] s_mov_b64 s[8:9], exec
+020065d7c1000102	v_mbcnt_lo_u32_b32 v2, -1, 0
+020066d7c1040202	v_mbcnt_hi_u32_b32 v2, -1, v2
+0404247d	[w64] v_cmpx_eq_i32 s4, v2
+001070e001050380	buffer_store_dword v5, v1, s[12:15], 0 offen
+9400a27d	[w64] v_cmpx_lt_u32 20, v0
+0200c4d4ff00020250000000	[w64] v_cmp_gt_u32 s[2:3], 80, v0
+021080be	[w64] s_bcnt1_i32_b64 s0, s[2:3]
+00020a7e	v_mov_b32 v5, s0
+110088bf	s_cbranch_execz 17
+05810581	s_add_i32 s5, s5, 1
+058306bf	s_cmp_eq_u32 s5, 3
+f9ff84bf	s_cbranch_scc0 -7
+1d0088bf	s_cbranch_execz 29
+0801104a	v_add_nc_u32 v8, v8, v0
+081f20f000080800	image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+800104f4100000fa	s_load_dwordx2 s[6:7], s[0:1], 0x10
+800104f4140000fa	s_load_dwordx2 s[6:7], s[0:1], 0x14
+800100f4100000fa	s_load_dword s6, s[0:1], 0x10
+c00100f4180000fa	s_load_dword s7, s[0:1], 0x18
+800104f4400000fa	s_load_dwordx2 s[6:7], s[0:1], 0x40
+030408f4100000fa	s_load_dwordx4 s[16:19], s[6:7], 0x10
+030400f40c0000fa	s_load_dword s16, s[6:7], 0xc
+030408f400000012	s_load_dwordx4 s[16:19], s[6:7], s9
+c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
+070388be	s_mov_b32 s8, s7
+0888888f	s_lshl_b64 s[8:9], s[8:9], 8
+0884888f	s_lshl_b64 s[8:9], s[8:9], 4
+088c0888	s_or_b32 s8, s8, 12
+08ff088800010000	s_or_b32 s8, s8, 0x100
+040400f4000000fa	s_load_dword s16, s[8:9], null
+040400f4040000fa	s_load_dword s16, s[8:9], 0x4
+870391be	s_mov_b32 s17, 7
+880392be	s_mov_b32 s18, 8
+890393be	s_mov_b32 s19, 9
+001f86be	s_getpc_b64 s[6:7]
+400200f4100000fa	s_load_dword s9, s[0:1], 0x10
+098c0987	s_and_b32 s9, s9, 12
+06090680	s_add_u32 s6, s6, s9
+07800782	s_addc_u32 s7, s7, 0
+030400f4000000fa	s_load_dword s16, s[6:7], null
+06ff068000010000	s_add_u32 s6, s6, 0x100
+0003067e	v_mov_b32_e32 v3, v0
+0003047e	v_mov_b32_e32 v2, v0
+6a020436	v_and_b32 v2, vcc_lo, v1
+6a020638	v_or_b32 v3, vcc_lo, v1
+6a02083a	v_xor_b32 v4, vcc_lo, v1
+050060d708030002	v_readlane_b32 s5, v8, s1
+0103107e	v_mov_b32 v8, v1
+080061d700060102	v_writelane_b32 v8, s0, 3
+10020436	v_and_b32 v2, s16, v1
+0000ccda04010003	ds_bpermute_b32 v3, v4, v1
+050072d702160404	v_or3_b32 v5, s2, s11, v1
+19100b87	s_and_b32 s11, s25, s16
+0b100288	s_or_b32 s2, s11, s16
+080088bf	s_cbranch_execz 8

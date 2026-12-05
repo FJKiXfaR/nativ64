@@ -331,7 +331,15 @@ win32! {
         p
     }
     Native fn _wcsicoll(a: *const u16, b: *const u16) -> c_int { cmp(a, b, usize::MAX, true) }
-    Native fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int { cmp(a, b, n, true) }
+    Native fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int {
+        // A NULL operand (even with a count of 0) is a parameter error reported as
+        // `_NLSCMPERROR`. Unlike `_strnicmp`, counts above INT_MAX are accepted.
+        if a.is_null() || b.is_null() {
+            invalid_parameter_err(EINVAL);
+            return NLSCMPERROR;
+        }
+        cmp(a, b, n, true)
+    }
     Native fn isalnum(c: c_int) -> c_int { ascii(c).is_some_and(|b| b.is_ascii_alphanumeric()) as c_int }
     Native fn isalpha(c: c_int) -> c_int { ascii(c).is_some_and(|b| b.is_ascii_alphabetic()) as c_int }
     Native fn isdigit(c: c_int) -> c_int { ascii(c).is_some_and(|b| b.is_ascii_digit()) as c_int }
@@ -536,6 +544,41 @@ mod tests {
             assert_eq!(_wcsnicmp(w("ABz").as_ptr(), w("abc").as_ptr(), 3), 1);
             // C locale: no folding of non-ASCII
             assert_eq!(_wcsnicmp(w("É").as_ptr(), w("é").as_ptr(), 1), -1);
+        }
+    }
+
+    #[test]
+    fn wcsnicmp_null_validation() {
+        use crate::api_ms_win_crt_runtime::{errno, set_errno, test_support::*};
+        let _g = install_counting_handler();
+        unsafe {
+            let a = w("TEST");
+            let b = w("test");
+            // Any null operand, including with a count of 0, is _NLSCMPERROR + EINVAL + one call.
+            for (x, y, n) in [
+                (std::ptr::null(), b.as_ptr(), 2usize),
+                (a.as_ptr(), std::ptr::null(), 2),
+                (std::ptr::null(), std::ptr::null(), 2),
+                (std::ptr::null(), b.as_ptr(), 0),
+                (a.as_ptr(), std::ptr::null(), 0),
+                (std::ptr::null(), std::ptr::null(), 0),
+            ] {
+                set_errno(0xdead);
+                let before = calls();
+                assert_eq!(_wcsnicmp(x, y, n), NLSCMPERROR);
+                assert_eq!(errno(), EINVAL);
+                assert_eq!(calls(), before + 1);
+            }
+            // Valid arguments with count 0 return 0 and leave errno and the handler alone.
+            set_errno(0xdead);
+            let before = calls();
+            assert_eq!(_wcsnicmp(a.as_ptr(), b.as_ptr(), 0), 0);
+            assert_eq!(errno(), 0xdead);
+            assert_eq!(calls(), before);
+            // Counts above INT_MAX are accepted by the wide version.
+            assert_eq!(_wcsnicmp(a.as_ptr(), b.as_ptr(), 0x8000_0000), 0);
+            assert_eq!(errno(), 0xdead);
+            assert_eq!(calls(), before);
         }
     }
 

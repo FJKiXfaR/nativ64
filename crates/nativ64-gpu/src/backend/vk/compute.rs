@@ -73,7 +73,7 @@ fn program_name(pd: &PipelineData) -> String {
             ""
         };
         format!(
-            "cs {:016x} ({} bytes{kind})",
+            "compute={:016x} ({} bytes{kind})",
             crate::shader::fnv1a64(&s.bytes),
             s.bytes.len()
         )
@@ -159,21 +159,26 @@ impl VkBackend<'_> {
         let mem = &mut self.draw.mem;
         let windows = mem.windows();
         let roots = &mut self.draw.roots;
+        let mut translate = |a, span| {
+            let m = mem.translate_span(a, span)?;
+            let reach = mem.reach(a);
+            if super::va_logging() {
+                roots.push((pd.serial, a, m.address, reach));
+            }
+            Some((m.address, reach))
+        };
         let block = rootblock::fill(
             &built.rows,
             &self.draw.list.croot,
             view_table,
             &built.code,
             windows,
-            &mut |a, span| {
-                let m = mem.translate_span(a, span)?;
-                let reach = mem.reach(a);
-                if super::va_logging() {
-                    roots.push((pd.serial, a, m.address, reach));
-                }
-                Some((m.address, reach))
-            },
+            &mut translate,
         )
+        .and_then(|mut b| {
+            rootblock::fill_pointers(&mut b, &built.pointers, &mut translate)?;
+            Ok(b)
+        })
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),
             rootblock::FillError::Layout(w) => Skip::State(w),
@@ -219,17 +224,23 @@ impl VkBackend<'_> {
                     let timed = self
                         .times
                         .as_mut()
-                        .is_some_and(|t| t.before(d, cb, pd.serial, g, || program_name(pd)));
+                        .is_some_and(|t| t.before(d, cb, pd.serial, "cs", g, || program_name(pd)));
                     d.cmd_dispatch(cb, g[0], g[1], g[2]);
                     if let Some(t) = self.times.as_ref().filter(|_| timed) {
                         t.after(d, cb);
                     }
                 }
-                // D3D12 puts no barrier between the records of one execution; indirect dispatches
-                // are not timed (their group counts live in GPU memory).
+                // D3D12 puts no barrier between the records of one execution; an indirect
+                // execution is timed as a whole (its group counts live in GPU memory).
                 Groups::Indirect(i) => {
+                    let timed = self.times.as_mut().is_some_and(|t| {
+                        t.before(d, cb, pd.serial, "cs-indirect", [0; 3], || program_name(pd))
+                    });
                     for k in 0..u64::from(i.max) {
                         d.cmd_dispatch_indirect(cb, i.buffer, i.offset + k * u64::from(i.stride));
+                    }
+                    if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                        t.after(d, cb);
                     }
                 }
             }
@@ -832,6 +843,34 @@ pub(super) mod tests {
             "{:?}",
             b.stats
         );
+    }
+
+    #[test]
+    fn selected_replay_compiles_only_used_pipelines_at_first_use() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let unused = compute_pipeline(Some(WRITER));
+        let selected = compute_pipeline(Some(WRITER));
+        let refused = compute_pipeline(None);
+        b.select_replay_passes(&super::super::ReplayPasses::parse("1-2,4").unwrap());
+
+        // Merely binding a pipeline must not build it; selected uses share the cache.
+        b.execute(&[dispatch(unused, out, index, table)]); // pass 0
+        assert_eq!(b.replay_pipeline_counts(), (0, 0));
+        b.execute(&[dispatch(selected, out, index, table)]); // pass 1
+        assert_eq!(b.replay_pipeline_counts(), (1, 1));
+        let mut list = dispatch(selected, out, index, table); // pass 2: reused
+        list.extend(dispatch(refused, out, index, table)); // pass 3: never attempted
+        list.extend(dispatch(selected, out, index, table)); // pass 4: reused
+        list.push(Command::SetPipeline { pipeline: unused }); // bind only
+        b.execute(&[list]);
+        assert_eq!(b.replay_pipeline_counts(), (1, 1));
+        assert_eq!(b.stats.dispatched, 3);
+        assert_eq!(b.stats.dispatch_skips.pipeline, 0);
+        assert_eq!(words_at(out, 2), [0xCAFE_0000, 0xCAFE_0001]);
     }
 
     #[test]

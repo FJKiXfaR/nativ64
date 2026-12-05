@@ -4,6 +4,7 @@
 //! `LaneUse` the emitter reads.
 
 use crate::fx::{HashMap, HashSet};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 use super::wave::{Scan, WaveOp};
@@ -52,6 +53,10 @@ pub enum LaneUse {
     /// `v_writelane v, s, lane` on a spill slot: a store to the scalar variable of
     /// `(vgpr, lane)`.
     SlotWrite { vgpr: u16, lane: u8 },
+    /// `v_writelane v, s, lane` on a VGPR that is not a spill slot (some read of it is not at
+    /// a constant lane): the invocation at that console lane takes the scalar, the others
+    /// keep the old value. EXEC does not gate it.
+    WriteLane { lane: u8 },
     /// `v_readlane s, v, lane` on a spill slot.
     SlotRead { vgpr: u16, lane: u8 },
     /// `v_mbcnt` of a numeric word (or a proved all-zero/all-one abstract mask).
@@ -67,16 +72,39 @@ pub enum LaneUse {
     /// whose bit is set.
     BallotCount,
     /// `s_ff1_i32` of a lane mask: the host lane of the first invocation whose bit is set. A
-    /// host lane number, so it is only ever read as the lane of a `ReadHostLane`.
+    /// host lane number, so it is only ever read as the lane of a `ReadHostLane`. A program
+    /// that also observes console lane indices elects the lowest of those instead.
     FirstSet,
     /// The exact console index of the first set bit, including an empty mask (-1).
     MaskFirst,
+    /// `s_ff1_i32` of a lane mask bounded by the current EXEC, under lane-wise flow: the lowest
+    /// console lane whose bit is set (-1 for none). Every set lane runs the instruction, so
+    /// the invocations that do decide it among themselves.
+    ExecFirst,
+    /// `s_bcnt1_i32_b32` under lane-wise flow of a mask an `s_and` with EXEC made: the count is
+    /// taken where the mask is made, by every lane that can be in it; the lanes that reach the
+    /// count may be fewer.
+    EarlyCount,
+    /// A mask word (of console half `half`) read as data under lane-wise flow that holds no
+    /// lane the current EXEC lacks: the invocations that run the instruction each set their
+    /// own console bit.
+    ExecMaskWord { half: u8 },
+    /// `v_mbcnt` of such a mask word (of console half `half`) onto a number.
+    ExecMbcnt { half: u8 },
+    /// `ds_bpermute_b32`: every invocation reads the data of the console lane its address
+    /// names (the console reads the lane whatever EXEC holds; the host reads it among the
+    /// invocations that run the instruction, 0 when the lane is not one).
+    Gather,
     /// `v_readlane` of the lane a `FirstSet` found: that invocation's value, in every one.
     ReadHostLane,
     /// `v_readlane` of a value the lanes may disagree on, at a constant console lane: that
     /// invocation's value, in every one. The console reads the lane whatever EXEC holds; the
     /// host reads it among the invocations that run the instruction (0 when it is not one).
     ReadLane { lane: u8 },
+    /// `v_readlane` of a value the lanes may disagree on, at a console lane a scalar names (a
+    /// loop counter walking per-lane data kept in a VGPR): the lane number is the scalar's
+    /// low 5 (wave32) or 6 (wave64) bits, and what reads is as `ReadLane`'s.
+    ReadLaneDyn,
     /// Reconstruct abstract mask operands, then run `v_mbcnt` locally. Each half
     /// describes its operand's provenance, independently of the opcode's lo/hi;
     /// `None` is a numeric word or a proved all-zero/all-one mask.
@@ -529,7 +557,7 @@ pub(super) fn incoherent_mask_read(f: &Func, m: &Masks, i: &Inst) -> bool {
     }
     let reconstructs_words = matches!(
         m.lanes.get(&i.instr.at),
-        Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. })
+        Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. } | LaneUse::ExecMaskWord { .. })
     );
     (!reconstructs_words && i.srcs.iter().any(|words| bad(words)))
         || [(Reg::ExecLo, Reg::ExecHi), (Reg::VccLo, Reg::VccHi)]
@@ -646,15 +674,30 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
         } else {
             "mask reconstruction under per-lane control flow is not proved"
         }
+    } else if mask_bitwise(name).is_some() {
+        let halves: Vec<Option<u8>> = i
+            .srcs
+            .iter()
+            .flatten()
+            .filter_map(|s| match s {
+                Src::Val(v) if m.masks.contains(v) => {
+                    Some(mask_half(f, m, *v, &mut HashSet::default()))
+                }
+                _ => None,
+            })
+            .collect();
+        if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
+            "masked bitwise modifiers are not supported"
+        } else if halves.iter().any(Option::is_none) {
+            "mask dword provenance is not proved"
+        } else if halves.windows(2).any(|w| w[0] != w[1]) {
+            "masks of different console halves in one bitwise operation"
+        } else {
+            "mask reconstruction under per-lane control flow is not proved"
+        }
     } else if name.starts_with("s_ff1_i32_b") {
         if !canonical_mask(f, m, i) {
             "mask dword provenance is not proved"
-        } else if m
-            .lanes
-            .values()
-            .any(|u| matches!(u, LaneUse::LaneIndex { .. }))
-        {
-            "host ballot index mixed with console lane index"
         } else {
             "mask reconstruction under per-lane control flow is not proved"
         }
@@ -765,8 +808,8 @@ fn divergent_blocks(f: &Func, m: &Masks) -> Divergent {
             cycle.insert(d);
             let mut stack = vec![d];
             while let Some(b) = stack.pop() {
-                for (p, pb) in f.blocks.iter().enumerate() {
-                    if region.contains(&p) && !cycle.contains(&p) && pb.succs().contains(&b) {
+                for &p in &f.blocks[b].preds {
+                    if region.contains(&p) && !cycle.contains(&p) {
                         cycle.insert(p);
                         stack.push(p);
                     }
@@ -912,6 +955,76 @@ pub(super) fn is_sampled_load(inst: &Inst) -> bool {
     let toks: Vec<&str> = rest.split('_').collect();
     let explicit = toks.iter().any(|t| matches!(*t, "l" | "lz" | "d"));
     explicit && !toks.iter().any(|t| matches!(*t, "b" | "cl" | "bias"))
+}
+
+/// The table slot a buffer descriptor was read from: the four dwords of one `s_load_dwordx4`,
+/// named by its base address and offset operands, so two loads of the same slot compare equal.
+/// `None` for a descriptor of any other origin.
+fn descriptor_slot(f: &Func, rsrc: &[Src]) -> Option<(Vec<Vec<Src>>, i32)> {
+    let Some(Src::Val(first)) = rsrc.first() else {
+        return None;
+    };
+    let ValDef::Inst { block, index } = f.vals[first.0 as usize].def else {
+        return None;
+    };
+    let load = &f.blocks[block].insts[index];
+    let same = rsrc.len() == 4
+        && load.instr.enc == Enc::Smem
+        && load.instr.name() == "s_load_dwordx4"
+        && load.dsts.len() >= 4
+        && rsrc
+            .iter()
+            .zip(&load.dsts)
+            .all(|(r, (_, d))| *r == Src::Val(*d));
+    same.then(|| (load.srcs.clone(), load.instr.mem.offset))
+}
+
+/// The buffer loads (block, index) of typed or raw buffers that nothing in the program writes:
+/// the load's descriptor is a table slot (`descriptor_slot`) that no buffer store or atomic
+/// uses, and the program has no scalar, flat or global store or atomic, nor a buffer write
+/// through a descriptor of unknown origin. Two descriptors of different slots are taken to
+/// name different resources, as the shader compiler itself assumes. The buffer is then
+/// read-only during the dispatch, so a load at an address every invocation holds gives every
+/// invocation the same value, as a sampled image does (`is_sampled_load`).
+pub(super) fn read_only_buffer_loads(f: &Func) -> HashSet<(BlockId, usize)> {
+    let mut written = HashSet::default();
+    let mut loads = Vec::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            let n = i.instr.name();
+            let writes = n.contains("store") || n.contains("atomic");
+            match i.instr.enc {
+                Enc::Mubuf | Enc::Mtbuf if writes => {
+                    // the resource is the operand before the scalar offset
+                    let rsrc = i.srcs.len().checked_sub(2).map(|r| &i.srcs[r][..]);
+                    match rsrc.and_then(|r| descriptor_slot(f, r)) {
+                        Some(slot) => {
+                            written.insert(slot);
+                        }
+                        None => return HashSet::default(),
+                    }
+                }
+                Enc::Mubuf | Enc::Mtbuf => {
+                    if n.contains("load") {
+                        loads.push((b, k));
+                    }
+                }
+                Enc::Flat | Enc::Smem if writes => return HashSet::default(),
+                _ => {}
+            }
+        }
+    }
+    loads
+        .into_iter()
+        .filter(|&(b, k)| {
+            let i = &f.blocks[b].insts[k];
+            i.srcs
+                .len()
+                .checked_sub(2)
+                .and_then(|r| descriptor_slot(f, &i.srcs[r]))
+                .is_some_and(|slot| !written.contains(&slot))
+        })
+        .collect()
 }
 
 /// A vector load whose result is the same for every lane that gives it the same address and
@@ -1074,42 +1187,79 @@ fn narrows_step(
     false
 }
 
-/// Whether the scalar `res`, and every scalar computed from it or merged with it by a phi, is
-/// only read by vector instructions running in lanes of `d`: a lane outside `d` never uses
-/// its own copy.
-fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
-    read_within_blocks(f, m, res, d, &HashSet::default())
+/// Reverse uses for the lane-local copy proofs. Build once per analysis instead of
+/// rescanning every instruction for every scalar reached by each first-lane read.
+struct Readers(Vec<Vec<Reader>>);
+
+enum Reader {
+    Phi(Val),
+    Branch(BlockId),
+    Inst(BlockId, usize),
 }
 
-/// `read_within`, where a branch of a block of `branch_ok` may test the copy too: only lanes
-/// of `d` run that block (`Lone::regions`).
-fn read_within_blocks(f: &Func, m: &Masks, res: Val, d: Dom, branch_ok: &HashSet<BlockId>) -> bool {
-    let mut seen = HashSet::default();
-    let mut todo = vec![res];
-    let reads = |a: &[Src], v: Val| a.contains(&Src::Val(v));
-    while let Some(v) = todo.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
+impl Readers {
+    fn new(f: &Func) -> Self {
+        let mut readers: Vec<Vec<Reader>> = (0..f.vals.len()).map(|_| Vec::new()).collect();
+        let mut add = |s: Src, reader| {
+            if let Src::Val(v) = s {
+                readers[v.0 as usize].push(reader);
+            }
+        };
         for (b, blk) in f.blocks.iter().enumerate() {
-            // a join or loop header passes the copy on: follow what reads it there
-            todo.extend(
-                blk.phis
-                    .iter()
-                    .filter(|p| p.args.iter().any(|(_, a)| *a == Src::Val(v)))
-                    .map(|p| p.dst),
-            );
-            if let Term::Branch { cond, .. } = &blk.term {
-                if cond.iter().any(|(_, a)| *a == Src::Val(v)) && !branch_ok.contains(&b) {
-                    return false;
+            for p in &blk.phis {
+                for (_, s) in &p.args {
+                    add(*s, Reader::Phi(p.dst));
                 }
             }
-            for i in &blk.insts {
-                if !(i.srcs.iter().any(|a| reads(a, v))
-                    || i.imps.iter().any(|(_, a)| *a == Src::Val(v)))
-                {
-                    continue;
+            if let Term::Branch { cond, .. } = &blk.term {
+                for (_, s) in cond {
+                    add(*s, Reader::Branch(b));
                 }
+            }
+            for (k, i) in blk.insts.iter().enumerate() {
+                for s in i.srcs.iter().flatten().chain(i.imps.iter().map(|(_, s)| s)) {
+                    add(*s, Reader::Inst(b, k));
+                }
+            }
+        }
+        Self(readers)
+    }
+
+    /// The scalar `res` and every scalar or phi derived from it are read only
+    /// by vector instructions running in lanes of `d`.
+    fn within(&self, f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
+        self.within_blocks(f, m, res, d, &HashSet::default())
+    }
+
+    /// A branch in `branch_ok` runs only in the lanes of `d` too (`Lone::regions`).
+    fn within_blocks(
+        &self,
+        f: &Func,
+        m: &Masks,
+        res: Val,
+        d: Dom,
+        branch_ok: &HashSet<BlockId>,
+    ) -> bool {
+        let mut seen = HashSet::default();
+        let mut todo = vec![res];
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for reader in &self.0[v.0 as usize] {
+                let i = match *reader {
+                    Reader::Phi(dst) => {
+                        todo.push(dst);
+                        continue;
+                    }
+                    Reader::Branch(b) => {
+                        if !branch_ok.contains(&b) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    Reader::Inst(b, k) => &f.blocks[b].insts[k],
+                };
                 match i.instr.enc {
                     // scalar code, a scalar load (an address or descriptor) included, gives
                     // per-invocation values to follow in turn
@@ -1155,55 +1305,122 @@ fn read_within_blocks(f: &Func, m: &Masks, res: Val, d: Dom, branch_ok: &HashSet
                 }
             }
         }
+        true
     }
-    true
 }
 
 /// A `v_readfirstlane` under an EXEC that holds at most one lane of the wave is a copy when its
-/// result is only read by lanes of that EXEC (`read_within`): that lane, if any, is the first
+/// result is only read by lanes of that EXEC (`Readers::within`): that lane, if any, is the first
 /// active one on any host subgroup width, and its own copy is the value it reads. The EXEC is
 /// narrowed (`exec_narrows`, every dword in wave64) from a lone one (`under_lone_exec`). `ids`
 /// and `group` are the launch's thread-id VGPRs (with their largest value) and workgroup size.
 /// A branch may test the copy inside the region of a lane-wise skip on that EXEC: no other
 /// invocation runs it, so none tests a first-lane read made with no lane.
-pub(super) fn lone_lane_copy(
+pub(super) fn lone_lane_copies(
     f: &Func,
     m: &Masks,
-    inst: &Inst,
     ids: &[(u16, u32)],
     group: [u32; 3],
     branches: &[Option<BranchKind>],
-) -> bool {
-    let Some(&(_, res)) = inst.dsts.first() else {
-        return false;
-    };
+) -> Vec<usize> {
+    let candidates: Vec<&Inst> = first_lane_reads(f, m).collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let full = super::dependence::full_values(f);
+    let readers = Readers::new(f);
     let lone = Lone {
         f,
         m,
         ids,
         group,
         full: &full,
+        pdom: OnceCell::new(),
     };
-    let Some(written) = lone.under_lone_exec(inst, LONE_DEPTH) else {
-        return false;
+    candidates
+        .into_iter()
+        .filter_map(|inst| {
+            let &(_, res) = inst.dsts.first()?;
+            let written = lone.under_lone_exec(inst, LONE_DEPTH)?;
+            let &(_, lo) = written.iter().find(|(r, _)| *r == Reg::ExecLo)?;
+            readers
+                .within_blocks(f, m, res, Dom::Exec(lo), &lone.regions(branches, &written))
+                .then_some(inst.instr.at)
+        })
+        .collect()
+}
+
+/// A `v_readfirstlane` of a value every lane of an EXEC `d` holds the same of (`uniform_vals`),
+/// run under an EXEC narrowed from `d`, is a copy when its result is only read by lanes of `d`
+/// (`Readers::within`) or by branches inside the region of a lane-wise skip on its own EXEC: no
+/// invocation outside that EXEC runs the branch, so none tests a first-lane read made with no
+/// lane. The first active lane is one of `d`, and its own copy is the value every other active
+/// lane holds.
+pub(super) fn exec_lane_copies(
+    f: &Func,
+    m: &Masks,
+    ids: &[(u16, u32)],
+    group: [u32; 3],
+    branches: &[Option<BranchKind>],
+) -> Vec<usize> {
+    let candidates: Vec<(&Inst, Val, Val)> = first_lane_reads(f, m)
+        .filter_map(|inst| {
+            let &(_, res) = inst.dsts.first()?;
+            let Some(Src::Val(v)) = inst.srcs.first()?.first().copied() else {
+                return None;
+            };
+            let (Some(Dom::Exec(d)), Some(Dom::Exec(e))) =
+                (m.uniform_vals[v.0 as usize], exec_dom(f, inst))
+            else {
+                return None;
+            };
+            exec_narrows(f, m, e, d).then_some((inst, res, d))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let full = super::dependence::full_values(f);
+    let readers = Readers::new(f);
+    let lone = Lone {
+        f,
+        m,
+        ids,
+        group,
+        full: &full,
+        pdom: OnceCell::new(),
     };
-    let Some(&(_, lo)) = written.iter().find(|(r, _)| *r == Reg::ExecLo) else {
-        return false;
-    };
-    read_within_blocks(f, m, res, Dom::Exec(lo), &lone.regions(branches, &written))
+    candidates
+        .into_iter()
+        .filter_map(|(inst, res, d)| {
+            let here = lone.execs(inst);
+            (here.len() == if f.wave32 { 1 } else { 2 }
+                && readers.within_blocks(f, m, res, Dom::Exec(d), &lone.regions(branches, &here)))
+            .then_some(inst.instr.at)
+        })
+        .collect()
+}
+
+/// The `v_readfirstlane`s still taken to read the first active lane.
+fn first_lane_reads<'a>(f: &'a Func, m: &'a Masks) -> impl Iterator<Item = &'a Inst> {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
+        m.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+            && i.instr.name() == "v_readfirstlane_b32"
+    })
 }
 
 /// How many definitions `Lone` follows back from a read.
 const LONE_DEPTH: u8 = 6;
 
-/// Proofs that at most one lane of the wave is active (see `lone_lane_copy`).
+/// Proofs that at most one lane of the wave is active (see `lone_lane_copies`).
 struct Lone<'a> {
     f: &'a Func,
     m: &'a Masks,
     ids: &'a [(u16, u32)],
     group: [u32; 3],
     full: &'a [bool],
+    /// `post_idoms` of `f`, computed once for every region asked.
+    pdom: OnceCell<Vec<Option<BlockId>>>,
 }
 
 impl Lone<'_> {
@@ -1253,6 +1470,12 @@ impl Lone<'_> {
         };
         f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| {
             let n = i.instr.name();
+            if !(n.starts_with("v_cmpx_")
+                || n.starts_with("s_and_saveexec_b")
+                || n.starts_with("s_and_b"))
+            {
+                return None;
+            }
             let written: Vec<(Reg, Val)> = i
                 .dsts
                 .iter()
@@ -1411,7 +1634,7 @@ impl Lone<'_> {
     /// to or a block that ends the program.
     fn regions(&self, branches: &[Option<BranchKind>], written: &[(Reg, Val)]) -> HashSet<BlockId> {
         let f = self.f;
-        let pdom = post_idoms(f);
+        let pdom = self.pdom.get_or_init(|| post_idoms(f));
         let mut out = HashSet::default();
         for (d, blk) in f.blocks.iter().enumerate() {
             let (
@@ -2029,7 +2252,7 @@ fn exec_whole(f: &Func, inst: &Inst) -> bool {
 }
 
 /// The meaning of a cross-lane-by-nature instruction under items 1-4, when it has one.
-pub(super) fn lane_use(
+fn lane_use(
     f: &Func,
     m: &Masks,
     slots: &HashSet<u16>,
@@ -2037,11 +2260,15 @@ pub(super) fn lane_use(
     eq_cmps: &[Vec<Src>],
     first_set: &HashSet<Val>,
     in_section: &HashSet<usize>,
+    readers: &Readers,
 ) -> Option<LaneUse> {
     let i = &inst.instr;
     let n = i.name();
     if let Some(sel) = quad_sel(i) {
         return Some(LaneUse::Quad { sel });
+    }
+    if n == "ds_bpermute_b32" {
+        return (!i.mem.gds && i.dpp.is_none()).then_some(LaneUse::Gather);
     }
     if n == "ds_swizzle_b32" {
         return (!i.mem.gds).then_some(LaneUse::Swizzle {
@@ -2120,6 +2347,25 @@ pub(super) fn lane_use(
     {
         return Some(LaneUse::MaskDword);
     }
+    // lane masks as data of a bitwise operation: the operation on the reassembled words
+    if mask_bitwise(n).is_some() {
+        if i.sdwa.is_some()
+            || i.mods != Default::default()
+            || !inst.srcs.iter().all(|s| s.len() == 1)
+        {
+            return None;
+        }
+        let mut half = None;
+        for k in 0..inst.srcs.len() {
+            if let Some(Src::Val(v)) = src(k).filter(|s| m.is_mask_src(s)) {
+                let h = mask_half(f, m, v, &mut HashSet::default())?;
+                if half.replace(h).is_some_and(|prev| prev != h) {
+                    return None;
+                }
+            }
+        }
+        return half.map(|half| LaneUse::MaskWord { half });
+    }
     if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {
         if let Some(Src::Val(v)) = src(0) {
             if m.masks.contains(&v) {
@@ -2147,6 +2393,13 @@ pub(super) fn lane_use(
     if n == "v_writelane_b32" {
         let k = match inst.dsts.first() {
             Some((Reg::V(k), _)) if slots.contains(k) => *k,
+            Some(_)
+                if i.sdwa.is_none()
+                    && i.mods == Default::default()
+                    && !matches!(src(0), Some(s) if m.is_mask_src(&s)) =>
+            {
+                return lane_of(src(1)).map(|lane| LaneUse::WriteLane { lane });
+            }
             _ => return None,
         };
         return lane_of(src(1)).map(|lane| LaneUse::SlotWrite { vgpr: k, lane });
@@ -2165,7 +2418,10 @@ pub(super) fn lane_use(
         if matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v)) {
             return Some(LaneUse::ReadHostLane);
         }
-        return lane_of(src(1)).map(|lane| LaneUse::ReadLane { lane });
+        if let Some(lane) = lane_of(src(1)) {
+            return Some(LaneUse::ReadLane { lane });
+        }
+        return matches!(src(1), Some(Src::Val(_))).then_some(LaneUse::ReadLaneDyn);
     }
     if matches!(
         n,
@@ -2239,7 +2495,7 @@ pub(super) fn lane_use(
                 Some(d) => inst
                     .dsts
                     .first()
-                    .is_some_and(|&(_, r)| read_within(f, m, r, d)),
+                    .is_some_and(|&(_, r)| readers.within(f, m, r, d)),
                 None => false,
             }
         {
@@ -2400,6 +2656,150 @@ fn reaches_only(f: &Func, v: Val, ok: &HashSet<usize>) -> bool {
     true
 }
 
+/// The one-word mask operand of `inst` is the result of an `s_and_b32` with EXEC.
+fn made_with_exec(f: &Func, inst: &Inst) -> bool {
+    let Some([Src::Val(v)]) = inst.srcs.first().map(Vec::as_slice) else {
+        return false;
+    };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let and = &f.blocks[block].insts[index];
+    and.instr.name() == "s_and_b32"
+        && and
+            .srcs
+            .iter()
+            .flatten()
+            .any(|s| matches!(s, Src::Val(x) if f.vals[x.0 as usize].reg == Reg::ExecLo))
+}
+
+/// The bitwise operations whose lane-mask operands are read as data words: `and`, `or`, `xor`.
+pub fn mask_bitwise(name: &str) -> Option<&'static str> {
+    match name {
+        "v_and_b32" | "v_and_or_b32" => Some("and"),
+        "v_or_b32" | "v_or3_b32" => Some("or"),
+        "v_xor_b32" | "v_xor3_b32" => Some("xor"),
+        _ => None,
+    }
+}
+
+/// The value an EXEC register holds after following scalar copies (`s_mov` from a register).
+fn through_copies(f: &Func, mut s: Src) -> Src {
+    while let Src::Val(v) = s {
+        let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+            break;
+        };
+        let i = &f.blocks[block].insts[index];
+        match (i.instr.name(), i.srcs.first().map(Vec::as_slice)) {
+            ("s_mov_b32" | "s_mov_b64", Some(&[next])) if i.dsts.len() == 1 => s = next,
+            _ => break,
+        }
+    }
+    s
+}
+
+/// `inst` reads, as its mask, a word `s_and` made (at `index` of `block`) with the value of
+/// EXEC that `inst` runs under, however many copies and restores lie between: the same SSA
+/// value, so the same lanes.
+fn same_exec_value(
+    f: &Func,
+    inst: &Inst,
+    block: BlockId,
+    index: usize,
+    k: usize,
+    half: usize,
+) -> bool {
+    let and = &f.blocks[block].insts[index];
+    if !matches!(and.instr.name(), "s_and_b32" | "s_and_b64") {
+        return false;
+    }
+    let reg = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+    let now = inst.imps.iter().find(|(r, _)| *r == reg).map(|&(_, s)| s);
+    let Some(now) = now.map(|s| through_copies(f, s)) else {
+        return false;
+    };
+    and.srcs.iter().any(|o| {
+        o.get(k - half).is_some_and(|s| {
+            matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == reg)
+                && through_copies(f, *s) == now
+        })
+    })
+}
+
+/// The mask operand of the instruction at `index` of block `b` holds no lane the current
+/// EXEC lacks: each word (the first being of console half `half`) is EXEC itself, zero, or an `s_and` with EXEC made earlier in the
+/// block with no EXEC write since.
+fn within_current_exec(f: &Func, b: BlockId, index: usize, half: usize) -> bool {
+    within_current_exec_at(f, b, index, half, 0)
+}
+
+/// `within_current_exec` of operand `operand`.
+fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, operand: usize) -> bool {
+    let insts = &f.blocks[b].insts;
+    let exec = |s: &Src, k: usize| {
+        let want = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+        matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == want)
+    };
+    insts[index].srcs.get(operand).is_some_and(|words| {
+        words.iter().enumerate().all(|(k, s)| {
+            let k = k + half;
+            if exec(s, k) || *s == Src::Const(0) {
+                return true;
+            }
+            let Src::Val(v) = s else { return false };
+            let ValDef::Inst { block, index: def } = f.vals[v.0 as usize].def else {
+                return false;
+            };
+            if block != b || def >= index {
+                return same_exec_value(f, &insts[index], block, def, k, half);
+            }
+            bounded_by_exec(f, b, def, index, k, half, 0)
+        })
+    })
+}
+
+/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
+/// of its operands is EXEC, or is itself such a word made earlier, with no EXEC write since.
+fn bounded_by_exec(
+    f: &Func,
+    b: BlockId,
+    def: usize,
+    index: usize,
+    k: usize,
+    half: usize,
+    depth: usize,
+) -> bool {
+    let insts = &f.blocks[b].insts;
+    let exec = |s: &Src| {
+        let want = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+        matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == want)
+    };
+    let and = &insts[def];
+    let no_exec_write = insts[def..index].iter().all(|i| {
+        i.dsts
+            .iter()
+            .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
+    });
+    let bounded = |s: &Src| {
+        exec(s)
+            || *s == Src::Const(0)
+            || (depth < 6
+                && matches!(s, Src::Val(v)
+                    if matches!(f.vals[v.0 as usize].def,
+                        ValDef::Inst { block, index: d } if block == b && d < def
+                            && bounded_by_exec(f, b, d, index, k, half, depth + 1))))
+    };
+    let words = || and.srcs.iter().filter_map(|o| o.get(k - half));
+    no_exec_write
+        && match and.instr.name() {
+            // a lane in the result is in both words, so one inside EXEC is enough
+            "s_and_b32" | "s_and_b64" => words().any(bounded),
+            // ... in one of the words, so each must be
+            "s_or_b32" | "s_or_b64" | "s_xor_b32" | "s_xor_b64" => words().all(bounded),
+            _ => false,
+        }
+}
+
 /// Items 1-4 for every instruction that is cross-lane by nature: the `LaneUse`s found, by the
 /// byte offset of the instruction.
 pub(super) fn lane_uses(
@@ -2409,6 +2809,7 @@ pub(super) fn lane_uses(
     in_section: &HashSet<usize>,
 ) -> HashMap<usize, LaneUse> {
     let eq = eq_compares(f);
+    let readers = Readers::new(f);
     // `s_ff1` of a mask whose result is only ever the lane of a `v_readlane`
     let reads = count_reads(f);
     let mut first_set = HashSet::default();
@@ -2428,8 +2829,8 @@ pub(super) fn lane_uses(
     let mut regions = None;
     let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
-        for inst in &blk.insts {
-            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, in_section) {
+        for (index, inst) in blk.insts.iter().enumerate() {
+            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, in_section, readers) {
                 // a read of a value the lanes of its loop agree on is a copy there
                 if matches!(u, LaneUse::FirstLane)
                     && inst.instr.name().starts_with("v_readfirstlane")
@@ -2442,7 +2843,7 @@ pub(super) fn lane_uses(
                         if lu.holds(f, m, v, b, e)
                             && (m.uniform_vals[v.0 as usize] == Some(Dom::Full)
                                 || e.zip(inst.dsts.first())
-                                    .is_some_and(|(e, &(_, r))| read_within(f, m, r, e)))
+                                    .is_some_and(|(e, &(_, r))| readers.within(f, m, r, e)))
                         {
                             u = LaneUse::Copy;
                         }
@@ -2459,9 +2860,12 @@ pub(super) fn lane_uses(
                     LaneUse::RowShift { .. }
                         | LaneUse::RowOp { .. }
                         | LaneUse::PermLane16 { .. }
+                        | LaneUse::BallotCount
+                        | LaneUse::MaskFirst
                         | LaneUse::MaskWord { .. }
                         | LaneUse::MbcntMask { .. }
                         | LaneUse::Swizzle { .. }
+                        | LaneUse::Gather
                 ) {
                     let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
@@ -2473,8 +2877,43 @@ pub(super) fn lane_uses(
                     if (divergent.contains(&b) && !rejoined) || looping.contains(&b) {
                         // the exact words need the whole workgroup to converge here; a
                         // current-EXEC wave32 count can use its launch-checked subgroup rank
-                        if matches!(u, LaneUse::MbcntMask { .. }) {
-                            out.insert(inst.instr.at, rank_use(f, m, inst).unwrap_or(u));
+                        if let LaneUse::MbcntMask { halves } = u {
+                            let local = match halves {
+                                [Some(half), None]
+                                    if within_current_exec(f, b, index, usize::from(half)) =>
+                                {
+                                    LaneUse::ExecMbcnt { half }
+                                }
+                                _ => u,
+                            };
+                            out.insert(inst.instr.at, rank_use(f, m, inst).unwrap_or(local));
+                        }
+                        if u == LaneUse::BallotCount && f.wave32 && made_with_exec(f, inst) {
+                            out.insert(inst.instr.at, LaneUse::EarlyCount);
+                            continue;
+                        }
+                        if let LaneUse::MaskWord { half } = u {
+                            let masked: Vec<usize> = (0..inst.srcs.len())
+                                .filter(|&j| {
+                                    matches!(inst.srcs[j].first(), Some(Src::Val(v)) if m.masks.contains(v))
+                                })
+                                .collect();
+                            let eligible = masked.first() == Some(&0)
+                                || (mask_bitwise(inst.instr.name()).is_some()
+                                    && !masked.is_empty());
+                            if eligible
+                                && masked.iter().all(|&j| {
+                                    within_current_exec_at(f, b, index, usize::from(half), j)
+                                })
+                            {
+                                out.insert(inst.instr.at, LaneUse::ExecMaskWord { half });
+                            }
+                        }
+                        if u == LaneUse::MaskFirst && within_current_exec(f, b, index, 0) {
+                            out.insert(inst.instr.at, LaneUse::ExecFirst);
+                        }
+                        if matches!(u, LaneUse::BallotCount | LaneUse::Gather) {
+                            out.insert(inst.instr.at, u);
                         }
                         continue;
                     }
@@ -2486,11 +2925,6 @@ pub(super) fn lane_uses(
     let (compares, unused) = first_active_compares(f);
     out.extend(compares.into_iter().map(|at| (at, LaneUse::FirstActive)));
     out.extend(unused.into_iter().map(|at| (at, LaneUse::Unused)));
-    // Ordinary ballot indices cannot mix with console indices. Rank stages instead
-    // assign logical IDs in subgroup order, so their two index forms agree.
-    if out.values().any(|u| matches!(u, LaneUse::LaneIndex { .. })) {
-        out.retain(|_, u| !matches!(u, LaneUse::FirstSet | LaneUse::ReadHostLane));
-    }
     out
 }
 

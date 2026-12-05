@@ -34,6 +34,18 @@ pub struct PlaneHash {
 }
 
 impl VkBackend<'_> {
+    /// Replays only these passes, keeping all state commands. Numbering starts at zero
+    /// for each call (one captured frame); there is no automatic dependency selection.
+    pub fn select_replay_passes(&mut self, passes: &super::ReplayPasses) {
+        self.replay_selection = Some(super::replay_select::ReplaySelection::new(passes.clone()));
+        self.draw.pipelines.synchronous();
+    }
+
+    /// Pipeline variants attempted (including refusals) and successfully compiled.
+    pub fn replay_pipeline_counts(&self) -> (usize, usize) {
+        (self.draw.pipelines.len(), self.draw.pipelines.built())
+    }
+
     /// Sets the presented-frame count, so that the replayed frame carries the number it had
     /// live (dump names, `NATIV64_DUMP_DRAWS`).
     pub fn set_frames(&mut self, frames: u64) {

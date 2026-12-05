@@ -92,7 +92,7 @@ impl Support {
     }
 
     /// A conservative reservation for the linked interface emitted by this translator:
-    /// vec4 parameters (including split half transports), Position, up to eight clip distances.
+    /// parameters of the channels their link packs, vec4 unless packed (including split half transports), Position, four clip distances per listed clip output (at most eight).
     /// Primitive indices do not consume mesh output memory (Vulkan mesh output formula).
     pub fn check_outputs(&self, io: &MeshIo) -> Result<(), String> {
         let locations: std::collections::BTreeSet<u32> = io
@@ -104,15 +104,29 @@ impl Support {
                 _ => None,
             }))
             .collect();
-        let components = 4 + locations.len() as u64 * 4 + if io.clip { 8 } else { 0 };
+        let located: u64 = locations
+            .iter()
+            .map(|l| {
+                io.packs
+                    .get(l)
+                    .map_or(4, |p| p.iter().filter(|c| c.is_some()).count() as u64)
+            })
+            .sum();
+        let components = 4
+            + located
+            + if io.clip {
+                4 * u64::from(io.clip_outputs.clamp(1, 2))
+            } else {
+                0
+            };
         let vertices =
             u64::from(io.max_vertices).next_multiple_of(u64::from(self.vertex_granularity.max(1)));
         let bytes = 4 * components * vertices;
         if components > u64::from(self.varying_locations) * 4
             || bytes > u64::from(self.output_bytes)
         {
-            return Err(format!("mesh output reservation: {components} components, {bytes} bytes exceed device limits {} components, {} bytes",
-                self.varying_locations * 4, self.output_bytes));
+            return Err(format!("mesh output reservation: {components} components ({located} located in {} locations, {} clip outputs), {vertices} vertices, {bytes} bytes exceed device limits {} components, {} bytes",
+                locations.len(), io.clip_outputs, self.varying_locations * 4, self.output_bytes));
         }
         Ok(())
     }

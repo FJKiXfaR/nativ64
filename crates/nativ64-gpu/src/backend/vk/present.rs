@@ -292,10 +292,13 @@ impl<'g> VkBackend<'g> {
         note_present_time(self.frames);
         note_timed_dump(self.frames);
         let _timer = super::profile::present_timer(self.frames);
+        if let Some(t) = self.times.as_mut() {
+            t.presented();
+        }
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);
             if let Some(t) = self.times.as_mut() {
-                t.report(60);
+                t.report();
             }
         }
         if self.frames.is_multiple_of(600)

@@ -20,7 +20,7 @@ use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::{ops, Enc};
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
-use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
+use crate::shader::resource::{legacy_typed, unified_typed, RootPointer, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, ICmp, Unsupported};
 use crate::shader::spirv::builder::inst;
 use crate::shader::structure::{BranchKind, Guard, LaneUse};
@@ -48,6 +48,10 @@ pub(in crate::shader::spirv) struct Analysis {
     loaded: HashSet<Val>,
     /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
+    /// The inputs of a phi that joins a table index with a number the code computed and that
+    /// only a descriptor operand reads, `(predecessor block, phi value)`: they are stored as 0
+    /// (the null view), so no lane indexes a descriptor array with a computed number.
+    zero_edges: HashSet<(usize, Val)>,
     /// Four-word table loads of a V# the program uses as numbers, proven by a buffer operand
     /// or an exact four-dword SRV/UAV used row. They yield the whole V# of the view record
     /// (base, stride, `num_records`, selectors, format)
@@ -63,6 +67,10 @@ pub(in crate::shader::spirv) struct Analysis {
     /// The SMEM loads that read user dwords past the 16 user SGPRs of a compute program
     /// (`user_data::loads`) and their proven root-block ranges.
     spill_loads: HashMap<(usize, usize), super::user_data::Load>,
+    /// Scalar loads through a root-constant pointer: the user dword whose `table_base`
+    /// slot holds its translation.
+    pointer_loads: HashMap<(usize, usize), u8>,
+    pub(in crate::shader::spirv) pointers: Vec<RootPointer>,
     /// The values those loads define: user data, like the user SGPRs.
     spilled: HashSet<Val>,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
@@ -137,6 +145,7 @@ fn reads_memory_addresses(f: &Func, a: &Analysis, code: &super::code_data::CodeV
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k))
                         || a.spill_loads.contains_key(&(b, k))
+                        || a.pointer_loads.contains_key(&(b, k))
                         // These loads must pass code_load's complete proof before a
                         // module can be returned. They never issue a device-address read.
                         || i.srcs.first().is_some_and(|s| s.iter().any(|s| code.has(*s)))
@@ -203,6 +212,34 @@ fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
         ValDef::Inst { block, index } => Some(&f.blocks[block].insts[index]),
         _ => None,
     }
+}
+
+/// `i`, an `s_load` through a title pointer held in root constants at a constant offset.
+fn pointer_load(
+    f: &Func,
+    io: &StageIo,
+    spills: &HashMap<(usize, usize), super::user_data::Load>,
+    i: &Inst,
+) -> Option<(u8, RootPointer)> {
+    let StageIo::Compute(c) = io else {
+        return None;
+    };
+    let &[lo, hi] = i.srcs.first()?.as_slice() else {
+        return None;
+    };
+    let soffset = match i.srcs.get(1).and_then(|s| s.first()) {
+        None => 0,
+        Some(&Src::Const(k)) => k,
+        Some(_) => return None,
+    };
+    let offset = u32::try_from(i.instr.mem.offset)
+        .ok()?
+        .checked_add(soffset)?;
+    let len = offset.checked_add(4 * i.dsts.len() as u32)?;
+    let (n, form) = super::user_data::root_pointer(f, spills, &c.constants, lo, hi)?;
+    // only the first 32 user dwords have a `table_base` slot
+    let dword = u8::try_from(n).ok().filter(|&d| d < 32)?;
+    Some((dword, RootPointer { dword, form, len }))
 }
 
 /// The table user SGPR whose value `s` is plus an offset: the SGPR itself, copies, additions
@@ -389,7 +426,15 @@ fn is_copy(i: &Inst) -> bool {
 /// least fixed point alone cannot enter a loop-carried phi. First find values reachable
 /// from a table index, then remove every value with any unproved input, including its
 /// dependent cycles. Thus neither a rootless cycle nor a mixed numeric phi is an index.
-fn index_closure(roots: &HashSet<Val>, flow: &HashMap<Val, Vec<Src>>) -> HashSet<Val> {
+///
+/// A `lenient` phi keeps its place with unproved inputs as long as one input is proved: the
+/// register joins a table index with a number the code computed (a register the compiler
+/// reused), and only the descriptor reads the join.
+fn index_closure(
+    roots: &HashSet<Val>,
+    flow: &HashMap<Val, Vec<Src>>,
+    lenient: &HashSet<Val>,
+) -> HashSet<Val> {
     let mut users: HashMap<Val, Vec<Val>> = HashMap::default();
     for (&dst, srcs) in flow {
         for src in srcs {
@@ -412,10 +457,17 @@ fn index_closure(roots: &HashSet<Val>, flow: &HashMap<Val, Vec<Src>>) -> HashSet
         if !indices.contains(&v) || roots.contains(&v) {
             continue;
         }
-        if !flow[&v]
-            .iter()
-            .all(|s| matches!(s, Src::Val(src) if indices.contains(src)))
-        {
+        // an undefined edge is a register no path before the join wrote (emitted as 0): no value
+        // to prove
+        let proved = |s: &Src| matches!(s, Src::Val(src) if indices.contains(src));
+        let kept = if lenient.contains(&v) {
+            flow[&v].iter().any(proved)
+        } else {
+            flow[&v]
+                .iter()
+                .all(|s| matches!(s, Src::Undef) || proved(s))
+        };
+        if !kept {
             indices.remove(&v);
             work.extend(users.get(&v).into_iter().flatten().copied());
         }
@@ -775,7 +827,10 @@ fn self_compared(
 /// lanes a guard turns off.
 fn plain_write(i: &Inst, lanes: &HashMap<usize, LaneUse>) -> bool {
     (matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Ds)
-        || (i.instr.enc == Enc::Mimg && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)))
+        || (i.instr.enc == Enc::Mimg && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe))
+        || (i.instr.enc == Enc::Mubuf
+            && i.instr.name().starts_with("buffer_load")
+            && !(i.instr.mem.tfe || i.instr.mem.lds)))
         && i.instr.sdwa.is_none()
         && i.instr.dpp.is_none()
         && i.instr.mods == Default::default()
@@ -1000,10 +1055,13 @@ pub(in crate::shader::spirv) fn analyze(
     let mut a = Analysis {
         spill_loads,
         spilled,
+        pointer_loads: HashMap::default(),
+        pointers: Vec::new(),
         table_loads: HashMap::default(),
         origin: HashMap::default(),
         loaded: HashSet::default(),
         numeric_loads: HashSet::default(),
+        zero_edges: HashSet::default(),
         numeric_buffers: HashSet::default(),
         device_words: HashSet::default(),
         memory_addresses: false,
@@ -1027,8 +1085,19 @@ pub(in crate::shader::spirv) fn analyze(
                 continue;
             };
             let Some(n) = table_of(f, tables, &a.spill_loads, lo, 0) else {
+                // the program's own constant data (`code_load` proves or refuses it),
+                // however its index was read
+                if code.has(lo) || code.has(hi) {
+                    continue;
+                }
                 if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
-                    return refuse("a user-data address whose complete load range cannot be proved inside the root block");
+                    let Some((dword, pointer)) = pointer_load(f, io, &a.spill_loads, i) else {
+                        return refuse("a user-data address whose complete load range cannot be proved inside the root block");
+                    };
+                    if !super::user_data::add_pointer(&mut a.pointers, pointer) {
+                        return refuse("a root-constant word used as two kinds of pointer");
+                    }
+                    a.pointer_loads.insert((b, k), dword);
                 }
                 continue;
             };
@@ -1118,6 +1187,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
             let mut keep = u32::MAX;
             let mut any = false;
+            // an undefined edge (the register no path before the join wrote) carries no word
             let all = srcs.iter().all(|s| match s {
                 Src::Val(v) if v == dst => true,
                 Src::Val(v) => image_words.get(v).is_some_and(|m| {
@@ -1125,6 +1195,7 @@ pub(in crate::shader::spirv) fn analyze(
                     any = true;
                     true
                 }),
+                Src::Undef => true,
                 _ => false,
             });
             if all && any {
@@ -1166,8 +1237,75 @@ pub(in crate::shader::spirv) fn analyze(
     // loads it joins with go the same way, and the program's arithmetic and its use as a
     // built buffer then agree. Loop until no further load switches.
     let mut seeds = a.loaded.clone();
+    // A phi that joins an index with a computed number, in a register a waterfall loop reads,
+    // is an index when no number is read from it. The loop compares and samples with the
+    // register in every active lane, so the lanes of the computed input iterate on a value the
+    // program cannot depend on: the compiler reused the register, and only the lanes of the
+    // loaded input have a descriptor. Without a waterfall the computed value is a descriptor
+    // the code built, which has no table index.
+    let mut lenient: HashSet<Val> = HashSet::default();
+    {
+        let phis: HashSet<Val> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .filter(|p| !p.args.is_empty())
+            .map(|p| p.dst)
+            .collect();
+        let mut work: Vec<Val> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                i.instr.name() == "v_readfirstlane_b32"
+                    && lanes.get(&i.instr.at) == Some(&LaneUse::Waterfall)
+            })
+            .filter_map(|i| match i.srcs.first().and_then(|s| s.first()) {
+                Some(Src::Val(v)) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        let mut seen = HashSet::default();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if phis.contains(&v) {
+                lenient.insert(v);
+            }
+            for s in flow.get(&v).into_iter().flatten() {
+                if let Src::Val(u) = s {
+                    work.push(*u);
+                }
+            }
+        }
+    }
     let demand = loop {
-        a.loaded = index_closure(&seeds, &flow);
+        a.loaded = index_closure(&seeds, &flow, &lenient);
+        // The join of an index with a computed number is a descriptor word too: the number
+        // read after a further join with computed values is the computed one.
+        let mut words = image_words.clone();
+        loop {
+            let before = words.len();
+            for p in lenient.iter().filter(|p| a.loaded.contains(p)) {
+                if words.contains_key(p) {
+                    continue;
+                }
+                let masks: Vec<u32> = flow[p]
+                    .iter()
+                    .filter_map(|s| match s {
+                        Src::Val(v) => words.get(v).copied(),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(keep) = masks.into_iter().reduce(|x, y| x & y) {
+                    words.insert(*p, keep);
+                }
+            }
+            if words.len() == before {
+                break;
+            }
+        }
         let demand = numeric_demand(
             f,
             &a.loaded,
@@ -1175,10 +1313,16 @@ pub(in crate::shader::spirv) fn analyze(
             guards,
             cooperative,
             &slot_flow,
-            &image_words,
+            &words,
             &constants,
         );
         let mut grew = false;
+        let strict = index_closure(&seeds, &flow, &HashSet::default());
+        let read = |p: &Val| !strict.contains(p) && demand.get(p).copied().unwrap_or(0) != 0;
+        if lenient.iter().any(read) {
+            lenient.retain(|p| !read(p));
+            grew = true;
+        }
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {
                 if !a.table_loads.contains_key(&(b, k))
@@ -1216,6 +1360,20 @@ pub(in crate::shader::spirv) fn analyze(
             break demand;
         }
     };
+    let strict = index_closure(&seeds, &flow, &HashSet::default());
+    for blk in &f.blocks {
+        for p in blk
+            .phis
+            .iter()
+            .filter(|p| a.loaded.contains(&p.dst) && !strict.contains(&p.dst))
+        {
+            for (pred, s) in &p.args {
+                if !matches!(s, Src::Undef) && !matches!(s, Src::Val(v) if a.loaded.contains(v)) {
+                    a.zero_edges.insert((*pred, p.dst));
+                }
+            }
+        }
+    }
     // A table index may have several origins. Keep an exact table offset only when
     // all inputs agree; a cyclic or disagreeing origin can still use the run-time view.
     loop {
@@ -1296,11 +1454,17 @@ pub(in crate::shader::spirv) struct Res {
     pub(super) root_var: Option<(u32, u32)>,
     /// Sampled-image arrays by image dimension: `(variable, image type)`.
     textures: BTreeMap<u8, (u32, u32)>,
+    /// The unsigned integer sampled images (binding 5) by image dimension: the views of
+    /// integer formats (a stencil plane among them).
+    int_textures: BTreeMap<u8, (u32, u32)>,
     sampler_array: Option<u32>,
     /// The comparison variants (binding 4), read by the depth compares.
     sampler_cmp_array: Option<u32>,
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
+    /// The same binding with an unsigned (`false`) or signed (`true`) integer sampled type, by
+    /// image dimension: the views of integer formats.
+    int_images: BTreeMap<(u8, bool), (u32, u32)>,
     /// The same binding seen as `R32ui` images for the atomics, by image dimension.
     atomic_images: BTreeMap<u8, (u32, u32)>,
     /// The same, binding 3's `R64ui` views, for the 64-bit atomics.
@@ -1323,6 +1487,8 @@ pub(in crate::shader::spirv) struct Res {
     tmp_hi: Option<u32>,
     /// One vec4 result shared by image loads with run-time binding selection.
     tmp_image: Option<u32>,
+    /// The same for the storage reads chosen by the view's numeric class.
+    tmp_storage: Option<u32>,
     /// The shared typed-load decode functions, by `d16`.
     decoders: [Option<u32>; 2],
     /// The shared typed-load site functions, by `d16`.
@@ -1335,7 +1501,9 @@ impl Res {
     pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool, bool) {
         (
             !self.textures.is_empty()
+                || !self.int_textures.is_empty()
                 || !self.images.is_empty()
+                || !self.int_images.is_empty()
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty()
                 || self.sampler_array.is_some()
@@ -1343,10 +1511,15 @@ impl Res {
                 || !self.samplers.is_empty(),
             self.analysis.memory_addresses,
             !self.images.is_empty()
+                || !self.int_images.is_empty()
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty(),
             self.code,
         )
+    }
+
+    pub(in crate::shader::spirv) fn pointers(&self) -> Vec<RootPointer> {
+        self.analysis.pointers.clone()
     }
 
     pub(super) fn new(analysis: Analysis) -> Self {
@@ -1356,9 +1529,11 @@ impl Res {
             root: None,
             root_var: None,
             textures: BTreeMap::new(),
+            int_textures: BTreeMap::new(),
             sampler_array: None,
             sampler_cmp_array: None,
             images: BTreeMap::new(),
+            int_images: BTreeMap::new(),
             atomic_images: BTreeMap::new(),
             atomic64_images: BTreeMap::new(),
             lds: None,
@@ -1369,6 +1544,7 @@ impl Res {
             tmp: None,
             tmp_hi: None,
             tmp_image: None,
+            tmp_storage: None,
             decoders: [None; 2],
             sites: [None; 2],
         }
@@ -1386,6 +1562,10 @@ struct Buf {
 const SET_BINDLESS: u32 = 0;
 const BIND_SAMPLED: u32 = 0;
 const BIND_STORAGE: u32 = 1;
+/// The unsigned integer twins of binding 0: the integer sampled views, the others' indices
+/// holding a hole of the same view type (`backend::vk::textures`), as binding 0 does at
+/// theirs.
+const BIND_SAMPLED_UINT: u32 = 5;
 const BIND_SAMPLERS: u32 = 2;
 /// The `R64_UINT` views of the 64-bit storage images (atomics only).
 const BIND_ATOMIC64: u32 = 3;
@@ -1401,6 +1581,12 @@ const FEEDBACK_HEADER: u64 = 16;
 impl<'a> Tr<'a> {
     fn res(&mut self) -> &mut Res {
         &mut self.st().res
+    }
+
+    /// Whether the input of phi `dst` from block `pred` is a computed number the descriptor
+    /// that joins it must not index with (`Analysis::zero_edges`).
+    pub(super) fn zero_phi_edge(&mut self, pred: usize, dst: Val) -> bool {
+        self.stage.is_some() && self.res().analysis.zero_edges.contains(&(pred, dst))
     }
 
     pub(super) fn t64(&mut self) -> u32 {
@@ -3282,6 +3468,16 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
+        if let Some(dword) = self.res().analysis.pointer_loads.get(&(b, k)).copied() {
+            // the backend's translation of the pointer the root constants hold
+            let base = self.table_base(u16::from(dword));
+            let base = self.add64(base, off);
+            for j in 0..n {
+                let a = self.add_k64(base, 4 * j as u64);
+                out.push(Opd::V(self.bda_u32(a)));
+            }
+            return Ok(Some(out));
+        }
         // A raw load from an address the program has: a root descriptor's device address, or a
         // console address the title stored in memory (a pointer). The window table turns the
         // console address into the device one; an address no window covers is used as it is
@@ -3828,7 +4024,19 @@ impl<'a> Tr<'a> {
 
     /// The array of sampled images of this dimension (set 0, binding 0).
     fn texture_array(&mut self, dim: u8) -> (u32, u32) {
-        if let Some(&t) = self.res().textures.get(&dim) {
+        self.texture_array_of(dim, false)
+    }
+
+    /// `texture_array`, or (`uint`) its unsigned integer twin (binding 5): an integer view (a
+    /// stencil plane among them) is fetched only through an integer sampled type (Vulkan's
+    /// numeric format match).
+    fn texture_array_of(&mut self, dim: u8, uint: bool) -> (u32, u32) {
+        let cached = if uint {
+            self.res().int_textures.get(&dim).copied()
+        } else {
+            self.res().textures.get(&dim).copied()
+        };
+        if let Some(t) = cached {
             return t;
         }
         let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
@@ -3837,19 +4045,27 @@ impl<'a> Tr<'a> {
             .m
             .capability(Capability::SampledImageArrayNonUniformIndexing);
         self.g.m.capability(Capability::ShaderNonUniform);
-        let tf = self.g.t_f32();
+        let ts = self.scalar(if uint { Class::Uint } else { Class::Float });
         let img = self
             .g
             .m
-            .global(Op::TypeImage, None, &[tf, d, 0, arrayed, 0, 1, 0]);
+            .global(Op::TypeImage, None, &[ts, d, 0, arrayed, 0, 1, 0]);
         let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
         let var = self.global(StorageClass::UniformConstant, arr);
         self.g
             .m
             .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
-        self.g.m.decorate(var, Decoration::Binding, &[BIND_SAMPLED]);
-        self.g.m.name(var, &format!("textures_dim{dim}"));
-        self.res().textures.insert(dim, (var, img));
+        if uint {
+            self.g
+                .m
+                .decorate(var, Decoration::Binding, &[BIND_SAMPLED_UINT]);
+            self.g.m.name(var, &format!("utextures_dim{dim}"));
+            self.res().int_textures.insert(dim, (var, img));
+        } else {
+            self.g.m.decorate(var, Decoration::Binding, &[BIND_SAMPLED]);
+            self.g.m.name(var, &format!("textures_dim{dim}"));
+            self.res().textures.insert(dim, (var, img));
+        }
         (var, img)
     }
 
@@ -4107,7 +4323,7 @@ impl<'a> Tr<'a> {
         let v4 = self.vec4(Class::Float);
         // the four dwords [width, height, depth, levels] as the bits of a float vector
         let res = if let Some(kind) = kind {
-            self.image_size_at(dim, index, mip, kind == 3)
+            self.image_size_at(dim, index, mip, kind == 3, c.active)
         } else {
             // a slot the program indexes at run time, or that no row names: the registry's tag
             // says whether it is an SRV (2) or a UAV (3); the other kinds read zero
@@ -4133,7 +4349,7 @@ impl<'a> Tr<'a> {
                 let matches = self.g.op(Op::IEqual, tb, &[tag, value]);
                 let active = self.and(matches, c.active);
                 self.guarded(Some(active), |t| {
-                    let size = t.image_size_at(dim, index, mip, storage);
+                    let size = t.image_size_at(dim, index, mip, storage, None);
                     t.g.store(tmp, size);
                     Ok(())
                 })?;
@@ -4151,14 +4367,40 @@ impl<'a> Tr<'a> {
 
     /// The size query of one image of the table: a float vector holding the bits of
     /// `[width, height, depth, levels]`.
-    fn image_size_at(&mut self, dim: u8, index: u32, mip: u32, storage: bool) -> u32 {
+    /// A sampled view's is queried in binding 0 and its unsigned integer twin, keeping the one
+    /// of the view's class (`sampled_read`; `active` as there).
+    fn image_size_at(
+        &mut self,
+        dim: u8,
+        index: u32,
+        mip: u32,
+        storage: bool,
+        active: Option<u32>,
+    ) -> u32 {
+        if storage {
+            let (var, img) = self.storage_array(dim);
+            return self.image_size_of(dim, var, img, index, mip, true);
+        }
+        let is_uint = self.sampled_is_uint(index, active);
+        let (var, img) = self.texture_array_of(dim, false);
+        let float = self.image_size_of(dim, var, img, index, mip, false);
+        let (var, img) = self.texture_array_of(dim, true);
+        let uint = self.image_size_of(dim, var, img, index, mip, false);
+        self.select4(is_uint, uint, float)
+    }
+
+    /// `image_size_at` of the image at `index` of array `var` of image type `img`.
+    fn image_size_of(
+        &mut self,
+        dim: u8,
+        var: u32,
+        img: u32,
+        index: u32,
+        mip: u32,
+        storage: bool,
+    ) -> u32 {
         let tu = self.g.t_u32();
         let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let (var, img) = if storage {
-            self.storage_array(dim)
-        } else {
-            self.texture_array(dim)
-        };
         let image = self.image_element(var, img, index);
         // the extents the query returns: width, then height or layers, then depth or layers
         // (a 1D texture is a 2D image of one row)
@@ -4833,7 +5075,23 @@ impl<'a> Tr<'a> {
     /// The array of storage images of this dimension (set 0, binding 1): the sampled type
     /// `f32`, no format (`StorageImageReadWithoutFormat` / `WriteWithoutFormat`).
     fn storage_array(&mut self, dim: u8) -> (u32, u32) {
-        if let Some(&t) = self.res().images.get(&dim) {
+        self.storage_array_of(dim, Class::Float)
+    }
+
+    /// `storage_array` with the sampled type of this numeric class: an integer view is read
+    /// and written only through an integer sampled type of its signedness (Vulkan's numeric
+    /// format match), the views of all classes sharing binding 1.
+    fn storage_array_of(&mut self, dim: u8, class: Class) -> (u32, u32) {
+        let signed = match class {
+            Class::Float => None,
+            Class::Uint => Some(false),
+            Class::Sint => Some(true),
+        };
+        let cached = match signed {
+            None => self.res().images.get(&dim).copied(),
+            Some(s) => self.res().int_images.get(&(dim, s)).copied(),
+        };
+        if let Some(t) = cached {
             return t;
         }
         let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
@@ -4846,21 +5104,117 @@ impl<'a> Tr<'a> {
         ] {
             self.g.m.capability(cap);
         }
-        let tf = self.g.t_f32();
+        let ts = self.scalar(class);
         // sampled 2 (storage), format Unknown
         let img = self
             .g
             .m
-            .global(Op::TypeImage, None, &[tf, d, 0, arrayed, 0, 2, 0]);
+            .global(Op::TypeImage, None, &[ts, d, 0, arrayed, 0, 2, 0]);
         let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
         let var = self.global(StorageClass::UniformConstant, arr);
         self.g
             .m
             .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
         self.g.m.decorate(var, Decoration::Binding, &[BIND_STORAGE]);
-        self.g.m.name(var, &format!("images_dim{dim}"));
-        self.res().images.insert(dim, (var, img));
+        match signed {
+            None => {
+                self.g.m.name(var, &format!("images_dim{dim}"));
+                self.res().images.insert(dim, (var, img));
+            }
+            Some(s) => {
+                let n = if s { "iimages" } else { "uimages" };
+                self.g.m.name(var, &format!("{n}_dim{dim}"));
+                self.res().int_images.insert((dim, s), (var, img));
+            }
+        }
         (var, img)
+    }
+
+    /// The numeric class of the view registry `index` names (word 6 of its record,
+    /// `bindless::STORAGE_CLASS_AT`, sampled and storage records alike): 0 float, 1 unsigned,
+    /// 2 signed integer. Loaded only when `active` (else 0).
+    fn storage_class(&mut self, index: u32, active: Option<u32>) -> R<u32> {
+        let rec = self.record(index);
+        let off = self.k64(24);
+        let at = self.add64(rec, off);
+        match active {
+            Some(a) => self.guarded_load(at, a),
+            None => Ok(self.bda_u32(at)),
+        }
+    }
+
+    /// The classes a storage access branches on, with their record value.
+    const STORAGE_CLASSES: [(u32, Class); 3] =
+        [(0, Class::Float), (1, Class::Uint), (2, Class::Sint)];
+
+    /// Write the four dwords `bits` to texel `coord` of the storage view at `index` through
+    /// the alias of its numeric class: the dwords are the texel's bits in every class (an
+    /// image instruction carries no type, the view's format interprets them).
+    fn storage_write(&mut self, dim: u8, index: u32, coord: u32, bits: &[u32]) -> R<()> {
+        let class = self.storage_class(index, None)?;
+        let tb = self.g.t_bool();
+        for (value, cls) in Self::STORAGE_CLASSES {
+            let k = self.g.k(value);
+            let is = self.g.op(Op::IEqual, tb, &[class, k]);
+            self.guarded(Some(is), |t| {
+                let chans: Vec<u32> = match cls {
+                    Class::Float => bits.iter().map(|&b| t.g.as_f32(b)).collect(),
+                    Class::Uint => bits.to_vec(),
+                    Class::Sint => {
+                        let ti = t.scalar(Class::Sint);
+                        bits.iter()
+                            .map(|&b| t.g.op(Op::Bitcast, ti, &[b]))
+                            .collect()
+                    }
+                };
+                let v4 = t.vec4(cls);
+                let texel = t.g.op(Op::CompositeConstruct, v4, &chans);
+                let (var, img) = t.storage_array_of(dim, cls);
+                let image = t.image_element(var, img, index);
+                t.g.op0(Op::ImageWrite, &[image, coord, texel]);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Read texel `coord` of the storage view at `index` through the alias of its numeric
+    /// class, as a float vector holding the texel's bits (an integer read is bit-cast).
+    /// `active`: the lanes whose record may be read (None: all).
+    fn storage_read(&mut self, dim: u8, index: u32, coord: u32, active: Option<u32>) -> R<u32> {
+        let class = self.storage_class(index, active)?;
+        let v4 = self.vec4(Class::Float);
+        let tmp = if let Some(tmp) = self.res().tmp_storage {
+            tmp
+        } else {
+            let ptr = self.g.t_ptr(StorageClass::Function, v4);
+            let tmp = self.g.m.id();
+            self.g.local(ptr, tmp, None);
+            self.res().tmp_storage = Some(tmp);
+            tmp
+        };
+        let zero = self.g.m.global(Op::ConstantNull, Some(v4), &[]);
+        self.g.store(tmp, zero);
+        let tb = self.g.t_bool();
+        for (value, cls) in Self::STORAGE_CLASSES {
+            let k = self.g.k(value);
+            let is = self.g.op(Op::IEqual, tb, &[class, k]);
+            let is = self.and(is, active);
+            self.guarded(Some(is), |t| {
+                let (var, img) = t.storage_array_of(dim, cls);
+                let image = t.image_element(var, img, index);
+                let tv = t.vec4(cls);
+                let texel = t.g.op(Op::ImageRead, tv, &[image, coord]);
+                let texel = if cls == Class::Float {
+                    texel
+                } else {
+                    t.g.op(Op::Bitcast, v4, &[texel])
+                };
+                t.g.store(tmp, texel);
+                Ok(())
+            })?;
+        }
+        Ok(self.g.load(v4, tmp))
     }
 
     /// The table slot an image descriptor was loaded from and its kind (0 an SRV, 3 a UAV), when
@@ -5054,12 +5408,10 @@ impl<'a> Tr<'a> {
             if c.srcs[0].len() != 4 {
                 return bad("an image store whose data is not four dwords");
             }
-            let mut chans = Vec::new();
+            let mut bits = Vec::new();
             for &d in &c.srcs[0] {
-                let bits = self.bits_of(d);
-                chans.push(self.g.as_f32(bits));
+                bits.push(self.bits_of(d));
             }
-            let texel = self.g.op(Op::CompositeConstruct, v4, &chans);
             let active = if let Some(tag) = runtime_kind {
                 let tb = self.g.t_bool();
                 let three = self.g.k(3);
@@ -5068,12 +5420,7 @@ impl<'a> Tr<'a> {
             } else {
                 c.active
             };
-            self.guarded(active, |t| {
-                let (var, img) = t.storage_array(dim);
-                let image = t.image_element(var, img, index);
-                t.g.op0(Op::ImageWrite, &[image, coord, texel]);
-                Ok(())
-            })?;
+            self.guarded(active, |t| t.storage_write(dim, index, coord, &bits))?;
             return Ok(Some(Vec::new()));
         }
         let lod = if mip {
@@ -5107,14 +5454,14 @@ impl<'a> Tr<'a> {
                 }
                 let active = self.and(matches, c.active);
                 self.guarded(Some(active), |t| {
-                    let texel = t.image_read_at(dim, index, coord, storage, lod);
+                    let texel = t.image_read_at(dim, index, coord, storage, lod, None)?;
                     t.g.store(tmp, texel);
                     Ok(())
                 })?;
             }
             self.g.load(v4, tmp)
         } else {
-            self.image_read_at(dim, index, coord, kind == Some(3), lod)
+            self.image_read_at(dim, index, coord, kind == Some(3), lod, c.active)?
         };
         let mut vals = Vec::new();
         for ch in (0..4).filter(|ch| m.dmask >> ch & 1 != 0) {
@@ -5170,20 +5517,80 @@ impl<'a> Tr<'a> {
 
     /// Fetch through the sampled binding or read through the storage binding. Keep the
     /// descriptor load inside the selected branch: the other binding may have no image.
-    fn image_read_at(&mut self, dim: u8, index: u32, coord: u32, storage: bool, lod: u32) -> u32 {
-        let (var, img) = if storage {
-            self.storage_array(dim)
-        } else {
-            self.texture_array(dim)
-        };
-        let image = self.image_element(var, img, index);
-        let v4 = self.vec4(Class::Float);
+    /// `active`: the lanes whose view record a storage read may load (None: all).
+    fn image_read_at(
+        &mut self,
+        dim: u8,
+        index: u32,
+        coord: u32,
+        storage: bool,
+        lod: u32,
+        active: Option<u32>,
+    ) -> R<u32> {
         if storage {
-            self.g.op(Op::ImageRead, v4, &[image, coord])
-        } else {
-            // ImageOperands Lod
-            self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod])
+            return self.storage_read(dim, index, coord, active);
         }
+        self.sampled_read(dim, index, coord, lod, active)
+    }
+
+    /// Fetch texel `coord` of level `lod` of the sampled view at `index`: from binding 0 and
+    /// from its unsigned integer twin (binding 5), both of which hold an image there (the
+    /// view in the one of its class, a hole in the other), keeping the one of the view's
+    /// class (word 6 of its record). An integer view, such as the stencil plane of a
+    /// depth-stencil texture, gives its integer bits, which a float type may not read. No
+    /// branch: NVIDIA's compiler takes far longer on fetches under per-class branches. The
+    /// texel is returned as four dwords of bits in a float vector.
+    fn sampled_read(
+        &mut self,
+        dim: u8,
+        index: u32,
+        coord: u32,
+        lod: u32,
+        active: Option<u32>,
+    ) -> R<u32> {
+        let is_uint = self.sampled_is_uint(index, active);
+        let v4 = self.vec4(Class::Float);
+        let (var, img) = self.texture_array_of(dim, false);
+        let image = self.image_element(var, img, index);
+        // ImageOperands Lod
+        let float = self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod]);
+        let (var, img) = self.texture_array_of(dim, true);
+        let image = self.image_element(var, img, index);
+        let vu = self.vec4(Class::Uint);
+        let uint = self.g.op(Op::ImageFetch, vu, &[image, coord, 2, lod]);
+        let uint = self.g.op(Op::Bitcast, v4, &[uint]);
+        Ok(self.select4(is_uint, uint, float))
+    }
+
+    /// Whether the sampled view at `index` is held in an unsigned integer format (its record's
+    /// class, `bindless::STORAGE_CLASS_AT`, is 1). No branch: an inactive lane (`active`
+    /// false) reads record 0, which the table always has, and its answer is not used.
+    fn sampled_is_uint(&mut self, index: u32, active: Option<u32>) -> u32 {
+        let index = match active {
+            Some(a) => {
+                let (tu, zero) = (self.g.t_u32(), self.g.k(0));
+                self.g.op(Op::Select, tu, &[a, index, zero])
+            }
+            None => index,
+        };
+        let rec = self.record(index);
+        let off = self.k64(24);
+        let at = self.add64(rec, off);
+        let class = self.bda_u32(at);
+        let (tb, one) = (self.g.t_bool(), self.g.k(1));
+        self.g.op(Op::IEqual, tb, &[class, one])
+    }
+
+    /// `yes` where `test` holds, else `no`: four-component values chosen by one condition
+    /// (a vector condition, which every SPIR-V version takes).
+    fn select4(&mut self, test: u32, yes: u32, no: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let tb4 = self.g.m.global(Op::TypeVector, None, &[tb, 4]);
+        let cond = self
+            .g
+            .op(Op::CompositeConstruct, tb4, &[test, test, test, test]);
+        let v4 = self.vec4(Class::Float);
+        self.g.op(Op::Select, v4, &[cond, yes, no])
     }
 
     /// `image_get_resinfo`: the size of the image at the level its address holds, and its
@@ -6285,7 +6692,7 @@ mod index_tests {
     use super::*;
 
     #[test]
-    fn cycles_need_table_roots_and_no_numeric_or_undefined_inputs() {
+    fn cycles_need_table_roots_and_no_numeric_inputs() {
         let roots = [Val(0), Val(1)].into_iter().collect();
         let flow = [
             (Val(2), vec![Src::Val(Val(0)), Src::Val(Val(3))]),
@@ -6294,15 +6701,16 @@ mod index_tests {
             (Val(5), vec![Src::Val(Val(1)), Src::Val(Val(6))]),
             (Val(6), vec![Src::Val(Val(5)), Src::Const(0)]), // poisons the cycle
             (Val(7), vec![Src::Val(Val(2)), Src::Val(Val(1))]),
+            // an undefined edge reads 0 in the lanes of the path that never wrote the register
             (Val(8), vec![Src::Val(Val(7)), Src::Undef]),
-            (Val(9), vec![Src::Val(Val(8))]), // poisons downstream copies too
+            (Val(9), vec![Src::Val(Val(8))]),
             (Val(10), vec![Src::Val(Val(0)), Src::Val(Val(11))]), // user argument
         ]
         .into_iter()
         .collect();
         assert_eq!(
-            index_closure(&roots, &flow),
-            [Val(0), Val(1), Val(2), Val(3), Val(7)]
+            index_closure(&roots, &flow, &HashSet::default()),
+            [Val(0), Val(1), Val(2), Val(3), Val(7), Val(8), Val(9)]
                 .into_iter()
                 .collect()
         );

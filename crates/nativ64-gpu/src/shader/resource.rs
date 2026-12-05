@@ -243,6 +243,26 @@ pub fn dxgi_typed(format: u32) -> u32 {
     typed_code(n, log2, numeric)
 }
 
+/// A title pointer a compute program keeps in its root constants and loads through. The
+/// backend translates it at each dispatch into the root block's `table_base[dword]`, a slot
+/// no table uses at a constant's user dword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootPointer {
+    /// The user dword holding the pointer (below 32).
+    pub dword: u8,
+    pub form: PointerForm,
+    /// Bytes the program's loads cover from the pointer on.
+    pub len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerForm {
+    /// A 64-bit address in `dword` (low) and `dword + 1`.
+    Pair,
+    /// `(dword << 8) | low`: a 256-byte page number and a byte offset in the page.
+    Page(u8),
+}
+
 /// A translated stage: the module and the static samplers it declares, `samplers[k]` being
 /// set 1, binding k.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +283,8 @@ pub struct Translated {
     /// memory, for which the backend passes the code buffer's device address in the root block
     /// (`rootblock::CODE_BASE`).
     pub code: bool,
+    /// The root-constant pointers the backend must translate before each dispatch.
+    pub pointers: Vec<RootPointer>,
     /// Compute logical IDs use subgroup order; the pipeline must require full subgroups of
     /// this width (32 or 64), 0 when it does not.
     pub full_subgroups: u32,

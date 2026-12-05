@@ -387,3 +387,109 @@ fn barrier_under_a_branch_on_an_lds_flag_a_region_write_can_reach_is_refused() {
         );
     }
 }
+
+/// A 128-lane program with a barrier inside a branch on a flag read from the buffer of table
+/// slot 0x20 at an address every lane holds. `alias` also writes the flag's slot; the
+/// output buffer is another slot.
+fn barrier_after_a_buffer_flag(alias: bool) -> ParsedShader {
+    let mut lines = vec![
+        "s_mov_b32 s5, 0",
+        "s_load_dwordx4 s[8:11], s[4:5], 0x20",
+        "s_load_dwordx4 s[12:15], s[4:5], 0x0",
+        "s_waitcnt lgkmcnt(0)",
+        "v_mov_b32 v6, 0",
+        "v_lshlrev_b32 v1, 2, v0",
+        "ds_write_b32 v1, v0",
+        "buffer_load_dword v2, v6, s[8:11], 0 offen",
+        "s_waitcnt vmcnt(0) lgkmcnt(0)",
+    ];
+    if alias {
+        lines.push("buffer_store_dword v0, v1, s[8:11], 0 offen");
+    }
+    lines.extend([
+        "[w64] v_cmp_eq_u32 vcc, 0, v2",
+        "s_cbranch_vccnz 2",
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "v_add_nc_u32 v3, 1, v0",
+        "v_and_b32 v3, 127, v3",
+        "v_lshlrev_b32 v3, 2, v3",
+        "ds_read_b32 v4, v3",
+        "s_waitcnt lgkmcnt(0)",
+        "buffer_store_dword v4, v1, s[12:15], 0 offen",
+    ]);
+    let mut c = CsSpec::new(6 << 1, [128, 1, 1]);
+    c.table = Some(4);
+    c.lds = 512;
+    cs_blob(&lines, &c)
+}
+
+#[test]
+fn barrier_under_a_branch_on_a_buffer_nothing_writes_is_reached_by_every_wave() {
+    // The flag's slot is never stored through: every lane loads one value from it, so no
+    // wave skips the barrier alone.
+    let t = io::translate_stage(&barrier_after_a_buffer_flag(false), &[], None, 32).unwrap();
+    validate(&t.words);
+}
+
+#[test]
+fn barrier_under_a_branch_on_a_buffer_the_program_writes_is_refused() {
+    // The program also stores through the flag's slot: another group's write can land
+    // between two waves' loads, so the waves may disagree.
+    let e = io::translate_stage(&barrier_after_a_buffer_flag(true), &[], None, 32).unwrap_err();
+    assert!(format!("{e:?}").contains("s_barrier"), "{e:?}");
+}
+
+/// A 128-lane wave64 program with a first-lane read of a flag loaded from the buffer of table
+/// slot 0x20 at one address, under the partial EXEC of lanes below 100, and a scalar branch on
+/// the copy inside that region. Lanes in the region store 9 (or 7 when the flag is zero).
+/// `alias` first writes the flag's slot.
+fn first_lane_of_a_buffer_flag(alias: bool) -> ParsedShader {
+    let mut lines = vec![
+        "s_mov_b32 s5, 0",
+        "s_load_dwordx4 s[8:11], s[4:5], 0x20",
+        "s_load_dwordx4 s[12:15], s[4:5], 0x0",
+        "s_waitcnt lgkmcnt(0)",
+        "v_mov_b32 v6, 0",
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_mov_b32 v4, 7",
+    ];
+    lines.extend([
+        "[w64] v_cmp_gt_u32 vcc, 100, v0",
+        "[w64] s_and_saveexec_b64 s[16:17], vcc",
+        "s_cbranch_execz 7",
+    ]);
+    if alias {
+        // a store through the flag's slot ahead of the load, in its block
+        let last = lines.len() - 1;
+        lines[last] = "s_cbranch_execz 9";
+        lines.push("buffer_store_dword v0, v1, s[8:11], 0 offen");
+    }
+    lines.extend([
+        "buffer_load_dword v5, v6, s[8:11], 0 offen",
+        "s_waitcnt vmcnt(0)",
+        "[w64] v_readfirstlane_b32 s18, v5",
+        "s_cmp_eq_u32 s18, 0",
+        "s_cbranch_scc1 1",
+        "v_mov_b32 v4, 9",
+        "[w64] s_mov_b64 exec, s[16:17]",
+    ]);
+    lines.push("buffer_store_dword v4, v1, s[12:15], 0 offen");
+    let mut c = CsSpec::new(6 << 1, [128, 1, 1]);
+    c.table = Some(4);
+    cs_blob(&lines, &c)
+}
+
+#[test]
+fn first_lane_of_a_buffer_flag_under_partial_exec_is_a_copy_for_a_branch_in_its_region() {
+    // Every lane that loads the flag holds one value, so the first active lane's read is each
+    // active lane's own copy; the scalar branch on it runs only for lanes of the region.
+    let t = io::translate_stage(&first_lane_of_a_buffer_flag(false), &[], None, 32).unwrap();
+    validate(&t.words);
+}
+
+#[test]
+fn first_lane_of_a_buffer_flag_the_program_writes_stays_refused() {
+    let e = io::translate_stage(&first_lane_of_a_buffer_flag(true), &[], None, 32).unwrap_err();
+    assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
+}

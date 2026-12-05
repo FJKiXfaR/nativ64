@@ -13,6 +13,11 @@ pub enum Shape {
     Draw,
     Indexed,
     Groups,
+    /// Mesh task groups: one-dimensional, a record with a nonzero first count runs as
+    /// `(x, 1, 1)` whatever its other two counts hold. The console's mesh dispatch record
+    /// is a count followed by reserved words, so titles write `(n, 0, 0)`; multiplied out
+    /// it would draw nothing. `(0, y, z)` stays empty.
+    Mesh,
 }
 
 /// Both the CPU arithmetic tests and the shader use this exact expression graph. Booleans
@@ -48,7 +53,13 @@ fn sanitize<A: Arithmetic>(
     elements: u32,
 ) -> [u32; 5] {
     let zero = a.constant(0);
-    let bad = if shape == Shape::Groups {
+    if shape == Shape::Mesh {
+        let one = a.constant(1);
+        let x = a.gt(r[0], zero);
+        r[1] = a.select(x, one, r[1]);
+        r[2] = a.select(x, one, r[2]);
+    }
+    let bad = if matches!(shape, Shape::Groups | Shape::Mesh) {
         let max = a.constant(u32::MAX);
         let dy = a.nonzero_divisor(r[1]);
         let dz = a.nonzero_divisor(r[2]);
@@ -271,7 +282,7 @@ pub fn indirect_sanitize_cs(shape: Shape) -> Vec<u32> {
     let words = match shape {
         Shape::Draw => 4,
         Shape::Indexed => 5,
-        Shape::Groups => 3,
+        Shape::Groups | Shape::Mesh => 3,
     };
     let mut r = [zero; 5];
     for (i, v) in r[..words].iter_mut().enumerate() {
@@ -345,7 +356,7 @@ pub(crate) mod tests {
 
     #[test]
     fn shader_validates() {
-        for shape in [Shape::Draw, Shape::Indexed, Shape::Groups] {
+        for shape in [Shape::Draw, Shape::Indexed, Shape::Groups, Shape::Mesh] {
             super::super::tests::validate(&indirect_sanitize_cs(shape));
         }
     }
@@ -369,6 +380,38 @@ pub(crate) mod tests {
         assert_eq!(
             run([u32::MAX, 1, 1, 0, 0], [u32::MAX; 3], u32::MAX),
             [u32::MAX, 1, 1, 0, 0]
+        );
+    }
+
+    #[test]
+    fn mesh_records_run_their_first_count_alone() {
+        let run = |g, limit, total| reference(Shape::Mesh, g, limit, total, 0);
+        // The console record: a count and reserved words.
+        assert_eq!(run([5, 0, 0, 0, 0], [65535; 3], 1 << 22), [5, 1, 1, 0, 0]);
+        assert_eq!(run([5, 7, 9, 0, 0], [65535; 3], 1 << 22), [5, 1, 1, 0, 0]);
+        assert_eq!(run([5, 1, 1, 0, 0], [65535; 3], 1 << 22), [5, 1, 1, 0, 0]);
+        // Garbage in the reserved words no longer disables the record.
+        assert_eq!(
+            run([5, u32::MAX, u32::MAX, 0, 0], [65535; 3], 1 << 22),
+            [5, 1, 1, 0, 0]
+        );
+        // Limits still apply to the first count.
+        assert_eq!(
+            run([70000, 0, 0, 0, 0], [65535; 3], 1 << 22),
+            [65535, 1, 1, 0, 0]
+        );
+        assert_eq!(run([70000, 0, 0, 0, 0], [65535; 3], 100), [100, 1, 1, 0, 0]);
+        // An empty record stays empty.
+        for r in [[0, 0, 0, 0, 0], [0, 3, 4, 0, 0]] {
+            let out = run(r, [65535; 3], 1 << 22);
+            assert_eq!(out[0], 0);
+        }
+        // Plain dispatches keep multiplying their counts.
+        assert_eq!(
+            reference(Shape::Groups, [5, 0, 0, 0, 0], [65535; 3], 1 << 22, 0)[..3]
+                .iter()
+                .product::<u32>(),
+            0
         );
     }
 

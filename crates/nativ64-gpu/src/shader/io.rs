@@ -180,6 +180,8 @@ pub struct PsIo {
     pub whole_heap: bool,
     pub vgprs: BTreeMap<u16, PsVgpr>,
     pub attrs: BTreeMap<u8, PsAttr>,
+    /// Packed channels per linked location (`Link::packs`).
+    pub packs: BTreeMap<u32, Packed>,
     /// Class of each render target (`Float` past the end).
     pub targets: Vec<Class>,
     /// Targets of format A8_UNORM (stored as R8: the exported alpha lands in red, see `a8_target`).
@@ -224,6 +226,8 @@ pub struct CsIo {
     /// The layout puts parameters past the 16 user SGPRs: the program reads them through the
     /// address in user dwords 0-1 (`spill_loads` in `spirv/emit/resource.rs`).
     pub spill: bool,
+    /// The user dwords the layout fills with root constants (root type 0).
+    pub constants: BTreeSet<u16>,
 }
 
 /// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
@@ -246,8 +250,12 @@ pub struct MeshIo {
     pub params: BTreeMap<u8, u32>,
     /// Half-float transport at each linked location.
     pub halves: BTreeMap<u32, HalfInput>,
+    /// Packed channels per linked location (`Link::packs`).
+    pub packs: BTreeMap<u32, Packed>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
+    /// How many clip distance outputs the stage data lists (each carries up to four distances).
+    pub clip_outputs: u32,
     /// The stage data lists a per-primitive output (bit 7 of its parameter byte).
     pub per_primitive: bool,
     pub used: Vec<CsUsed>,
@@ -351,6 +359,10 @@ fn whole_heap(rec: &Record) -> bool {
 }
 
 /// The locations a VS+PS pair shares.
+/// Where each of a location's four channels is carried: `(location, component)`, `None` when
+/// no pixel input reads the channel.
+pub type Packed = [Option<(u32, u8)>; 4];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     /// VS `exp param n` → location.
@@ -359,6 +371,11 @@ pub struct Link {
     pub halves: BTreeMap<u32, HalfInput>,
     /// PS `attr n` → location, `None` when no VS output has its semantic.
     pub attrs: BTreeMap<u8, Option<u32>>,
+    /// Where a mesh pair carries each channel of a plain location whose pixel inputs read fewer
+    /// than four: `(location, component)` of a scalar both stages declare, the read channels of
+    /// several such locations packed together. Absent means a full vec4 at the location itself.
+    /// The mesh output reservation counts declared components, and both stages declare the same.
+    pub packs: BTreeMap<u32, Packed>,
     /// Ambiguous or incompatible links are refused before either stage is emitted.
     pub refusal: Option<String>,
 }
@@ -406,6 +423,26 @@ fn ps_semantics(inputs: &[PsInput], sig: Option<&Signature>) -> Vec<(u8, Option<
         .iter()
         .map(|i| (i.attr, element(sig, i.row, i.mask).map(semantic)))
         .collect()
+}
+
+/// The parameters whose export the program's code proves packed fp16: an `exp paramN ... compr`.
+/// The signature alone cannot prove it when a side has no unambiguous half row, and a 32-bit
+/// export read as fp16 is silent garbage. `None` when the code cannot be decoded: no proof.
+fn packed_export_params(p: &ParsedShader, rec: &Record) -> Option<BTreeSet<u8>> {
+    let code = stage_code(p, rec);
+    let mut params = BTreeSet::new();
+    let mut at = gfx10::ENTRY;
+    while at + 4 <= code.len() {
+        let i = gfx10::decode_wave(&code, at, rec.wave32()).ok()?;
+        if i.enc == gfx10::Enc::Exp && i.exp.compr && (32..=63).contains(&i.exp.target) {
+            params.insert(i.exp.target - 32);
+        }
+        if i.len == 0 {
+            break;
+        }
+        at += i.len;
+    }
+    Some(params)
 }
 
 /// The signature row whose halves ride in the upper half of each packed fp16 export, by the
@@ -457,6 +494,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
     };
     let outs = vs_params(outputs, vs.output_signature.as_ref());
     let uppers = packed_uppers(outputs, vs.output_signature.as_ref());
+    let mut packed: Option<BTreeSet<u8>> = None;
     let mut l = Link::default();
     for (attr, sem) in ps_semantics(&p.inputs, ps.input_signature.as_ref()) {
         let hit = sem.as_ref().and_then(|s| {
@@ -500,18 +538,26 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         let o = matches[0];
         let lower_in = half_element(ps.input_signature.as_ref(), i.row);
         let lower_out = half_element(vs.output_signature.as_ref(), o.row);
-        let agrees = |input: Option<&SigElement>, output: Option<&SigElement>| {
-            matches!((input, output), (Some(a), Some(b))
-                if semantic(a) == semantic(b) && b.mask & a.mask == a.mask)
+        // The export link is the unique record-level match above. Strict half rows
+        // corroborate it when both signatures name one; when a side has no unambiguous
+        // half row (a shared signature row, a missing signature), the vertex code must
+        // prove the export packed fp16 (`exp ... compr`), or the pixel input could read
+        // 32-bit floats as halves.
+        let corroborated = match (lower_in, lower_out) {
+            (Some(a), Some(b)) => semantic(a) == semantic(b) && b.mask & a.mask == a.mask,
+            _ => packed
+                .get_or_insert_with(|| {
+                    vs.record()
+                        .and_then(|r| packed_export_params(vs, r))
+                        .unwrap_or_default()
+                })
+                .contains(&o.param),
         };
+        let in_sem = element(ps.input_signature.as_ref(), i.row, i.mask).map(semantic);
         if i.usage != 6
             || i.flags & !0x1b != 0
-            || !agrees(lower_in, lower_out)
-            || outs
-                .iter()
-                .filter(|(_, sem)| *sem == lower_in.map(semantic))
-                .count()
-                != 1
+            || !corroborated
+            || outs.iter().filter(|(_, sem)| *sem == in_sem).count() != 1
         {
             refuse(
                 &mut l,
@@ -527,6 +573,10 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
             let upper_out = uppers
                 .get(&o.row)
                 .and_then(|&r| half_element(vs.output_signature.as_ref(), r));
+            let agrees = |input: Option<&SigElement>, output: Option<&SigElement>| {
+                matches!((input, output), (Some(a), Some(b))
+                    if semantic(a) == semantic(b) && b.mask & a.mask == a.mask)
+            };
             if !agrees(upper_in, upper_out) || upper_in.map(semantic) == lower_in.map(semantic) {
                 refuse(
                     &mut l,
@@ -547,10 +597,50 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         };
         l.halves.insert(loc, half);
     }
+    if matches!(vs.record().map(|r| &r.data), Some(StageData::Mesh(_))) {
+        l.packs = pack_channels(&l, &p.inputs);
+    }
     if let Err(e) = l.check_locations(32) {
         l.refusal = Some(e.to_string());
     }
     l
+}
+
+/// The channels each plain linked location needs (those some pixel input of its attribute
+/// reads), packed one after another into the locations of the narrowed ones: every channel
+/// becomes a scalar at its own `(location, component)`. Four-channel locations stay as they are.
+pub fn pack_channels(l: &Link, inputs: &[PsInput]) -> BTreeMap<u32, Packed> {
+    let mut masks = BTreeMap::new();
+    for (&attr, loc) in &l.attrs {
+        let Some(loc) = *loc else { continue };
+        if l.halves.contains_key(&loc) {
+            continue;
+        }
+        let mask = inputs
+            .iter()
+            .filter(|i| i.attr == attr)
+            .fold(0u8, |m, i| m | i.mask)
+            & 0xf;
+        if mask != 0xf {
+            *masks.entry(loc).or_insert(0u8) |= mask;
+        }
+    }
+    // the slots are the narrowed locations' own numbers: at most four channels each, so the
+    // slots needed are no more numerous than the locations
+    let slots: Vec<u32> = masks.keys().copied().collect();
+    let mut next = 0usize;
+    let mut packs = BTreeMap::new();
+    for (&loc, &mask) in &masks {
+        let mut packed: Packed = [None; 4];
+        for (c, p) in packed.iter_mut().enumerate() {
+            if mask >> c & 1 != 0 {
+                *p = Some((slots[next / 4], (next % 4) as u8));
+                next += 1;
+            }
+        }
+        packs.insert(loc, packed);
+    }
+    packs
 }
 
 /// `exp param n` → location: the link's, or the parameter's own number without one.
@@ -657,6 +747,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
         whole_heap: whole_heap(rec),
         vgprs,
         attrs,
+        packs: link.map(|l| l.packs.clone()).unwrap_or_default(),
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
         hdr: targets
@@ -685,6 +776,15 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         thread_ids: d.thread_id_vgprs(),
         used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
+        constants: rec
+            .layout
+            .iter()
+            .filter(|l| l.root_type == 0)
+            .flat_map(|l| {
+                let first = u16::from(l.first_user_dword);
+                (0..l.user_sgprs.min(64) as u16).map(move |k| first + k)
+            })
+            .collect(),
         spill: rec.layout.iter().any(|l| l.first_user_dword >= 16)
             && !rec
                 .layout
@@ -708,7 +808,47 @@ fn used_rows(rec: &Record, first: u16) -> Vec<CsUsed> {
         .collect()
 }
 
-fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
+/// The declared vertex maximum, lowered to the most the program can allocate when every write
+/// to `m0` in its code is a constant (`s_mov_b32 m0, imm`; the allocation request reads the
+/// vertex count from `m0` bits 0..12). A smaller `OutputVertices` shrinks the output memory
+/// the driver reserves per group. Any other write to `m0`, an undecodable instruction or a bound
+/// of zero keeps the declared maximum.
+fn bounded_vertices(p: &ParsedShader, rec: &Record, declared: u32) -> u32 {
+    const M0: u16 = 124;
+    let code = p.native.code(rec);
+    let (mut at, mut most) = (gfx10::ENTRY, 0u32);
+    while at < code.len() {
+        let Ok(i) = gfx10::decode_wave(code, at, rec.wave32()) else {
+            return declared;
+        };
+        at += i.len.max(4);
+        if !matches!(
+            i.operands.first(),
+            Some(gfx10::Operand::Reg { code: M0, .. })
+        ) {
+            continue;
+        }
+        let value = match (i.name(), i.operands.get(1)) {
+            ("s_mov_b32", Some(gfx10::Operand::Literal(v))) => *v,
+            (
+                "s_mov_b32",
+                Some(gfx10::Operand::Reg {
+                    code: c @ 128..=192,
+                    ..
+                }),
+            ) => u32::from(*c - 128),
+            _ => return declared,
+        };
+        most = most.max(value & 0xfff);
+    }
+    if most == 0 {
+        declared
+    } else {
+        declared.min(most)
+    }
+}
+
+fn mesh_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
     let StageData::Mesh(d) = &rec.data else {
         return None;
     };
@@ -720,12 +860,14 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
             .collect(),
         whole_heap: whole_heap(rec),
         group_lanes: u32::from(d.group_lanes),
-        max_vertices: u32::from(d.max_vertices),
+        max_vertices: bounded_vertices(p, rec, u32::from(d.max_vertices)),
         max_primitives: u32::from(d.max_primitives),
         topology: d.topology,
         params: param_locations(&d.outputs, link),
         halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
+        packs: link.map(|l| l.packs.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
+        clip_outputs: d.outputs.iter().filter(|o| o.usage == 7).count() as u32,
         per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
         used: used_rows(rec, MESH_USER_SGPR),
         lds_bytes: rec.lds_bytes,
@@ -740,7 +882,7 @@ pub fn stage_io(p: &ParsedShader, targets: &[u32], link: Option<&Link>) -> Optio
         StageData::Vertex(_) => vs_io(p, rec, link).map(StageIo::Vertex),
         StageData::Pixel(_) => ps_io(rec, targets, link).map(StageIo::Pixel),
         StageData::Compute(_) => cs_io(rec).map(StageIo::Compute),
-        StageData::Mesh(_) => mesh_io(rec, link).map(StageIo::Mesh),
+        StageData::Mesh(_) => mesh_io(p, rec, link).map(StageIo::Mesh),
     }
 }
 
@@ -933,6 +1075,7 @@ pub fn refuse_wave(
         }
     } else {
         match structure::wave_dependence(func, st) {
+            Some(_) if votes_by_half(func, st, subgroup_size, host_composed) => return Ok(console),
             Some(d) => d,
             None => return Ok(console),
         }
@@ -944,6 +1087,22 @@ pub fn refuse_wave(
             d.what, d.at
         ),
     }))
+}
+
+/// Whether a wave32 program's wave-wide branches can vote per 32-lane half of the host subgroup:
+/// graphics stages compose their own console waves, and any whole quads make one, so a subgroup
+/// of two to four of them votes by halves (`Structured::vote_width`). Other wave dependences
+/// (first lanes, lane reads, reductions) still need the whole wave in one subgroup.
+fn votes_by_half(
+    func: &ir::Func,
+    st: &structure::Structured,
+    subgroup_size: u32,
+    host_composed: bool,
+) -> bool {
+    host_composed
+        && func.wave32
+        && matches!(subgroup_size, 64 | 128)
+        && structure::wave_votes_only(func, st)
 }
 
 /// Applies `refuse_wave` with the stage's launch topology. Vertex and pixel stages keep the
@@ -995,7 +1154,10 @@ pub fn refuse_stage_wave(
     Ok(exchange)
 }
 
-/// Prepare a narrow-subgroup stage, retaining the existing cheap path first.
+/// Prepare a wave stage, retaining the existing cheap path first. A wave64 program then
+/// falls back to workgroup cooperation on 32- or 64-lane subgroups: it exchanges every
+/// console-indexed value through workgroup memory by local invocation index, so it needs
+/// neither half-wave subgroups nor a known invocation-to-subgroup mapping.
 /// A multi-wave fallback is read-only and has no LDS communication:
 /// no console wave can wait for, or observe a write by, another console wave.
 /// Single-wave workgroups need no such scheduling restriction.
@@ -1080,11 +1242,16 @@ pub fn prepare_stage_wave(
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {
             st.exchange = exchange;
+            if votes_by_half(func, st, subgroup_size, host_composes_waves(rec))
+                && structure::wave_dependence(func, st).is_some()
+            {
+                st.vote_width = 32;
+            }
             return Ok(());
         }
         Err(e) => e,
     };
-    if func.wave32 || subgroup_size != 32 {
+    if func.wave32 || !matches!(subgroup_size, 32 | 64) {
         return Err(original);
     }
     let lanes = match &rec.data {
@@ -1119,7 +1286,11 @@ pub fn prepare_stage_wave(
         }
         match st.masks.lanes.get(&i.instr.at) {
             Some(structure::LaneUse::ReadLane { lane }) => u32::from(*lane) >= lanes % 64,
-            Some(structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. }) => true,
+            Some(
+                structure::LaneUse::ReadHostLane
+                | structure::LaneUse::ReadLaneDyn
+                | structure::LaneUse::WaveOut { .. },
+            ) => true,
             Some(structure::LaneUse::Quad { .. }) => lanes % 4 != 0,
             Some(structure::LaneUse::Copy) if i.instr.name() == "v_readlane_b32" => {
                 !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
@@ -1376,5 +1547,69 @@ fn renumber_static_samplers(words: &mut [u32], map: &[u32]) {
                 words[at + 3] = k;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    fn input(attr: u8, mask: u8) -> PsInput {
+        PsInput {
+            usage: 0,
+            row: 0,
+            mask,
+            attr,
+            default: 0,
+            row2: 0,
+            param_slot: 0,
+            flags: 0,
+        }
+    }
+
+    fn link(n: u8) -> Link {
+        let mut l = Link::default();
+        for a in 0..n {
+            l.attrs.insert(a, Some(u32::from(a)));
+        }
+        l
+    }
+
+    #[test]
+    fn disjoint_channels_share_locations_and_full_ones_stay() {
+        // 20 attributes: eight read only z, six read xy, four read all four, two read xz
+        let masks: Vec<u8> = [vec![4; 8], vec![3; 6], vec![15; 4], vec![5; 2]].concat();
+        let inputs: Vec<PsInput> = masks
+            .iter()
+            .enumerate()
+            .map(|(a, &m)| input(a as u8, m))
+            .collect();
+        let l = link(20);
+        let packs = pack_channels(&l, &inputs);
+        // full vec4 locations are not packed
+        assert!((14..18).all(|a| !packs.contains_key(&a)));
+        // 8 + 12 + 4 = 24 channels in six locations, numbers from the narrowed ones
+        let mut used = BTreeSet::new();
+        let mut channels = 0;
+        for (&loc, p) in &packs {
+            for (c, slot) in p.iter().enumerate() {
+                let want = masks[loc as usize] >> c & 1 != 0;
+                assert_eq!(slot.is_some(), want, "location {loc} channel {c}");
+                if let Some((at, comp)) = *slot {
+                    assert!(comp < 4);
+                    assert!(
+                        packs.contains_key(&at),
+                        "slot numbers are narrowed locations"
+                    );
+                    assert!(used.insert((at, comp)), "no two channels share a component");
+                    channels += 1;
+                }
+            }
+        }
+        assert_eq!(channels, 24);
+        assert_eq!(
+            used.iter().map(|&(l, _)| l).collect::<BTreeSet<_>>().len(),
+            6
+        );
     }
 }

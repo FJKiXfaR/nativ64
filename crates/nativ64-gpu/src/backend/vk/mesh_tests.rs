@@ -532,6 +532,32 @@ fn mesh_group_limits_check_each_dimension_and_total_without_overflow() {
 }
 
 #[test]
+fn declared_vertices_drop_to_the_constant_the_allocation_requests() {
+    use crate::shader::{
+        io::{self, StageIo},
+        parse,
+    };
+    let vertices = |shape: Shape| {
+        let parsed = parse(&mesh_blob_shaped(false, &shape)).unwrap();
+        let Some(StageIo::Mesh(io)) = io::stage_io(&parsed, &[], None) else {
+            unreachable!()
+        };
+        io.max_vertices
+    };
+    // a request for 6 of 100 declared vertices lowers the declaration to 6
+    let shape = |m0, vertices| Shape {
+        vertices,
+        m0,
+        ..Shape::default()
+    };
+    assert_eq!(vertices(shape(0x1006, 100)), 6);
+    // a request above the declaration, or none, keeps the declaration
+    assert_eq!(vertices(shape(0x1064, 100)), 100);
+    assert_eq!(vertices(shape(0x1100, 100)), 100);
+    assert_eq!(vertices(shape(0, 100)), 100);
+}
+
+#[test]
 fn mesh_output_and_workgroup_limits_refuse_unsupported_shapes() {
     use crate::shader::{
         io::{self, StageIo},
@@ -730,4 +756,70 @@ fn mesh_outputs_link_to_pixel_inputs() {
         pixel(&image, 4, 4)[0] < pixel(&image, 12, 4)[0],
         "the interpolated TEXCOORD.x increases across the target"
     );
+}
+
+#[test]
+fn mesh_output_reservation_counts_the_packed_channels() {
+    use crate::shader::{
+        io::{self, StageIo},
+        parse,
+    };
+    let parsed = parse(&mesh_blob()).unwrap();
+    let StageIo::Mesh(mut io) = io::stage_io(&parsed, &[], None).unwrap() else {
+        unreachable!()
+    };
+    let s = Support {
+        task: false,
+        mesh_count: [65535; 3],
+        mesh_total: 65535,
+        task_count: [0; 3],
+        task_total: 0,
+        invocations: 128,
+        size: [128, 1, 1],
+        vertices: 128,
+        primitives: 128,
+        shared: 32768,
+        varying_locations: 32,
+        output_bytes: 32768,
+        vertex_granularity: 32,
+    };
+    io.max_vertices = 128;
+    // 16 locations: 68 components, 34816 bytes with every location a vec4
+    io.params = (0..16u8).map(|n| (n, u32::from(n))).collect();
+    let pack = |chans: &[usize]| -> crate::shader::io::Packed {
+        let mut p = [None; 4];
+        for &c in chans {
+            p[c] = Some((0, 0));
+        }
+        p
+    };
+    io.packs.clear();
+    assert!(s.check_outputs(&io).unwrap_err().contains("68 components"));
+    // six three-channel and one two-channel locations: 60 components, 30720 bytes
+    io.packs = (8..14)
+        .map(|l| (l, pack(&[0, 1, 2])))
+        .chain([(14, pack(&[0, 1]))])
+        .collect();
+    s.check_outputs(&io).unwrap();
+    // 18 locations: 76 components, 38912 bytes; twelve three-channel: 64, exactly 32768 bytes
+    io.params = (0..18u8).map(|n| (n, u32::from(n))).collect();
+    io.packs.clear();
+    assert!(s.check_outputs(&io).unwrap_err().contains("76 components"));
+    io.packs = (0..12).map(|l| (l, pack(&[0, 1, 2]))).collect();
+    s.check_outputs(&io).unwrap();
+    // disjoint channels count as the channels alone: twelve single-channel locations
+    io.packs = (0..18).map(|l| (l, pack(&[3]))).collect();
+    // 4 + 18 = 22 components
+    s.check_outputs(&io).unwrap();
+    // one clip distance output adds four components, not eight
+    io.clip = true;
+    io.clip_outputs = 1;
+    io.params = (0..14u8).map(|n| (n, u32::from(n))).collect();
+    io.packs = (0..12).map(|l| (l, pack(&[0, 1, 2]))).collect();
+    // 4 + 36 + 8 + 4 = 52
+    s.check_outputs(&io).unwrap();
+    io.clip_outputs = 2;
+    io.packs.clear();
+    // 4 + 56 + 8 = 68
+    assert!(s.check_outputs(&io).unwrap_err().contains("68 components"));
 }

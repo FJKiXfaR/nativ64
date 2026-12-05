@@ -201,24 +201,25 @@ impl<'g> Bindless<'g> {
             gpu.instance
                 .get_physical_device_properties2(gpu.phys, &mut p2);
             // Two storage bindings (1: the views, 3: their `R64_UINT` twins for the 64-bit
-            // atomics) and two sampler ones (2: plain, 4: the comparison variants for the
-            // depth compares) count against one limit each: those limits are halved.
+            // atomics), two sampler ones (2: plain, 4: the comparison variants for the depth
+            // compares) and two sampled ones (0, and 5: its unsigned integer twin) count
+            // against one limit each: those limits are halved.
             let shared = [
                 p12.max_per_stage_descriptor_update_after_bind_storage_images,
                 p12.max_per_stage_descriptor_update_after_bind_samplers,
                 p12.max_descriptor_set_update_after_bind_storage_images,
                 p12.max_descriptor_set_update_after_bind_samplers,
+                p12.max_per_stage_descriptor_update_after_bind_sampled_images,
+                p12.max_descriptor_set_update_after_bind_sampled_images,
             ]
             .into_iter()
             .map(|l| l / 2)
             .min()
             .unwrap_or(0);
             let n = [
-                p12.max_per_stage_descriptor_update_after_bind_sampled_images,
-                p12.max_descriptor_set_update_after_bind_sampled_images,
-                // the three image bindings (1, 3 and the sampled ones) all count against the
-                // per-stage resources
-                p12.max_per_stage_update_after_bind_resources / 3,
+                // the four image bindings (0, 1, 3, 5) all count against the per-stage
+                // resources
+                p12.max_per_stage_update_after_bind_resources / 4,
                 shared,
             ]
             .into_iter()
@@ -240,6 +241,8 @@ impl<'g> Bindless<'g> {
                 vk::DescriptorType::STORAGE_IMAGE,
                 // the comparison variants of the heap samplers (depth compares)
                 vk::DescriptorType::SAMPLER,
+                // the unsigned integer sampled views (binding 0's twin)
+                vk::DescriptorType::SAMPLED_IMAGE,
             ];
             let bindings: Vec<_> = kinds
                 .iter()
@@ -253,7 +256,7 @@ impl<'g> Bindless<'g> {
                 })
                 .collect();
             let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 5];
+                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 6];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = vk_try(
@@ -421,6 +424,10 @@ impl<'g> Bindless<'g> {
 
 impl Drop for Bindless<'_> {
     fn drop(&mut self) {
+        if self.gpu.abandoned() {
+            // a slow compile still uses these layouts
+            return;
+        }
         let d = &self.gpu.device;
         // SAFETY: created by `new` on this device, the queue idle; null handles are no-ops.
         unsafe {
@@ -496,7 +503,54 @@ fn image_record(view: &View) -> Option<[u8; RECORD]> {
     for (k, w) in [kind, format].into_iter().chain(words).enumerate() {
         r[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
     }
+    // the numeric class of the view, which picks the sampled type programs read (and write)
+    // it with (an image instruction carries no number format: the view does): a storage
+    // view's from its DXGI format, a sampled one's from the format it is held in (a stencil
+    // plane's unsigned)
+    let class = if kind == 2 {
+        sampled_class(view)?
+    } else {
+        match crate::shader::io::dxgi_class(view_format(view)?) {
+            crate::shader::io::Class::Float => 0u32,
+            crate::shader::io::Class::Uint => 1,
+            crate::shader::io::Class::Sint => 2,
+        }
+    };
+    r[STORAGE_CLASS_AT..STORAGE_CLASS_AT + 4].copy_from_slice(&class.to_le_bytes());
     Some(r)
+}
+
+/// Where an image record (kind 2 or 3) keeps the numeric class of its view: 0 float (also
+/// UNORM, SNORM), 1 unsigned integer, 2 signed integer (`shader::spirv` `storage_class`).
+pub const STORAGE_CLASS_AT: usize = 24;
+
+/// The numeric class of a sampled view (`textures::sampled_class`).
+fn sampled_class(view: &View) -> Option<u32> {
+    Some(match view {
+        View::Shader(res, desc) => {
+            let rd = info_of_checked(*res as *mut _)?.0;
+            super::textures::sampled_class(rd.format, rd.flags, desc.as_ref())
+        }
+        View::Placed(false, rd, vd) => {
+            let rd = placed_desc(rd);
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&vd[..10]);
+            super::textures::sampled_class(rd.format, rd.flags, (w[1] != 0).then_some(&w))
+        }
+        _ => 0,
+    })
+}
+
+/// The DXGI format of a texture view: its own, or its resource's when the view gives none.
+fn view_format(view: &View) -> Option<u32> {
+    let (rd, format) = match view {
+        View::Shader(res, desc) | View::Unordered(res, _, desc) => {
+            (info_of_checked(*res as *mut _)?.0, desc.map_or(0, |w| w[0]))
+        }
+        View::Placed(_, rd, vd) => (placed_desc(rd), if vd[1] != 0 { vd[0] } else { 0 }),
+        _ => return None,
+    };
+    Some(if format != 0 { format } else { rd.format })
 }
 
 /// `(dxgi format, image descriptor words 1 to 4)` of a 1D, 2D, 3D or cube
@@ -764,6 +818,13 @@ impl<'g> ViewTable<'g> {
     pub fn set_feedback(&mut self, address: u64) {
         self.feedback = address;
         self.buf.write(FEEDBACK_AT, &address.to_le_bytes());
+    }
+
+    /// The title memory the buffer records point into, as `(address, length)`: what a shader
+    /// can reach through a record without the memory being translated again.
+    pub fn buffer_spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let spans = self.spans.iter().filter(|s| s.0 < s.1);
+        spans.map(|&(a, b)| (a, b - a))
     }
 
     /// The device address of record 0.
@@ -1224,6 +1285,34 @@ mod tests {
         ] {
             assert_eq!(image_record(&view), None);
         }
+    }
+
+    #[test]
+    fn storage_records_carry_the_numeric_class_of_their_view() {
+        // R8G8B8A8_UNORM (28): a float view unless the view names an integer format
+        let res = texture_with(8, 4, 1);
+        let class = |desc: Option<[u32; 10]>| {
+            u32_at(
+                &image_record(&View::Unordered(res, 0, desc)).unwrap(),
+                STORAGE_CLASS_AT,
+            )
+        };
+        let uav = |format: u32| Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(class(None), 0);
+        assert_eq!(class(uav(0)), 0); // format 0: the resource's
+        assert_eq!(class(uav(30)), 1); // R8G8B8A8_UINT
+        assert_eq!(class(uav(62)), 1); // R8_UINT
+        assert_eq!(class(uav(64)), 2); // R8_SINT
+        assert_eq!(class(uav(41)), 0); // R32_FLOAT
+                                       // a sampled record carries the class its image is held in
+        let sampled = |desc| {
+            u32_at(
+                &image_record(&View::Shader(res, desc)).unwrap(),
+                STORAGE_CLASS_AT,
+            )
+        };
+        assert_eq!(sampled(None), 0);
+        assert_eq!(sampled(uav(30)), 0); // an integer view of an UNORM image
     }
 
     fn layered(dimension: u32, depth_or_array_size: u16, mips: u16) -> usize {

@@ -1227,6 +1227,9 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
                     *first.entry((name.to_string(), u.chunk, u.op)).or_default() += 1;
                 }
                 Err(SpirvError::Malformed(m)) => *other.entry(m).or_default() += 1,
+                Err(e @ SpirvError::TooLarge { .. }) => {
+                    *other.entry(e.to_string()).or_default() += 1;
+                }
             }
         }
         if half_ps {

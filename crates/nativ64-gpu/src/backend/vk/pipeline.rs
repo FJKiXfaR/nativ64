@@ -47,7 +47,7 @@ use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
 use crate::fx::{HashMap, HashSet};
 use crate::shader::io::{self, StageIo};
 use crate::shader::native::RootLayout;
-use crate::shader::resource::SamplerDesc;
+use crate::shader::resource::{RootPointer, SamplerDesc};
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
@@ -68,6 +68,8 @@ pub struct Built {
     pub layouts: Layouts,
     /// The layout rows of both stages, to fill the root block.
     pub rows: Vec<RootLayout>,
+    /// The title pointers in root constants a compute program loads through.
+    pub pointers: Vec<RootPointer>,
     /// Per render target slot: its DXGI format (0: no target) and Vulkan format.
     pub color: Vec<(u32, vk::Format)>,
     /// The depth-stencil format, if the pipeline has one.
@@ -203,6 +205,10 @@ struct Queue {
 /// line.
 static QUEUED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+/// Pipelines destroyed on the halt/drain abandon paths (tests).
+#[cfg(test)]
+static TEST_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+
 /// `(jobs, words)` waiting for a compile thread.
 pub fn queued() -> (usize, usize) {
     (
@@ -214,11 +220,18 @@ pub fn queued() -> (usize, usize) {
 /// The threads that make the pipelines, the smallest module first: a 2M-word one takes RADV
 /// over ten minutes, and the many of a few hundred thousand words queued behind it would
 /// have their draws skipped all that time.
+/// A test-only gate that holds a taken job's compile at its start until released.
+#[cfg(test)]
+type CompileGate = Arc<(Mutex<bool>, Condvar)>;
+
 struct Worker {
     queue: Arc<Queue>,
     done: Receiver<Done>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    /// Test-only: when armed, the next taken job's compile waits here until released.
+    #[cfg(test)]
+    gate: Arc<Mutex<Option<CompileGate>>>,
 }
 
 impl Worker {
@@ -229,9 +242,13 @@ impl Worker {
         });
         let (sent, done) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let gate: Arc<Mutex<Option<CompileGate>>> = Arc::new(Mutex::new(None));
         let mut threads = Vec::new();
         for n in 0..count.max(1) {
             let (queue, sent, halt) = (queue.clone(), sent.clone(), stop.clone());
+            #[cfg(test)]
+            let gate = gate.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("nativ64-compile-{n}"))
                 .stack_size(16 << 20)
@@ -266,12 +283,37 @@ impl Worker {
                         if halt.load(Ordering::Acquire) {
                             return;
                         }
+                        // test-only: hold the compile until the test releases the gate
+                        #[cfg(test)]
+                        {
+                            let held = gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if let Some(g) = held {
+                                let mut released = g.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while !*released {
+                                    released =
+                                        g.1.wait(released).unwrap_or_else(|e| e.into_inner());
+                                }
+                            }
+                        }
                         let t0 = Instant::now();
                         let rss = resident_kib();
                         let made = compile_slow(&job);
                         let grown = resident_kib() - rss;
                         drop(permit);
                         let ms = t0.elapsed().as_millis();
+                        // the owner left while the driver compiled: nobody takes the pipeline
+                        // (the device is kept alive for this, see `Gpu::abandon`)
+                        if halt.load(Ordering::Acquire) {
+                            if let Ok(p) = made {
+                                #[cfg(test)]
+                                {
+                                    TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                                }
+                                // SAFETY: made just now on this device, never handed out.
+                                unsafe { job.device.destroy_pipeline(p, None) };
+                            }
+                            return;
+                        }
                         let _ = sent.send(Done {
                             key: job.key,
                             made,
@@ -292,6 +334,8 @@ impl Worker {
             done,
             stop,
             threads,
+            #[cfg(test)]
+            gate,
         })
     }
 
@@ -500,6 +544,11 @@ pub fn report_stats() {
 }
 
 impl<'g> Pipelines<'g> {
+    /// Selected offline work must wait for its pipelines rather than skip pending builds.
+    pub(super) fn synchronous(&mut self) {
+        self.async_words = usize::MAX;
+    }
+
     /// Pipelines built or refused so far.
     pub fn len(&self) -> usize {
         self.map.len()
@@ -533,6 +582,18 @@ impl<'g> Pipelines<'g> {
                     done.words,
                     done.grown >> 10
                 );
+            }
+            if !matches!(self.map.get(&done.key), Some(Outcome::Pending(_))) {
+                // nobody waits for this pipeline: it is ours to destroy
+                if let Ok(p) = done.made {
+                    #[cfg(test)]
+                    {
+                        TEST_DESTROYS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // SAFETY: made by the worker, in no outcome; the queue never used it.
+                    unsafe { self.gpu.device.destroy_pipeline(p, None) };
+                }
+                continue;
             }
             let Some(slot) = self.map.get_mut(&done.key) else {
                 continue;
@@ -774,8 +835,7 @@ impl<'g> Pipelines<'g> {
         stats_add(jobs.len() as u64, code_reading);
     }
 
-    /// How many pipelines were built (tests).
-    #[cfg(test)]
+    /// How many pipeline variants were successfully built.
     pub fn built(&self) -> usize {
         self.map
             .values()
@@ -801,9 +861,16 @@ impl Drop for Pipelines<'_> {
             w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
             w.queue.wake.notify_all();
         }
+        // a driver compile cannot be interrupted (over ten minutes for a giant module): wait a
+        // bounded time for all of them, then leave the rest to end alone. They still use the
+        // device, the pipeline cache and the layouts, so the `Gpu` and the `Bindless` keep them
+        // (`Gpu::abandon`): the process is leaving, the OS reclaims them.
+        let limit = join_limit();
+        let t0 = Instant::now();
         for w in self.worker.iter_mut().flatten() {
-            for t in w.threads.drain(..) {
-                let _ = t.join();
+            if !join_within(&mut w.threads, limit.saturating_sub(t0.elapsed())) {
+                eprintln!("nativ64-gpu: a slow compile is still running, left to end alone");
+                self.gpu.abandon();
             }
         }
         self.drain();
@@ -813,6 +880,35 @@ impl Drop for Pipelines<'_> {
                 unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
             }
         }
+    }
+}
+
+/// How long `Pipelines::drop` waits for the slow compilers (`NATIV64_ASYNC_JOIN_MS`, 3 s).
+fn join_limit() -> Duration {
+    join_limit_of(std::env::var("NATIV64_ASYNC_JOIN_MS").ok().as_deref())
+}
+
+fn join_limit_of(value: Option<&str>) -> Duration {
+    let ms = value.and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+    Duration::from_millis(ms)
+}
+
+/// Joins the threads that end within `limit`; false when some still run (they stay in `threads`).
+fn join_within(threads: &mut Vec<JoinHandle<()>>, limit: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        let (done, running): (Vec<_>, Vec<_>) = threads.drain(..).partition(|t| t.is_finished());
+        *threads = running;
+        for t in done {
+            let _ = t.join();
+        }
+        if threads.is_empty() {
+            return true;
+        }
+        if t0.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1042,6 +1138,17 @@ fn max_async_words() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map_or(MAX_MODULE_WORDS, |n| n.min(MAX_ASYNC_MODULE_WORDS))
     })
+}
+
+/// Bound translation too, before a refused module can reach driver compilation.
+/// Graphics keep their final combined cap; an opted-in asynchronous compute module
+/// may use the larger allowance, so do not abort it at the synchronous threshold.
+pub(super) fn max_translation_words() -> usize {
+    if async_words() == usize::MAX {
+        MAX_MODULE_WORDS
+    } else {
+        MAX_MODULE_WORDS.max(max_async_words())
+    }
 }
 
 #[cfg(test)]
@@ -1970,6 +2077,7 @@ fn build(
         task: gfx.task.is_some(),
         layouts,
         rows,
+        pointers: Vec::new(),
         color,
         depth,
         vertex_slots: gfx.input.bindings.iter().map(|b| b.binding).collect(),
@@ -2263,8 +2371,8 @@ fn build_compute(
     let mut code_needs: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut required = 0u32;
     let mut full_subgroups = false;
-    let (mut words, static_samplers, rows) = match injected {
-        Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
+    let (mut words, static_samplers, rows, pointers) = match injected {
+        Some((words, rows)) => (words.clone(), Vec::new(), rows.clone(), Vec::new()),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             if skipped_stage(bytes) {
@@ -2308,7 +2416,7 @@ fn build_compute(
                 code_needs.push((2, bytes.to_vec()));
             }
             let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
-            (t.words, t.samplers, rows)
+            (t.words, t.samplers, rows, t.pointers)
         }
     };
     gpu.subgroups
@@ -2331,6 +2439,7 @@ fn build_compute(
         task: false,
         layouts,
         rows,
+        pointers,
         color: Vec::new(),
         depth: None,
         vertex_slots: Vec::new(),
@@ -2575,6 +2684,9 @@ mod size_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::{join_limit_of, join_within};
+    use std::time::{Duration, Instant};
+
     #[test]
     fn a_deferred_module_has_the_synchronous_cap_by_default() {
         if std::env::var_os("NATIV64_ASYNC_MODULE_WORDS").is_none() {
@@ -2684,5 +2796,197 @@ mod tests {
         assert_eq!(F::parse(Some("0")), F::Off);
         assert_eq!(F::parse(Some("all")), F::All);
         assert_eq!(F::parse(Some("1")), F::On);
+    }
+
+    #[test]
+    fn running_threads_are_left_after_the_limit_and_finished_ones_joined() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let quick = std::thread::spawn(|| {});
+        let t0 = Instant::now();
+        let mut all = vec![quick, slow];
+        assert!(!join_within(&mut all, Duration::from_millis(50)));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // the finished one was joined, the running one is still ours
+        assert_eq!(all.len(), 1);
+        tx.send(()).unwrap();
+        assert!(join_within(&mut all, Duration::from_secs(5)));
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn the_join_limit_env_parses() {
+        assert_eq!(join_limit_of(None), Duration::from_millis(3000));
+        assert_eq!(join_limit_of(Some(" 250 ")), Duration::from_millis(250));
+        assert_eq!(join_limit_of(Some("x")), Duration::from_millis(3000));
+    }
+
+    use super::super::tests::{gpu_changes_lock, gpu_or_skip};
+    use super::{CompileBudget, Key, Pipelines, Slow, Work, Worker, QUEUED, TEST_DESTROYS};
+    use crate::backend::vk::compute::tests::WRITER;
+    use ash::vk;
+
+    /// Queues one compute job in the worker and wakes it.
+    fn enqueue(w: &Worker, job: Slow) {
+        QUEUED[0].fetch_add(1, Ordering::Relaxed);
+        QUEUED[1].fetch_add(job.work.size(), Ordering::Relaxed);
+        w.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push(job);
+        w.queue.wake.notify_all();
+    }
+
+    /// Waits until the worker took its job (it is then in flight).
+    fn until_taken(w: &Worker) {
+        let t0 = Instant::now();
+        while !w
+            .queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .is_empty()
+        {
+            assert!(t0.elapsed() < Duration::from_secs(10), "never taken");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn test_layout(gpu: &super::Gpu) -> vk::PipelineLayout {
+        // SAFETY: a plain empty layout, destroyed by the test.
+        unsafe {
+            gpu.device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+                .expect("a pipeline layout")
+        }
+    }
+
+    fn compute_job(
+        gpu: &super::Gpu,
+        layout: vk::PipelineLayout,
+        key: Key,
+        words: Vec<u32>,
+    ) -> Slow {
+        Slow {
+            key,
+            work: Work::Compute {
+                words,
+                required: 0,
+                full: false,
+            },
+            layout,
+            device: gpu.device.clone(),
+            cache: gpu.pipeline_cache(),
+        }
+    }
+
+    /// A compile still running when `Pipelines::drop` runs out of join budget leaves the
+    /// device `abandoned` (kept, not destroyed) instead of joining the thread.
+    #[test]
+    fn drop_past_the_join_budget_abandons_the_device() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut p = Pipelines::new(&gpu);
+        let w = Worker::spawn(1).expect("a compile thread");
+        let key: Key = (0xA8A8, false, Vec::new(), 0);
+        enqueue(
+            &w,
+            compute_job(&gpu, vk::PipelineLayout::null(), key, WRITER.to_vec()),
+        );
+        // the whole budget is in flight, so the thread that took the job never starts compiling
+        let permit = CompileBudget::acquire(CompileBudget::limit());
+        until_taken(&w);
+        std::thread::sleep(Duration::from_millis(50));
+        p.worker[0] = Some(w);
+        assert!(!gpu.abandoned());
+        drop(p); // joins up to the limit; the thread is still in flight
+        assert!(
+            gpu.abandoned(),
+            "the device must be left abandoned (kept alive), not destroyed"
+        );
+        drop(permit); // the thread now sees the halt and ends without touching the device
+    }
+
+    /// `drain` destroys a built pipeline whose key is no longer `Pending` (nobody waits for it).
+    #[test]
+    fn drain_destroys_a_built_result_nobody_waits_for() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let layout = test_layout(&gpu);
+        let key: Key = (0xB0B0, false, Vec::new(), 0);
+        let w = Worker::spawn(1).expect("a compile thread");
+        enqueue(&w, compute_job(&gpu, layout, key.clone(), WRITER.to_vec()));
+        let before = TEST_DESTROYS.load(Ordering::Relaxed);
+        let mut p = Pipelines::new(&gpu);
+        p.worker[0] = Some(w);
+        // drain until the worker's answer is taken in (the key is in no outcome: destroyed)
+        let t0 = Instant::now();
+        while TEST_DESTROYS.load(Ordering::Relaxed) == before {
+            assert!(t0.elapsed() < Duration::from_secs(30), "never built");
+            p.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            TEST_DESTROYS.load(Ordering::Relaxed),
+            before + 1,
+            "the orphaned pipeline must be destroyed"
+        );
+        assert!(
+            !p.map.contains_key(&key),
+            "nothing is inserted for a key that is not pending"
+        );
+        drop(p); // stops and joins the idle worker
+        unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
+    }
+
+    /// A compile that finishes after the halt destroys its own pipeline and hands out nothing.
+    #[test]
+    fn a_compile_finishing_after_the_halt_destroys_its_own_pipeline() {
+        let _changes = gpu_changes_lock();
+        let Some(gpu) = gpu_or_skip() else { return };
+        let layout = test_layout(&gpu);
+        let key: Key = (0xC0C0, false, Vec::new(), 0);
+        let mut w = Worker::spawn(1).expect("a compile thread");
+        // hold the compile at its start until the halt has landed, whatever the load
+        let gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        *w.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        enqueue(&w, compute_job(&gpu, layout, key, WRITER.to_vec()));
+        until_taken(&w);
+        let before = TEST_DESTROYS.load(Ordering::Relaxed);
+        w.stop.store(true, Ordering::Release);
+        // like `Pipelines::drop`: close the queue and wake the worker so it sees the halt
+        // even if it already went back to sleep after its compile
+        w.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        w.queue.wake.notify_all();
+        // the halt is set: let the compile run, it will finish after the halt
+        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        gate.1.notify_all();
+        let t0 = Instant::now();
+        while !w.threads.iter().all(|t| t.is_finished()) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the thread never ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for t in w.threads.drain(..) {
+            t.join().expect("the compile thread panicked");
+        }
+        assert_eq!(
+            TEST_DESTROYS.load(Ordering::Relaxed),
+            before + 1,
+            "the pipeline made after the halt must be destroyed by its own thread"
+        );
+        assert!(
+            w.done.try_recv().is_err(),
+            "nothing is handed out after the halt"
+        );
+        unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
     }
 }

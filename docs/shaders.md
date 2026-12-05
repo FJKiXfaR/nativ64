@@ -416,6 +416,21 @@ that almost every use has a size-independent reading:
    `max(lane - 32, 0) + x`, where `lane` = the console lane index: in compute and mesh
    `LocalInvocationIndex % 64` (wave64; `% 32` in wave32), never the host's subgroup id. In PS
    and VS the console lane is not observable; lane-index uses there are refused by name.
+   **First-lane pairs next to a lane index.** `s_ff1` of a mask read only as the lane of a
+   `v_readlane` is normally a ballot find-LSB and a shuffle: a host lane number nothing else
+   sees. In a program with `v_mbcnt` the order is observable, so both compare console indices
+   instead (minimum over the subgroup's set bits, then a broadcast from that invocation; an
+   empty mask reads the wave's last lane, 0 when it does not run the read). As for a constant
+   `v_readlane`, the host subgroup stands for the console wave; a wave64 on subgroups of 32
+   takes the cooperative fallback, where both go through the console mask in workgroup memory.
+   **Masks bounded by EXEC under lane-wise flow.** A mask made by an `s_and` with EXEC holds
+   only lanes that run the code there, so the invocations can decide among themselves without
+   a converged workgroup: `s_ff1` of it is the minimum console lane over the set bits,
+   `v_mbcnt` of it counts a word assembled by a subgroup OR at console bit positions (both need
+   the `s_and` in the same block with EXEC unchanged since), and a wave32 `s_bcnt1` of it, read
+   where fewer lanes run (the elected lane of a wave-aggregated atomic), takes the ballot count
+   made where the mask is made. The host subgroup stands for the console wave; the cooperative
+   fallback turns the first two back into console words in workgroup memory.
 5. **Whole-wave sections** are raised to one subgroup operation (an independent implementation's approach, no code copied): simulate the section on 64 symbolic lanes; a value it
    leaves that turns out to be the reduction, inclusive or exclusive prefix of one associative
    operation over the lanes' masked inputs becomes `OpGroupNonUniform{IAdd,FAdd,UMin,...}`
@@ -840,6 +855,14 @@ The compute/mesh exchange does not apply to these host-composed waves; fragment 
 cannot synchronize through workgroup memory. The shader report uses the same stage check as
 pipeline translation.
 
+**Wave32 vertex and pixel on 64 or 128** (`io::votes_by_half`, `Structured::vote_width`). A host
+subgroup then holds two or four console waves, and a graphics stage may group any whole quads
+into one, so a speculated branch vote (7a) is taken on the 32 lanes around the invocation: its
+word of the ballot, picked by `SubgroupLocalInvocationId / 32`. A subgroup-wide `any` would run
+the region's scalar side for a wave in which no lane enters. This only applies when every
+wave-dependent operation of the program is such a vote; first-lane reads, lane reads and
+reductions stay refused, as do subgroups of 16 or 48 lanes, which cut a wave.
+
 **Compute and mesh on 32: first-lane and branch-vote exchange**
 (`structure::wave_exchanges`, `Tr::wave_first_lane`). A wave64 compute or mesh program runs
 on subgroups of 32 when every wave-dependent operation is a first active lane
@@ -1151,6 +1174,23 @@ Interpreter tests cover every available constant index at all five widths, compu
 31/32 crossings, the last dword, component alignment, pointer copies/additions and refusals;
 the emitted modules are checked with `spirv-val`.
 
+**Title pointers in root constants.** A word read through the spill address may itself be a
+pointer: the title passes an address as root constants, which reach the root block unchanged,
+and a title address means nothing to the device. A scalar load at a constant, nonnegative
+offset through exactly two neighbouring constants (`lo`, `lo + 1`), or through
+`(constant << 8) | k` (`s_lshl_b64` of the zero-extended constant by 8, `s_or_b32` with
+`k < 256`), is listed in `Translated::pointers`; the backend translates that address at each
+dispatch (`rootblock::fill_pointers`, 48 address bits) into `table_base[lo]`, a slot constants
+never use, and the load adds its offset to it. A null pointer (both words, or the page, zero)
+stays 0; any other address that is not that many bytes of GPU memory skips the dispatch.
+Still refused: a pointer at user dword 32 or later (no slot), a run-time offset, any other
+arithmetic on the words, and a word used in two forms. **Not covered:** the same addresses in
+programs that do not spill (their scalar loads still use the constants as they are), and
+`global_load` through them.
+
+A load whose address is the program's own constant data is left to the constant-load proof
+even when its index came from the user data or from a buffer reached through it.
+
 **Vertex input.** The console prefixes a fetch routine that loads attribute k's channels into
 VGPR `first + k` **[independent]**. Ours: each VS input (stage data) → its `ISG1` row → semantic
 name and index → the pipeline's `InputElement` with that name and index → a Vulkan vertex
@@ -1289,8 +1329,10 @@ one computed value) to a `Source`:
 
 **PC-relative constants.** Literal-offset `s_load_dword*` already fold in the IR.
 The emitter also proves inclusive unsigned bounds for scalar offsets from constants,
-copies, unions of phi ranges, constant masks, non-overflowing left shifts/adds and logical
-right shifts. It accepts these additional address constructions:
+copies, unions of phi ranges, constant masks, non-overflowing left shifts/adds, logical
+right shifts and unsigned bit fields of constant width (`s_bfe_u32`, `v_bfe_u32`). A
+per-lane offset may also scale such a value with `v_mul_u32_u24` by a constant, when the
+product of the 24-bit factors cannot wrap. It accepts these additional address constructions:
 
 | Construction after `s_getpc_b64` | Required proof |
 |---|---|
@@ -1325,12 +1367,22 @@ phis, `s_mov_b32` copies and constant `s_add` steps, and an add may read another
 loop unrolled into several reads per trip (`i`, `i + 1`, `i + 2`, then `i += 3`). The inputs
 from outside the cycle seed it: each is a bounded range of at most 1024 values. An add adds
 its step and must not wrap. An edge past an unsigned order test keeps only the values that
-take it: `s_cmp_{gt,ge,lt,le}_u32` of the value against a constant, either operand order,
-with `s_cbranch_scc0/1` in the same block. A counter that starts at 0, steps by 3 and loops
+take it: `s_cmp_{gt,ge,lt,le,eq,lg}_u32` of the value against a constant, either operand order,
+with `s_cbranch_scc0/1` in the same block. An equality edge keeps only `n` and an inequality
+edge every value but `n`, so a counter that steps 0, 2 (through an intermediate `+ 1`) and
+loops back while it differs from 4 takes 0 and 2; one that starts odd never meets 4 and
+grows past the cap. A counter that starts at 0, steps by 3 and loops
 back while it is `<= 8` takes 0, 3 and 6, so it reads words 0 to 8. Every value the program
 computes is in these sets, by induction over the execution. A set that grows past 1024
-values is unbounded and stays refused, and so are signed compares. An equality test bounds
-nothing here: only the exact form above uses it.
+values is unbounded and stays refused, and so are signed compares.
+
+An EXEC half is named by the value it equals through copies: `s_mov`, the dwords a
+`*_saveexec` saves, and phis whose every input is that one value. So a mask restored on
+one side of a branch is still the same EXEC past the join.
+
+A value computed before EXEC was narrowed still holds for the narrowed lanes. The EXEC
+chain is followed back through every `v_cmpx`, since a compare only clears lanes; only
+the compares of a value against a constant also bound it.
 
 A per-lane table address (`v_add_co_u32` / `v_add_co_ci_u32` under a `v_cmpx` bound) may be
 overwritten by a number, or by the table read itself, under an EXEC whose lanes include
@@ -1338,9 +1390,18 @@ every lane the address was written for. The lanes left out then never held the a
 they hold the value the register had before the address was written. The proof and the
 emitter read that older value for them, following back through such writes. This only
 applies when the overwrite writes whole 32-bit registers in its active lanes: a table read,
-or a vector ALU operation without 16-bit halves, accumulators, lane access or
-interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
+an untyped buffer dword load, `v_fma_mix_f32`, or another vector ALU operation without
+16-bit halves, accumulators, lane access or interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
 the address would keep it.
+
+The older value may sit behind phis: a loop that reads the table into the address
+registers and rebuilds the address at the end of each trip. The walk then follows every
+incoming value, as long as each definition of the reading EXEC strictly dominates the phi
+(the same EXEC covers every trip's writes) and no incoming value is a constant. An EXEC
+computed again inside the loop stays refused. Code values never write the numeric
+register variable, so the emitter reads the older value from it. The walk is limited to
+1024 values; past that only the 16 nearest writes are followed. It runs once per old
+operand and only where a code address can reach.
 
 Kept refusals, because the index has no static bound: an index read from a root constant at
 run time (seen at byte offset 0x268 of the shader), and an index produced by
@@ -2884,9 +2945,12 @@ no longer holds the barrier back. `subgroup_branches` takes, in order:
   whole group's decision, so the barrier is in uniform flow (`workgroup_flow`
   counts such a branch as uniform).
 - `BranchKind::Enter` for a compute program in a group of several subgroups,
-  host subgroup of whole console waves (the wave or a multiple of it: a wave32
-  program on a 64-wide subgroup too), when the branch tests EXEC (a wave that skips a
-  VCC or SCC test may have EXEC lanes, which would run the region's stores) and
+  host subgroup of any size against the wave (entering decides nothing per wave,
+  so a wave64 split over two subgroups of 32 enters too), when the branch tests
+  EXEC (a wave that skips a VCC or SCC test may have EXEC lanes, which would run
+  the region's stores), every EXEC the region writes only narrows the tested one
+  (`s_mov`, `s_and`, `s_andn2`, `v_cmpx`, `s_and_saveexec` of it and joins of
+  those, scalar loops included, `structure::exec_reset`) and
   is a forward skip to its join
   and nothing from the join to the end writes memory, exports or meets a
   barrier: every invocation enters (the branch is never taken), vector work
@@ -2902,8 +2966,14 @@ the first invocation whose console EXEC bit is set (`subgroupBallot` +
 `findLSB` over the tracked EXEC predicate, even where the instruction itself
 needs no guard), `s_ff1` of a lane mask takes the first set bit of the mask
 (VOPC results are written 0 for EXEC-off lanes as on the console), and
-`v_readlane` with a uniform lane reads that lane; on a wider subgroup these
-reads would see the other console wave and stay refused. In an entered region,
+`v_readlane` with a uniform lane reads that lane; on any other subgroup these
+reads would see only part of the console wave, or another one too, and stay
+refused. In an entered region on a subgroup no wider than the wave, two more are
+accepted: the election of the first active lane (`v_cmp_eq` of `s_ff1(exec)`
+and the console lane index) and, in a block every invocation reaches, a lane
+count of masks made by `v_cmp` there (0 in each invocation whose console EXEC
+bit is clear). Half a wave per subgroup sends both through workgroup memory
+(`structure::wave_exchanges`), which still demands workgroup-uniform flow. In an entered region,
 a DPP quad read with `fi:1` (fetch inactive) is exact outside the per-lane
 branches the region nests: the console reads the partner's register whatever
 its EXEC bit, and on the host all four members run the exchange while their

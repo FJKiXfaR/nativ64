@@ -165,6 +165,8 @@ pub struct Gpu {
     pub(super) sparse_ty: std::sync::OnceLock<Option<u32>>,
     /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
     cache: Option<PipelineCache>,
+    /// A thread still uses the device (slow compile): `Drop` keeps it and its cache.
+    abandoned: std::sync::atomic::AtomicBool,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
     submit: Mutex<Option<SubmitState>>,
 }
@@ -205,6 +207,8 @@ pub(super) struct Caps {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    /// `shaderIntegerDotProduct`: packed byte dot products in one instruction.
+    pub integer_dot: bool,
     /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
     pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
@@ -344,10 +348,12 @@ impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
+            max_module_words: super::pipeline::max_translation_words(),
             fragment_barycentric: self.caps.fragment_barycentric,
             sample_rate_shading: self.caps.sample_rate_shading,
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
+            integer_dot: self.caps.integer_dot,
             resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
@@ -395,6 +401,18 @@ impl Gpu {
         self.cache
             .as_ref()
             .map_or(vk::PipelineCache::null(), PipelineCache::handle)
+    }
+
+    /// A thread outlives the backend and still uses the device, its cache and layouts: none of
+    /// them is destroyed (the process is leaving).
+    pub(super) fn abandon(&self) {
+        self.abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `abandon` was called.
+    pub(super) fn abandoned(&self) -> bool {
+        self.abandoned.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Counts a pipeline created with `pipeline_cache`.
@@ -455,6 +473,7 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    integer_dot: have.f13.shader_integer_dot_product != 0,
                     resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
                     max_draw_indirect_count: limits.max_draw_indirect_count,
@@ -505,6 +524,7 @@ impl Gpu {
                     queue: Mutex::new(queue),
                     queue_family,
                     cache: None,
+                    abandoned: std::sync::atomic::AtomicBool::new(false),
                     submit: Mutex::new(None),
                     mem_props,
                     import_align,
@@ -659,6 +679,7 @@ impl Gpu {
             .dynamic_rendering(true)
             .synchronization2(true)
             .shader_demote_to_helper_invocation(true)
+            .shader_integer_dot_product(have_f.f13.shader_integer_dot_product != 0)
             .subgroup_size_control(have_f.f13.subgroup_size_control != 0)
             .compute_full_subgroups(have_f.f13.compute_full_subgroups != 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core);
@@ -1005,6 +1026,10 @@ fn budget_of(value: Option<&str>) -> Option<u64> {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if self.abandoned() {
+            std::mem::forget(self.cache.take());
+            return;
+        }
         // saves and destroys the cache while the device lives
         self.cache = None;
         // SAFETY: objects borrowing the Gpu are gone (lifetimes); device before instance.

@@ -586,22 +586,45 @@ impl Tr<'_> {
             }
         }
         self.require_barycentric();
-        let var = if let Some(&v) = self.st().per_vertex.get(&loc) {
+        let slot = self.packed_slot(loc, chan)?;
+        let key = if slot.is_some() {
+            loc + 0x100 * (u32::from(chan) + 1)
+        } else {
+            loc
+        };
+        let var = if let Some(&v) = self.st().per_vertex.get(&key) {
             v
         } else {
-            let v4 = self.vec4(Class::Float);
+            let ty = if slot.is_some() {
+                self.g.t_f32()
+            } else {
+                self.vec4(Class::Float)
+            };
             let three = self.g.k(3);
-            let arr = self.g.m.global(Op::TypeArray, None, &[v4, three]);
+            let arr = self.g.m.global(Op::TypeArray, None, &[ty, three]);
             let var = self.global(StorageClass::Input, arr);
-            self.g.m.decorate(var, Decoration::Location, &[loc]);
+            match slot {
+                Some((at, comp)) => {
+                    self.g.m.decorate(var, Decoration::Location, &[at]);
+                    self.g
+                        .m
+                        .decorate(var, Decoration::Component, &[u32::from(comp)]);
+                }
+                None => self.g.m.decorate(var, Decoration::Location, &[loc]),
+            }
             self.g.m.decorate(var, Decoration::PerVertexKHR, &[]);
-            self.st().per_vertex.insert(loc, var);
+            self.st().per_vertex.insert(key, var);
             var
         };
         let tf = self.g.t_f32();
         let ptr = self.g.t_ptr(StorageClass::Input, tf);
-        let (v, c) = (self.g.k(vertex), self.g.k(u32::from(chan)));
-        let p = self.g.op(Op::AccessChain, ptr, &[var, v, c]);
+        let v = self.g.k(vertex);
+        let p = if slot.is_some() {
+            self.g.op(Op::AccessChain, ptr, &[var, v])
+        } else {
+            let c = self.g.k(u32::from(chan));
+            self.g.op(Op::AccessChain, ptr, &[var, v, c])
+        };
         let x = self.g.load(tf, p);
         Ok(self.g.as_bits(x))
     }

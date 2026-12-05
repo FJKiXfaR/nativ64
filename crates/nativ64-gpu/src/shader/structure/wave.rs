@@ -624,7 +624,8 @@ fn section(
     Some(uses)
 }
 
-/// True when `read` of `v` (outside the section) is a phi that carries `v` around a loop and
+/// True when `read` of `v` (outside the section) is an instruction of another section that only
+/// keeps `v` as its old destination, or a phi that carries `v` around a loop and
 /// whose value only whole-wave sections read, as the old destination of one of their instructions (a
 /// `v_permlanex16` under a partial EXEC keeps the previous iteration's temporary in the lanes
 /// it skips). Those lanes are never data: the section's instructions are skipped, so nothing
@@ -637,8 +638,29 @@ fn only_old_value(
     read: &(BlockId, usize),
 ) -> bool {
     let &(bi, k) = read;
+    // an instruction of another section that only keeps `v` as the old value of the lanes it
+    // skips (two sections back to back reuse the same temporary)
+    let old_in_section = |rb: BlockId, rk: usize, p: Val| {
+        // an instruction outside any section keeps it the same way: a vector write under a
+        // partial EXEC leaves the lanes it skips with the temporary the allocator put in the
+        // register, which the program never reads as data (it was dead before the section).
+        // `v_writelane` is no such write: it fills one lane whatever EXEC is, to be read by
+        // lane, so a later `v_readlane` of another lane would see the temporary
+        let i = &f.blocks[rb].insts[rk];
+        if i.instr.name() == "v_writelane_b32"
+            && !spans
+                .iter()
+                .any(|&(sb, sa, se)| sb == rb && rk > sa && rk < se)
+        {
+            return false;
+        }
+        let as_old = i.imps.iter().any(|(r, s)| {
+            matches!(r, Reg::V(_)) && *s == Src::Val(p) && i.dsts.iter().any(|d| d.0 == *r)
+        });
+        as_old && !i.srcs.iter().flatten().any(|s| *s == Src::Val(p))
+    };
     if k != usize::MAX {
-        return false;
+        return old_in_section(bi, k, v);
     }
     let blk = &f.blocks[bi];
     // a branch condition reads every lane
@@ -678,17 +700,7 @@ fn only_old_value(
                 );
                 continue;
             }
-            if !spans
-                .iter()
-                .any(|&(sb, sa, se)| sb == rb && rk > sa && rk < se)
-            {
-                return false;
-            }
-            let i = &f.blocks[rb].insts[rk];
-            let as_old = i.imps.iter().any(|(r, s)| {
-                matches!(r, Reg::V(_)) && *s == Src::Val(p) && i.dsts.iter().any(|d| d.0 == *r)
-            });
-            if !as_old || i.srcs.iter().flatten().any(|s| *s == Src::Val(p)) {
+            if !old_in_section(rb, rk, p) {
                 return false;
             }
         }

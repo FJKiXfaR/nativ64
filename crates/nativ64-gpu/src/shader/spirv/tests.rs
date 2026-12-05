@@ -144,6 +144,15 @@ fn lane_inst(
             st.out.insert((i.dsts[0].0, mask), x);
             return Ok(());
         }
+        Some(&LaneUse::WriteLane { lane }) => {
+            let (reg, val) = i.dsts[0];
+            let old = i.imps.iter().find(|(r, _)| *r == reg).unwrap().1;
+            let mine = st.lane % if f.wave32 { 32 } else { 64 } == u32::from(lane);
+            let x = as_u32(rd(&st.env, if mine { i.srcs[0][0] } else { old })?);
+            st.env.insert(val, Opd::V(x));
+            st.out.insert((reg, false), x);
+            return Ok(());
+        }
         _ => {}
     }
     let mut srcs = i
@@ -456,7 +465,7 @@ fn interp_wave(
                 }
                 // The invocation of the group at that console lane, whatever its EXEC bit (the
                 // console reads the lane regardless; every lane of the simulation runs the block).
-                Some(LaneUse::ReadLane { lane }) => {
+                Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
                     let xs: Vec<u32> = sts
                         .iter()
                         .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
@@ -465,8 +474,12 @@ fn interp_wave(
                     for n in 0..sts.len() {
                         let g0 = n / host * host;
                         let end = (g0 + host).min(xs.len());
+                        let lane = match u {
+                            LaneUse::ReadLane { lane } => u32::from(lane),
+                            _ => as_u32(rd(&sts[n].env, i.srcs[1][0])?) % wave,
+                        };
                         let x = (g0..end)
-                            .find(|&l| sts[l].lane % wave == u32::from(lane))
+                            .find(|&l| sts[l].lane % wave == lane)
                             .map_or(0, |l| xs[l]);
                         let (reg, val) = i.dsts[0];
                         sts[n].env.insert(val, Opd::V(x));
@@ -528,6 +541,11 @@ fn interp_wave(
                     } else {
                         host
                     };
+                    // the lane mask as data of a bitwise operation is operand 1 or 0
+                    let bitwise = matches!(i.instr.name(), "v_and_b32" | "v_or_b32" | "v_xor_b32");
+                    let opd = usize::from(
+                        bitwise && !matches!(i.srcs[0][0], Src::Val(v) if s.masks.is_mask(v)),
+                    );
                     let positions: Vec<usize> = sts
                         .iter()
                         .enumerate()
@@ -545,7 +563,7 @@ fn interp_wave(
                             let half = lane / 32;
                             let src = match u {
                                 LaneUse::MaskWord { half: wanted } if half == wanted as usize => {
-                                    i.srcs[0].first()
+                                    i.srcs[opd].first()
                                 }
                                 LaneUse::BallotCount if count_half.is_some() => {
                                     (count_half == Some(half as u8)).then(|| &i.srcs[0][0])
@@ -557,7 +575,7 @@ fn interp_wave(
                                 words[half] |= 1 << (lane % 32);
                             }
                         }
-                        for (half, src) in i.srcs[0].iter().enumerate() {
+                        for (half, src) in i.srcs[opd].iter().enumerate() {
                             if matches!(src, Src::Val(v) if s.masks.uniform.get(v) == Some(&None)) {
                                 let half = match u {
                                     LaneUse::MaskWord { half } => half as usize,
@@ -572,6 +590,15 @@ fn interp_wave(
                             }
                         }
                         results.push(match u {
+                            LaneUse::MaskWord { half } if bitwise => {
+                                let w = words[half as usize];
+                                let o = as_u32(rd(&sts[n].env, i.srcs[1 - opd][0])?);
+                                match i.instr.name() {
+                                    "v_and_b32" => w & o,
+                                    "v_or_b32" => w | o,
+                                    _ => w ^ o,
+                                }
+                            }
                             LaneUse::MaskWord { half } => words[half as usize],
                             LaneUse::BallotCount => words[0].count_ones() + words[1].count_ones(),
                             _ => {
@@ -784,6 +811,7 @@ fn interp_wave(
                     u @ (LaneUse::BallotCount
                     | LaneUse::FirstSet
                     | LaneUse::Rank
+                    | LaneUse::ExecFirst
                     | LaneUse::ReadHostLane),
                 ) => {
                     // the lane's bit of the mask operand, and its lane operand / count source
@@ -813,7 +841,7 @@ fn interp_wave(
                             LaneUse::BallotCount => {
                                 bits[group].iter().filter(|b| **b).count() as u32
                             }
-                            LaneUse::FirstSet => bits[group]
+                            LaneUse::FirstSet | LaneUse::ExecFirst => bits[group]
                                 .iter()
                                 .position(|b| *b)
                                 .map_or(u32::MAX, |p| p as u32),
@@ -1044,6 +1072,7 @@ fn pc_relative_loads_use_bounded_constant_arrays() {
             used: Vec::new(),
             lds_bytes: 0,
             spill: false,
+            constants: Default::default(),
         });
         let t = super::emit::translate_io(&f, &st, &io, Default::default(), 0).unwrap();
         validate(&t.words);
@@ -1219,6 +1248,7 @@ fn pc_relative_address_shapes() {
             used: Vec::new(),
             lds_bytes: 0,
             spill: false,
+            constants: Default::default(),
         });
         let t = super::emit::translate_io(&f, &structure(&f).unwrap(), &io, Default::default(), 0)
             .unwrap();
@@ -1499,6 +1529,7 @@ fn pc_relative_counted_loops_read_their_table() {
         lines[k] = line;
         lines
     };
+<<<<<<< HEAD
     // The last iteration reads past a three-word table: the proof holds and the range itself
     // leaves the retained data, which stays a refusal rather than a silent clamp.
     let f = pc_func(&PC_COUNTED_LOOP[..12], &[], 3);
@@ -1507,6 +1538,15 @@ fn pc_relative_counted_loops_read_their_table() {
     for (lines, words) in [
         // back to the loop when the counter reaches the limit: nothing bounds it
         (edit(11, "[w64] s_cbranch_scc1 -11"), 4),
+=======
+    // back to the loop only when the counter reaches the limit: it never does, the first
+    // read is the only one (the equality edge keeps no value but 4)
+    let f = pc_func(&edit(11, "[w64] s_cbranch_scc1 -11"), &[], 1);
+    assert!(module_of(&f).is_ok());
+    for (lines, words) in [
+        // the last iteration reads past a three-word table
+        (PC_COUNTED_LOOP[..12].to_vec(), 3),
+>>>>>>> up/main
         // a step of 3 jumps over the limit
         (edit_step(3), 4),
         // a step of 2 from 1 never meets the limit 4
@@ -1613,6 +1653,75 @@ fn pc_translates_or_refuses(f: &Func, what: &str) {
         // that stands between the address and a read of memory this program does not own.
         Err(e) => assert!(matches!(e, SpirvError::Unsupported(_)), "{what}: {e}"),
     }
+}
+
+/// A table loop unrolled twice: reads at the counter and at `counter + 1` (two chained adds,
+/// `counter += 2`), then back while the counter differs from the exit value `n` of an
+/// equality test. Counter starts at `start`.
+fn pc_two_add_loop(
+    start: &'static str,
+    guard: &'static str,
+    branch: &'static str,
+) -> Vec<&'static str> {
+    let read = |r: &'static str| -> Vec<&'static str> {
+        let leak = |l: String| -> &'static str { Box::leak(l.into_boxed_str()) };
+        vec![
+            leak(format!("[w64] s_mov_b32 s6, {r}")),
+            leak(format!("[w64] s_ashr_i32 s7, {r}, 31")),
+            "[w64] s_lshl_b64 s[6:7], s[6:7], 2",
+            "[w64] s_add_u32 s2, s6, s0",
+            "[w64] s_addc_u32 s3, s7, s1",
+            "[w64] s_load_dword s5, s[2:3], 0",
+            "[w64] s_add_u32 s4, s4, s5",
+        ]
+    };
+    [
+        vec![start, "[w64] s_mov_b32 s4, 0"],
+        read("s9"),
+        vec!["[w64] s_add_i32 s10, s9, 1"],
+        read("s10"),
+        vec!["[w64] s_add_i32 s9, s10, 1", guard, branch],
+    ]
+    .concat()
+}
+
+#[test]
+fn pc_relative_two_add_loops_with_equality_exits_read_their_table() {
+    let (zero, one) = ("[w64] s_mov_b32 s9, 0", "[w64] s_mov_b32 s9, 1");
+    let (eq, back) = ("[w64] s_cmp_eq_u32 s9, 4", "[w64] s_cbranch_scc0 -20");
+    // the counter takes 0 and 2 (and 1, 3 in the second read): words 0 to 3
+    let f = pc_func(&pc_two_add_loop(zero, eq, back), &[], 4);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    // words 0x80000000 | k for k in 0..4: the four high bits cancel in the sum (4 * 2^31
+    // wraps to 0), so the last word read, left in s5, shows the table's high bit came through
+    let want: Out = [
+        ((Reg::S(4), false), 0x00000006),
+        ((Reg::S(5), false), 0x80000003),
+    ]
+    .into();
+    // `on_gpu` skips a wanted register the module does not output
+    assert!(
+        want.keys().all(|k| p.outputs.contains(k)),
+        "{:?}",
+        p.outputs
+    );
+    on_gpu(&runner(&p), &p, &[], &[], &want);
+    // the same exit written as a `!=` loop back
+    let f = pc_func(
+        &pc_two_add_loop(zero, "[w64] s_cmp_lg_u32 s9, 4", "[w64] s_cbranch_scc1 -20"),
+        &[],
+        4,
+    );
+    assert!(module_of(&f).is_ok());
+    // a table too short for the last read
+    let f = pc_func(&pc_two_add_loop(zero, eq, back), &[], 3);
+    let e = module_of(&f).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+    // an odd start never meets the exit value: the counter is unbounded
+    let f = pc_func(&pc_two_add_loop(one, eq, back), &[], 4);
+    let e = module_of(&f).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
 }
 
 /// A per-lane table index, bounded by a `v_cmpx` under EXEC: the lane index (0..=63) kept
@@ -1813,6 +1922,249 @@ fn pc_relative_global_loads_overwrite_the_address_under_its_own_exec() {
         let f = pc_func(&pc_overwritten_high(extra, over), &[], 9);
         pc_translates_or_refuses(&f, over);
     }
+}
+
+/// A per-lane table address built before a loop and rebuilt at the end of each trip, which the
+/// table read at the loop's head overwrites: the lanes EXEC leaves out never held it, on any
+/// trip, so the old value of the read reaches back through the address phi to the register's
+/// numbers.
+fn pc_loop_rebuilt(narrow: &[&'static str], redefine: &[&'static str]) -> Vec<&'static str> {
+    let load = "[w64] global_load_dwordx2 v[5:6], v[5:6], off";
+    let body = [
+        narrow,
+        &[load, "[w64] v_mov_b32 v7, v5"],
+        redefine,
+        &["[w64] v_add_co_u32 v5, vcc, v3, s0", PC_LANE_CARRY],
+        &["[w64] s_add_i32 s10, s10, 1", "[w64] s_cmp_eq_u32 s10, 2"],
+    ]
+    .concat();
+    let back = if narrow.is_empty() && redefine.is_empty() {
+        "[w64] s_cbranch_scc0 -9"
+    } else {
+        "[w64] s_cbranch_scc0 -10"
+    };
+    [
+        &[
+            "[w64] s_mov_b64 s[12:13], exec",
+            "[w64] v_mov_b32 v5, s8",
+            "[w64] v_mov_b32 v6, s9",
+        ][..],
+        &PC_LANE_INDEX[..],
+        &[PC_LANE_CARRY, "[w64] s_mov_b32 s10, 0"],
+        &body,
+        &[
+            back,
+            load,
+            "[w64] s_mov_b64 exec, s[12:13]",
+            "[w64] v_mov_b32 v8, v5",
+            "[w64] v_mov_b32 v9, v6",
+        ],
+    ]
+    .concat()
+}
+
+#[test]
+fn pc_relative_global_loads_keep_numbers_in_lanes_a_loop_address_left_out() {
+    let lines = pc_loop_rebuilt(&[], &[]);
+    let f = pc_func(&lines, &[], 10);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 7), (Reg::S(9), 11)],
+        &[
+            ((Reg::V(7), false), 0x80000000),
+            ((Reg::V(8), false), 0x80000000),
+            ((Reg::V(9), false), 0x80000001),
+        ]
+        .into(),
+    );
+    // a lane the table EXEC leaves out (lane 0 here) holds the numbers from before the address
+    let mut without_first = lines.clone();
+    let at = without_first
+        .iter()
+        .position(|l| *l == PC_LANE_INDEX[2])
+        .unwrap();
+    without_first.insert(at, "[w64] v_cmpx_lt_i32 0, v2");
+    let f = pc_func(&without_first, &[], 10);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 7), (Reg::S(9), 11)],
+        &[((Reg::V(8), false), 7), ((Reg::V(9), false), 11)].into(),
+    );
+    // a read under a narrower EXEC than the address leaves lanes holding it
+    let narrow = ["[w64] v_cmpx_gt_i32 4, v2"];
+    // an EXEC computed again inside the loop is not proved to cover the earlier trip's
+    let again = ["[w64] v_cmpx_gt_i32 9, v2"];
+    for (narrow, redefine) in [(&narrow[..], &[][..]), (&[][..], &again[..])] {
+        let lines = pc_loop_rebuilt(narrow, redefine);
+        let f = pc_func(&lines, &[], 10);
+        let e = module_of(&f).expect_err("a lane may keep the address");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+}
+
+#[test]
+fn pc_relative_global_loads_overwrite_the_address_with_whole_mix_and_buffer_results() {
+    for over in [
+        "[w64] v_fma_mix_f32 v6, s8, 1.0, 0",
+        "[w64] buffer_load_dword v6, v2, s[8:11], 0 offen",
+    ] {
+        let f = pc_func(&pc_overwritten_high(&[], over), &[], 9);
+        // the probe module has no buffer: only the address proof must pass there
+        match module_of(&f) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                over.contains("buffer_load") && !e.to_string().contains("PC-relative"),
+                "{over}: {e}"
+            ),
+        }
+    }
+    // the low half of a mixed result keeps the address's upper half
+    let f = pc_func(
+        &pc_overwritten_high(&[], "[w64] v_cvt_f16_f32 v6, s8"),
+        &[],
+        9,
+    );
+    assert!(module_of(&f).is_err());
+}
+
+#[test]
+fn pc_relative_global_loads_bound_a_byte_field_record_index() {
+    let tail = [
+        "[w64] v_lshlrev_b32 v3, 2, v3",
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+    ];
+    let load = "[w64] global_load_dword v7, v[5:6], off";
+    // a six-bit field times nine dwords: records 0..=63, the last at dword 567
+    for head in [
+        [
+            "[w64] s_bfe_u32 s6, s8, 0x60018",
+            "[w64] v_mul_u32_u24 v3, s6, 9",
+        ],
+        [
+            "[w64] v_bfe_u32 v2, s8, 24, 6",
+            "[w64] v_mul_u32_u24 v3, 9, v2",
+        ],
+    ] {
+        let lines = [&head[..], &tail[..]].concat();
+        let f = pc_func(&lines, &[load], 568);
+        let p = translate(&f, &structure(&f).unwrap()).unwrap();
+        validate(&p.words);
+        let run = runner(&p);
+        for (s8, word) in [(0, 0), (0x02ff_ffff, 18), (0xffff_ffff, 567)] {
+            on_gpu(
+                &run,
+                &p,
+                &[],
+                &[(Reg::S(8), s8)],
+                &[((Reg::V(7), false), 0x8000_0000 | word)].into(),
+            );
+        }
+        assert!(module_of(&pc_func(&lines, &[load], 567)).is_err());
+    }
+    // an unknown field width, and a 24-bit factor of an unknown value
+    for head in [
+        &[
+            "[w64] v_bfe_u32 v2, s8, 24, s9",
+            "[w64] v_mul_u32_u24 v3, 9, v2",
+        ][..],
+        &["[w64] v_mul_u32_u24 v3, s8, 9"][..],
+    ] {
+        let lines = [head, &tail[..]].concat();
+        let e = module_of(&pc_func(&lines, &[load], 568)).expect_err("unbounded index");
+        assert!(e.to_string().contains("PC-relative"), "{e}");
+    }
+}
+
+#[test]
+fn pc_relative_global_loads_use_values_computed_before_any_compare_narrowed_exec() {
+    // the field is read under the full EXEC, the address under the lanes a compare that
+    // bounds nothing left
+    let lines = [
+        "[w64] v_bfe_u32 v2, s8, 24, 6",
+        "[w64] v_cmpx_ne_u32 0, v2",
+        "[w64] v_mul_u32_u24 v3, 9, v2",
+        "[w64] v_lshlrev_b32 v3, 2, v3",
+        "[w64] v_mov_b32 v4, 0",
+        "[w64] v_add_co_u32 v5, vcc, v3, s0",
+        PC_LANE_CARRY,
+        "[w64] global_load_dword v7, v[5:6], off",
+    ];
+    let f = pc_func(&lines, &[], 568);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    on_gpu(
+        &runner(&p),
+        &p,
+        &[],
+        &[(Reg::S(8), 0x0300_0000)],
+        &[((Reg::V(7), false), 0x8000_001b)].into(),
+    );
+    assert!(module_of(&pc_func(&lines, &[], 567)).is_err());
+}
+
+#[test]
+fn pc_relative_global_loads_see_a_restored_exec_as_the_one_it_saved() {
+    // the address is built on one side of a scalar branch, which also narrows EXEC and restores
+    // it: past the join, EXEC and the register are phis, and numbers overwrite the register
+    let lines = [
+        &["[w64] s_mov_b64 s[12:13], exec"][..],
+        &PC_LANE_INDEX[..5],
+        &[
+            "[w64] v_mov_b32 v5, s9",
+            "[w64] v_mov_b32 v6, s10",
+            "[w64] s_cmp_eq_u32 s8, 0",
+            "[w64] s_cbranch_scc1 7",
+            "[w64] v_add_co_u32 v5, vcc, v3, s0",
+            PC_LANE_CARRY,
+            "[w64] v_cmp_gt_u32 vcc, 4, v2",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "[w64] v_mov_b32 v8, v2",
+            "[w64] s_mov_b64 exec, s[2:3]",
+            "[w64] v_cvt_f32_u32 v5, s8",
+            "[w64] v_cvt_f32_u32 v6, s8",
+            "[w64] s_mov_b64 exec, s[12:13]",
+            "[w64] v_mov_b32 v8, v5",
+            "[w64] v_mov_b32 v9, v6",
+        ],
+    ]
+    .concat();
+    let f = pc_func(&lines, &[], 9);
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let run = runner(&p);
+    for s8 in [0, 3] {
+        let want = (s8 as f32).to_bits();
+        on_gpu(
+            &run,
+            &p,
+            &[],
+            &[(Reg::S(8), s8), (Reg::S(9), 7), (Reg::S(10), 11)],
+            &[((Reg::V(8), false), want), ((Reg::V(9), false), want)].into(),
+        );
+    }
+    // a side that leaves EXEC narrowed: the join's EXEC does not cover the address's lanes
+    let kept: Vec<_> = lines
+        .iter()
+        .map(|&l| {
+            if l == "[w64] s_mov_b64 exec, s[2:3]" {
+                "[w64] v_mov_b32 v8, v2"
+            } else {
+                l
+            }
+        })
+        .collect();
+    let e = module_of(&pc_func(&kept, &[], 9)).expect_err("lanes keep the address");
+    assert!(e.to_string().contains("PC-relative"), "{e}");
 }
 
 /// An index masked by an unknown SGPR but cut to a byte (or word) by the SDWA select of the
@@ -2415,6 +2767,60 @@ const fn f(x: f32) -> u32 {
 const INF: f32 = f32::INFINITY;
 
 /// Runs a case: the program translates and validates, and every vector gives its outputs.
+/// A byte dot product is one `OpSDot`/`OpUDot` where the host has them, else one field extract
+/// per byte and operand, never a shift pair: the title's four heaviest compute programs were
+/// 800k words, a third of it these shifts and multiplies.
+#[test]
+fn dot4_uses_the_packed_dot_product_or_field_extracts() {
+    let count = |asm: &str, host: super::Host, op: u32| {
+        let fun = func(&[asm]);
+        let s = structure(&fun).unwrap();
+        let p = super::emit::translate_on(&fun, &s, host).unwrap();
+        validate(&p.words);
+        let (mut at, mut n) = (5, 0);
+        while at < p.words.len() {
+            let w = p.words[at];
+            n += usize::from((w & 0xffff) == op);
+            at += (w >> 16) as usize;
+        }
+        n
+    };
+    let with = super::Host::default();
+    let without = super::Host {
+        integer_dot: false,
+        ..with
+    };
+    for (asm, dot, ext) in [
+        (
+            "v_dot4_i32_i8 v3, v0, v1, v2",
+            spirv::Op::SDot,
+            spirv::Op::BitFieldSExtract,
+        ),
+        (
+            "v_dot4_u32_u8 v3, v0, v1, v2",
+            spirv::Op::UDot,
+            spirv::Op::BitFieldUExtract,
+        ),
+    ] {
+        assert_eq!(count(asm, with, dot as u32), 1, "{asm}");
+        assert_eq!(count(asm, with, ext as u32), 0, "{asm}");
+        assert_eq!(count(asm, without, dot as u32), 0, "{asm}");
+        assert_eq!(count(asm, without, ext as u32), 8, "{asm}");
+        assert_eq!(
+            count(asm, without, spirv::Op::ShiftLeftLogical as u32),
+            0,
+            "{asm}"
+        );
+    }
+    // the products still come out right
+    let dot: Io = Box::leak(Box::new([
+        (V0, 0x80_03_fe_01),
+        (V1, 0xff_f9_06_05),
+        (V2, 0x10),
+    ]));
+    check(&["v_dot4_i32_i8 v3, v0, v1, v2"], &[(dot, &[(V3, 116)])]);
+}
+
 fn check(asm: &[&str], vecs: &[(Io, Io)]) {
     let fun = func(asm);
     let s = structure(&fun).unwrap_or_else(|e| panic!("{asm:?}: {e}"));
@@ -4648,23 +5054,20 @@ fn spill_slots_are_one_scalar_per_lane_used() {
 
 #[test]
 fn a_vgpr_used_for_more_than_spills_is_not_a_slot() {
-    // read as a vector: still a lane exchange
-    assert_eq!(
-        first_cross_lane(&[
-            "[w64] v_writelane_b32 v8, s0, 3",
-            "[w64] v_mov_b32 v3, v8",
-            "[w64] v_readlane_b32 s3, v8, 3",
-        ]),
-        "v_writelane_b32"
-    );
-    // read at a lane that is not a constant
-    assert_eq!(
-        first_cross_lane(&[
-            "[w64] v_writelane_b32 v8, s0, 3",
-            "[w64] v_readlane_b32 s4, v8, s5",
-        ]),
-        "v_writelane_b32"
-    );
+    // read as a vector, or at a lane that is not a constant: a per-lane register the constant
+    // lane write sets for one console lane only
+    for read in ["v_mov_b32 v3, v8", "v_readlane_b32 s4, v8, s5"] {
+        let lines = ["[w64] v_writelane_b32 v8, s0, 3", &format!("[w64] {read}")];
+        let lines: Vec<&str> = lines.iter().map(|l| &**l).collect();
+        let fun = func(&lines);
+        let s = structure(&fun).unwrap_or_else(|e| panic!("{read}: {e}"));
+        assert!(s.masks.slots.is_empty());
+        assert!(s
+            .masks
+            .lanes
+            .values()
+            .any(|u| matches!(u, LaneUse::WriteLane { lane: 3 })));
+    }
 }
 
 #[test]
@@ -4885,6 +5288,93 @@ fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
 }
 
 #[test]
+fn a_lane_mask_as_data_of_a_bitwise_operation_is_the_ballot_word() {
+    // the bit of the lane named by a per-lane index, as the console's `1 << k & mask`
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "v_and_b32 v2, vcc_lo, v1",
+        "v_or_b32 v3, vcc_lo, v1",
+        "v_xor_b32 v4, vcc_lo, v1",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for host in [32, 64] {
+        for (l, out) in lock(&fun, &st, 32, host, |l| {
+            vec![(V0, l), (V1, 0x1234_5678 ^ l)]
+        })
+        .iter()
+        .enumerate()
+        {
+            let v1 = 0x1234_5678 ^ l as u32;
+            assert_eq!(get(out, Reg::V(2)), 0xffff_fff0 & v1);
+            assert_eq!(get(out, Reg::V(3)), 0xffff_fff0 | v1);
+            assert_eq!(get(out, Reg::V(4)), 0xffff_fff0 ^ v1);
+        }
+    }
+}
+
+#[test]
+fn lane_masks_as_data_under_lane_wise_flow_and_a_gather_of_lanes() {
+    // the shape of a waterfall over the lanes a mask names: words bounded by EXEC read as data
+    // of bitwise operations, and a per-lane gather of another lane's value
+    let lines = [
+        "s_mov_b32 s25, exec_lo",
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s20, vcc_lo",
+        "s_cbranch_execz 8",
+        "s_and_b32 s16, s25, exec_lo",
+        "v_and_b32 v2, s16, v1",
+        "ds_bpermute_b32 v3, v4, v1",
+        "s_and_b32 s11, s25, s16",
+        "s_or_b32 s2, s11, s16",
+        "v_or3_b32 v5, s2, s11, v1",
+        "s_mov_b32 exec_lo, s20",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    let uses: Vec<LaneUse> = {
+        let mut at: Vec<_> = st.masks.lanes.iter().collect();
+        at.sort_by_key(|(a, _)| **a);
+        at.into_iter().map(|(_, u)| *u).collect()
+    };
+    assert!(uses.contains(&LaneUse::Gather), "{uses:?}");
+    assert_eq!(
+        uses.iter()
+            .filter(|u| matches!(u, LaneUse::ExecMaskWord { half: 0 }))
+            .count(),
+        2,
+        "{uses:?}"
+    );
+    validate(&translate(&fun, &st).unwrap().words);
+}
+
+#[test]
+fn writelane_at_a_constant_lane_of_a_vector_read_at_another_lane() {
+    // v8 is no spill slot: the lane that is read is a scalar's
+    let lines = [
+        "v_mov_b32 v8, v1",
+        "v_writelane_b32 v8, s0, 3",
+        "v_readlane_b32 s5, v8, s1",
+        "v_mov_b32 v6, s5",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for host in [32, 64] {
+        for (l, out) in lock(&fun, &st, 32, host, |l| {
+            vec![(S0, 77), (S1, 3), (V0, l), (V1, 100 + l)]
+        })
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                get(out, Reg::V(8)),
+                if l == 3 { 77 } else { 100 + l as u32 }
+            );
+            assert_eq!(get(out, Reg::V(6)), 77);
+        }
+    }
+}
+
+#[test]
 fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
     let lines = [
         "[w64] v_mov_b32 v9, s0",
@@ -4905,6 +5395,24 @@ fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
         lane_uses(&["[w64] v_readlane_b32 s5, v0, 5"]),
         [LaneUse::ReadLane { lane: 5 }]
     );
+}
+
+#[test]
+fn a_readlane_at_a_scalar_lane_takes_that_lane() {
+    // a loop counter walking per-lane data: the lane is the scalar's low five bits (wave32)
+    let lines = ["v_readlane_b32 s8, v0, s0", "v_mov_b32_e32 v5, s8"];
+    assert_eq!(lane_uses(&lines), [LaneUse::ReadLaneDyn]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for pick in [0u32, 5, 31, 37, 0xffff_ffe3] {
+        let out = lock(&fun, &s, 64, 32, |l| vec![(Reg::V(0), 100 + l), (S0, pick)]);
+        for (n, o) in out.iter().enumerate() {
+            let want = 100 + (n as u32 / 32 * 32 + pick % 32);
+            assert_eq!(get(o, Reg::V(5)), want, "pick {pick} lane {n}");
+        }
+    }
+    let e = narrow(&fun, 16).unwrap();
+    assert!(e.contains("read of another lane"), "{e}");
 }
 
 #[test]
@@ -5287,6 +5795,53 @@ fn a_cndmask_on_a_per_lane_mask_is_not_uniform() {
 }
 
 #[test]
+fn module_size_limit_aborts_before_later_unsupported_instructions() {
+    let mut lines = vec!["v_add_f32 v3, v0, v1"; 1024];
+    lines.push("s_load_dwordx4 s[0:3], s[4:5], 0x0");
+    let f = func(&lines);
+    let s = structure(&f).unwrap();
+    assert!(matches!(translate(&f, &s), Err(SpirvError::Unsupported(_))));
+    let limit = 256;
+    let host = super::Host {
+        max_module_words: limit,
+        ..super::Host::default()
+    };
+    match super::emit::translate_on(&f, &s, host) {
+        Err(SpirvError::TooLarge { words, limit: cap }) => {
+            assert_eq!(cap, limit);
+            assert!(words > cap && words < cap + 64, "{words}");
+        }
+        r => panic!("expected a size refusal before the load, got {r:?}"),
+    }
+}
+
+#[test]
+fn module_size_limit_accepts_the_exact_finished_size() {
+    let f = func(&["v_add_f32 v3, v0, v1"]);
+    let s = structure(&f).unwrap();
+    let expected = translate(&f, &s).unwrap().words;
+    let host = super::Host {
+        max_module_words: expected.len(),
+        ..super::Host::default()
+    };
+    assert_eq!(
+        super::emit::translate_on(&f, &s, host).unwrap().words,
+        expected
+    );
+    assert!(matches!(
+        super::emit::translate_on(
+            &f,
+            &s,
+            super::Host {
+                max_module_words: expected.len() - 1,
+                ..host
+            }
+        ),
+        Err(SpirvError::TooLarge { .. })
+    ));
+}
+
+#[test]
 fn non_alu_instructions_are_unsupported_by_chunk() {
     let fun = func(&["s_load_dwordx4 s[0:3], s[4:5], 0x0"]);
     let s = structure(&fun).unwrap();
@@ -5331,8 +5886,10 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 pub(crate) mod stage {
     pub(crate) mod bary;
     mod cooperative;
+    mod entered_barrier;
     mod grad_samples;
     mod lds_subword;
+    mod pixel_wave32;
     mod pixel_wqm;
     mod uniform_barrier;
     mod user_data;
@@ -5348,6 +5905,7 @@ pub(crate) mod stage {
     use crate::shader::native::StageData;
     use crate::shader::resource::{SamplerDesc, Translated};
     use crate::shader::{parse, ParsedShader};
+    use ash::vk;
 
     const VS_AT: usize = 0x300;
     const PS_AT: usize = 0x700;
@@ -6468,6 +7026,81 @@ pub(crate) mod stage {
         }
     }
 
+    /// The VS half of [`half_pair`], with the export's `compr` bit set in the code: the
+    /// code itself proves the export packed fp16.
+    fn half_pair_compr_vs() -> ParsedShader {
+        let mut code = prog(&[
+            "s_swappc_b64 s[4:5], s[4:5]",
+            "exp param0, v4, v5, v4, v5 done",
+        ]);
+        code[24 + 4 + 1] |= 0x04; // compr bit (d0 bit 10) of the exp instruction
+        blob(
+            true,
+            &code,
+            sig(&[("POSITION", 0, 0, 1, 0xf)]),
+            sigs(),
+            |p, e| {
+                p[e + 0x24..e + 0x29].copy_from_slice(&[1, 1, 3, 4, 1]);
+                p[e + 0xc8..e + 0xce].copy_from_slice(&[6, 1, 0, 1, 0, 3]);
+                put32(p, e + 0x188, 1);
+            },
+        )
+    }
+
+    /// The PS half of the shared-signature-row case: two semantics share register 1, so
+    /// attr 0's row has no unambiguous half signature element.
+    fn shared_row_ps() -> ParsedShader {
+        blob(
+            false,
+            &prog(&[
+                "s_mov_b32 m0, s10",
+                "v_interp_p1ll_f16 v3, v0, attr0.x",
+                "v_interp_p2_f16 v3, v1, attr0.x, v3",
+                "exp mrt0, v3, v3, v3, v3 done",
+            ]),
+            sig(&[
+                ("SV_Position", 0, 1, 0, 0xf),
+                ("TEXCOORD", 0, 0, 1, 0xf),
+                ("COLOR", 0, 0, 1, 0xf),
+                ("COLOR", 0, 0, 2, 0xf),
+                ("NORMAL", 0, 0, 3, 0xf),
+                ("FOG", 0, 0, 4, 0xf),
+            ]),
+            sig(&[("SV_Target", 0, 64, 0, 0xf)]),
+            |p, e| {
+                let rows = [(1u8, 0u8, 8u8), (2, 1, 1), (4, 2, 0)];
+                for (k, (row, attr, flags)) in rows.into_iter().enumerate() {
+                    p[e + 0x24 + 8 * k..e + 0x24 + 8 * k + 8]
+                        .copy_from_slice(&[6, row, 0xf, attr, 0, 0, 1, flags]);
+                }
+                put32(p, e + 0x124, 3);
+                put32(p, e + 0x134, 2);
+                put32(p, e + 0x14c, u32::MAX); // no export patch: the code is as written
+                p[e + 0x24 + 5] = 2; // upper semantic COLOR0
+            },
+        )
+    }
+
+    #[test]
+    fn half_input_with_a_shared_signature_row_links_only_a_compr_export() {
+        let vs = half_pair_compr_vs();
+        let ps = shared_row_ps();
+        let link = io::link(&vs, &ps);
+        assert!(link.refusal.is_none(), "{:?}", link.refusal);
+        assert!(matches!(
+            link.halves[&0],
+            io::HalfInput::Interpolated { high: None }
+        ));
+    }
+
+    #[test]
+    fn half_input_with_a_shared_signature_row_refuses_a_32bit_export() {
+        let (vs, _) = half_pair(false, false, false, false);
+        let ps = shared_row_ps();
+        let link = io::link(&vs, &ps);
+        assert!(link.refusal.is_some(), "a 32-bit export must not link");
+    }
+
     #[test]
     fn flat_half_mov_preserves_the_exported_dword() {
         let (vs, _) = half_pair(true, true, false, false);
@@ -7254,8 +7887,8 @@ pub(crate) mod stage {
             &ps_tables(&ps_after(&[], &[&pre[..], &[load]].concat())),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        // a write somewhere: the slot may be the UAV
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+                                                           // a write somewhere: the slot may be the UAV
         let mut with_store = pre.to_vec();
         with_store.extend([
             "s_add_u32 s2, s8, s10",
@@ -7268,9 +7901,9 @@ pub(crate) mod stage {
             &ps_tables(&ps_after(&[], &[&with_store[..], &[load, store]].concat())),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
-        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class of the view
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 3);
     }
 
     #[test]
@@ -7407,9 +8040,10 @@ pub(crate) mod stage {
                 None,
             );
             let all = insts(&t.words);
-            // one size at the (clamped) level, one level count, no level-less size
-            assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1, "{line}");
-            assert_eq!(count_op(&t.words, OP_LEVELS), 1, "{line}");
+            // per sampled binding (0 and its unsigned twin 5), one size at the (clamped)
+            // level and one level count; no level-less size
+            assert_eq!(count_op(&t.words, OP_SIZE_LOD), 2, "{line}");
+            assert_eq!(count_op(&t.words, OP_LEVELS), 2, "{line}");
             assert_eq!(count_op(&t.words, OP_SIZE), 0, "{line}");
             let ty = all.iter().find(|(op, _)| *op == OP_SIZE_LOD).unwrap().1[0];
             let vec = all
@@ -7453,7 +8087,8 @@ pub(crate) mod stage {
             &ps_tables(&ps_after(&[], &[&pre[..], &[query]].concat())),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1);
+        // from binding 0 and its unsigned twin
+        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 2);
         assert_eq!(count_op(&t.words, OP_SIZE), 0);
         // a write somewhere: the slot may be the UAV, so both are queried by the record's tag
         let mut with_store = pre.to_vec();
@@ -7471,7 +8106,7 @@ pub(crate) mod stage {
             )),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1);
+        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 2);
         assert_eq!(count_op(&t.words, OP_SIZE), 1);
     }
 
@@ -8687,6 +9322,8 @@ pub(crate) mod stage {
         table: Option<u8>,
         /// The user dword of the root descriptor row when there is no table.
         root_at: u8,
+        /// The one layout row is `n` root constants at `root_at` instead.
+        constants: Option<u32>,
     }
 
     impl CsSpec {
@@ -8699,6 +9336,7 @@ pub(crate) mod stage {
                 used: Vec::new(),
                 table: None,
                 root_at: 0,
+                constants: None,
             }
         }
     }
@@ -8729,6 +9367,10 @@ pub(crate) mod stage {
             }
             // the root descriptor pair at s0 (or `root_at`)
             None => p[0x220] = c.root_at,
+        }
+        if let Some(n) = c.constants {
+            put32(&mut p, 0x210, 0);
+            put32(&mut p, 0x218, n);
         }
         put32(&mut p, CS_AT + 0x3c, c.used.len() as u32);
         for (k, &(kind, dword, sgpr)) in c.used.iter().enumerate() {
@@ -9194,6 +9836,122 @@ pub(crate) mod stage {
         }
     }
 
+    /// A compute program: a whole-wave reduction in the EXEC-guarded region of an
+    /// implicit-derivative sample (the compiler's `WaveActiveBitOr` before a table lookup).
+    /// `inner` adds instructions inside the guarded region (the branch offset grows with
+    /// them); `wave32` selects the console wave size.
+    fn cs_reduction_then_sample(wave32: bool, inner: &[&str]) -> ParsedShader {
+        let (save, or_save, cndmask, restore, rearm) = if wave32 {
+            (
+                "s_and_saveexec_b32 s22, vcc_lo",
+                "s_or_saveexec_b32 s20, -1",
+                "v_cndmask_b32_e64 v7, 0, v0, s20",
+                "s_mov_b32 exec_lo, s20",
+                "s_mov_b32 exec_lo, s22",
+            )
+        } else {
+            (
+                "s_and_saveexec_b64 s[22:23], vcc",
+                "s_or_saveexec_b64 s[20:21], -1",
+                "v_cndmask_b32_e64 v7, 0, v0, s[20:21]",
+                "s_mov_b64 exec, s[20:21]",
+                "s_mov_b64 exec, s[22:23]",
+            )
+        };
+        // The branch skips forward over the guarded region, so each instruction added inside
+        // it lengthens the jump by its own size in dwords.
+        let skip = 20
+            + inner
+                .iter()
+                .map(|l| super::encoding(l).len() / 4)
+                .sum::<usize>();
+        let branch = format!("s_cbranch_execz {skip}");
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend([
+            "v_cvt_f32_u32 v2, v0",
+            "v_mov_b32 v3, 0",
+            "v_cmp_lt_u32 vcc_lo, 3, v0",
+            save,
+            branch.as_str(),
+            or_save,
+            cndmask,
+            "v_or_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
+            "v_or_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
+            "v_or_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
+            "v_or_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1",
+            "v_permlanex16_b32 v8, v7, 0, 0",
+            "v_or_b32_e32 v7, v8, v7",
+            "v_readlane_b32 s21, v7, 0",
+        ]);
+        lines.extend(inner);
+        lines.extend([restore, "v_mov_b32_e32 v3, s21", SAMPLE_2D, rearm]);
+        let mut c = CsSpec::new(10 << 1, [8, 8, 1]);
+        c.flags = if wave32 { 0xa0020 } else { 0xa0000 };
+        c.table = Some(8);
+        cs_blob(&lines, &c)
+    }
+
+    /// A wave32 compute program: a whole-wave reduction in the EXEC-guarded region of an
+    /// implicit-derivative sample (the compiler's `WaveActiveBitOr` before a table lookup).
+    fn cs_wave32_reduction_then_sample() -> ParsedShader {
+        cs_reduction_then_sample(true, &[])
+    }
+
+    #[test]
+    fn a_whole_wave_reduction_in_a_subgroup_wide_compute_sample_region_is_accepted() {
+        // Every invocation of the wave reaches the section, as every lane of the console wave
+        // does (EXEC is all ones in it); the lanes EXEC leaves out hold the identity.
+        let p = cs_wave32_reduction_then_sample();
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        validate(&t.words);
+        // OpGroupNonUniformBitwiseOr (360) and OpGroupNonUniformAny (335)
+        assert!(count_op(&t.words, 360) >= 1);
+        assert!(count_op(&t.words, 335) >= 1);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    #[test]
+    fn a_whole_wave_reduction_refuses_a_host_subgroup_that_is_not_the_wave() {
+        // subgroup 64 on the wave32 program, subgroup 32 on its wave64 twin: the reduction
+        // over the host subgroup is not the console wave's
+        for (p, subgroup) in [
+            (cs_wave32_reduction_then_sample(), 64),
+            (cs_reduction_then_sample(false, &[]), 32),
+        ] {
+            match io::translate_stage(&p, &[], None, subgroup) {
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
+                    u.op.contains("on subgroups of"),
+                    "subgroup {subgroup}: {}",
+                    u.op
+                ),
+                Err(_) => {}
+                Ok(t) => panic!("subgroup {subgroup}: accepted ({} words)", t.words.len()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_wave_reduction_refuses_a_store_or_a_barrier_in_its_region() {
+        for (inner, want) in [
+            (vec!["s_barrier"], "s_barrier under a per-lane branch"),
+            (
+                vec!["s_store_dword s0, s[2:3], 0x0"],
+                "words of a loaded descriptor used as numbers",
+            ),
+        ] {
+            let p = cs_reduction_then_sample(true, &inner);
+            match io::translate_stage(&p, &[], None, 32) {
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
+                    u.op.contains(want),
+                    "{inner:?}: wanted `{want}`, got {}",
+                    u.op
+                ),
+                Err(_) => {}
+                Ok(t) => panic!("{inner:?}: accepted ({} words)", t.words.len()),
+            }
+        }
+    }
+
     #[test]
     fn lane_dependent_loop_around_a_compute_sample_is_accepted() {
         let p = cs_implicit_sample(
@@ -9600,13 +10358,15 @@ pub(crate) mod stage {
         let t = translate_full(&cs_image_copy(&[]), None);
         let w = &t.words;
         assert!(t.images && t.storage_images);
-        assert_eq!(count_op(w, OP_IMAGE_FETCH), 1); // the SRV
-        assert_eq!(count_op(w, OP_IMAGE_WRITE), 1); // the UAV
+        assert_eq!(count_op(w, OP_IMAGE_FETCH), 2); // the SRV, binding 0 and its unsigned twin
+        assert_eq!(count_op(w, OP_IMAGE_WRITE), 3); // the UAV, one per numeric class
         assert_eq!(count_op(w, OP_IMAGE_READ), 0);
-        // the sampled array is binding 0, the storage array binding 1, both in set 0
+        // the sampled arrays are binding 0 and its unsigned twin 5, the storage ones (float,
+        // unsigned, signed) binding 1, all in set 0
         assert_eq!(count(w, BINDING, &[0]), 1);
-        assert_eq!(count(w, BINDING, &[1]), 1);
-        assert_eq!(count(w, DESCRIPTOR_SET, &[0]), 2);
+        assert_eq!(count(w, BINDING, &[5]), 1);
+        assert_eq!(count(w, BINDING, &[1]), 3);
+        assert_eq!(count(w, DESCRIPTOR_SET, &[0]), 5);
         // StorageImageReadWithoutFormat and WriteWithoutFormat
         let caps: Vec<u32> = insts(w)
             .iter()
@@ -9614,6 +10374,106 @@ pub(crate) mod stage {
             .map(|i| i.1[0])
             .collect();
         assert!(caps.contains(&55) && caps.contains(&56));
+    }
+
+    #[test]
+    fn storage_images_are_accessed_with_the_sampled_type_of_their_views_class() {
+        // An image instruction carries no number format: the view's numeric class, word 6 of
+        // its record, picks the alias of binding 1 an access goes through (float, unsigned or
+        // signed integer sampled type), so an integer view is never written as floats.
+        let t = translate_full(&cs_uav_rw(), None);
+        let w = &t.words;
+        validate(w);
+        let all = insts(w);
+        // OpTypeInt (21): result, width, signedness; OpTypeFloat (22): result, width
+        let int = |signed: u32| {
+            all.iter()
+                .find(|i| i.0 == 21 && i.1[1] == 32 && i.1[2] == signed)
+                .map(|i| i.1[0])
+                .unwrap()
+        };
+        let float = all.iter().find(|i| i.0 == 22 && i.1[1] == 32).unwrap().1[0];
+        // storage OpTypeImage (25): result, sampled type, dim, depth, arrayed, ms, 2, Unknown
+        let mut sampled: Vec<u32> = all
+            .iter()
+            .filter(|i| i.0 == 25 && i.1[6] == 2 && i.1[7] == 0)
+            .map(|i| i.1[1])
+            .collect();
+        sampled.sort_unstable();
+        let mut want = vec![float, int(0), int(1)];
+        want.sort_unstable();
+        assert_eq!(sampled, want);
+        // three arrays at binding 1; the read and the write each branch over the three
+        assert_eq!(count(w, BINDING, &[1]), 3);
+        assert_eq!(count_op(w, OP_IMAGE_READ), 3);
+        assert_eq!(count_op(w, OP_IMAGE_WRITE), 3);
+    }
+
+    #[test]
+    fn sampled_images_are_fetched_with_the_sampled_type_of_their_views_class() {
+        // A fetch from an SRV reads binding 0 (float) and its unsigned twin 5, word 6 of its
+        // record picking the texel kept, so an integer view (a stencil plane) is never
+        // fetched as floats.
+        let t = translate_full(&cs_srv_rw(), None);
+        let w = &t.words;
+        validate(w);
+        let all = insts(w);
+        let int = |signed: u32| {
+            all.iter()
+                .find(|i| i.0 == 21 && i.1[1] == 32 && i.1[2] == signed)
+                .map(|i| i.1[0])
+                .unwrap()
+        };
+        let float = all.iter().find(|i| i.0 == 22 && i.1[1] == 32).unwrap().1[0];
+        // sampled OpTypeImage (25): result, sampled type, dim, depth, arrayed, ms, 1, Unknown
+        let mut sampled: Vec<u32> = all
+            .iter()
+            .filter(|i| i.0 == 25 && i.1[6] == 1 && i.1[7] == 0)
+            .map(|i| i.1[1])
+            .collect();
+        sampled.sort_unstable();
+        let mut want = vec![float, int(0)];
+        want.sort_unstable();
+        assert_eq!(sampled, want);
+        assert_eq!(count(w, BINDING, &[0]), 1);
+        assert_eq!(count(w, BINDING, &[5]), 1);
+        assert_eq!(count_op(w, OP_IMAGE_FETCH), 2);
+    }
+
+    /// `cs_uav_rw` reading the SRV at table dword 0 instead.
+    fn cs_srv_rw() -> ParsedShader {
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx16 s[24:39], s[2:3], null",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            "s_waitcnt vmcnt(0)",
+            "v_add_nc_u32 v8, v8, v0",
+            "image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        cs_blob(&lines, &c)
+    }
+
+    /// Read texel (x, y) of the UAV at table dword 0 and write it plus x to the UAV at dword 8.
+    fn cs_uav_rw() -> ParsedShader {
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx16 s[24:39], s[2:3], null",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            "s_waitcnt vmcnt(0)",
+            "v_add_nc_u32 v8, v8, v0",
+            "image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(3, 0, 5), (3, 8, 5)];
+        cs_blob(&lines, &c)
     }
 
     #[test]
@@ -9638,8 +10498,8 @@ pub(crate) mod stage {
         let t = translate_full(&cs_blob(&lines, &c), None);
         validate(&t.words);
         let all = insts(&t.words);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        // OpTypeImage: result, sampled type, Dim (0 is 1D), ...; no Image1D / Sampled1D
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+                                                           // OpTypeImage: result, sampled type, Dim (0 is 1D), ...; no Image1D / Sampled1D
         assert!(all.iter().filter(|i| i.0 == 25).all(|i| i.1[2] != 0));
         assert!(!all.iter().any(|i| i.0 == 17 && matches!(i.1[0], 43 | 44)));
         // the fetch's coordinate is a vector of two
@@ -9678,8 +10538,8 @@ pub(crate) mod stage {
         let t = translate_full(&cs_image_pair(&[]), None);
         validate(&t.words);
         assert!(t.images && t.storage_images);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1); // the SRV at +0
-        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1); // the UAV at +0x20
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // the SRV at +0, both sampled bindings
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 3); // the UAV at +0x20, by class
                                                            // the sizes of both descriptors may be read as numbers, the opaque words may not
         let sizes = ["s_lshr_b32 s10, s25, 30", "s_lshr_b32 s11, s33, 30"];
         validate(&translate_full(&cs_image_pair(&sizes), None).words);
@@ -9776,8 +10636,8 @@ pub(crate) mod stage {
             ]),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class of the view
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 4); // two fetches, each from both sampled bindings
     }
 
     #[test]
@@ -9794,10 +10654,10 @@ pub(crate) mod stage {
         c.table = Some(5);
         c.used = vec![(0, 0, 5)];
         let srv = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&srv.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&srv.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         c.used[0].0 = 3;
         let uav = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&uav.words, OP_IMAGE_READ), 1);
+        assert_eq!(count_op(&uav.words, OP_IMAGE_READ), 3);
     }
 
     #[test]
@@ -9814,19 +10674,19 @@ pub(crate) mod stage {
         c.table = Some(5);
         c.used = vec![(0, 0, 5)];
         let t = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 0);
         // With a UAV row, either binding can be selected at run time.
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let t = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class of the view
         assert!(t.images && t.storage_images && !t.memory_addresses);
         // Both kinds carry the size metadata, so a numeric size read keeps the selection.
         let mut numeric = lines.to_vec();
         numeric.insert(5, "s_and_b32 s4, s25, 0xc0000000");
         let t = translate_full(&cs_blob(&numeric, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class
     }
 
     /// Two constant slots without exact used-resource rows: replay must supply their kind.
@@ -9874,12 +10734,13 @@ pub(crate) mod stage {
                 .find(|(op, a)| *op == 32 && a[1..] == [7, v4])
                 .unwrap()
                 .1[0];
-            // One 16-byte Function variable, regardless of the number of image loads.
+            // Two 16-byte Function variables, regardless of the number of image loads: the
+            // binding selection's and the storage read's numeric-class selection's.
             assert_eq!(
                 ops.iter()
                     .filter(|(op, a)| *op == 59 && a[0] == ptr && a[2] == 7)
                     .count(),
-                1
+                2
             );
             let guarded: Vec<_> = ops
                 .iter()
@@ -9905,9 +10766,11 @@ pub(crate) mod stage {
                     assert_eq!(loads[&image], block, "descriptor loaded before its guard");
                 }
             }
-            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2);
-            assert_eq!(count_op(&t.words, OP_IMAGE_READ), 2);
-            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1);
+            // the storage reads and write branch over the view's three numeric classes, the
+            // fetches read both sampled bindings
+            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 4);
+            assert_eq!(count_op(&t.words, OP_IMAGE_READ), 6);
+            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 3);
         }
     }
 
@@ -9935,6 +10798,7 @@ pub(crate) mod stage {
                     extent: [1, 1, 1],
                     texels: vec![-1.0; 4],
                     wide: false,
+                    format: None,
                 }];
                 if let Some(storage) = source {
                     images.push(StageImage {
@@ -9944,6 +10808,7 @@ pub(crate) mod stage {
                         extent: [2, 2, 1],
                         texels: (0..16).map(|k| k as f32).collect(),
                         wide: false,
+                        format: None,
                     });
                 }
                 for destination in [0, 2, 3] {
@@ -10003,8 +10868,8 @@ pub(crate) mod stage {
             c.table = Some(5);
             c.used = vec![(0, 0, 5)];
             let t = translate_full(&cs_blob(&lines, &c), None);
-            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-            // two dwords, each a PackHalf2x16
+            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+                                                               // two dwords, each a PackHalf2x16
             let packs = insts(&t.words)
                 .iter()
                 .filter(|(op, o)| *op == 12 && o[3] == 58)
@@ -10046,8 +10911,8 @@ pub(crate) mod stage {
             "image_load_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
         // a *_mip load of it reads by the record's tag: fetched as an SRV, read as a UAV
         let t = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3);
         // a *_mip store to it would write level 0: refused
         lines[9] =
             "image_store_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
@@ -10074,8 +10939,8 @@ pub(crate) mod stage {
         assert!(insts(w)
             .iter()
             .any(|(op, o)| *op == 25 && o[2] == 1 && o[3..] == [0, 0, 0, 2, 33]));
-        // the store's array and the atomic's alias binding 1
-        assert_eq!(count(w, BINDING, &[1]), 2);
+        // the store's three arrays (one per numeric class) and the atomic's alias binding 1
+        assert_eq!(count(w, BINDING, &[1]), 4);
         // glc: the old value comes back; cmpswap takes {new, compared}
         let t = translate_full(
             &cs_image_copy(&[
@@ -11197,8 +12062,13 @@ pub(crate) mod stage {
         let first = ["v_readfirstlane_b32 s5, v1", "v_mov_b32 v1, s5"];
         let p = cs_checked_barrier(true, 256, &first, &[STORE_V1]);
         assert!(translate_on(&p, 64).is_err());
-        // a wave64 on subgroups of 32 is split across them
+        // a wave64 split across subgroups of 32 enters the same way
         let p = cs_checked_barrier(false, 256, &["v_mov_b32 v1, 1"], &[STORE_V1]);
+        let t = translate_on(&p, 32).unwrap();
+        assert_eq!(count_op(&t.words, 335), 0);
+        // but its first-lane read would see half the wave
+        let first = ["[w64] v_readfirstlane_b32 s5, v1", "v_mov_b32 v1, s5"];
+        let p = cs_checked_barrier(false, 256, &first, &[STORE_V1]);
         assert!(translate_on(&p, 32).is_err());
     }
 
@@ -12140,7 +13010,7 @@ pub(crate) mod stage {
                 .any(|(op, o)| *op == 16 && o[1] == m && o[2..] == *args)
         };
         assert!(mode(17, &[128, 1, 1])); // LocalSize
-        assert!(mode(26, &[64])); // OutputVertices
+        assert!(mode(26, &[3])); // OutputVertices: the 3 vertices m0 requests, below the 64 declared
         assert!(mode(5270, &[64])); // OutputPrimitivesEXT
         assert!(mode(5298, &[])); // OutputTrianglesEXT
         assert_eq!(count_op(w, OP_SET_MESH_OUTPUTS), 1);
@@ -12158,7 +13028,7 @@ pub(crate) mod stage {
 
     #[test]
     fn mesh_output_counts_are_the_declared_maxima_unless_the_host_asks_for_m0() {
-        // m0 asks for 3 vertices and 1 primitive; the record declares 64 and 64
+        // m0 asks for 3 vertices and 1 primitive; the record declares 64 and 64, and the vertex maximum drops to the 3 m0 requests
         let p = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
         let counts = |host: super::super::Host| {
             let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
@@ -12179,7 +13049,7 @@ pub(crate) mod stage {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(counts(super::super::Host::default()), [Some(64), Some(64)]);
+        assert_eq!(counts(super::super::Host::default()), [Some(3), Some(64)]); // vertices bounded by the m0 constant
         let m0 = super::super::Host {
             mesh_alloc_counts: true,
             ..super::super::Host::default()
@@ -12619,6 +13489,7 @@ pub(crate) mod stage {
                 extent: [2, 2, 1],
                 texels: src.clone(),
                 wide: false,
+                format: None,
             },
             StageImage {
                 index: 3,
@@ -12627,6 +13498,7 @@ pub(crate) mod stage {
                 extent: [4, 4, 2],
                 texels: vec![-1.0; 4 * 4 * 4 * 2],
                 wide: false,
+                format: None,
             },
         ];
         let (_, back) = g
@@ -12639,6 +13511,104 @@ pub(crate) mod stage {
         }
         // the second slice is untouched
         assert!(back[1][64..].iter().all(|&v| v == -1.0));
+    }
+
+    #[test]
+    fn dispatch_reads_and_writes_integer_storage_images_as_integers() {
+        // `cs_uav_rw` on R8_UINT then R8_SINT views: the texel read is the integer, the one
+        // written is that integer plus x. Through a float alias the view would be invalid
+        // (and the bits of a small integer a denormal float).
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_uav_rw(), None);
+        let magic = u32::from_le_bytes(*b"nVEW");
+        let mut table = vec![0u32; 16];
+        table[0] = magic;
+        table[1] = 3;
+        table[8] = magic;
+        table[9] = 4;
+        let pack = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks(4)
+                .map(|c| f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect()
+        };
+        let unpack =
+            |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect() };
+        for (format, src) in [
+            (
+                vk::Format::R8_UINT,
+                (0..16u8).map(|k| 3 * k + 1).collect::<Vec<u8>>(),
+            ),
+            (
+                vk::Format::R8_SINT,
+                (0..16i8).map(|k| (k - 12) as u8).collect(),
+            ),
+        ] {
+            let image = |index: u32, bytes: &[u8]| StageImage {
+                index,
+                storage: true,
+                three_d: false,
+                extent: [4, 4, 1],
+                texels: pack(bytes),
+                wide: false,
+                format: Some(format),
+            };
+            let images = [image(3, &src), image(4, &[0xaa; 16])];
+            let (_, back) = g
+                .run_stage(&t.words, [1, 1, 1], &[], &[(5, table.clone())], &images, 1)
+                .unwrap();
+            let want: Vec<u8> = src
+                .iter()
+                .enumerate()
+                .map(|(k, &b)| b.wrapping_add((k % 4) as u8))
+                .collect();
+            assert_eq!(unpack(&back[1]), want, "{format:?}");
+            assert_eq!(unpack(&back[0]), src, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_fetches_integer_sampled_views_as_integers() {
+        // `cs_srv_rw` from an R8_UINT sampled view (as the stencil plane of a depth-stencil
+        // texture is read) into an R8_UINT storage view: the fetched texel is the integer.
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_srv_rw(), None);
+        let magic = u32::from_le_bytes(*b"nVEW");
+        let mut table = vec![0u32; 16];
+        table[0] = magic;
+        table[1] = 3;
+        table[8] = magic;
+        table[9] = 4;
+        let pack = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks(4)
+                .map(|c| f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect()
+        };
+        let unpack =
+            |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect() };
+        let src: Vec<u8> = (0..16u8).map(|k| 5 * k + 1).collect();
+        let image = |index: u32, storage: bool, bytes: &[u8]| StageImage {
+            index,
+            storage,
+            three_d: false,
+            extent: [4, 4, 1],
+            texels: pack(bytes),
+            wide: false,
+            format: Some(vk::Format::R8_UINT),
+        };
+        let images = [image(3, false, &src), image(4, true, &[0xaa; 16])];
+        let (_, back) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[(5, table)], &images, 1)
+            .unwrap();
+        let want: Vec<u8> = src
+            .iter()
+            .enumerate()
+            .map(|(k, &b)| b.wrapping_add((k % 4) as u8))
+            .collect();
+        assert_eq!(unpack(&back[1]), want);
     }
 
     #[test]
@@ -12706,6 +13676,7 @@ pub(crate) mod stage {
             extent: [4, 16, 1],
             texels,
             wide: true,
+            format: None,
         }];
         let (_, back) = g
             .run_stage(&t.words, [1, 1, 1], &[], &[(5, table)], &images, 1)
@@ -12787,6 +13758,7 @@ pub(crate) mod stage {
             extent: [4, 4, 1],
             texels,
             wide: false,
+            format: None,
         }];
         let mut table = vec![0u32; 16];
         table[0] = u32::from_le_bytes(*b"nVEW");
@@ -12839,6 +13811,7 @@ pub(crate) mod stage {
                 extent: [2, 2, 1],
                 texels: null.clone(),
                 wide: false,
+                format: None,
             },
             StageImage {
                 index: 3,
@@ -12847,6 +13820,7 @@ pub(crate) mod stage {
                 extent: [4, 4, 2],
                 texels: vec![-1.0; 4 * 4 * 4 * 2],
                 wide: false,
+                format: None,
             },
         ];
         let (_, back) = g
@@ -13411,6 +14385,25 @@ fn a_register_the_next_section_overwrites_in_every_lane_is_not_a_result() {
     assert!(out.iter().skip(4).all(|o| get(o, Reg::V(4)) == total));
 }
 
+#[test]
+fn a_section_temporary_kept_as_old_value_by_a_partial_exec_write_is_not_a_result() {
+    // the allocator reuses v2 after the section: the write under the narrowed EXEC names the
+    // section's v2 as the old value of the lanes it skips, which nothing reads as data
+    let mut lines = SUM_SECTION.to_vec();
+    lines.extend([
+        "v_mov_b32_e32 v4, s6",
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s5, vcc_lo",
+        "s_cbranch_execz 1",
+        "v_mov_b32_e32 v2, v0",
+        "s_mov_b32 exec_lo, s5",
+        "v_mov_b32_e32 v3, v0",
+    ]);
+    // the branch makes the old v1 a phi at the join; the lock-step interpreter has no
+    // divergent branches, so the section is checked to translate and validate
+    let (fun, _) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+}
 /// A wave32 bitwise or the way a compiler lowers it: zero the inactive lanes, or the quads,
 /// the half rows and the rows by DPP, the two rows by `v_permlanex16`; the result is read at
 /// lane 31 once EXEC is back.
@@ -14311,6 +15304,7 @@ fn console_exchange_arrays_do_not_inherit_the_root_layout() {
             used: Vec::new(),
             lds_bytes: 0,
             spill: false,
+            constants: Default::default(),
         });
         // Both exchanges need 32 uints, like the explicitly laid out root data.
         // Probes lack that root block, so validate a real compute entry point.

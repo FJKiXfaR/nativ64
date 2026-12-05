@@ -29,11 +29,11 @@ mod uniform;
 mod wave;
 pub use dependence::{
     console_exchanges, promote_uniform_first_lanes, wave_dependence, wave_exchanges,
-    workgroup_flow, WaveDependence,
+    wave_votes_only, workgroup_flow, WaveDependence,
 };
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
-pub use uniform::{mask_count_half, Dom, ExecClass, LaneUse};
+pub use uniform::{mask_bitwise, mask_count_half, Dom, ExecClass, LaneUse};
 pub use wave::{ordered_reduction, OrderedNode, OrderedReduction, Scan, WaveOp};
 
 use super::gfx10::{Enc, Instr, Operand};
@@ -931,6 +931,11 @@ fn writes_memory(i: &Inst) -> bool {
 /// or a first-set-bit lane sees exactly the console's lanes (`Guard::Active` instructions and
 /// `FirstLane` read the console's EXEC bit, not the host's active set). `waterfall_ok`: a
 /// waterfall `v_readfirstlane` reads the invocation's own value and never another lane's.
+/// `elect_ok`: no host subgroup is wider than the console wave, so an election of the first
+/// active lane (`FirstActive`) sees one wave: in a subgroup that is the wave the console's EXEC
+/// bits give it, in half a wave it goes through workgroup memory (`wave_exchanges`, which
+/// still demands that the whole group gets there). A lane count in a block of `whole` may then
+/// count the bits of compares made there too (`compared_in`).
 /// A lane count (`BallotCount`) of a mask every word of which is defined outside `region`
 /// counts, under `cross_ok`, the bits each invocation fixed before the region.
 /// `whole`: the blocks of `region` every invocation of the group reaches (an entered region
@@ -943,6 +948,7 @@ fn wide_blocker(
     region: &[BlockId],
     allow_barrier: bool,
     cross_ok: bool,
+    elect_ok: bool,
     waterfall_ok: bool,
     whole: &HashSet<BlockId>,
     swizzle_whole: &HashSet<BlockId>,
@@ -968,6 +974,7 @@ fn wide_blocker(
                                 | LaneUse::Copy
                                 | LaneUse::LaneIndex { .. }
                                 | LaneUse::SlotWrite { .. }
+                                | LaneUse::WriteLane { .. }
                                 | LaneUse::SlotRead { .. }
                                 // The emitter drops these: their value only feeds the rest of a
                                 // whole-wave section, whose result is the `WaveOut`. No code is
@@ -979,12 +986,34 @@ fn wide_blocker(
                                 LaneUse::FirstLane | LaneUse::FirstSet | LaneUse::ReadHostLane
                             ))
                             || (cross_ok
-                                && *u == LaneUse::BallotCount
+                                && matches!(u, LaneUse::BallotCount | LaneUse::EarlyCount)
                                 && i.srcs[0].iter().all(|w| match w {
                                     Src::Val(v) => own_bit(f, s, region, *v, &mut Vec::new()),
                                     _ => true,
                                 }))
                             || (waterfall_ok && *u == LaneUse::Waterfall)
+                            || (elect_ok
+                                && *u == LaneUse::BallotCount
+                                && whole.contains(&b)
+                                && i.srcs[0].iter().all(|w| match w {
+                                    Src::Val(v) => {
+                                        compared_in(f, whole, *v)
+                                            || own_bit(f, s, region, *v, &mut Vec::new())
+                                    }
+                                    _ => true,
+                                }))
+                            // the `s_ff1` of an election has no value of its own
+                            || (elect_ok
+                                && matches!(u, LaneUse::FirstActive | LaneUse::Unused))
+                            // A whole-wave section sets EXEC to all ones, so every lane of the
+                            // console wave takes part in it whatever EXEC the region had, the
+                            // ones EXEC left out with the identity as their input. The lane
+                            // crossing instructions it drops (`WaveSkip`) change nothing; its
+                            // reduction (`WaveOut`) over the host subgroup is the console's
+                            // when the subgroup is the wave (`cross_ok`), the extra invocations
+                            // of a subgroup-wide region being lanes of that wave.
+                            || *u == LaneUse::WaveSkip
+                            || (cross_ok && matches!(u, LaneUse::WaveOut { .. }))
                             || (matches!(u, LaneUse::Quad { .. })
                                 && whole.contains(&b)
                                 && fetches_inactive_quad(&i.instr))
@@ -1005,6 +1034,19 @@ fn wide_blocker(
         }
     }
     None
+}
+
+/// Whether `v` is the mask a `v_cmp` of a block in `whole` writes: every invocation makes it,
+/// 0 where its console EXEC bit is clear, so it holds the console's bit in all of them.
+fn compared_in(f: &Func, whole: &HashSet<BlockId>, v: Val) -> bool {
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let i = &f.blocks[block].insts[index];
+    let n = i.instr.name();
+    whole.contains(&block)
+        && n.starts_with("v_cmp_")
+        && i.dsts.iter().any(|&(r, d)| d == v && !is_exec(r))
 }
 
 /// Whether `v` holds, in every invocation, that invocation's own bit as the console had it
@@ -1242,24 +1284,50 @@ fn enter_blocker(f: &Func, d: BlockId, j: Option<BlockId>) -> Option<String> {
 }
 
 /// `v` holds no lane outside the EXEC dwords `tested`: it is one of them, narrows one
-/// (`Masks::within`), or is built from them by `s_mov`, `s_and`, `s_andn2` (its first operand)
-/// or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the region
-/// does.
-fn within_tested(f: &Func, s: &Structured, v: Val, tested: &[Val], depth: u8) -> bool {
+/// (`Masks::within`), or is built from them by `s_mov`, `s_and`, `s_andn2` (its first operand),
+/// `v_cmpx` or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the
+/// region does, or is a join of such values, as a scalar if or loop around one makes of EXEC.
+fn within_tested(
+    f: &Func,
+    s: &Structured,
+    v: Val,
+    tested: &[Val],
+    depth: u8,
+    open: &mut Vec<Val>,
+) -> bool {
     if tested.iter().any(|&t| narrows(&s.masks, v, t)) {
         return true;
     }
     if depth == 0 {
         return false;
     }
-    let under = |u: Option<&Src>| matches!(u, Some(Src::Val(u)) if within_tested(f, s, *u, tested, depth - 1));
+    let mut under = |u: Option<&Src>| matches!(u, Some(Src::Val(u)) if within_tested(f, s, *u, tested, depth - 1, open));
     if let Some(&p) = s.masks.within.get(&v) {
         if under(Some(&Src::Val(p))) {
             return true;
         }
     }
-    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
-        return false;
+    let (block, index) = match f.vals[v.0 as usize].def {
+        ValDef::Inst { block, index } => (block, index),
+        // every way in must be empty where the tested mask is. Round a loop, a phi still being
+        // proved holds that by induction: what it takes from an earlier turn already does
+        ValDef::Phi { block, index } => {
+            if open.contains(&v) {
+                return true;
+            }
+            open.push(v);
+            let all = f.blocks[block].phis[index]
+                .args
+                .iter()
+                .all(|(_, a)| match a {
+                    Src::Const(c) => *c == 0,
+                    Src::Val(u) => within_tested(f, s, *u, tested, depth - 1, open),
+                    _ => false,
+                });
+            open.pop();
+            return all;
+        }
+        ValDef::Arg => return false,
     };
     let inst = &f.blocks[block].insts[index];
     let n = inst.instr.name();
@@ -1288,6 +1356,17 @@ fn within_tested(f: &Func, s: &Structured, v: Val, tested: &[Val], depth: u8) ->
             // the saved EXEC is the old one; the new one is its AND with the source
             under(old.get(w).copied()) || (is_exec(inst.dsts[k].0) && under(word(0, w)))
         }
+        // the new EXEC keeps only lanes of the old one
+        _ if n.starts_with("v_cmpx") && is_exec(inst.dsts[k].0) => {
+            let w = inst.dsts[..k].iter().filter(|(r, _)| is_exec(*r)).count();
+            under(
+                inst.imps
+                    .iter()
+                    .filter(|(r, _)| is_exec(*r))
+                    .map(|(_, s)| s)
+                    .nth(w),
+            )
+        }
         _ => false,
     }
 }
@@ -1308,7 +1387,9 @@ fn exec_reset(f: &Func, s: &Structured, region: &[BlockId], tested: &[Val]) -> O
         .map(|&(_, v)| v)
         .collect();
     let derived = |v: &Val| {
-        entry.contains(v) || s.masks.within.contains_key(v) || within_tested(f, s, *v, tested, 16)
+        entry.contains(v)
+            || s.masks.within.contains_key(v)
+            || within_tested(f, s, *v, tested, 16, &mut Vec::new())
     };
     region
         .iter()
@@ -1648,8 +1729,8 @@ fn cross_lane_address(f: &Func, s: &Structured, region: &[BlockId]) -> Option<St
 ///   wave and one host subgroup: `any(bit)` over the subgroup is the whole group, so the
 ///   barrier is in uniform flow.
 /// - `BranchKind::Enter` for such a region of a compute program in a group of several
-///   subgroups, when the branch skips to its join and nothing after the join writes or waits
-///   (`enter_blocker`).
+///   subgroups, of any size against the wave, when the branch skips to its join and nothing
+///   after the join writes or waits (`enter_blocker`).
 ///
 /// A branch stays `Lane` when its region has a scalar side effect or a cross-lane operation
 /// the extra invocations would change (`wide_blocker`); the first reason is kept for the
@@ -1674,9 +1755,6 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
     }
     let single = l.group_lanes.is_some_and(|n| n <= l.wave.min(l.subgroup));
     let exact = l.subgroup == l.wave;
-    // a host subgroup of whole console waves: an entered region needs no console wave to
-    // decide anything, only its cross-lane reads beyond the quad see the wider subgroup
-    let whole_waves = l.subgroup >= l.wave && l.subgroup.is_multiple_of(l.wave);
     let none = HashSet::default();
     let pdom = post_idoms(f);
     let mut any = false;
@@ -1726,6 +1804,7 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
                     &region,
                     single,
                     exact,
+                    exact,
                     barrier || l.derivatives,
                     &none,
                     &swizzle_whole,
@@ -1740,9 +1819,13 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
             // the console wave skipped, which an EXEC test alone guarantees
             if kind.is_none() && barrier && l.compute && exact && !exec_test {
                 why = why.map(|w| format!("{w}; cannot enter everywhere: the test is not of EXEC"));
-            } else if kind.is_none() && barrier && l.compute && exec_test && whole_waves {
+            } else if kind.is_none() && barrier && l.compute && exec_test {
+                // Entering decides nothing per console wave, so the subgroup may hold part of
+                // a wave or several: only cross-lane reads beyond the quad depend on that, and
+                // `wide_blocker` accepts those the size allows (`exact`, `one_wave`).
                 let whole = whole_blocks(f, s, &pdom, &region);
-                why = wide_blocker(f, s, &region, true, exact, true, &whole, &whole)
+                let one_wave = l.subgroup <= l.wave;
+                why = wide_blocker(f, s, &region, true, exact, one_wave, true, &whole, &whole)
                 .or_else(|| enter_blocker(f, d, j))
                 .or_else(|| {
                     exec_reset(f, s, &region, &t.vals).map(|w| {
@@ -2381,6 +2464,11 @@ pub struct Structured {
     /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
     /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
+    /// Lanes of each console wave that vote together in a host subgroup of several whole waves
+    /// (a wave32 vertex or pixel program on 64 or 128 lanes), 0 when the subgroup votes as one:
+    /// a wave-wide branch then enters on its own 32-lane half's lanes only (`io::refuse_wave`
+    /// fills it).
+    pub vote_width: u32,
     /// Original ordered expressions for proved scalar floating reductions.
     pub ordered_reductions: HashMap<usize, OrderedReduction>,
     /// Execute one console wave at a time with the entire workgroup cooperating.
@@ -2450,6 +2538,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         demotes,
         tree,
         exchange: HashSet::default(),
+        vote_width: 0,
         ordered_reductions: HashMap::default(),
         cooperative: false,
         uniform_sgprs: HashSet::default(),
@@ -2491,6 +2580,19 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
             }
         }
     }
+    // The converged flow lets the console words be collected exactly.
+    for u in s.masks.lanes.values_mut() {
+        match *u {
+            LaneUse::ExecFirst => *u = LaneUse::MaskFirst,
+            LaneUse::ExecMaskWord { half } => *u = LaneUse::MaskWord { half },
+            LaneUse::ExecMbcnt { half } => {
+                *u = LaneUse::MbcntMask {
+                    halves: [Some(half), None],
+                }
+            }
+            _ => {}
+        }
+    }
     s.guards = guards(f, &s.masks, &s.branches);
     s.cooperative = true;
 }
@@ -2513,7 +2615,7 @@ pub fn cooperative_mask_refusal(f: &Func, s: &Structured) -> Option<WaveDependen
             });
         }
         let proved = match s.masks.lanes.get(&i.instr.at) {
-            Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
+            Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::ExecFirst) => {
                 (i.srcs[0].len() == 2
                     && uniform::canonical_mask_at_with_scc(f, &s.masks, i, 0, true))
                     || mask_count_half(f, &s.masks, i, true).is_some()

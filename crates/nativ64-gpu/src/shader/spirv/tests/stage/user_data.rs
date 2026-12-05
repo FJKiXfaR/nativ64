@@ -2,6 +2,7 @@
 //! metadata: accessing the contiguous logical array as physical memory must fail.
 use super::vm::{Vm, PUSH};
 use super::*;
+use crate::shader::resource::{PointerForm, RootPointer};
 
 const OUTPUT: u64 = 0x4_0000_0000;
 
@@ -283,4 +284,212 @@ fn only_proven_complete_ranges_are_read_from_the_root_block() {
         let (_, reason) = refused(&p);
         assert!(reason.contains("root block"), "{reason}");
     }
+}
+
+/// Where the backend puts the translation of a title pointer held in root constants.
+const POINTEE: u64 = 0x6_0000_0000;
+
+/// Eight root constants at user dword 16.
+fn constants() -> CsSpec {
+    let mut c = spec();
+    c.root_at = 16;
+    c.constants = Some(8);
+    c
+}
+
+fn pointer_program(prefix: &[&str], load: &str, n: usize) -> ParsedShader {
+    let mut c = Vec::new();
+    // a one-dword load leaves s17..s19: give the store something to read
+    let fill: &[&str] = if n == 1 {
+        &["s_mov_b32 s17, 7", "s_mov_b32 s18, 8", "s_mov_b32 s19, 9"]
+    } else {
+        &[]
+    };
+    c.extend(fill);
+    c.extend(prefix);
+    program_spec(&c, &encoding(load), 4, &constants())
+}
+
+/// Runs with the pointee mapped only at its device address: reading through the title
+/// address the constants hold would hit unmapped memory.
+fn run_pointer(t: &Translated, dword: u32, title: &[(usize, u32)], at: u64) -> [u32; 4] {
+    let (mut vm, _) = machine(0, 0xdead_0000);
+    for &(n, v) in title {
+        vm.root.insert((0, n as u32), u64::from(v));
+        vm.mem.insert(PUSH + 4 * n as u64, v);
+    }
+    vm.root.insert((1, dword), POINTEE);
+    for j in 0..4 {
+        vm.mem.insert(POINTEE + at + 4 * j, 0x1000 + j as u32);
+    }
+    vm.run(&t.words)
+}
+
+#[test]
+fn a_pointer_pair_in_root_constants_is_read_through_its_translation() {
+    let t = translate_full(
+        &pointer_program(
+            &["s_load_dwordx2 s[6:7], s[0:1], 0x10"],
+            "s_load_dwordx4 s[16:19], s[6:7], 0x10",
+            4,
+        ),
+        None,
+    );
+    assert!(!t.memory_addresses);
+    assert_eq!(
+        t.pointers,
+        [RootPointer {
+            dword: 20,
+            form: PointerForm::Pair,
+            len: 0x20,
+        }]
+    );
+    assert_eq!(
+        run_pointer(&t, 20, &[(20, 0x4567_8000), (21, 0x12)], 0x10),
+        [0x1000, 0x1001, 0x1002, 0x1003]
+    );
+}
+
+#[test]
+fn a_page_number_in_a_root_constant_is_read_through_its_translation() {
+    let t = translate_full(
+        &pointer_program(
+            &[
+                "s_load_dword s7, s[0:1], 0x4",
+                "s_mov_b32 s8, s7",
+                "s_mov_b32 s9, 0",
+                "s_lshl_b64 s[8:9], s[8:9], 8",
+                "s_or_b32 s8, s8, 12",
+            ],
+            "s_load_dword s16, s[8:9], null",
+            1,
+        ),
+        None,
+    );
+    assert!(!t.memory_addresses);
+    assert_eq!(
+        t.pointers,
+        [RootPointer {
+            dword: 17,
+            form: PointerForm::Page(12),
+            len: 4,
+        }]
+    );
+    assert_eq!(
+        run_pointer(&t, 17, &[(17, 0x0012_3456)], 0),
+        [0x1000, 7, 8, 9]
+    );
+}
+
+#[test]
+fn other_addresses_made_from_spilled_words_stay_refused() {
+    let pair = "s_load_dwordx2 s[6:7], s[0:1], 0x10";
+    for (prefix, load) in [
+        // the pointer was changed after it was read
+        (
+            vec![pair, "s_add_u32 s6, s6, 4"],
+            "s_load_dwordx4 s[16:19], s[6:7], 0x10",
+        ),
+        // the halves are not neighbours
+        (
+            vec![
+                "s_load_dword s6, s[0:1], 0x10",
+                "s_load_dword s7, s[0:1], 0x18",
+            ],
+            "s_load_dwordx4 s[16:19], s[6:7], 0x10",
+        ),
+        // user dword 32 has no table base slot
+        (
+            vec!["s_load_dwordx2 s[6:7], s[0:1], 0x40"],
+            "s_load_dwordx4 s[16:19], s[6:7], 0x10",
+        ),
+        // a run-time offset leaves the extent unknown
+        (vec![pair], "s_load_dwordx4 s[16:19], s[6:7], s9"),
+        // not the 256-byte page form
+        (
+            vec![
+                "s_load_dword s7, s[0:1], 0x4",
+                "s_mov_b32 s8, s7",
+                "s_mov_b32 s9, 0",
+                "s_lshl_b64 s[8:9], s[8:9], 4",
+                "s_or_b32 s8, s8, 12",
+            ],
+            "s_load_dword s16, s[8:9], null",
+        ),
+        (
+            vec![
+                "s_load_dword s7, s[0:1], 0x4",
+                "s_mov_b32 s8, s7",
+                "s_mov_b32 s9, 0",
+                "s_lshl_b64 s[8:9], s[8:9], 8",
+                "s_or_b32 s8, s8, 0x100",
+            ],
+            "s_load_dword s16, s[8:9], null",
+        ),
+    ] {
+        let n = if load.starts_with("s_load_dword s16") {
+            1
+        } else {
+            4
+        };
+        let (_, reason) = refused(&pointer_program(&prefix, load, n));
+        assert!(reason.contains("root block"), "{reason}");
+    }
+    // the same pair outside a constants row: a root descriptor there is not a title pointer
+    let mut c = spec();
+    c.root_at = 20;
+    let p = program_spec(
+        &[pair],
+        &encoding("s_load_dwordx4 s[16:19], s[6:7], 0x10"),
+        4,
+        &c,
+    );
+    let (_, reason) = refused(&p);
+    assert!(reason.contains("root block"), "{reason}");
+}
+
+/// A program address indexed by a spilled word is the program's own constant data, not an
+/// address in the user data.
+#[test]
+fn constant_data_indexed_by_a_spilled_word_is_not_a_user_data_address() {
+    let mut bytes = vec![0; 24];
+    for line in [
+        "s_load_dwordx2 s[12:13], s[0:1], 0x8",
+        "s_bitset1_b32 s13, 16",
+        "s_mov_b32 s14, -1",
+        "s_mov_b32 s15, 0x11014fac",
+        "s_load_dword s9, s[0:1], 0x10",
+        "s_and_b32 s9, s9, 12",
+    ] {
+        bytes.extend(encoding(line));
+    }
+    bytes.extend(encoding("s_getpc_b64 s[6:7]"));
+    let base = bytes.len();
+    for line in [
+        "s_add_u32 s6, s6, 0x100",
+        "s_addc_u32 s7, s7, 0",
+        "s_add_u32 s6, s6, s9",
+        "s_addc_u32 s7, s7, 0",
+        "s_load_dword s16, s[6:7], null",
+        "s_mov_b32 s17, 7",
+        "s_mov_b32 s18, 8",
+        "s_mov_b32 s19, 9",
+    ] {
+        bytes.extend(encoding(line));
+    }
+    for (k, j) in picks(4).into_iter().enumerate() {
+        let mut mov = encoding("v_mov_b32_e32 v1, s16");
+        mov[0] = (16 + j) as u8;
+        mov[2] = (2 * (k + 1)) as u8;
+        bytes.extend(mov);
+    }
+    bytes.extend(code(&["buffer_store_dwordx4 v[1:4], off, s[12:15], 0"]));
+    assert!(bytes.len() <= base + 0x100);
+    bytes.resize(base + 0x100, 0);
+    for k in 0..4u32 {
+        bytes.extend((0x8000_0000 | k).to_le_bytes());
+    }
+    // the values read are the `pc_relative_*` tests' subject: here the translation must exist
+    let t = translate_full(&cs_program(&bytes, &spec()), None);
+    assert!(!t.memory_addresses && t.pointers.is_empty());
 }

@@ -378,6 +378,7 @@ pub struct VkBackend<'g> {
     pub(super) view: Option<Box<super::debugview::DebugView>>,
     /// `NATIV64_PASS_MAP`: the map of the frame being recorded.
     pub(super) pm: super::passmap::PassMap,
+    pub(super) replay_selection: Option<super::replay_select::ReplaySelection>,
     /// The addresses of evicted images not made again since (upload counters): at most one
     /// per address a texture was made at.
     pub(super) evicted_at: HashSet<u64>,
@@ -615,6 +616,7 @@ impl<'g> VkBackend<'g> {
             dd: Default::default(),
             view: super::debugview::DebugView::from_env(),
             pm: Default::default(),
+            replay_selection: None,
             evicted_at: HashSet::default(),
             mem_report: None,
             image_live: 0,
@@ -641,6 +643,9 @@ impl<'g> VkBackend<'g> {
         let _remaps = crate::xmem::gpu_submission();
         let t0 = std::time::Instant::now();
         super::capture::execute_begin(lists);
+        // a record translated before keeps its device address: nothing else reads that memory
+        // through `GpuMemory` again (records written in this execute note it as they translate)
+        super::capture::note_all(self.draw.view_spans());
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
@@ -732,7 +737,9 @@ impl<'g> VkBackend<'g> {
         let _step = super::profile::step(super::profile::Step::Record);
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
-        self.draw.prefetch_pipelines(lists);
+        if self.replay_selection.is_none() {
+            self.draw.prefetch_pipelines(lists);
+        }
         // the buffer the whole-heap shaders report in, made before the recording starts (it
         // submits once to clear itself); not for a submission with nothing to sample
         let feedback = draws > 0 && self.draw.feedback().is_some();
@@ -768,7 +775,15 @@ impl<'g> VkBackend<'g> {
                     let tc = super::profile::start();
                     self.view_before(d, cb, c);
                     self.pass_map_before(d, cb, c);
-                    self.record(d, cb, c, &mut staging);
+                    let selected = self
+                        .replay_selection
+                        .as_mut()
+                        .is_none_or(|s| s.includes(c, &self.draw.list));
+                    if selected {
+                        self.record(d, cb, c, &mut staging);
+                    } else {
+                        self.pm.note_skip("outside replay pass selection");
+                    }
                     super::profile::stop(super::profile::Phase::Cmds, tc);
                     self.snap_after(d, cb, c);
                     self.pass_map_after(d, cb, c);
@@ -795,6 +810,9 @@ impl<'g> VkBackend<'g> {
                 self.view_flush(d, cb);
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
+                if let Some(s) = &mut self.replay_selection {
+                    s.end_list();
+                }
             }
             if let Some(f) = self
                 .draw
@@ -2450,7 +2468,9 @@ impl Drop for VkBackend<'_> {
             }
             self.twins.destroy(&self.gpu.device);
             self.heap.destroy(&self.gpu.device);
-            if let Some(t) = self.times.take() {
+            if let Some(mut t) = self.times.take() {
+                // The frames since the last report (a replayed capture presents a few).
+                t.report();
                 t.destroy(&self.gpu.device);
             }
             self.tex.ring.destroy(self.gpu);

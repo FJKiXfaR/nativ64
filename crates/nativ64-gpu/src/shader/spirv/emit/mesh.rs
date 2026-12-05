@@ -325,10 +325,19 @@ impl<'a> Tr<'a> {
     }
 
     /// `output[i] = private`.
-    fn mesh_copy(&mut self, output: u32, i: u32, ty: u32, private: u32) {
+    fn mesh_copy(&mut self, output: u32, i: u32, ty: u32, private: u32, chan: Option<u32>) {
         let p = self.g.t_ptr(StorageClass::Output, ty);
         let a = self.g.op(Op::AccessChain, p, &[output, i]);
-        let x = self.g.load(ty, private);
+        let x = match chan {
+            // one channel of the private vec4
+            Some(c) => {
+                let from = self.g.t_ptr(StorageClass::Private, ty);
+                let c = self.g.k(c);
+                let q = self.g.op(Op::AccessChain, from, &[private, c]);
+                self.g.load(ty, q)
+            }
+            None => self.g.load(ty, private),
+        };
         self.g.store(a, x);
     }
 
@@ -380,7 +389,7 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .decorate(position, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
-        let mut copies = vec![(position, v4, private)];
+        let mut copies = vec![(position, v4, private, None)];
         let locations: BTreeSet<u32> = m
             .params
             .values()
@@ -394,13 +403,27 @@ impl<'a> Tr<'a> {
             let flat = m.halves.get(&loc) == Some(&HalfInput::Flat);
             let class = if flat { Class::Uint } else { Class::Float };
             let private = self.mesh_param(loc, class);
+            if let Some(packed) = m.packs.get(&loc) {
+                // each channel the pixel stage reads is a scalar at its packed component
+                let ty = self.scalar(class);
+                for (chan, slot) in packed.iter().enumerate() {
+                    let Some((at, comp)) = *slot else { continue };
+                    let out = self.mesh_output(ty, m.max_vertices);
+                    self.g.m.decorate(out, Decoration::Location, &[at]);
+                    self.g
+                        .m
+                        .decorate(out, Decoration::Component, &[u32::from(comp)]);
+                    copies.push((out, ty, private, Some(chan as u32)));
+                }
+                continue;
+            }
             let ty = self.vec4(class);
             let out = self.mesh_output(ty, m.max_vertices);
             self.g.m.decorate(out, Decoration::Location, &[loc]);
             if flat {
                 self.g.m.decorate(out, Decoration::Flat, &[]);
             }
-            copies.push((out, ty, private));
+            copies.push((out, ty, private, None));
         }
         let clips = self.st().mesh.clips;
         let clip = (clips > 0).then(|| {
@@ -414,8 +437,8 @@ impl<'a> Tr<'a> {
         });
         let has_vertex = self.g.op(Op::ULessThan, tb, &[i, vertices]);
         self.guarded(Some(has_vertex), |t| {
-            for &(out, ty, private) in &copies {
-                t.mesh_copy(out, i, ty, private);
+            for &(out, ty, private, chan) in &copies {
+                t.mesh_copy(out, i, ty, private, chan);
             }
             if let Some((out, private)) = clip {
                 let tf = t.g.t_f32();

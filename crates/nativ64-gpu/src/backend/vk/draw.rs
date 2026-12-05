@@ -62,6 +62,16 @@ pub struct DrawSkips {
     pub compiling: u64,
 }
 
+/// A graphics program for the `NATIV64_GPU_TIMES` report: its stages' blob hashes.
+fn graphics_name(pd: &PipelineData) -> String {
+    let stages: Vec<String> = pd
+        .stages
+        .iter()
+        .map(|s| format!("{}={:016x}", s.name, crate::shader::fnv1a64(&s.bytes)))
+        .collect();
+    stages.join(" ")
+}
+
 impl DrawSkips {
     pub fn total(&self) -> u64 {
         self.pipeline + self.memory + self.target + self.state + self.compiling
@@ -112,6 +122,16 @@ impl Default for ListState {
 }
 
 impl ListState {
+    /// Attachment resources that define a draw pass in the pass map and replay selection.
+    pub(super) fn target_key(&self) -> Vec<u64> {
+        self.targets()
+            .iter()
+            .copied()
+            .chain([self.depth()])
+            .map(|t| t.map_or(0, |t| t.resource as u64))
+            .collect()
+    }
+
     /// The render target views bound, as recorded.
     pub(super) fn targets(&self) -> &[Option<TargetRecord>] {
         &self.targets
@@ -443,6 +463,11 @@ impl<'g> DrawState<'g> {
             self.feedback = Some(made);
         }
         self.feedback.as_ref().and_then(Option::as_ref)
+    }
+
+    /// The title memory the view table's buffer records point into ([`ViewTable::buffer_spans`]).
+    pub(super) fn view_spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.views.iter().flat_map(ViewTable::buffer_spans)
     }
 
     /// The view table, with the records of the views registered since the last submission.
@@ -1319,6 +1344,17 @@ impl<'g> VkBackend<'g> {
                     vb.join(" ")
                 )
             });
+            let timed = self.times.as_mut().is_some_and(|t| {
+                let kind = match (indirect.is_some(), mesh) {
+                    (false, false) => "draw",
+                    (false, true) => "mesh",
+                    (true, false) => "draw-indirect",
+                    (true, true) => "mesh-indirect",
+                };
+                t.before(d, cb, pd.serial, kind, groups.unwrap_or([0; 3]), || {
+                    graphics_name(pd)
+                })
+            });
             match (c, index) {
                 (_, _) if indirect.is_some() => {
                     let i = indirect.expect("checked");
@@ -1394,6 +1430,9 @@ impl<'g> VkBackend<'g> {
                     );
                 }
                 _ => unreachable!("draw_command is called for draws"),
+            }
+            if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                t.after(d, cb);
             }
         }
         Ok(())

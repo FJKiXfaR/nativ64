@@ -389,8 +389,9 @@ impl Gpu {
 }
 
 /// An image of a stage run: bound at registry index `index` of the sampled-image array
-/// (binding 0) or the storage-image array (binding 1), RGBA32F, laid out as `texels` (four
-/// floats per texel, x fastest).
+/// (binding 0, or 5 for an unsigned integer format) or the storage-image array (binding 1),
+/// RGBA32F, laid out as `texels` (four floats per texel, x fastest).
+#[derive(Clone)]
 pub struct StageImage {
     pub index: u32,
     pub storage: bool,
@@ -400,6 +401,39 @@ pub struct StageImage {
     /// `R32G32_UINT` (two dwords a texel, `texels` holds their bits) and, for a storage image,
     /// its `R64_UINT` view at the same index of binding 3.
     pub wide: bool,
+    /// Another format of the image and its view (`texels` then holds the texels' bytes, four
+    /// to an `f32`); its numeric class goes to the view record as the backend writes it.
+    pub format: Option<vk::Format>,
+}
+
+impl StageImage {
+    /// A sampled view in an unsigned integer format: binding 5 (`backend::vk::bindless`).
+    fn sampled_uint(&self) -> bool {
+        !self.storage
+            && matches!(
+                self.format(),
+                vk::Format::R8_UINT | vk::Format::R32G32_UINT | vk::Format::R32_UINT
+            )
+    }
+
+    /// The binding of the image.
+    fn binding(&self) -> u32 {
+        if self.storage {
+            1
+        } else if self.sampled_uint() {
+            5
+        } else {
+            0
+        }
+    }
+
+    fn format(&self) -> vk::Format {
+        self.format.unwrap_or(if self.wide {
+            vk::Format::R32G32_UINT
+        } else {
+            vk::Format::R32G32B32A32_SFLOAT
+        })
+    }
 }
 
 type HostBuffer = (vk::Buffer, vk::DeviceMemory, *mut u8);
@@ -469,7 +503,6 @@ impl Gpu {
         let d = &self.device;
         const OUT_AT: u64 = 4096;
         let texel_bytes = |im: &StageImage| 4 * im.texels.len() as u64;
-        let stage_size: u64 = images.iter().map(texel_bytes).sum::<u64>().max(16);
         unsafe {
             let size = OUT_AT + 4 * out_words.max(1) as u64;
             let (buf, _mem, p) = self.host_buffer(
@@ -502,11 +535,38 @@ impl Gpu {
             put64(384, base + 768);
             for image in images {
                 assert!(image.index < 8);
-                put32(
-                    768 + 32 * u64::from(image.index),
-                    if image.storage { 3 } else { 2 },
-                );
+                let record = 768 + 32 * u64::from(image.index);
+                put32(record, if image.storage { 3 } else { 2 });
+                // the numeric class of the view (`bindless::STORAGE_CLASS_AT`)
+                let class = match image.format() {
+                    vk::Format::R8_UINT | vk::Format::R32G32_UINT | vk::Format::R32_UINT => 1,
+                    vk::Format::R8_SINT | vk::Format::R32_SINT => 2,
+                    _ => 0,
+                };
+                put32(record + 24, class);
             }
+            // a sampled image's index holds a one-texel hole in the sampled binding of the
+            // other class, as the backend writes them (programs fetch both)
+            let n_images = images.len();
+            let all: Vec<StageImage> = images
+                .iter()
+                .cloned()
+                .chain(images.iter().filter(|im| !im.storage).map(|im| StageImage {
+                    index: im.index,
+                    storage: false,
+                    three_d: im.three_d,
+                    extent: [1, 1, 1],
+                    texels: vec![0.0],
+                    wide: false,
+                    format: Some(if im.sampled_uint() {
+                        vk::Format::R8G8B8A8_UNORM
+                    } else {
+                        vk::Format::R8_UINT
+                    }),
+                }))
+                .collect();
+            let images = &all[..];
+            let stage_size: u64 = images.iter().map(texel_bytes).sum::<u64>().max(16);
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
                 .map_err(e)?;
@@ -514,6 +574,7 @@ impl Gpu {
                 (0, vk::DescriptorType::SAMPLED_IMAGE),
                 (1, vk::DescriptorType::STORAGE_IMAGE),
                 (3, vk::DescriptorType::STORAGE_IMAGE),
+                (5, vk::DescriptorType::SAMPLED_IMAGE),
             ]
             .into_iter()
             .map(|(b, ty)| {
@@ -524,7 +585,7 @@ impl Gpu {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 3];
+            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 4];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = d
@@ -565,7 +626,7 @@ impl Gpu {
             let sizes = [
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(8),
+                    .descriptor_count(16),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
                     .descriptor_count(16),
@@ -606,11 +667,7 @@ impl Gpu {
                             } else {
                                 vk::ImageType::TYPE_2D
                             })
-                            .format(if im.wide {
-                                vk::Format::R32G32_UINT
-                            } else {
-                                vk::Format::R32G32B32A32_SFLOAT
-                            })
+                            .format(im.format())
                             .flags(if im.wide {
                                 vk::ImageCreateFlags::MUTABLE_FORMAT
                             } else {
@@ -657,11 +714,7 @@ impl Gpu {
                             } else {
                                 vk::ImageViewType::TYPE_2D
                             })
-                            .format(if im.wide {
-                                vk::Format::R32G32_UINT
-                            } else {
-                                vk::Format::R32G32B32A32_SFLOAT
-                            })
+                            .format(im.format())
                             .subresource_range(colour),
                         None,
                     )
@@ -704,7 +757,7 @@ impl Gpu {
                 .map(|(im, info)| {
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(u32::from(im.storage))
+                        .dst_binding(im.binding())
                         .dst_array_element(im.index)
                         .descriptor_type(if im.storage {
                             vk::DescriptorType::STORAGE_IMAGE
@@ -851,7 +904,7 @@ impl Gpu {
             let out: Vec<u32> = (0..out_words)
                 .map(|k| *(p.add(OUT_AT as usize + 4 * k) as *const u32))
                 .collect();
-            let back = images
+            let back = images[..n_images]
                 .iter()
                 .zip(&made)
                 .map(|(im, m)| {

@@ -698,6 +698,11 @@ consumer. The source records and padding stay untouched.
   X, then Y, then Z are reduced to fit the total. If the **original** nonzero product exceeds
   `UINT32_MAX`, the entire record is zeroed before any axis clamping can disguise the
   overflow. A zero axis stays a no-op, even when the other axes would overflow.
+- Mesh records are one-dimensional: a record whose first count is nonzero runs as `(x, 1, 1)`
+  whatever its other two words hold, before the clamping above. The console's indirect mesh
+  record is a count followed by reserved words, so titles write `(n, 0, 0)`; multiplied out,
+  those draws ran nothing (empty G-buffer). `(0, y, z)` stays empty. The raw path
+  (`NATIV64_INDIRECT_RAW=1`, sanitizer refusals) passes records through unchanged.
 - Indexed draws are zeroed when `first_index + index_count` exceeds the bound index view's
   element count (view size divided by 2 or 4, passed in push constants). Subtraction checks
   also reject a wrapped sum. Non-indexed vertex ranges and both draw forms' instance
@@ -789,6 +794,10 @@ for that submission: compiling its misses one after the other can hold it for te
   (`GIANT_WORDS`) and up to four for the others, make the queued ones, the smallest module
   first, and `get` / `prefetch` take in what they finished. A draw or dispatch of a pending
   pipeline is skipped and counted as `compiling`, not as a refusal.
+  At shutdown `Pipelines::drop` waits `NATIV64_ASYNC_JOIN_MS` (default 3000) in total for the
+  compile threads: a driver compile cannot be interrupted and can last over ten minutes. Past
+  the limit the threads are left to end alone and the device, its cache and the layouts are not
+  destroyed (the process is leaving); the thread destroys what it made.
   `NATIV64_PIPELINE_WAIT_MS=<ms>` (default 0: never) lets the replay thread wait that long for
   a pipeline it just sent, 10 s at most over the run (counted as stalled time). Deferred
   modules have the cap of the synchronous ones (8 MiB): the driver's compiler held about
@@ -1007,10 +1016,14 @@ in the title run (pool peak, frame time).
 - `NATIV64_MEM_REPORT=<seconds>` prints the memory line (heap blocks, staging, imports, view
   registry, texture entries, pipelines, image views, host memory) at most once in that period,
   from each submission rather than from presents: scene loads present nothing for minutes.
-- `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch (at most
-  4096 per submission) and at each end of the replay's command buffer, and prints every 60
-  presented frames, per frame: the time of the submissions, of all dispatches, and of the `n`
-  programs with the most (pipeline serial, blob hash, size, group counts of the longest).
+- `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch, indirect
+  execution (dispatch, draw or mesh, timed as a whole), draw and mesh dispatch (at most 16384 per
+  submission) and at each end of the replay's command buffer, and prints every 60 presented
+  frames and when the backend ends (a replayed capture), per frame of that period: the time of
+  the submissions, of all timed commands, and of the `n` programs with the most, by pipeline
+  and kind (`cs`, `cs-indirect`, `draw`, `mesh`, `draw-indirect`, `mesh-indirect`; serial,
+  blob hashes, group counts of the longest). Draws of one rendering instance overlap on the
+  GPU, so each one's time is only the span between its stamps.
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size
   of the view registry (`descriptor.rs`), the records and new entries per second, and the time
   spent recording views (lock wait and whole call, total and max over the period), then the
@@ -1049,7 +1062,9 @@ What is copied: every read of title memory the backend makes is noted while the 
 and the first note of a granule in an execute copies it then: the whole import range at each
 `GpuMemory` hit, the memory of each texture the sync looks at, the CPU read sites (index
 buffers, buffer to texture copies, indirect arguments), every `committed()` that holds, and the
-whole memory of every live descriptor heap at the start of each execute. Shortcuts: the copy is
+whole memory of every live descriptor heap and the memory behind every buffer record of the view
+table at the start of each execute (a record keeps the device address it was translated to, so
+nothing else reads that memory again: without it a replay reads zeros from such buffers). Shortcuts: the copy is
 made while the execute is recorded, so memory the title changes between two reads in one
 execute is seen at its first read; whole import ranges are copied although a draw reads less (a
 larger file, never a missing byte); at the window start the host-owned images last used in the
@@ -1095,8 +1110,15 @@ image that could not be restored, or no Vulkan device.
 
 Shortcuts and aids:
 
-- `--passes all|12,40`: the pass map of the replayed frame (`NATIV64_PASS_MAP=<out>/passes`,
-  armed before the first execute): `all` keeps every row and writes the images of every pass.
+- `--passes all|12,40|5951-6170`: the pass map of the replayed frame
+  (`NATIV64_PASS_MAP=<out>/passes`, armed before the first execute). An explicit list of
+  numbers or inclusive ranges also restricts execution to those passes, while keeping state
+  commands and barriers. Only their pipelines compile, synchronously at first use; other
+  pipelines are neither prefetched nor compiled. There is no dependency analysis: include
+  prerequisite passes explicitly when their GPU writes are needed. Unselected passes are
+  marked skipped in the map, and final planes may differ from a full replay. `all` executes
+  every pass with the usual pipeline prefetch and keeps every row and image. Without
+  `--passes`, execution and pipeline compilation are unchanged.
   On a world frame (18 executes, 444 draws) the map alone takes 190 s (585 000 lines) and `all`
   did not finish in 500 s (2 500 PNGs): read `frame_N_passes.txt` from a run with one pass, then
   name the passes wanted.
