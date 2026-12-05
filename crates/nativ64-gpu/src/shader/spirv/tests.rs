@@ -9016,18 +9016,45 @@ pub(crate) mod stage {
         }
     }
 
-    /// A wave32 compute program: a whole-wave reduction in the EXEC-guarded region of an
+    /// A compute program: a whole-wave reduction in the EXEC-guarded region of an
     /// implicit-derivative sample (the compiler's `WaveActiveBitOr` before a table lookup).
-    fn cs_wave32_reduction_then_sample() -> ParsedShader {
+    /// `inner` adds instructions inside the guarded region (the branch offset grows with
+    /// them); `wave32` selects the console wave size.
+    fn cs_reduction_then_sample(wave32: bool, inner: &[&str]) -> ParsedShader {
+        let (save, or_save, cndmask, restore, rearm) = if wave32 {
+            (
+                "s_and_saveexec_b32 s22, vcc_lo",
+                "s_or_saveexec_b32 s20, -1",
+                "v_cndmask_b32_e64 v7, 0, v0, s20",
+                "s_mov_b32 exec_lo, s20",
+                "s_mov_b32 exec_lo, s22",
+            )
+        } else {
+            (
+                "s_and_saveexec_b64 s[22:23], vcc",
+                "s_or_saveexec_b64 s[20:21], -1",
+                "v_cndmask_b32_e64 v7, 0, v0, s[20:21]",
+                "s_mov_b64 exec, s[20:21]",
+                "s_mov_b64 exec, s[22:23]",
+            )
+        };
+        // The branch skips forward over the guarded region, so each instruction added inside
+        // it lengthens the jump by its own size in dwords.
+        let skip = 20
+            + inner
+                .iter()
+                .map(|l| super::encoding(l).len() / 4)
+                .sum::<usize>();
+        let branch = format!("s_cbranch_execz {skip}");
         let mut lines = TEX_CONST_SAMPLER.to_vec();
         lines.extend([
             "v_cvt_f32_u32 v2, v0",
             "v_mov_b32 v3, 0",
             "v_cmp_lt_u32 vcc_lo, 3, v0",
-            "s_and_saveexec_b32 s22, vcc_lo",
-            "s_cbranch_execz 20",
-            "s_or_saveexec_b32 s20, -1",
-            "v_cndmask_b32_e64 v7, 0, v0, s20",
+            save,
+            branch.as_str(),
+            or_save,
+            cndmask,
             "v_or_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
             "v_or_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
             "v_or_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
@@ -9035,15 +9062,19 @@ pub(crate) mod stage {
             "v_permlanex16_b32 v8, v7, 0, 0",
             "v_or_b32_e32 v7, v8, v7",
             "v_readlane_b32 s21, v7, 0",
-            "s_mov_b32 exec_lo, s20",
-            "v_mov_b32_e32 v3, s21",
-            SAMPLE_2D,
-            "s_mov_b32 exec_lo, s22",
         ]);
+        lines.extend(inner);
+        lines.extend([restore, "v_mov_b32_e32 v3, s21", SAMPLE_2D, rearm]);
         let mut c = CsSpec::new(10 << 1, [8, 8, 1]);
-        c.flags = 0xa0020;
+        c.flags = if wave32 { 0xa0020 } else { 0xa0000 };
         c.table = Some(8);
         cs_blob(&lines, &c)
+    }
+
+    /// A wave32 compute program: a whole-wave reduction in the EXEC-guarded region of an
+    /// implicit-derivative sample (the compiler's `WaveActiveBitOr` before a table lookup).
+    fn cs_wave32_reduction_then_sample() -> ParsedShader {
+        cs_reduction_then_sample(true, &[])
     }
 
     #[test]
@@ -9057,6 +9088,48 @@ pub(crate) mod stage {
         assert!(count_op(&t.words, 360) >= 1);
         assert!(count_op(&t.words, 335) >= 1);
         assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
+    #[test]
+    fn a_whole_wave_reduction_refuses_a_host_subgroup_that_is_not_the_wave() {
+        // subgroup 64 on the wave32 program, subgroup 32 on its wave64 twin: the reduction
+        // over the host subgroup is not the console wave's
+        for (p, subgroup) in [
+            (cs_wave32_reduction_then_sample(), 64),
+            (cs_reduction_then_sample(false, &[]), 32),
+        ] {
+            match io::translate_stage(&p, &[], None, subgroup) {
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
+                    u.op.contains("on subgroups of"),
+                    "subgroup {subgroup}: {}",
+                    u.op
+                ),
+                Err(_) => {}
+                Ok(t) => panic!("subgroup {subgroup}: accepted ({} words)", t.words.len()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_wave_reduction_refuses_a_store_or_a_barrier_in_its_region() {
+        for (inner, want) in [
+            (vec!["s_barrier"], "s_barrier under a per-lane branch"),
+            (
+                vec!["s_store_dword s0, s[2:3], 0x0"],
+                "words of a loaded descriptor used as numbers",
+            ),
+        ] {
+            let p = cs_reduction_then_sample(true, &inner);
+            match io::translate_stage(&p, &[], None, 32) {
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
+                    u.op.contains(want),
+                    "{inner:?}: wanted `{want}`, got {}",
+                    u.op
+                ),
+                Err(_) => {}
+                Ok(t) => panic!("{inner:?}: accepted ({} words)", t.words.len()),
+            }
+        }
     }
 
     #[test]

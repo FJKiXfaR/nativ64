@@ -2438,3 +2438,13 @@ fa0e0e38074005ff	v_or_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf f
 1403febe	s_mov_b32 exec_lo, s20
 1502067e	v_mov_b32_e32 v3, s21
 1603febe	s_mov_b32 exec_lo, s22
+# The guarded region with extra instructions inside it, so a longer branch over it (LLVM gfx1013, wave32).
+150088bf	s_cbranch_execz 21
+160088bf	s_cbranch_execz 22
+010040f4000000fa	s_store_dword s0, s[2:3], 0x0
+# The whole-wave reduction on a wave64 console (LLVM gfx1013, wave64).
+6a2496be	s_and_saveexec_b64 s[22:23], vcc
+c12594be	s_or_saveexec_b64 s[20:21], -1
+070001d580005200	v_cndmask_b32_e64 v7, 0, v0, s[20:21]
+1404febe	s_mov_b64 exec, s[20:21]
+1604febe	s_mov_b64 exec, s[22:23]
