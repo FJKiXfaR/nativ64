@@ -900,10 +900,12 @@ fn build<'a>(
     let (zero, fls) = (g.k(0), g.kb(false));
     let code_values = code_data::CodeValues::new(f)?;
     let mut vars = BTreeMap::new();
-    // every (register, kind) a value of the program has
+    // every (register, kind) a value of the program has. A value that came from the
+    // program's own address needs its register too: the instruction still writes it, and a
+    // reader that is not a load reads that register.
     let mut kinds: Vec<(Reg, bool)> = Vec::new();
     for (n, info) in f.vals.iter().enumerate() {
-        if info.reg != Reg::Null && !code_values.has(Src::Val(Val(n as u32))) {
+        if info.reg != Reg::Null {
             kinds.push((info.reg, s.masks.is_mask(Val(n as u32))));
         }
     }
@@ -1034,7 +1036,7 @@ fn build<'a>(
         // on it until the context switch times out): the invocation ends as at its end.
         t.node(&Node::Return)?;
     }
-    let outputs: Vec<(Reg, bool)> = t.vars.keys().copied().collect();
+    let outputs: Vec<(Reg, bool)> = t.probe_registers();
     let tv = t.g.t_void();
     let fnty = t.g.m.global(Op::TypeFunction, None, &[tv]);
     let main = t.g.m.id();
@@ -1114,6 +1116,21 @@ fn build<'a>(
 }
 
 impl Tr<'_> {
+    /// The registers a probe reads back: every register the program has a variable for,
+    /// except the ones that ever hold its own address, whose console value this translation
+    /// does not have and whose number is not the console's number.
+    fn probe_registers(&self) -> Vec<(Reg, bool)> {
+        self.vars
+            .keys()
+            .copied()
+            .filter(|&(reg, _)| {
+                !(0..self.f.vals.len()).any(|n| {
+                    self.f.vals[n].reg == reg && self.code_values.has(Src::Val(Val(n as u32)))
+                })
+            })
+            .collect()
+    }
+
     fn var(&self, reg: Reg, mask: bool) -> R<u32> {
         match self.vars.get(&(reg, mask)) {
             Some(v) => Ok(*v),
@@ -1158,7 +1175,8 @@ impl Tr<'_> {
 
     fn write_outputs(&mut self) -> R<()> {
         let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
-        let keys: Vec<(Reg, bool)> = self.vars.keys().copied().collect();
+        let keys: Vec<(Reg, bool)> = self.probe_registers();
+        let count = keys.len();
         for (k, (reg, mask)) in keys.into_iter().enumerate() {
             let v = self.var(reg, mask)?;
             let x = if mask {
@@ -1168,7 +1186,7 @@ impl Tr<'_> {
             } else {
                 self.g.load(tu, v)
             };
-            let p = self.buf_ptr(self.out_buf, k as u32, self.vars.len());
+            let p = self.buf_ptr(self.out_buf, k as u32, count);
             self.g.store(p, x);
         }
         Ok(())
@@ -1178,11 +1196,21 @@ impl Tr<'_> {
     fn read(&mut self, s: Src) -> R<Opd<Gen>> {
         Ok(match s {
             Src::Val(v) => {
-                if self.code_values.has(s) {
-                    return bad("a symbolic code address escaped its proven use");
+                // An address the emitter keeps as a code offset lives in its own variable, not
+                // in the register: a reader of it reads the offset, which is the value the
+                // program computed. A number that only came from an address is in the
+                // register and reads as the number it is.
+                if self.code_values.kept_as_code(s) {
+                    return Ok(Opd::V(self.code_read(s)?));
                 }
                 let reg = self.f.vals[v.0 as usize].reg;
-                let mask = self.s.masks.is_mask(v);
+                let mut mask = self.s.masks.is_mask(v);
+                // The mask analysis describes the console's register; the value may be held
+                // as the other form here (a number that an address produced, a carry byte).
+                // Read the form this program actually has.
+                if !self.vars.contains_key(&(reg, mask)) {
+                    mask = !mask;
+                }
                 let var = self.var(reg, mask)?;
                 if mask {
                     let t = self.g.t_bool();
@@ -1223,7 +1251,12 @@ impl Tr<'_> {
             let bit = self.mask_bit(&[o]);
             o = Opd::B(self.cooperative_any(bit)?);
         }
-        let mask = self.s.masks.is_mask(val);
+        let mut mask = self.s.masks.is_mask(val);
+        // The value may be held in the other form than the mask analysis names (a number an
+        // address produced, or a register whose bool form was never allocated).
+        if !self.vars.contains_key(&(reg, mask)) {
+            mask = !mask;
+        }
         let var = self.var(reg, mask)?;
         let x = match (o, mask) {
             (Opd::B(b), true) | (Opd::V(b), false) => b,

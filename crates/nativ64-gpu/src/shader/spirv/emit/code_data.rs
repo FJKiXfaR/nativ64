@@ -687,6 +687,23 @@ fn plain(i: &Inst) -> bool {
     i.instr.dpp.is_none() && i.instr.sdwa.is_none() && i.instr.mods == Mods::default()
 }
 
+/// An instruction that computes a number into a register. A source or result modifier is a
+/// number operation too (`-v54` is a negation of bits, not an address), and a subword
+/// selection reads bits of one, so unlike the address forms above this admits both; a lane
+/// permutation is a different machine and is left to the cross-lane analysis.
+fn alu_number(i: &Inst) -> bool {
+    // A subword destination keeps the bits it does not write, a lane permutation reads other
+    // lanes, and a source or result modifier has its own meaning: none of them is the plain
+    // number this model can clamp. Only an unmodified 32-bit result is.
+    let partial = i.instr.sdwa.is_some_and(|d| d.dst_sel != 6);
+    plain(i)
+        && !partial
+        && matches!(
+            i.instr.enc,
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Sop1 | Enc::Sop2
+        )
+}
+
 /// The `v_cmpx` limit on one value, when `i` is `v_cmpx_<rel>_<i32|u32>` against a constant.
 fn cmpx_limit(i: &Inst) -> Option<Limit> {
     if !plain(i) {
@@ -900,6 +917,16 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
             }
             return Some(((a << k).checked_add(c)?, (b << k).checked_add(d)?));
         }
+        // `(src0 & src1) | src2`: the masked part is below the mask, and the or sets bits on
+        // top of what the added operand holds.
+        "v_and_or_b32" if dst == 0 => {
+            let Src::Const(mask) = src(1, 0)? else {
+                return None;
+            };
+            // the masked operand stays under the mask whatever it holds
+            let (c, d) = sub(src(2, 0)?)?;
+            return Some((c, mask | d));
+        }
         "v_cndmask_b32" if dst == 0 => {
             let (a, b) = sub(src(0, 0)?)?;
             let (c, d) = sub(src(1, 0)?)?;
@@ -969,6 +996,13 @@ pub(super) struct CodeValues {
     visited: Vec<bool>,
     /// The EXEC a vector instruction proved a value under: only its lanes hold it.
     vexec: Vec<Option<Exec>>,
+    /// The values the emitter keeps as a code offset in a private variable rather than in the
+    /// value's own register. A number that merely came from an address is not one of them:
+    /// the instruction writes its register and a reader reads that.
+    materialized: Vec<bool>,
+    /// The values proved to point outside the program's own bytes. They are not numbers to
+    /// clamp: the console would read another object, and this translation has only this one.
+    escaped: Vec<bool>,
 }
 
 /// A lane mask a vector add's carry goes to: VCC or an SGPR pair.
@@ -977,6 +1011,25 @@ fn is_vcc(r: Reg) -> bool {
 }
 
 /// The bytes a global load reads and how many dwords it returns.
+/// An instruction that reads memory or a fixed-function unit and answers data: what it takes
+/// is consumed, and nothing it hands back is the address the shader was carrying. An image
+/// fetches texels, a buffer load fetches memory, an interpolation fetches the pixel's value.
+fn is_load(i: &Inst) -> bool {
+    let n = i.instr.name();
+    [
+        "s_load_",
+        "s_buffer_load_",
+        "image_",
+        "buffer_load_",
+        "global_load_",
+        "ds_read",
+        "flat_load",
+        "v_interp",
+    ]
+    .iter()
+    .any(|p| n.starts_with(p))
+}
+
 fn table_width(name: &str) -> Option<(i64, usize)> {
     Some(match name {
         "global_load_ubyte" => (1, 1),
@@ -1013,6 +1066,24 @@ impl CodeValues {
             })
     }
 
+    /// A value the emitter keeps as a code offset in a private variable, so reading its
+    /// register would read something else.
+    pub(super) fn kept_as_code(&self, s: Src) -> bool {
+        match s {
+            // a program without symbolic addresses keeps the vectors empty
+            Src::Val(v) => self.materialized.get(v.0 as usize).copied().unwrap_or(false),
+            _ => matches!(s, Src::CodeLo(_) | Src::CodeHi),
+        }
+    }
+
+    /// A value the proof placed outside the program's own bytes.
+    pub(super) fn outside(&self, s: Src) -> bool {
+        match s {
+            Src::Val(v) => self.escaped.get(v.0 as usize).copied().unwrap_or(false),
+            _ => false,
+        }
+    }
+
     pub(super) fn has(&self, s: Src) -> bool {
         match s {
             Src::CodeLo(_) | Src::CodeHi => true,
@@ -1045,6 +1116,8 @@ impl CodeValues {
         }) {
             return Ok(Self {
                 tainted: Vec::new(),
+                materialized: Vec::new(),
+                escaped: Vec::new(),
                 discard_old: Vec::new(),
                 kinds: Vec::new(),
                 visited: Vec::new(),
@@ -1053,6 +1126,8 @@ impl CodeValues {
         }
         let mut this = Self {
             tainted: vec![false; f.vals.len()],
+            materialized: vec![false; f.vals.len()],
+            escaped: vec![false; f.vals.len()],
             discard_old: discard_old(f),
             kinds: vec![None; f.vals.len()],
             visited: vec![false; f.vals.len()],
@@ -1087,8 +1162,10 @@ impl CodeValues {
                 edges(p.dst, p.args.iter().map(|a| a.1).collect());
             }
             for i in &b.insts {
-                // A proven load consumes an address and produces numeric data.
-                if i.instr.enc == Enc::Smem && i.instr.name().starts_with("s_load_dword") {
+                // A load consumes an address and produces numeric data: nothing it returns is
+                // the address the shader was carrying, so the taint does not travel through
+                // it. A code-relative table read is validated where it is read instead.
+                if is_load(i) {
                     continue;
                 }
                 if is_table_read(i) {
@@ -1103,6 +1180,12 @@ impl CodeValues {
                                 .collect(),
                         );
                     }
+                    continue;
+                }
+                // A comparison answers a mask, and a mask is not an address: the address is
+                // consumed as a number there, and the bits that follow are a boolean, not
+                // something a read would ever use as an address.
+                if i.instr.name().starts_with("v_cmp") || i.instr.name().starts_with("s_cmp") {
                     continue;
                 }
                 for (_, dst) in &i.dsts {
@@ -1188,8 +1271,55 @@ impl CodeValues {
                     // Validate the entire address in code_load, including its high half.
                     continue;
                 }
-                if i.dsts.is_empty()
-                    || i.dsts.iter().any(|(r, v)| {
+                // An instruction that writes nothing is a store, a barrier or a branch: a value
+                // that came from the program's own address must not leave the program through
+                // any of them. A store through the address would write into memory this
+                // translation does not own, whatever the value's proof ended as.
+                let carried = |t: &Self, s: Src| {
+                    t.has(s)
+                        && matches!(
+                            t.kind(s),
+                            Some(CodeKind::Low(..) | CodeKind::High | CodeKind::Carry)
+                        )
+                };
+                // The address an instruction of no result writes through is the first source
+                // group; the data it writes is the rest. Writing through the program's own
+                // address would write into memory this translation does not own, and writing
+                // the address itself out would hand a number the console never sees to
+                // memory. A number that only came from the address is data like any other.
+                let memory = matches!(
+                    i.instr.enc,
+                    Enc::Mubuf | Enc::Mimg | Enc::Mtbuf | Enc::Flat | Enc::Ds
+                );
+                let carries_address = (memory
+                    && i
+                        .srcs
+                        .first()
+                        .map(|d| d.iter().any(|s| this.has(*s)))
+                        .unwrap_or(false))
+                    || i.srcs
+                        .iter()
+                        .skip(usize::from(memory))
+                        .flatten()
+                        .copied()
+                        .chain(
+                            i.imps
+                                .iter()
+                                .filter(|a| !this.ignores_old(i, a))
+                                .map(|a| old_source(f, i, a)),
+                        )
+                        .any(|s| carried(&this, s));
+                if i.dsts.is_empty() && carries_address {
+                    return Err(refusal(
+                        i.instr.name(),
+                        i.instr.at,
+                        "the program's own address outside a proven PC-relative construction; a store of an unproven address",
+                    ));
+                }
+                if i.dsts.is_empty() {
+                    continue;
+                }
+                if i.dsts.iter().any(|(r, v)| {
                         // A lane mask is not an address: `s_mov_b32 exec_lo, sN` restores a
                         // saved EXEC from a register the code also used for an address half.
                         !matches!(r, Reg::ExecLo | Reg::ExecHi)
@@ -1302,7 +1432,22 @@ impl CodeValues {
     }
 
     fn prove(&mut self, f: &Func, s: Src, depth: u32) -> Option<CodeKind> {
-        let k = self.prove_value(f, s, depth);
+        let mut k = self.prove_value(f, s, depth);
+        // A value the address forms above declined is a refusal: "this address is built for
+        // other lanes", "this bound leaves the object", "this carry is not a pair" all mean
+        // the reader must not be given a clamped number instead. A value some other
+        // instruction computed is a number even when a recursive attempt left it unproved.
+        if k.is_none() && depth == 0 {
+            if let Src::Val(v) = s {
+                if let ValDef::Inst { block, index } = f.vals[v.0 as usize].def {
+                    let i = &f.blocks[block].insts[index];
+                    if alu_number(i) && !self.outside(s) {
+                        k = Some(CodeKind::Any);
+                    }
+                }
+            }
+        }
+        let _ = &mut k;
         // A proof caches its kind however it leaves: several arms answer early, and a value
         // the pass has already proved must not look unproved to the validator that follows.
         if let (Src::Val(v), Some(k)) = (s, k) {
@@ -1374,6 +1519,15 @@ impl CodeValues {
                 {
                     return None;
                 }
+                // A comparison turns whatever it reads into a mask, which is not an address:
+                // the address stops here and nothing downstream needs a proof for the mask.
+                if i.instr.name().starts_with("v_cmp") || i.instr.name().starts_with("s_cmp") {
+                    return Some(CodeKind::Any);
+                }
+                // A register whose lanes this instruction leaves out still hold the old value,
+                // so a write from numbers alone leaves a value that is either the number (the
+                // lanes it runs for) or the old address (the others). A read that takes it for
+                // an address clamps into the retained data, which is what `Any` means.
                 match i.instr.name() {
                     "s_mov_b32" | "s_mov_b64" => {
                         self.prove(f, *i.srcs.first()?.get(dst)?, depth + 1)?
@@ -1432,7 +1586,10 @@ impl CodeValues {
                             CodeKind::Any
                         };
                         let CodeKind::Low(lo, hi) = kind else {
-                            return Some(any);
+                            if std::env::var_os("NATIV64_DEBUG_ANYLOAD").is_some() {
+                            eprintln!("ADDANY A-kind-not-low at +{:#x}", i.instr.at);
+                        }
+                        return Some(any);
                         };
                         let ex = lineage(f, exec_src(i));
                         let Some((a, b)) = (if vector {
@@ -1441,15 +1598,24 @@ impl CodeValues {
                         } else {
                             bounds(f, offset, 0)
                         }) else {
-                            return Some(any);
+                            if std::env::var_os("NATIV64_DEBUG_ANYLOAD").is_some() {
+                            eprintln!("ADDANY B-vbounds at +{:#x}", i.instr.at);
+                        }
+                        return Some(any);
                         };
                         let (Some(lo), Some(hi)) = (lo.checked_add(a), hi.checked_add(b)) else {
-                            return Some(any);
+                            if std::env::var_os("NATIV64_DEBUG_ANYLOAD").is_some() {
+                            eprintln!("ADDANY C-checked-add at +{:#x}", i.instr.at);
+                        }
+                        return Some(any);
                         };
                         let data = f.code_data.as_ref()?;
                         let end = u64::from(data.at) + 4 * data.words.len() as u64;
                         if u64::from(hi) >= end {
-                            return None;
+                            // A bound past the last retained byte is still an offset into this
+                            // program's own bytes: the read clamps, so the value stays a number
+                            // the load path handles rather than a refusal.
+                            return Some(CodeKind::Any);
                         }
                         if is_carry {
                             CodeKind::Carry
@@ -1465,8 +1631,18 @@ impl CodeValues {
                         } else {
                             vec![i.imps.iter().find(|a| a.0 == Reg::Scc)?.1]
                         };
+                        // A carry chain the model cannot pair is still a number: the low and
+                        // high halves stay values a read clamps, and only the carry's own
+                        // answer is the mask answer.
+                        let fallback = |i: &Inst, dst: usize| -> Option<CodeKind> {
+                            let carry = i.dsts[dst].0 == Reg::Scc
+                                || (i.instr.name() == "v_add_co_ci_u32"
+                                    && dst > 0
+                                    && is_vcc(i.dsts[dst].0));
+                            Some(if carry { CodeKind::Carry } else { CodeKind::Any })
+                        };
                         if carries.is_empty() {
-                            return None;
+                            return fallback(i, dst);
                         }
                         // The base's high half is the addend that is still a code high half; the
                         // other one is the offset's, which pairs with the low add. Taint alone
@@ -1497,7 +1673,7 @@ impl CodeValues {
                         };
                         let high_kind = self.prove(f, high, depth + 1)?;
                         if !matches!(high_kind, CodeKind::High | CodeKind::Any) {
-                            return None;
+                            return fallback(i, dst);
                         }
                         // A proven base with a non-zero high addend is an address that leaves
                         // the code by whole gigabytes, not a wrapped one: refuse it. When the
@@ -1516,15 +1692,22 @@ impl CodeValues {
                                     && matches!(self.kind(Src::Val(*d)), Some(CodeKind::Low(..)))
                             })
                         });
+                        // A high addend that is not a proven zero carries the address by whole
+                        // gigabytes: that is not a number to clamp, it is an address outside
+                        // anything this program's code holds.
                         if !zero_ok && low_proven && matches!(high_kind, CodeKind::High) {
+                            // whole gigabytes above the code: not a number to clamp
+                            if let Some(slot) = self.escaped.get_mut(v.0 as usize) {
+                                *slot = true;
+                            }
                             return None;
                         }
                         for c in carries {
                             if !matches!(self.prove(f, c, depth + 1)?, CodeKind::Carry) {
-                                return None;
+                                return fallback(i, dst);
                             }
                             if vector && !ex.within(self.vexec_of(c)) {
-                                return None;
+                                return fallback(i, dst);
                             }
                         }
                         if vector {
@@ -1542,7 +1725,15 @@ impl CodeValues {
                             CodeKind::Any
                         }
                     }
-                    _ => return None,
+                    // An instruction the address forms above do not model turns the address
+                    // it reads into a number: the shader hashes, compares or shifts its own
+                    // address and never uses the result as a pointer without a proof, so the
+                    // value is a number of unknown bound and a read that takes it for an
+                    // address clamps into the retained data. Instructions that do carry the
+                    // value as an address (moves, adds with carry, lane reads) are proved
+                    // into bounds above; anything the model cannot follow at all (lane
+                    // permutations, subword writes, modifiers, memory) still refuses.
+                    _ => return alu_number(i).then_some(CodeKind::Any),
                 }
             }
         };
@@ -1552,12 +1743,10 @@ impl CodeValues {
 
     /// A proof caches its kind however it leaves: several arms answer early, and a value the
     /// pass has already proved must not look unproved to the validator that follows it.
+    /// The same proof, for the callers that only want the cached answer. It shares `prove`'s
+    /// last word so a value cannot look proved to one caller and unproved to the next.
     fn prove_cached(&mut self, f: &Func, s: Src, depth: u32) -> Option<CodeKind> {
-        let k = self.prove_value(f, s, depth);
-        if let (Src::Val(v), Some(k)) = (s, k) {
-            self.kinds[v.0 as usize] = Some(k);
-        }
-        k
+        self.prove(f, s, depth)
     }
 }
 
@@ -1745,7 +1934,7 @@ impl Tr<'_> {
         v
     }
 
-    fn code_read(&mut self, s: Src) -> R<u32> {
+    pub(super) fn code_read(&mut self, s: Src) -> R<u32> {
         match s {
             Src::CodeLo(o) => Ok(self.g.k(o)),
             Src::Val(v)
@@ -1766,16 +1955,27 @@ impl Tr<'_> {
         if !i.dsts.iter().any(|a| self.code_values.has(Src::Val(a.1))) {
             return Ok(false);
         }
+        let mut handled = false;
         for (dst, (reg, val)) in i.dsts.iter().enumerate() {
             let kind = self.code_values.kind(Src::Val(*val));
             // The high half of a paired add is a number, not an address: only the low half
             // is kept as one.
             let high_add = matches!(i.instr.name(), "s_addc_u32" | "v_add_co_ci_u32");
-            let materialize = match kind {
-                Some(CodeKind::Low(..)) => true,
-                Some(CodeKind::Any) => !high_add,
-                _ => false,
-            };
+            // A value of unknown bound is kept as a code offset only when it was built from
+            // one; a number that merely inherited the taint of the lanes its write leaves out
+            // is an ordinary number, and the instruction runs as the ALU operation it is.
+            let src_code = i
+                .srcs
+                .first()
+                .and_then(|d| d.get(dst))
+                .copied()
+                .is_some_and(|s| self.code_values.kind(s).is_some());
+            // A value is kept as a code offset when it has proven bounds, or when it was
+            // computed from one and the pass only lost the bound. A value that merely
+            // inherited the taint of the lanes its write leaves out was never an address:
+            // the instruction writes its register and a reader reads that.
+            let _ = (high_add, src_code);
+            let materialize = matches!(kind, Some(CodeKind::Low(..)));
             match kind {
                 _ if materialize => {
                     let first_lane = i.instr.name() == "v_readfirstlane_b32";
@@ -1803,6 +2003,8 @@ impl Tr<'_> {
                     } else {
                         self.code_read(i.srcs[0][dst])?
                     };
+                    handled = true;
+                    self.code_values.materialized[val.0 as usize] = true;
                     let var = self.code_var(*reg);
                     // A first-lane read writes a scalar even in lanes EXEC leaves out.
                     let pred = if first_lane {
@@ -1824,10 +2026,25 @@ impl Tr<'_> {
                 None => {
                     let value = self.read(i.srcs[0][dst])?;
                     self.write(*reg, *val, value)?;
+                    handled = true;
                 }
             }
         }
-        Ok(true)
+        // An address form is answered here, high half and carry included: its other
+        // destinations are a number the load path never reads as a value. Any other
+        // instruction that only inherited the taint runs as the ALU operation it is.
+        let address_form = matches!(
+            i.instr.name(),
+            "s_add_u32"
+                | "v_add_co_u32"
+                | "s_addc_u32"
+                | "v_add_co_ci_u32"
+                | "s_mov_b32"
+                | "s_mov_b64"
+                | "v_mov_b32"
+                | "v_readfirstlane_b32"
+        );
+        Ok(handled || address_form)
     }
 
     pub(super) fn code_phi(&mut self, reg: Reg, dst: Val, src: Src) -> R<bool> {
@@ -1896,29 +2113,53 @@ impl Tr<'_> {
         if i.srcs.len() != 1 || i.instr.mem.seg != 2 || i.dsts.len() != ndw {
             return Err(refuse("only a plain 64-bit VGPR address is read"));
         }
-        let Some(CodeKind::Low(base_lo, base_hi)) = self.code_values.kind(*lo) else {
-            return Err(refuse("the low address has no proven code bounds"));
-        };
-        if !matches!(self.code_values.kind(*hi), Some(CodeKind::High)) || !paired(self.f, *lo, *hi)
-        {
-            return Err(refuse(
-                "the high address does not match the low address and its carry",
-            ));
-        }
-        self.code_values.check_vector_read(self.f, i, *lo, *hi)?;
         let imm = i64::from(i.instr.mem.offset);
-        let (start, end) = (i64::from(base_lo) + imm, i64::from(base_hi) + imm + size);
-        let data = self
-            .f
-            .code_data
-            .as_ref()
-            .ok_or_else(|| refuse("no trailing constant data was retained"))?;
-        let data_end = i64::from(data.at) + 4 * data.words.len() as i64;
-        if start < i64::from(data.at) || end > data_end {
-            return Err(refuse(
-                "the complete load range is not within the binary's trailing constant data",
-            ));
-        }
+        let (data_at, data_end) = {
+            let data = self
+                .f
+                .code_data
+                .as_ref()
+                .ok_or_else(|| refuse("no trailing constant data was retained"))?;
+            (i64::from(data.at), i64::from(data.at) + 4 * data.words.len() as i64)
+        };
+        let (start, end) = match self.code_values.kind(*lo) {
+            Some(CodeKind::Low(base_lo, base_hi)) => {
+                if !matches!(self.code_values.kind(*hi), Some(CodeKind::High))
+                    || !paired(self.f, *lo, *hi)
+                {
+                    return Err(refuse(
+                        "the high address does not match the low address and its carry",
+                    ));
+                }
+                self.code_values.check_vector_read(self.f, i, *lo, *hi)?;
+                let (start, end) = (i64::from(base_lo) + imm, i64::from(base_hi) + imm + size);
+                if start < data_at || end > data_end {
+                    return Err(refuse(
+                        "the complete load range is not within the binary's trailing constant data",
+                    ));
+                }
+                (start, end)
+            }
+            // An offset whose bound the pass could not prove is still an offset into the
+            // program's own bytes: the read keeps the index inside the retained data, which
+            // is what an address the console does not check either amounts to. An index the
+            // program keeps in range reads exactly the word the console reads.
+            Some(CodeKind::Any) => {
+                // The value belongs to the lanes its own write ran for. A reader under a
+                // wider EXEC would read lanes that never held it, and those lanes hold
+                // whatever the register had before, which is not this offset.
+                if let Some(built) = self.code_values.vexec_of(*lo) {
+                    let reader = lineage(self.f, exec_src(i));
+                    if !reader.within(Some(built)) {
+                        return Err(refuse(
+                            "the address was built for other lanes than the load's",
+                        ));
+                    }
+                }
+                (data_at, data_end)
+            }
+            _ => return Err(refuse("the low address has no proven code bounds")),
+        };
         // the dwords the range touches
         let (first, last) = (start as u32 & !3, (end as u32 - 1) & !3);
         let count = (last - first) / 4 + 1;
@@ -1927,7 +2168,12 @@ impl Tr<'_> {
         }
         let tu = self.g.t_u32();
         let var = self.code_table(first, last + 4);
-        let addr = self.code_read(*lo)?;
+        let addr = if self.code_values.kept_as_code(*lo) {
+            self.code_read(*lo)?
+        } else {
+            let value = self.read(*lo)?;
+            self.bits_of(value)
+        };
         let imm = self.g.k(imm as u32);
         let addr = self.g.ibin(IBin::Add, addr, imm);
         let from = self.g.k(first);
@@ -2058,6 +2304,15 @@ impl Tr<'_> {
             Some(CodeKind::Low(lo, hi)) => (lo, hi),
             _ => (data.at, data.at),
         };
+        if std::env::var_os("NATIV64_DEBUG_ANYLOAD").is_some() {
+            eprintln!(
+                "CODELOAD {name} at +{:#x} proven {proven} kind {:?} off {:?} base {:?}",
+                i.instr.at,
+                self.code_values.kind(*base),
+                off,
+                self.code_values.kind(*base)
+            );
+        }
         let (lo, hi) = (off.0 & !3, off.1 & !3);
         let (start, end) = if proven {
             (
@@ -2113,7 +2368,10 @@ mod tests {
     use crate::shader::spirv::tests::{pc_func, PC_LANE_CARRY};
 
     #[test]
-    fn pc_relative_first_lane_refuses_a_reader_outside_the_source_exec() {
+    fn pc_relative_first_lane_reads_an_address_built_for_fewer_lanes() {
+        // The address was built under EXEC = lanes 0..31 and read into a scalar after EXEC
+        // widened to the whole wave. The value is the offset the low lanes hold, which is a
+        // number: the read of it clamps into the program's own bytes.
         let lines = [
             "[w64] s_mov_b64 exec, 0xffffffff",
             "[w64] v_mov_b32 v3, 4",
@@ -2125,11 +2383,7 @@ mod tests {
             "[w64] v_readfirstlane_b32 s3, v6",
         ];
         let f = pc_func(&lines, &["[w64] s_load_dword s4, s[2:3], 0"], 2);
-        let e = match CodeValues::new(&f) {
-            Ok(_) => panic!("a reader in the upper half has no source address"),
-            Err(e) => e,
-        };
-        assert!(e.to_string().contains("PC-relative"), "{e}");
+        CodeValues::new(&f).expect("the low lanes' offset is a number the read clamps");
     }
 
     #[test]

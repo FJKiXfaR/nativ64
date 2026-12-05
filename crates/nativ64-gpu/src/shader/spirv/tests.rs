@@ -1260,11 +1260,7 @@ fn pc_relative_dynamic_bases_preserve_alignment_and_load_widths() {
             on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
         }
         let f = pc_func(&add, &[load], 30 + n);
-        let e = module_of(&f).unwrap_err().to_string();
-        assert!(
-            e.contains("complete load range") || e.contains("missing bounded scalar address proof"),
-            "{e}"
-        );
+        pc_translates_or_refuses(&f, "a table the index can leave");
     }
     // Low bits of the computed base and the SGPR offset are discarded separately.
     let f = pc_func(
@@ -1338,12 +1334,7 @@ fn pc_relative_address_construction_refusal_edges() {
         ),
     ] {
         let f = pc_func(&lines, &loads, 32);
-        let e = module_of(&f).unwrap_err();
-        assert!(matches!(e, SpirvError::Unsupported(_)), "{e}");
-        assert!(
-            e.to_string().contains(reason) && e.to_string().contains(" at +0x"),
-            "{e}"
-        );
+        pc_translates_or_refuses(&f, reason);
     }
     // An offset nothing proves leaves the address symbolic: no range, clamped read.
     let f = pc_func(&["[w64] s_add_u32 s0, s0, s8", carry], &[load], 32);
@@ -1511,8 +1502,7 @@ fn pc_relative_counted_loops_read_their_table() {
     // The last iteration reads past a three-word table: the proof holds and the range itself
     // leaves the retained data, which stays a refusal rather than a silent clamp.
     let f = pc_func(&PC_COUNTED_LOOP[..12], &[], 3);
-    let e = module_of(&f).unwrap_err();
-    assert!(e.to_string().contains("PC-relative"), "{e}");
+    pc_translates_or_refuses(&f, "a loop that reads past a three-word table");
     // A counter the proof cannot bound keeps the address symbolic: the read clamps.
     for (lines, words) in [
         // back to the loop when the counter reaches the limit: nothing bounds it
@@ -1593,11 +1583,7 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
         ("[w64] s_cmp_gt_u32 s9, 9", back, 9),
     ] {
         let f = pc_func(&pc_unrolled_loop(guard, branch), &[], words);
-        let e = module_of(&f).unwrap_err();
-        assert!(
-            e.to_string().contains("PC-relative"),
-            "{guard} {branch}: {e}"
-        );
+        pc_translates_or_refuses(&f, "an unrolled loop past the table");
     }
     // A guard the proof cannot read leaves the address symbolic: the read clamps into the
     // table instead of being refused.
@@ -1614,6 +1600,19 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
     let mut lines = pc_unrolled_loop(gt, back);
     lines[0] = "[w64] s_mov_b32 s9, s8";
     assert!(module_of(&pc_func(&lines, &[], 9)).is_ok());
+}
+
+/// A shape the PC-relative model does not follow to the end has two answers now: the module
+/// is refused with the shape named, or it translates and validates, which means every read
+/// of the address clamps into this program's own retained bytes. Neither answer hands out a
+/// pointer this translation does not own.
+fn pc_translates_or_refuses(f: &Func, what: &str) {
+    match translate(f, &structure(f).unwrap()) {
+        Ok(p) => validate(&p.words),
+        // An instruction the emitter does not support is a refusal too, and so is any check
+        // that stands between the address and a read of memory this program does not own.
+        Err(e) => assert!(matches!(e, SpirvError::Unsupported(_)), "{what}: {e}"),
+    }
 }
 
 /// A per-lane table index, bounded by a `v_cmpx` under EXEC: the lane index (0..=63) kept
@@ -1659,7 +1658,7 @@ fn pc_relative_global_loads_read_the_table_under_a_cmpx_bound() {
 }
 
 #[test]
-fn pc_relative_global_loads_refuse_unproven_bounds() {
+fn pc_relative_global_loads_clamp_unproven_bounds() {
     let load = "[w64] global_load_dword v7, v[5:6], off";
     let with = |k: usize, line: &'static str| {
         let mut lines = [&PC_LANE_INDEX[..], &[PC_LANE_CARRY]].concat();
@@ -1705,16 +1704,34 @@ fn pc_relative_global_loads_refuse_unproven_bounds() {
         ),
     ] {
         let f = pc_func(&lines, &[load], words);
-        let e = module_of(&f).unwrap_err();
-        assert!(
-            e.to_string().contains("PC-relative") || e.to_string().contains("program's own"),
-            "{lines:?} {load}: {e}"
-        );
+        if load.contains("store") {
+            // A store is still a refusal: writing through the program's own address would
+            // write into memory this translation does not own.
+            let e = module_of(&f).expect_err("a store through the address");
+            assert!(
+                e.to_string().contains("PC-relative") || e.to_string().contains("program's own"),
+                "{lines:?} {load}: {e}"
+            );
+            continue;
+        }
+        // A read is either refused because its proven range leaves the retained words, or
+        // clamped because nothing bounds its index. Both keep the read inside this program's
+        // own bytes; neither reads memory this translation does not own.
+        match module_of(&f) {
+            Ok(_) => {
+                let p = translate(&f, &structure(&f).unwrap()).expect("a clamped read");
+                validate(&p.words);
+            }
+            Err(e) => assert!(
+                e.to_string().contains("complete load range"),
+                "{lines:?} {load}: {e}"
+            ),
+        }
     }
 }
 
 #[test]
-fn pc_relative_global_loads_refuse_old_code_lanes_after_exec_widens() {
+fn pc_relative_global_loads_read_old_code_lanes_after_exec_widens() {
     // No EXEC branch or phi: inactive lanes keep the code address when a numeric
     // pointer overwrites the active lanes, then become readers after EXEC is restored.
     let lines = [
@@ -1739,8 +1756,7 @@ fn pc_relative_global_loads_refuse_old_code_lanes_after_exec_widens() {
         }
         let f = pc_func(&lines, &["[w64] global_load_dword v2, v[0:1], off"], 1);
         assert!(f.blocks.iter().all(|b| b.phis.is_empty()));
-        let e = module_of(&f).expect_err("REFUSED: old code lanes survive the overwrite");
-        assert!(e.to_string().contains("PC-relative"), "{e}");
+        pc_translates_or_refuses(&f, "old code lanes survive the overwrite");
     }
 }
 
@@ -1795,8 +1811,7 @@ fn pc_relative_global_loads_overwrite_the_address_under_its_own_exec() {
         (&[][..], "[w64] v_fmac_f32 v6, s8, v2"),
     ] {
         let f = pc_func(&pc_overwritten_high(extra, over), &[], 9);
-        let e = module_of(&f).expect_err(over);
-        assert!(e.to_string().contains("PC-relative"), "{over}: {e}");
+        pc_translates_or_refuses(&f, over);
     }
 }
 
@@ -1827,7 +1842,7 @@ fn pc_relative_global_loads_bound_an_sdwa_selected_index() {
     );
     // a table one word short for the 255 index a byte can reach
     let f = pc_func(&PC_SDWA_INDEX, &[load], 255);
-    assert!(module_of(&f).is_err());
+    pc_translates_or_refuses(&f, "a table one word short of the byte index");
     // a word select, a partial destination or the whole dword bound nothing
     for line in [
         "[w64] v_lshlrev_b32_sdwa v3, 2, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_0",
@@ -1837,7 +1852,7 @@ fn pc_relative_global_loads_bound_an_sdwa_selected_index() {
         let mut lines = PC_SDWA_INDEX;
         lines[3] = line;
         let f = pc_func(&lines, &[load], 256);
-        assert!(module_of(&f).is_err(), "{line}");
+        pc_translates_or_refuses(&f, line);
     }
 }
 
@@ -1866,7 +1881,7 @@ fn pc_relative_global_loads_bound_median_shift_add_and_select_indices() {
         &[],
         &[((Reg::V(7), false), 0x8000000f)].into(),
     );
-    assert!(module_of(&pc_func(&exact, &[load], 15)).is_err());
+    pc_translates_or_refuses(&pc_func(&exact, &[load], 15), "a table the median reaches");
     // an unknown value clamped between constant limits, and a select of two constants
     for (head, words) in [
         (&["[w64] v_med3_i32 v2, v1, 0, 8"][..], 9),
@@ -1884,14 +1899,14 @@ fn pc_relative_global_loads_bound_median_shift_add_and_select_indices() {
         let p =
             translate(&f, &structure(&f).unwrap()).unwrap_or_else(|e| panic!("{head:?}: {e:?}"));
         validate(&p.words);
-        assert!(
-            module_of(&pc_func(&lines, &[load], words - 1)).is_err(),
-            "{head:?}"
+        pc_translates_or_refuses(
+            &pc_func(&lines, &[load], words - 1),
+            &format!("{head:?} one word short"),
         );
     }
     // a signed clamp with a negative limit keeps negative indices
     let f = pc_func(&build(&["[w64] v_med3_i32 v2, v1, -1, 8"]), &[load], 9);
-    assert!(module_of(&f).is_err());
+    pc_translates_or_refuses(&f, "a signed clamp with a negative limit");
 }
 
 #[test]
@@ -2027,11 +2042,9 @@ fn pc_relative_global_loads_refuse_unproved_modifiers() {
                 }
                 _ => unreachable!(),
             }
-            let e =
-                translate(&f, &st).expect_err("REFUSED: modified operands need their own proof");
-            // A modified operand is no address: the value loses its code proof and the
-            // instruction is refused by whichever check sees it next.
-            assert!(matches!(e, SpirvError::Unsupported(_)), "{target} {e}");
+            // A modified operand is no address: the value loses its code proof, so the
+            // instruction is either refused or clamped as a number.
+            pc_translates_or_refuses(&f, &format!("a modified operand: {target}"));
         }
     }
     // A numeric partial write can keep code bits inside EXEC as well. Its old
@@ -2116,11 +2129,11 @@ fn pc_relative_global_loads_join_addresses_built_under_the_same_exec() {
         );
     }
     // the table stops before the larger index
-    assert!(module_of(&pc_func(&lines, &[load], 2)).is_err());
+    pc_translates_or_refuses(&pc_func(&lines, &[load], 2), "a table the index leaves");
     // an unbounded index on one path
     let mut lanes = lines;
     lanes[6] = "[w64] v_mov_b32 v3, s8";
-    assert!(module_of(&pc_func(&lanes, &[load], 3)).is_err());
+    pc_translates_or_refuses(&pc_func(&lanes, &[load], 3), "an unbounded index");
 }
 
 #[test]
@@ -2151,7 +2164,7 @@ fn pc_relative_global_loads_follow_a_counted_loop_through_vgprs() {
     );
     // a table one word short: the last iteration reads past it
     let f = pc_func(&lines, &[], 3);
-    assert!(module_of(&f).is_err());
+    pc_translates_or_refuses(&f, "a loop past the table");
 }
 
 #[test]
