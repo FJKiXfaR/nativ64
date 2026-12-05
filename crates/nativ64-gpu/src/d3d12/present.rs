@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use crate::d3d12::command::Rect;
@@ -31,6 +31,9 @@ struct State {
     logged_foreign: bool,
     last_lists: u64,
     last_commands: u64,
+    /// Microseconds between presents (`NATIV64_FRAME_TIMES`), for the percentiles.
+    times: Vec<u32>,
+    last_present: Option<Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -41,6 +44,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     logged_foreign: false,
     last_lists: 0,
     last_commands: 0,
+    times: Vec::new(),
+    last_present: None,
 });
 
 fn state() -> MutexGuard<'static, State> {
@@ -130,10 +135,17 @@ pub(crate) unsafe fn present_x(
     let token = plane.cast::<u64>().read_unaligned();
     st.frames += 1;
     nativ64::gameinput::set_presented_frame(st.frames);
+    let now = Instant::now();
+    if frame_times() {
+        if let Some(last) = st.last_present.replace(now) {
+            let us = now.duration_since(last).as_micros().min(1_000_000) as u32;
+            st.times.push(us);
+        }
+    }
     if st.ring.len() == RING {
         st.ring.pop_front();
     }
-    st.ring.push_back((token, Instant::now()));
+    st.ring.push_back((token, now));
     // Planes that are empty, null or not ours are skipped: the others are still presented.
     let shown = shown_planes(plane_count, planes);
     let Some(&(res, _)) = shown.first() else {
@@ -159,8 +171,45 @@ pub(crate) unsafe fn present_x(
             st.last_lists = lists;
             st.last_commands = commands;
         }
+        if frame_times() && st.frames.is_power_of_two() {
+            report_times(st.frames, &st.times);
+        }
     }
     S_OK
+}
+
+/// Whether `NATIV64_FRAME_TIMES` asks for the frame-time percentiles.
+fn frame_times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_FRAME_TIMES").is_some())
+}
+
+/// Prints the percentiles of the present intervals so far: `p99` is the boundary of the slowest
+/// 1% of frames.
+fn report_times(frames: u64, times: &[u32]) {
+    if times.is_empty() {
+        return;
+    }
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    let at = |p: f64| {
+        let i = (((sorted.len() - 1) as f64) * p).round() as usize;
+        sorted[i] as f64 / 1000.0
+    };
+    let over = |ms: u32| {
+        let n = sorted.iter().filter(|&&us| us > ms * 1000).count();
+        100.0 * n as f64 / sorted.len() as f64
+    };
+    eprintln!(
+        "nativ64: frame times over {frames} frames: p50 {:.2} ms, p90 {:.2}, p99 {:.2}, max {:.2}, \
+         over 16 ms {:.1}%, over 33 ms {:.1}%",
+        at(0.5),
+        at(0.9),
+        at(0.99),
+        at(1.0),
+        over(16),
+        over(33)
+    );
 }
 
 #[cfg(test)]
