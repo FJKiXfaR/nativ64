@@ -3504,8 +3504,8 @@ value the title reads from memory.
 
 Two answers are possible and they differ in what a wrong value costs.
 
-- Refuse (today). The pipeline is never replayed; the pass it belongs to draws nothing. Safe,
-  and it is why the front end renders its background with an empty UI layer.
+- Refuse (what the merge left). The pipeline is never replayed; the pass it belongs to draws
+  nothing. Safe, and it is why the front end renders its background with an empty UI layer.
 - Clamp (this design). A base proved as `Low(o, o)` plus an unbounded offset is a *number*
   the program computed from its own address: `o + offset`. A read that takes it for an address
   clamps the index into the program's own retained bytes, so the load can only return words
@@ -3524,6 +3524,22 @@ translation can build it too: the 88 stay inside the offline precompile rather t
 2 s stalls on device at first use (the same run logged `slow pipeline 52692: 2140 ms`). That
 is the whole reason to keep the offset symbolic instead of materialising the address.
 
-Tests: the corpus's own 28 PC-relative serials, the synthetic suite, and the live title's
-131 refusals are the measurement; a translated program still has to validate with `spirv-val`
-and the stage's own entry point has to link.
+The clamped answer is what the tree now builds. Three things had to hold together, and each
+was a bug on its own:
+
+- the answer is returned as the value of the arm, not early, so the caller's memo of it is
+  written; an early `Some(Any)` returned a kind the sweep never stored, and the sweep then saw
+  an unproved destination and refused the program anyway,
+- `code_load`'s scalar offset falls back to the same clamp when nothing bounds it,
+- the numeric read is one flag on the emitter, set for the instruction whose destination is
+  `Any` and cleared at the next `code_address`.
+
+Measured after the change: the corpus's 28 PC-relative serials go from 13 built to 24 built
+and 0 crashes, `51102` builds in 1918 ms, `cargo test -p nativ64-gpu --lib` passes 1320, and
+the title's own log drops from 178 `is not replayed` lines to 59 with no `slow pipeline` at
+all. The front end's account picker now draws its text. The 59 that remain are a different
+question (see the wave64 section): 19 of them are two halves of a wave that cannot exchange,
+and the fallback for those is the split form, which is still unimplemented.
+
+A translated program still has to validate with `spirv-val` and the stage's own entry point
+has to link; the corpus check is `nativ64-precompile pipelines` over the serials in question.
