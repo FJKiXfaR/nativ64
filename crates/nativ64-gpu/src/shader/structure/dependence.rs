@@ -67,6 +67,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::Copy
         | LaneUse::Waterfall
         | LaneUse::SlotWrite { .. }
+        | LaneUse::WriteLane { .. }
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
         | LaneUse::Quad { .. }

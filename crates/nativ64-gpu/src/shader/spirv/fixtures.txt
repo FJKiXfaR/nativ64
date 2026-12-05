@@ -2639,3 +2639,6 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 6a020436	v_and_b32 v2, vcc_lo, v1
 6a020638	v_or_b32 v3, vcc_lo, v1
 6a02083a	v_xor_b32 v4, vcc_lo, v1
+050060d708030002	v_readlane_b32 s5, v8, s1
+0103107e	v_mov_b32 v8, v1
+080061d700060102	v_writelane_b32 v8, s0, 3

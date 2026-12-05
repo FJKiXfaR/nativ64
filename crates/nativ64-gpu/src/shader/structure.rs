@@ -971,6 +971,7 @@ fn wide_blocker(
                                 | LaneUse::Copy
                                 | LaneUse::LaneIndex { .. }
                                 | LaneUse::SlotWrite { .. }
+                                | LaneUse::WriteLane { .. }
                                 | LaneUse::SlotRead { .. }
                         ) || (cross_ok
                             && matches!(

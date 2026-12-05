@@ -1745,6 +1745,24 @@ impl Tr<'_> {
                     let is = self.g.op(Op::IEqual, tb, &[me, first]);
                     wave = Wave::Result(Opd::B(self.g.band(is, bit)));
                 }
+                Some(LaneUse::WriteLane { lane }) => {
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return bad("a lane write in a vertex or pixel program");
+                    };
+                    let (reg, _) = i.dsts[0];
+                    let Some(&(_, old)) = i.imps.iter().find(|(r, _)| *r == reg) else {
+                        return bad("a lane write without the old value of the register");
+                    };
+                    if self.code_values.has(old) {
+                        return bad("a lane write into a register holding a code address");
+                    }
+                    let (x, old) = (self.read(i.srcs[0][0])?, self.read(old)?);
+                    let (x, old) = (self.bits_of(x), self.bits_of(old));
+                    let (tb, want) = (self.g.t_bool(), self.g.k(u32::from(lane)));
+                    let is = self.g.op(Op::IEqual, tb, &[me, want]);
+                    let r = self.g.select(is, x, old);
+                    wave = Wave::Result(Opd::V(r));
+                }
                 Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a readlane of something that is not a dword");

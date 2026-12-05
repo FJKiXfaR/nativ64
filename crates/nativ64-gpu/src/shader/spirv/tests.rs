@@ -144,6 +144,15 @@ fn lane_inst(
             st.out.insert((i.dsts[0].0, mask), x);
             return Ok(());
         }
+        Some(&LaneUse::WriteLane { lane }) => {
+            let (reg, val) = i.dsts[0];
+            let old = i.imps.iter().find(|(r, _)| *r == reg).unwrap().1;
+            let mine = st.lane % if f.wave32 { 32 } else { 64 } == u32::from(lane);
+            let x = as_u32(rd(&st.env, if mine { i.srcs[0][0] } else { old })?);
+            st.env.insert(val, Opd::V(x));
+            st.out.insert((reg, false), x);
+            return Ok(());
+        }
         _ => {}
     }
     let mut srcs = i
@@ -4855,23 +4864,20 @@ fn spill_slots_are_one_scalar_per_lane_used() {
 
 #[test]
 fn a_vgpr_used_for_more_than_spills_is_not_a_slot() {
-    // read as a vector: still a lane exchange
-    assert_eq!(
-        first_cross_lane(&[
-            "[w64] v_writelane_b32 v8, s0, 3",
-            "[w64] v_mov_b32 v3, v8",
-            "[w64] v_readlane_b32 s3, v8, 3",
-        ]),
-        "v_writelane_b32"
-    );
-    // read at a lane that is not a constant
-    assert_eq!(
-        first_cross_lane(&[
-            "[w64] v_writelane_b32 v8, s0, 3",
-            "[w64] v_readlane_b32 s4, v8, s5",
-        ]),
-        "v_writelane_b32"
-    );
+    // read as a vector, or at a lane that is not a constant: a per-lane register the constant
+    // lane write sets for one console lane only
+    for read in ["v_mov_b32 v3, v8", "v_readlane_b32 s4, v8, s5"] {
+        let lines = ["[w64] v_writelane_b32 v8, s0, 3", &format!("[w64] {read}")];
+        let lines: Vec<&str> = lines.iter().map(|l| &**l).collect();
+        let fun = func(&lines);
+        let s = structure(&fun).unwrap_or_else(|e| panic!("{read}: {e}"));
+        assert!(s.masks.slots.is_empty());
+        assert!(s
+            .masks
+            .lanes
+            .values()
+            .any(|u| matches!(u, LaneUse::WriteLane { lane: 3 })));
+    }
 }
 
 #[test]
@@ -4998,6 +5004,33 @@ fn a_lane_mask_as_data_of_a_bitwise_operation_is_the_ballot_word() {
             assert_eq!(get(out, Reg::V(2)), 0xffff_fff0 & v1);
             assert_eq!(get(out, Reg::V(3)), 0xffff_fff0 | v1);
             assert_eq!(get(out, Reg::V(4)), 0xffff_fff0 ^ v1);
+        }
+    }
+}
+
+#[test]
+fn writelane_at_a_constant_lane_of_a_vector_read_at_another_lane() {
+    // v8 is no spill slot: the lane that is read is a scalar's
+    let lines = [
+        "v_mov_b32 v8, v1",
+        "v_writelane_b32 v8, s0, 3",
+        "v_readlane_b32 s5, v8, s1",
+        "v_mov_b32 v6, s5",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for host in [32, 64] {
+        for (l, out) in lock(&fun, &st, 32, host, |l| {
+            vec![(S0, 77), (S1, 3), (V0, l), (V1, 100 + l)]
+        })
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                get(out, Reg::V(8)),
+                if l == 3 { 77 } else { 100 + l as u32 }
+            );
+            assert_eq!(get(out, Reg::V(6)), 77);
         }
     }
 }

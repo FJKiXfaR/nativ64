@@ -34,6 +34,10 @@ pub enum LaneUse {
     /// `v_writelane v, s, lane` on a spill slot: a store to the scalar variable of
     /// `(vgpr, lane)`.
     SlotWrite { vgpr: u16, lane: u8 },
+    /// `v_writelane v, s, lane` on a VGPR that is not a spill slot (some read of it is not at
+    /// a constant lane): the invocation at that console lane takes the scalar, the others
+    /// keep the old value. EXEC does not gate it.
+    WriteLane { lane: u8 },
     /// `v_readlane s, v, lane` on a spill slot.
     SlotRead { vgpr: u16, lane: u8 },
     /// `v_mbcnt` of a numeric word (or a proved all-zero/all-one abstract mask).
@@ -2272,6 +2276,13 @@ fn lane_use(
     if n == "v_writelane_b32" {
         let k = match inst.dsts.first() {
             Some((Reg::V(k), _)) if slots.contains(k) => *k,
+            Some(_)
+                if i.sdwa.is_none()
+                    && i.mods == Default::default()
+                    && !matches!(src(0), Some(s) if m.is_mask_src(&s)) =>
+            {
+                return lane_of(src(1)).map(|lane| LaneUse::WriteLane { lane });
+            }
             _ => return None,
         };
         return lane_of(src(1)).map(|lane| LaneUse::SlotWrite { vgpr: k, lane });
