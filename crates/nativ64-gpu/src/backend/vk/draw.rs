@@ -122,6 +122,16 @@ impl Default for ListState {
 }
 
 impl ListState {
+    /// Attachment resources that define a draw pass in the pass map and replay selection.
+    pub(super) fn target_key(&self) -> Vec<u64> {
+        self.targets()
+            .iter()
+            .copied()
+            .chain([self.depth()])
+            .map(|t| t.map_or(0, |t| t.resource as u64))
+            .collect()
+    }
+
     /// The render target views bound, as recorded.
     pub(super) fn targets(&self) -> &[Option<TargetRecord>] {
         &self.targets

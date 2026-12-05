@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::backend::vk::{self, ReplayStats};
+use crate::backend::vk::{self, ReplayPasses, ReplayStats};
 use crate::capture::file::{CaptureReader, Event, Granule, LiveStats, Objects, GRANULE, PAGE};
 use crate::d3d12::{descriptor, pipeline, query, resource, rootobj, signature};
 use crate::xobj::PREFIX_SIZE;
@@ -64,10 +64,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--passes" => {
                 let v = value("--passes")?;
-                let ok = v == "all"
-                    || (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == ','));
-                if !ok {
-                    return Err(format!("--passes takes all or pass numbers, not {v:?}"));
+                if v != "all" {
+                    ReplayPasses::parse(&v)?;
                 }
                 passes = Some(v);
             }
@@ -446,6 +444,13 @@ pub fn replay(
     objects: &Objects,
 ) -> Result<Report, ReplayError> {
     let other = |e: String| ReplayError::Other(e);
+    let selection = opts
+        .passes
+        .as_deref()
+        .filter(|&p| p != "all")
+        .map(ReplayPasses::parse)
+        .transpose()
+        .map_err(other)?;
     let blocks = object_blocks(objects);
     let bad = restore_objects(objects);
     if !bad.is_empty() {
@@ -474,6 +479,9 @@ pub fn replay(
         .unwrap_or_default();
     let mut report = Report::default();
     for rep in 0..opts.repeat {
+        if let Some(passes) = &selection {
+            b.select_replay_passes(passes);
+        }
         if opts.repeat > 1 {
             println!("repetition {} of {}", rep + 1, opts.repeat);
         }
@@ -505,6 +513,9 @@ pub fn replay(
                 }
                 Event::Present { planes, stats } => {
                     b.present_planes(&planes, None);
+                    if let Some(passes) = &selection {
+                        b.select_replay_passes(passes);
+                    }
                     let mine = delta(b.stats, before);
                     before = b.stats;
                     drawn += mine.drawn;
@@ -551,6 +562,13 @@ pub fn replay(
     }
     // saved here, not at exit, so that the summary `main` prints is the last output
     gpu.save_pipeline_cache();
+    if selection.is_some() {
+        let (attempted, compiled) = b.replay_pipeline_counts();
+        eprintln!(
+            "nativ64-replay: selected passes compiled {compiled} pipeline variants ({attempted} attempted, {} refused)",
+            attempted - compiled
+        );
+    }
     Ok(report)
 }
 
@@ -684,6 +702,15 @@ mod tests {
         assert!(parse_args(&args("")).is_err());
         assert!(parse_args(&args("cap --repeat 0")).is_err());
         assert!(parse_args(&args("cap --passes x")).is_err());
+        assert_eq!(
+            parse_args(&args("cap --passes 5951-6170,6714"))
+                .unwrap()
+                .passes
+                .as_deref(),
+            Some("5951-6170,6714")
+        );
+        assert!(parse_args(&args("cap --passes 6170-5951")).is_err());
+        assert!(parse_args(&args("cap --passes all")).is_ok());
         assert!(parse_args(&args("cap --nope")).is_err());
         assert!(parse_args(&args("a b")).is_err());
         assert!(parse_args(&args("cap --out")).is_err());

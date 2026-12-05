@@ -42,6 +42,7 @@ mod present;
 mod profile;
 mod readback;
 mod replay;
+mod replay_select;
 mod residency;
 mod restore;
 mod rgb9e5;
@@ -70,6 +71,7 @@ pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
 pub use present::{dump_wanted, note_timed_dump, write_png, Window};
 pub use replay::{Readback, ReplayStats, VkBackend};
+pub use replay_select::ReplayPasses;
 pub use restore::{enter_replay_mode, replay_mode, PlaneHash};
 pub use swapchain::Swapchain;
 

@@ -840,6 +840,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn selected_replay_compiles_only_used_pipelines_at_first_use() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let unused = compute_pipeline(Some(WRITER));
+        let selected = compute_pipeline(Some(WRITER));
+        let refused = compute_pipeline(None);
+        b.select_replay_passes(&super::super::ReplayPasses::parse("1-2,4").unwrap());
+
+        // Merely binding a pipeline must not build it; selected uses share the cache.
+        b.execute(&[dispatch(unused, out, index, table)]); // pass 0
+        assert_eq!(b.replay_pipeline_counts(), (0, 0));
+        b.execute(&[dispatch(selected, out, index, table)]); // pass 1
+        assert_eq!(b.replay_pipeline_counts(), (1, 1));
+        let mut list = dispatch(selected, out, index, table); // pass 2: reused
+        list.extend(dispatch(refused, out, index, table)); // pass 3: never attempted
+        list.extend(dispatch(selected, out, index, table)); // pass 4: reused
+        list.push(Command::SetPipeline { pipeline: unused }); // bind only
+        b.execute(&[list]);
+        assert_eq!(b.replay_pipeline_counts(), (1, 1));
+        assert_eq!(b.stats.dispatched, 3);
+        assert_eq!(b.stats.dispatch_skips.pipeline, 0);
+        assert_eq!(words_at(out, 2), [0xCAFE_0000, 0xCAFE_0001]);
+    }
+
+    #[test]
     fn the_pipelines_a_submission_misses_are_built_before_it_is_recorded() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };

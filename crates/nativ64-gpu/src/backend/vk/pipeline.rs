@@ -425,6 +425,11 @@ pub struct Pipelines<'g> {
 }
 
 impl<'g> Pipelines<'g> {
+    /// Selected offline work must wait for its pipelines rather than skip pending builds.
+    pub(super) fn synchronous(&mut self) {
+        self.async_words = usize::MAX;
+    }
+
     /// Pipelines built or refused so far.
     pub fn len(&self) -> usize {
         self.map.len()
@@ -655,8 +660,7 @@ impl<'g> Pipelines<'g> {
         }
     }
 
-    /// How many pipelines were built (tests).
-    #[cfg(test)]
+    /// How many pipeline variants were successfully built.
     pub fn built(&self) -> usize {
         self.map
             .values()

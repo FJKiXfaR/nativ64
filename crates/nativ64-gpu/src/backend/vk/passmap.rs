@@ -62,6 +62,9 @@ fn dir() -> Option<&'static PathBuf> {
 
 /// The pass numbers the arm file asks to keep whole.
 fn parse_full(text: &str) -> HashSet<u32> {
+    if let Ok(passes) = super::ReplayPasses::parse(text) {
+        return (0..MAX_PASSES).filter(|&p| passes.contains(p)).collect();
+    }
     text.split(|c: char| !c.is_ascii_digit())
         .filter_map(|w| w.parse().ok())
         .collect()
@@ -1076,15 +1079,7 @@ impl VkBackend<'_> {
             let mut outputs = self.attachments();
             let operands = self.operands_of(pd);
             // The attachments decide the run; unordered outputs add up inside it.
-            let key: Vec<u64> = self
-                .draw
-                .list
-                .targets()
-                .iter()
-                .copied()
-                .chain([self.draw.list.depth()])
-                .map(|t| t.map_or(0, |t| t.resource as u64))
-                .collect();
+            let key = self.draw.list.target_key();
             if self.pm.group.as_ref().is_none_or(|g| g.key != key) {
                 self.pass_map_flush(d, cb);
                 let number = self.pm.next;
@@ -1400,6 +1395,7 @@ mod tests {
         assert!(parse_full("").is_empty());
         let f = parse_full("12, 40\n7");
         assert_eq!(f, HashSet::from([7, 12, 40]));
+        assert_eq!(parse_full("1-3,7"), HashSet::from([1, 2, 3, 7]));
     }
 
     #[test]

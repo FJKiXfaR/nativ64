@@ -1108,8 +1108,15 @@ image that could not be restored, or no Vulkan device.
 
 Shortcuts and aids:
 
-- `--passes all|12,40`: the pass map of the replayed frame (`NATIV64_PASS_MAP=<out>/passes`,
-  armed before the first execute): `all` keeps every row and writes the images of every pass.
+- `--passes all|12,40|5951-6170`: the pass map of the replayed frame
+  (`NATIV64_PASS_MAP=<out>/passes`, armed before the first execute). An explicit list of
+  numbers or inclusive ranges also restricts execution to those passes, while keeping state
+  commands and barriers. Only their pipelines compile, synchronously at first use; other
+  pipelines are neither prefetched nor compiled. There is no dependency analysis: include
+  prerequisite passes explicitly when their GPU writes are needed. Unselected passes are
+  marked skipped in the map, and final planes may differ from a full replay. `all` executes
+  every pass with the usual pipeline prefetch and keeps every row and image. Without
+  `--passes`, execution and pipeline compilation are unchanged.
   On a world frame (18 executes, 444 draws) the map alone takes 190 s (585 000 lines) and `all`
   did not finish in 500 s (2 500 PNGs): read `frame_N_passes.txt` from a run with one pass, then
   name the passes wanted.
