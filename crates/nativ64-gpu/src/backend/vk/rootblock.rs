@@ -25,6 +25,7 @@
 use crate::d3d12::command::Command;
 use crate::d3d12::descriptor::DescriptorHeapData;
 use crate::shader::native::RootLayout;
+use crate::shader::resource::{PointerForm, RootPointer};
 use crate::xobj::XObject;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -270,6 +271,51 @@ pub fn fill(
     Ok(b)
 }
 
+/// Translates the title pointers a compute program keeps in root constants (`RootPointer`)
+/// into `table_base[dword]` of a filled block, the slot of a table at that user dword, which
+/// constants never use. A null pointer stays 0 (the console could not read through it
+/// either); any other address that is not memory fails the dispatch. `translate` is
+/// `fill`'s, asked for the bytes the program's loads cover.
+pub fn fill_pointers(
+    b: &mut [u8; BLOCK],
+    pointers: &[RootPointer],
+    translate: &mut dyn FnMut(u64, u64) -> Option<(u64, u64)>,
+) -> Result<(), FillError> {
+    for p in pointers {
+        let n = usize::from(p.dword);
+        let word = |n: usize| {
+            let at = user_offset(n);
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        // the pointer as the shader's scalar load takes it: 48 bits, or the page it names
+        let (title, null) = match p.form {
+            PointerForm::Pair => {
+                let a = u64::from(word(n)) | u64::from(word(n + 1) & 0xffff) << 32;
+                (a, a == 0)
+            }
+            PointerForm::Page(low) => {
+                let page = u64::from(word(n));
+                (page << 8 | u64::from(low), page == 0)
+            }
+        };
+        let device = if null {
+            0
+        } else {
+            match translate(title, u64::from(p.len)) {
+                Some((device, reach)) if reach >= u64::from(p.len) => device,
+                _ => {
+                    return Err(FillError::Memory(format!(
+                        "a root-constant pointer at {title:#x} is not {} bytes of GPU memory",
+                        p.len
+                    )))
+                }
+            }
+        };
+        b[TABLE_BASE + 8 * n..TABLE_BASE + 8 * n + 8].copy_from_slice(&device.to_le_bytes());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +461,51 @@ mod tests {
         let mut tr = |a: u64, _span: u64| Some((a - 0x1_0000_1000 + 0xffff_8001_0000_2000, 0x40));
         let b = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut tr).unwrap();
         assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x2000, 0x8001));
+    }
+
+    #[test]
+    fn root_constant_pointers_are_translated_into_their_table_base_slots() {
+        let mut b = [0u8; BLOCK];
+        for (n, v) in [(20, 0x4567_8000u32), (21, 0xabcd_0012), (17, 0x0012_3456)] {
+            let at = user_offset(n);
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let ptr = |dword, form| RootPointer {
+            dword,
+            form,
+            len: 32,
+        };
+        let mut asked = Vec::new();
+        let mut translate = |a: u64, len: u64| {
+            asked.push((a, len));
+            Some((a + 0x1_0000_0000_0000, 4096))
+        };
+        fill_pointers(
+            &mut b,
+            &[
+                ptr(20, PointerForm::Pair),
+                ptr(17, PointerForm::Page(12)),
+                // never set: null, nothing to translate
+                ptr(24, PointerForm::Pair),
+                ptr(26, PointerForm::Page(12)),
+            ],
+            &mut translate,
+        )
+        .unwrap();
+        // bits 48.. of the high word are not address bits
+        assert_eq!(asked, [(0x12_4567_8000, 32), (0x1234_560c, 32)]);
+        let base = |n: usize| {
+            let at = TABLE_BASE + 8 * n;
+            u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+        };
+        assert_eq!(base(20), 0x1_0012_4567_8000);
+        assert_eq!(base(17), 0x1_0000_1234_560c);
+        assert_eq!((base(24), base(26)), (0, 0));
+        // an address that is not memory, or too little of it, fails the dispatch
+        for answer in [None, Some((0x1000, 31))] {
+            let r = fill_pointers(&mut b, &[ptr(20, PointerForm::Pair)], &mut |_, _| answer);
+            assert!(matches!(r, Err(FillError::Memory(_))), "{r:?}");
+        }
     }
 
     #[test]

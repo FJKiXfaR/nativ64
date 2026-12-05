@@ -20,7 +20,7 @@ use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::{ops, Enc};
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
-use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
+use crate::shader::resource::{legacy_typed, unified_typed, RootPointer, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
 use crate::shader::structure::{BranchKind, Guard, LaneUse};
@@ -67,6 +67,10 @@ pub(in crate::shader::spirv) struct Analysis {
     /// The SMEM loads that read user dwords past the 16 user SGPRs of a compute program
     /// (`user_data::loads`) and their proven root-block ranges.
     spill_loads: HashMap<(usize, usize), super::user_data::Load>,
+    /// Scalar loads through a root-constant pointer: the user dword whose `table_base`
+    /// slot holds its translation.
+    pointer_loads: HashMap<(usize, usize), u8>,
+    pub(in crate::shader::spirv) pointers: Vec<RootPointer>,
     /// The values those loads define: user data, like the user SGPRs.
     spilled: HashSet<Val>,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
@@ -141,6 +145,7 @@ fn reads_memory_addresses(f: &Func, a: &Analysis, code: &super::code_data::CodeV
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k))
                         || a.spill_loads.contains_key(&(b, k))
+                        || a.pointer_loads.contains_key(&(b, k))
                         // These loads must pass code_load's complete proof before a
                         // module can be returned. They never issue a device-address read.
                         || i.srcs.first().is_some_and(|s| s.iter().any(|s| code.has(*s)))
@@ -197,6 +202,34 @@ fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
         ValDef::Inst { block, index } => Some(&f.blocks[block].insts[index]),
         _ => None,
     }
+}
+
+/// `i`, an `s_load` through a title pointer held in root constants at a constant offset.
+fn pointer_load(
+    f: &Func,
+    io: &StageIo,
+    spills: &HashMap<(usize, usize), super::user_data::Load>,
+    i: &Inst,
+) -> Option<(u8, RootPointer)> {
+    let StageIo::Compute(c) = io else {
+        return None;
+    };
+    let &[lo, hi] = i.srcs.first()?.as_slice() else {
+        return None;
+    };
+    let soffset = match i.srcs.get(1).and_then(|s| s.first()) {
+        None => 0,
+        Some(&Src::Const(k)) => k,
+        Some(_) => return None,
+    };
+    let offset = u32::try_from(i.instr.mem.offset)
+        .ok()?
+        .checked_add(soffset)?;
+    let len = offset.checked_add(4 * i.dsts.len() as u32)?;
+    let (n, form) = super::user_data::root_pointer(f, spills, &c.constants, lo, hi)?;
+    // only the first 32 user dwords have a `table_base` slot
+    let dword = u8::try_from(n).ok().filter(|&d| d < 32)?;
+    Some((dword, RootPointer { dword, form, len }))
 }
 
 /// The table user SGPR whose value `s` is plus an offset: the SGPR itself, copies, additions
@@ -1012,6 +1045,8 @@ pub(in crate::shader::spirv) fn analyze(
     let mut a = Analysis {
         spill_loads,
         spilled,
+        pointer_loads: HashMap::default(),
+        pointers: Vec::new(),
         table_loads: HashMap::default(),
         origin: HashMap::default(),
         loaded: HashSet::default(),
@@ -1046,7 +1081,13 @@ pub(in crate::shader::spirv) fn analyze(
                     continue;
                 }
                 if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
-                    return refuse("a user-data address whose complete load range cannot be proved inside the root block");
+                    let Some((dword, pointer)) = pointer_load(f, io, &a.spill_loads, i) else {
+                        return refuse("a user-data address whose complete load range cannot be proved inside the root block");
+                    };
+                    if !super::user_data::add_pointer(&mut a.pointers, pointer) {
+                        return refuse("a root-constant word used as two kinds of pointer");
+                    }
+                    a.pointer_loads.insert((b, k), dword);
                 }
                 continue;
             };
@@ -1461,6 +1502,10 @@ impl Res {
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty(),
         )
+    }
+
+    pub(in crate::shader::spirv) fn pointers(&self) -> Vec<RootPointer> {
+        self.analysis.pointers.clone()
     }
 
     pub(super) fn new(analysis: Analysis) -> Self {
@@ -2753,6 +2798,16 @@ impl<'a> Tr<'a> {
             }
             while out.len() < n {
                 out.push(Opd::V(self.g.k(0)));
+            }
+            return Ok(Some(out));
+        }
+        if let Some(dword) = self.res().analysis.pointer_loads.get(&(b, k)).copied() {
+            // the backend's translation of the pointer the root constants hold
+            let base = self.table_base(u16::from(dword));
+            let base = self.add64(base, off);
+            for j in 0..n {
+                let a = self.add_k64(base, 4 * j as u64);
+                out.push(Opd::V(self.bda_u32(a)));
             }
             return Ok(Some(out));
         }

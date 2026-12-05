@@ -1174,6 +1174,23 @@ Interpreter tests cover every available constant index at all five widths, compu
 31/32 crossings, the last dword, component alignment, pointer copies/additions and refusals;
 the emitted modules are checked with `spirv-val`.
 
+**Title pointers in root constants.** A word read through the spill address may itself be a
+pointer: the title passes an address as root constants, which reach the root block unchanged,
+and a title address means nothing to the device. A scalar load at a constant, nonnegative
+offset through exactly two neighbouring constants (`lo`, `lo + 1`), or through
+`(constant << 8) | k` (`s_lshl_b64` of the zero-extended constant by 8, `s_or_b32` with
+`k < 256`), is listed in `Translated::pointers`; the backend translates that address at each
+dispatch (`rootblock::fill_pointers`, 48 address bits) into `table_base[lo]`, a slot constants
+never use, and the load adds its offset to it. A null pointer (both words, or the page, zero)
+stays 0; any other address that is not that many bytes of GPU memory skips the dispatch.
+Still refused: a pointer at user dword 32 or later (no slot), a run-time offset, any other
+arithmetic on the words, and a word used in two forms. **Not covered:** the same addresses in
+programs that do not spill (their scalar loads still use the constants as they are), and
+`global_load` through them.
+
+A load whose address is the program's own constant data is left to the constant-load proof
+even when its index came from the user data or from a buffer reached through it.
+
 **Vertex input.** The console prefixes a fetch routine that loads attribute k's channels into
 VGPR `first + k` **[independent]**. Ours: each VS input (stage data) → its `ISG1` row → semantic
 name and index → the pipeline's `InputElement` with that name and index → a Vulkan vertex

@@ -2608,6 +2608,22 @@ f9ff84bf	s_cbranch_scc0 -7
 1d0088bf	s_cbranch_execz 29
 0801104a	v_add_nc_u32 v8, v8, v0
 081f20f000080800	image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+800104f4100000fa	s_load_dwordx2 s[6:7], s[0:1], 0x10
+800104f4140000fa	s_load_dwordx2 s[6:7], s[0:1], 0x14
+800100f4100000fa	s_load_dword s6, s[0:1], 0x10
+c00100f4180000fa	s_load_dword s7, s[0:1], 0x18
+800104f4400000fa	s_load_dwordx2 s[6:7], s[0:1], 0x40
+030408f4100000fa	s_load_dwordx4 s[16:19], s[6:7], 0x10
+030400f40c0000fa	s_load_dword s16, s[6:7], 0xc
+030408f400000012	s_load_dwordx4 s[16:19], s[6:7], s9
+c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
+070388be	s_mov_b32 s8, s7
+0888888f	s_lshl_b64 s[8:9], s[8:9], 8
+0884888f	s_lshl_b64 s[8:9], s[8:9], 4
+088c0888	s_or_b32 s8, s8, 12
+08ff088800010000	s_or_b32 s8, s8, 0x100
+040400f4000000fa	s_load_dword s16, s[8:9], null
+040400f4040000fa	s_load_dword s16, s[8:9], 0x4
 870391be	s_mov_b32 s17, 7
 880392be	s_mov_b32 s18, 8
 890393be	s_mov_b32 s19, 9

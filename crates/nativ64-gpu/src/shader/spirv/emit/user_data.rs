@@ -1,6 +1,8 @@
 //! Scalar reads through a compute program's spilled-user-data address. Its byte zero
 //! names user dword 16; the root block stores dwords 0..31 and 32..61 separately.
 
+use std::collections::BTreeSet;
+
 use spirv::Op;
 
 use super::code_data::bounds;
@@ -8,6 +10,7 @@ use super::{Tr, R};
 use crate::fx::HashMap;
 use crate::shader::gfx10::Enc;
 use crate::shader::ir::{Func, Inst, Reg, Src, ValDef};
+use crate::shader::resource::{PointerForm, RootPointer};
 use crate::shader::spirv::alu::{Backend, Ctx, Opd, Unsupported};
 
 #[derive(Clone, Copy)]
@@ -122,6 +125,68 @@ fn base_bounds(f: &Func, lo: Src, hi: Src, depth: u32) -> Option<(u32, u32)> {
     None
 }
 
+/// The root-constant user dword `s` is a copy of, read through the spill address.
+fn constant_word(
+    f: &Func,
+    loads: &HashMap<(usize, usize), Load>,
+    constants: &BTreeSet<u16>,
+    s: Src,
+) -> Option<u16> {
+    let Src::Val(v) = uncopied(f, s) else {
+        return None;
+    };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return None;
+    };
+    let first = loads.get(&(block, index))?.first?;
+    let j = f.blocks[block].insts[index]
+        .dsts
+        .iter()
+        .position(|d| d.1 == v)?;
+    let n = u16::try_from(first as usize + j).ok()?;
+    constants.contains(&n).then_some(n)
+}
+
+/// The title pointer `lo:hi` is made of, when it is exactly two neighbouring root constants,
+/// or `(constant << 8) | k` built by a 64-bit shift of the zero-extended constant. Nothing
+/// else may have touched it: the backend recomputes the same address from the constants.
+pub(super) fn root_pointer(
+    f: &Func,
+    loads: &HashMap<(usize, usize), Load>,
+    constants: &BTreeSet<u16>,
+    lo: Src,
+    hi: Src,
+) -> Option<(u16, PointerForm)> {
+    let word = |s| constant_word(f, loads, constants, s);
+    if let (Some(a), Some(b)) = (word(lo), word(hi)) {
+        return (b == a + 1).then_some((a, PointerForm::Pair));
+    }
+    let (lo, hi) = (uncopied(f, lo), uncopied(f, hi));
+    let or = definition(f, lo)?;
+    if or.instr.name() != "s_or_b32" || or.dsts.first().map(|d| Src::Val(d.1)) != Some(lo) {
+        return None;
+    }
+    let (page, k) = match (or.srcs.first()?.first()?, or.srcs.get(1)?.first()?) {
+        (&x, &Src::Const(k)) | (&Src::Const(k), &x) => (uncopied(f, x), u8::try_from(k).ok()?),
+        _ => return None,
+    };
+    let shift = definition(f, page)?;
+    if shift.instr.name() != "s_lshl_b64"
+        || shift.dsts.first().map(|d| Src::Val(d.1)) != Some(page)
+        || shift.dsts.get(1).map(|d| Src::Val(d.1)) != Some(hi)
+        || shift.srcs.get(1)?.first() != Some(&Src::Const(8))
+    {
+        return None;
+    }
+    let [value, upper] = shift.srcs.first()?.as_slice() else {
+        return None;
+    };
+    if uncopied(f, *upper) != Src::Const(0) {
+        return None;
+    }
+    Some((word(*value)?, PointerForm::Page(k)))
+}
+
 pub(super) fn loads(f: &Func, spill: bool) -> R<HashMap<(usize, usize), Load>> {
     let mut out = HashMap::default();
     if !spill {
@@ -179,6 +244,21 @@ pub(super) fn loads(f: &Func, spill: bool) -> R<HashMap<(usize, usize), Load>> {
         }
     }
     Ok(out)
+}
+
+/// Adds a pointer load to the list the backend translates; one user dword holds one form.
+pub(super) fn add_pointer(list: &mut Vec<RootPointer>, new: RootPointer) -> bool {
+    match list.iter_mut().find(|p| p.dword == new.dword) {
+        Some(p) if p.form != new.form => false,
+        Some(p) => {
+            p.len = p.len.max(new.len);
+            true
+        }
+        None => {
+            list.push(new);
+            true
+        }
+    }
 }
 
 impl Tr<'_> {

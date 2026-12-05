@@ -46,7 +46,7 @@ use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
 use crate::fx::{HashMap, HashSet};
 use crate::shader::io::{self, StageIo};
 use crate::shader::native::RootLayout;
-use crate::shader::resource::SamplerDesc;
+use crate::shader::resource::{RootPointer, SamplerDesc};
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
@@ -67,6 +67,8 @@ pub struct Built {
     pub layouts: Layouts,
     /// The layout rows of both stages, to fill the root block.
     pub rows: Vec<RootLayout>,
+    /// The title pointers in root constants a compute program loads through.
+    pub pointers: Vec<RootPointer>,
     /// Per render target slot: its DXGI format (0: no target) and Vulkan format.
     pub color: Vec<(u32, vk::Format)>,
     /// The depth-stencil format, if the pipeline has one.
@@ -1869,6 +1871,7 @@ fn build(
         task: gfx.task.is_some(),
         layouts,
         rows,
+        pointers: Vec::new(),
         color,
         depth,
         vertex_slots: gfx.input.bindings.iter().map(|b| b.binding).collect(),
@@ -2140,8 +2143,8 @@ fn build_compute(
     }
     let mut required = 0u32;
     let mut full_subgroups = false;
-    let (mut words, static_samplers, rows) = match injected {
-        Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
+    let (mut words, static_samplers, rows, pointers) = match injected {
+        Some((words, rows)) => (words.clone(), Vec::new(), rows.clone(), Vec::new()),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
@@ -2176,7 +2179,7 @@ fn build_compute(
                 return Err("a stage that reads memory through an address it loaded".into());
             }
             let rows = cs.record().map(|r| r.layout.clone()).unwrap_or_default();
-            (t.words, t.samplers, rows)
+            (t.words, t.samplers, rows, t.pointers)
         }
     };
     gpu.subgroups
@@ -2199,6 +2202,7 @@ fn build_compute(
         task: false,
         layouts,
         rows,
+        pointers,
         color: Vec::new(),
         depth: None,
         vertex_slots: Vec::new(),

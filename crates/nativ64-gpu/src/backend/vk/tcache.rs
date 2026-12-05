@@ -19,7 +19,7 @@
 
 use super::log_once;
 use crate::shader::io;
-use crate::shader::resource::{SamplerDesc, Translated};
+use crate::shader::resource::{PointerForm, RootPointer, SamplerDesc, Translated};
 use crate::shader::spirv::Host;
 use crate::shader::ParsedShader;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ const QUEUE_BYTES: u64 = 32 << 20;
 const REPORT: Duration = Duration::from_secs(30);
 const MAGIC: &[u8; 4] = b"N64T";
 /// Bumped when the file layout changes.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 const TRANSLATOR: &str = env!("NATIV64_TRANSLATOR_HASH");
 
 type Key = [u8; 16];
@@ -311,6 +311,7 @@ fn put_translated(out: &mut Vec<u8>, t: &Translated) {
         images,
         storage_images,
         memory_addresses,
+        pointers,
         full_subgroups,
     } = t;
     out.extend((words.len() as u32).to_le_bytes());
@@ -354,6 +355,16 @@ fn put_translated(out: &mut Vec<u8>, t: &Translated) {
         u8::from(*memory_addresses),
         *full_subgroups as u8,
     ]);
+    out.extend((pointers.len() as u32).to_le_bytes());
+    for p in pointers {
+        let RootPointer { dword, form, len } = *p;
+        let (kind, low) = match form {
+            PointerForm::Pair => (0, 0),
+            PointerForm::Page(low) => (1, low),
+        };
+        out.extend([dword, kind, low]);
+        out.extend(len.to_le_bytes());
+    }
 }
 
 pub(super) fn encode(key: &Key, entry: &Entry) -> Vec<u8> {
@@ -441,13 +452,27 @@ fn get_translated(r: &mut Reader) -> Option<Translated> {
             depth,
         });
     }
+    let (images, storage_images, memory_addresses) = (r.flag()?, r.flag()?, r.flag()?);
+    let full_subgroups = u32::from(r.u8()?);
+    let mut pointers = Vec::new();
+    for _ in 0..r.u32()? {
+        let (dword, kind, low) = (r.u8()?, r.u8()?, r.u8()?);
+        let form = match kind {
+            0 => PointerForm::Pair,
+            1 => PointerForm::Page(low),
+            _ => return None,
+        };
+        let len = r.u32()?;
+        pointers.push(RootPointer { dword, form, len });
+    }
     Some(Translated {
         words,
         samplers,
-        images: r.flag()?,
-        storage_images: r.flag()?,
-        memory_addresses: r.flag()?,
-        full_subgroups: u32::from(r.u8()?),
+        images,
+        storage_images,
+        memory_addresses,
+        pointers,
+        full_subgroups,
     })
 }
 
@@ -609,6 +634,18 @@ mod tests {
             images: true,
             storage_images: false,
             memory_addresses: true,
+            pointers: vec![
+                RootPointer {
+                    dword: 30,
+                    form: PointerForm::Pair,
+                    len: 16,
+                },
+                RootPointer {
+                    dword: 17,
+                    form: PointerForm::Page(12),
+                    len: 4,
+                },
+            ],
             full_subgroups: 32,
         }
     }

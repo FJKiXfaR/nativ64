@@ -226,6 +226,8 @@ pub struct CsIo {
     /// The layout puts parameters past the 16 user SGPRs: the program reads them through the
     /// address in user dwords 0-1 (`spill_loads` in `spirv/emit/resource.rs`).
     pub spill: bool,
+    /// The user dwords the layout fills with root constants (root type 0).
+    pub constants: BTreeSet<u16>,
 }
 
 /// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
@@ -741,6 +743,15 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         thread_ids: d.thread_id_vgprs(),
         used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
+        constants: rec
+            .layout
+            .iter()
+            .filter(|l| l.root_type == 0)
+            .flat_map(|l| {
+                let first = u16::from(l.first_user_dword);
+                (0..l.user_sgprs.min(64) as u16).map(move |k| first + k)
+            })
+            .collect(),
         spill: rec.layout.iter().any(|l| l.first_user_dword >= 16)
             && !rec
                 .layout

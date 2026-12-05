@@ -155,19 +155,24 @@ impl VkBackend<'_> {
         };
         let mem = &mut self.draw.mem;
         let roots = &mut self.draw.roots;
+        let mut translate = |a, span| {
+            let m = mem.translate_span(a, span)?;
+            let reach = mem.reach(a);
+            if super::va_logging() {
+                roots.push((pd.serial, a, m.address, reach));
+            }
+            Some((m.address, reach))
+        };
         let block = rootblock::fill(
             &built.rows,
             &self.draw.list.croot,
             view_table,
-            &mut |a, span| {
-                let m = mem.translate_span(a, span)?;
-                let reach = mem.reach(a);
-                if super::va_logging() {
-                    roots.push((pd.serial, a, m.address, reach));
-                }
-                Some((m.address, reach))
-            },
+            &mut translate,
         )
+        .and_then(|mut b| {
+            rootblock::fill_pointers(&mut b, &built.pointers, &mut translate)?;
+            Ok(b)
+        })
         .map_err(|e| match e {
             rootblock::FillError::Memory(w) => Skip::Memory(w),
             rootblock::FillError::Layout(w) => Skip::State(w),

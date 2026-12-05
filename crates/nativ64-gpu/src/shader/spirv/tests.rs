@@ -982,6 +982,7 @@ fn pc_relative_loads_use_bounded_constant_arrays() {
             used: Vec::new(),
             lds_bytes: 0,
             spill: false,
+            constants: Default::default(),
         });
         let t = super::emit::translate_io(&f, &st, &io, Default::default()).unwrap();
         validate(&t.words);
@@ -1154,6 +1155,7 @@ fn pc_relative_address_shapes() {
             used: Vec::new(),
             lds_bytes: 0,
             spill: false,
+            constants: Default::default(),
         });
         let t = super::emit::translate_io(&f, &structure(&f).unwrap(), &io, Default::default())
             .unwrap();
@@ -8828,6 +8830,8 @@ pub(crate) mod stage {
         table: Option<u8>,
         /// The user dword of the root descriptor row when there is no table.
         root_at: u8,
+        /// The one layout row is `n` root constants at `root_at` instead.
+        constants: Option<u32>,
     }
 
     impl CsSpec {
@@ -8840,6 +8844,7 @@ pub(crate) mod stage {
                 used: Vec::new(),
                 table: None,
                 root_at: 0,
+                constants: None,
             }
         }
     }
@@ -8870,6 +8875,10 @@ pub(crate) mod stage {
             }
             // the root descriptor pair at s0 (or `root_at`)
             None => p[0x220] = c.root_at,
+        }
+        if let Some(n) = c.constants {
+            put32(&mut p, 0x210, 0);
+            put32(&mut p, 0x218, n);
         }
         put32(&mut p, CS_AT + 0x3c, c.used.len() as u32);
         for (k, &(kind, dword, sgpr)) in c.used.iter().enumerate() {
@@ -14695,6 +14704,7 @@ fn console_exchange_arrays_do_not_inherit_the_root_layout() {
             used: Vec::new(),
             lds_bytes: 0,
             spill: false,
+            constants: Default::default(),
         });
         // Both exchanges need 32 uints, like the explicitly laid out root data.
         // Probes lack that root block, so validate a real compute entry point.

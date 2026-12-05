@@ -28,7 +28,7 @@ use super::alu::{
 use super::builder::{inst, Module};
 use crate::shader::io::StageIo;
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val};
-use crate::shader::resource::{SamplerDesc, Translated};
+use crate::shader::resource::{RootPointer, SamplerDesc, Translated};
 use crate::shader::structure::{
     quad_lane_suffices, BrKind, BranchKind, ExecClass, Guard, LaneUse, Node, Scan, Structured,
     Target, WaveOp,
@@ -863,7 +863,7 @@ pub(crate) fn translate_wave(f: &Func, s: &Structured, lanes: u32) -> Result<Pro
 /// The probe for a host that may lack what the default one has.
 #[cfg(test)]
 pub(crate) fn translate_on(f: &Func, s: &Structured, host: Host) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _) = build(f, s, None, None, host)?;
+    let (words, inputs, outputs, _, _, _) = build(f, s, None, None, host)?;
     Ok(Probe {
         words,
         inputs,
@@ -872,7 +872,7 @@ pub(crate) fn translate_on(f: &Func, s: &Structured, host: Host) -> Result<Probe
 }
 
 fn probe(f: &Func, s: &Structured, lanes: Option<u32>) -> Result<Probe, SpirvError> {
-    let (words, inputs, outputs, _, _) = build(f, s, None, lanes, Host::default())?;
+    let (words, inputs, outputs, _, _, _) = build(f, s, None, lanes, Host::default())?;
     Ok(Probe {
         words,
         inputs,
@@ -888,8 +888,9 @@ pub fn translate_io(
     io: &StageIo,
     host: Host,
 ) -> Result<Translated, SpirvError> {
-    let (words, _, _, samplers, flags) = build(f, s, Some(io), None, host)?;
+    let (words, _, _, samplers, flags, pointers) = build(f, s, Some(io), None, host)?;
     Ok(Translated {
+        pointers,
         words,
         samplers,
         images: flags.0,
@@ -905,6 +906,7 @@ type Built = (
     Vec<(Reg, bool)>,
     Vec<SamplerDesc>,
     (bool, bool, bool),
+    Vec<RootPointer>,
 );
 
 /// The full-subgroup width a stage using `LaneUse::Rank` needs (its console wave), else 0.
@@ -1134,6 +1136,7 @@ fn build<'a>(
     }
     let mut samplers = Vec::new();
     let mut flags = (false, false, false);
+    let mut pointers = Vec::new();
     iface.extend(std::mem::take(&mut t.extra_iface));
     if t.g.wave {
         // the host's active set at a subgroup operation is the set of invocations whose
@@ -1145,6 +1148,7 @@ fn build<'a>(
             iface.extend(st.interface());
             samplers = st.res.samplers.clone();
             flags = st.res.flags();
+            pointers = st.res.pointers();
             let model = st.model();
             if let Some(mode) = t.g.mode {
                 iface.push(mode);
@@ -1177,7 +1181,7 @@ fn build<'a>(
             limit: host.max_module_words,
         });
     }
-    Ok((words, inputs, outputs, samplers, flags))
+    Ok((words, inputs, outputs, samplers, flags, pointers))
 }
 
 impl Tr<'_> {
