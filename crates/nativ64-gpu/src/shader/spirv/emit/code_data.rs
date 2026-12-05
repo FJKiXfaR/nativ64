@@ -952,11 +952,14 @@ fn vector_bounds(f: &Func, i: &Inst, v: Val, ex: &Lineage, depth: u32) -> Option
 
 /// PC dwords are never ordinary integers. Low halves use a separate register bank
 /// containing byte offsets into the program; high halves and carries stay symbolic.
+/// An address whose offset nothing bounds has no range at all: it is a number the read
+/// clamps into the retained constant data.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum CodeKind {
     Low(u32, u32),
     High,
     Carry,
+    Any,
 }
 
 pub(super) struct CodeValues {
@@ -1379,24 +1382,48 @@ impl CodeValues {
                         } else {
                             return None;
                         };
-                        let CodeKind::Low(lo, hi) = self.prove(f, base, depth + 1)? else {
-                            return None;
+                        let is_carry = i.dsts[dst].0 == Reg::Scc
+                            || (vector && dst > 0 && is_vcc(i.dsts[dst].0));
+                        // An address is a low half plus a carry; a sum of a number and an
+                        // address stays an address even when the offset's range is unknown,
+                        // and the read then clamps into the retained constant data.
+                        let kind = self.prove(f, base, depth + 1)?;
+                        let CodeKind::Low(lo, hi) = kind else {
+                            return Some(if is_carry {
+                                CodeKind::Carry
+                            } else {
+                                CodeKind::Any
+                            });
                         };
                         let ex = lineage(f, exec_src(i));
-                        let (a, b) = if vector {
+                        let (a, b) = match if vector {
                             self.vector_over(f, i, &base, v)?;
-                            vbounds(f, offset, &ex, 0)?
+                            vbounds(f, offset, &ex, 0)
                         } else {
-                            bounds(f, offset, 0)?
+                            bounds(f, offset, 0)
+                        } {
+                            Some(range) => range,
+                            None => {
+                                return Some(if is_carry {
+                                    CodeKind::Carry
+                                } else {
+                                    CodeKind::Any
+                                })
+                            }
                         };
-                        let (lo, hi) = (lo.checked_add(a)?, hi.checked_add(b)?);
+                        let (Some(lo), Some(hi)) = (lo.checked_add(a), hi.checked_add(b)) else {
+                            return Some(if is_carry {
+                                CodeKind::Carry
+                            } else {
+                                CodeKind::Any
+                            });
+                        };
                         let data = f.code_data.as_ref()?;
                         let end = u64::from(data.at) + 4 * data.words.len() as u64;
                         if u64::from(hi) >= end {
                             return None;
                         }
-                        if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0))
-                        {
+                        if is_carry {
                             CodeKind::Carry
                         } else {
                             CodeKind::Low(lo, hi)
@@ -1420,7 +1447,14 @@ impl CodeValues {
                         } else {
                             bounds(f, zero, 0) == Some((0, 0))
                         };
-                        if !matches!(self.prove(f, high, depth + 1)?, CodeKind::High) || !zero_ok {
+                        let high_kind = self.prove(f, high, depth + 1)?;
+                        if !matches!(high_kind, CodeKind::High | CodeKind::Any) {
+                            return None;
+                        }
+                        // A proven base with a non-zero high addend is an address that leaves
+                        // the code by whole gigabytes, not a wrapped one: refuse it, where an
+                        // already unproved address just stays a clamped read.
+                        if !zero_ok && matches!(high_kind, CodeKind::High) {
                             return None;
                         }
                         for c in carries {
@@ -1438,8 +1472,12 @@ impl CodeValues {
                         if i.dsts[dst].0 == Reg::Scc || (vector && dst > 0 && is_vcc(i.dsts[dst].0))
                         {
                             CodeKind::Carry
-                        } else {
+                        } else if zero_ok && matches!(high_kind, CodeKind::High) {
                             CodeKind::High
+                        } else {
+                            // the offset's own high half is not a proven zero, so the result
+                            // is a number that no longer says where the address sits
+                            CodeKind::Any
                         }
                     }
                     _ => return None,
@@ -1566,18 +1604,23 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
         ("v_add_co_u32", "v_add_co_ci_u32") => true,
         _ => return false,
     };
-    // the high addend that is not zero is the one the base's high half pairs with
-    let ex = lineage(f, exec_src(carry));
-    let zero = |s: Src| {
-        if vector {
-            vbounds(f, s, &ex, 0) == Some((0, 0))
-        } else {
-            bounds(f, s, 0) == Some((0, 0))
-        }
+    // The base's high half is the addc addend that pairs with one of the low add's sources.
+    // Exactly one addend must: two would leave the address ambiguous, none means the high
+    // half came from somewhere else.
+    let (c0, c1) = match (
+        carry.srcs.first().and_then(|d| d.first()),
+        carry.srcs.get(1).and_then(|d| d.first()),
+    ) {
+        (Some(a), Some(b)) => (*a, *b),
+        _ => return false,
     };
-    let Some((high, _)) = high_and_zero(&carry.srcs, |s| !zero(s)) else {
+    let pairs = |c: Src, budget: &mut u32| {
+        paired_in(f, add.srcs[0][0], c, depth + 1, budget)
+            || paired_in(f, add.srcs[1][0], c, depth + 1, budget)
+    };
+    if pairs(c0, budget) == pairs(c1, budget) {
         return false;
-    };
+    }
     if vector {
         // the carry out of the low add, every lane, is the carry into the high one
         let out: Vec<Src> = add
@@ -1599,8 +1642,10 @@ fn paired_in(f: &Func, low: Src, high: Src, depth: u32, budget: &mut u32) -> boo
             return false;
         }
     }
-    paired_in(f, add.srcs[0][0], high, depth + 1, budget)
-        || paired_in(f, add.srcs[1][0], high, depth + 1, budget)
+    paired_in(f, add.srcs[0][0], c0, depth + 1, budget)
+        || paired_in(f, add.srcs[1][0], c0, depth + 1, budget)
+        || paired_in(f, add.srcs[0][0], c1, depth + 1, budget)
+        || paired_in(f, add.srcs[1][0], c1, depth + 1, budget)
 }
 
 /// The two addends of a `s_addc_u32` as (the one `is_high` holds for, the other), when it holds
@@ -1631,7 +1676,12 @@ impl Tr<'_> {
     fn code_read(&mut self, s: Src) -> R<u32> {
         match s {
             Src::CodeLo(o) => Ok(self.g.k(o)),
-            Src::Val(v) if matches!(self.code_values.kind(s), Some(CodeKind::Low(..))) => {
+            Src::Val(v)
+                if matches!(
+                    self.code_values.kind(s),
+                    Some(CodeKind::Low(..) | CodeKind::Any)
+                ) =>
+            {
                 let var = self.code_var(self.f.vals[v.0 as usize].reg);
                 let tu = self.g.t_u32();
                 Ok(self.g.load(tu, var))
@@ -1645,8 +1695,17 @@ impl Tr<'_> {
             return Ok(false);
         }
         for (dst, (reg, val)) in i.dsts.iter().enumerate() {
-            match self.code_values.kind(Src::Val(*val)) {
-                Some(CodeKind::Low(..)) => {
+            let kind = self.code_values.kind(Src::Val(*val));
+            // The high half of a paired add is a number, not an address: only the low half
+            // is kept as one.
+            let high_add = matches!(i.instr.name(), "s_addc_u32" | "v_add_co_ci_u32");
+            let materialize = match kind {
+                Some(CodeKind::Low(..)) => true,
+                Some(CodeKind::Any) => !high_add,
+                _ => false,
+            };
+            match kind {
+                _ if materialize => {
                     let first_lane = i.instr.name() == "v_readfirstlane_b32";
                     let value = if first_lane {
                         let x = self.code_read(i.srcs[0][dst])?;
@@ -1689,7 +1748,7 @@ impl Tr<'_> {
                     };
                     self.g.store(var, value);
                 }
-                Some(CodeKind::High | CodeKind::Carry) => {}
+                Some(_) => {}
                 None => {
                     let value = self.read(i.srcs[0][dst])?;
                     self.write(*reg, *val, value)?;
@@ -1872,10 +1931,23 @@ impl Tr<'_> {
                 op: format!("PC-relative {name} at +{:#x}: {reason}", i.instr.at),
             })
         };
-        let Some(CodeKind::Low(base_lo, base_hi)) = self.code_values.kind(*base) else {
-            return Err(refuse("the low address has no proven code bounds"));
+        let proven = match self.code_values.kind(*base) {
+            Some(CodeKind::Low(..)) => true,
+            // An address whose offset nothing bounds stays a number: the read below then
+            // covers the whole retained constant data with the same clamp.
+            Some(CodeKind::Any) => false,
+            _ => return Err(refuse("the low address has no proven code bounds")),
         };
-        if !paired(self.f, *base, *high) {
+        if proven {
+            if !paired(self.f, *base, *high) {
+                return Err(refuse(
+                    "the high address does not match the low address and its carry",
+                ));
+            }
+        } else if !matches!(
+            self.code_values.kind(*high),
+            Some(CodeKind::Any | CodeKind::High)
+        ) {
             return Err(refuse(
                 "the high address does not match the low address and its carry",
             ));
@@ -1891,30 +1963,39 @@ impl Tr<'_> {
         if i.dsts.len() != n as usize {
             return super::bad("a PC-relative load whose results do not match its width");
         }
-        let off = i
+        let loaded = i
             .srcs
             .get(1)
             .and_then(|s| s.first())
             .copied()
             .unwrap_or(Src::Const(0));
-        let (lo, hi) = bounds(self.f, off, 0)
-            .ok_or_else(|| refuse("the scalar offset has no proven unsigned bounds"))?;
+        let off = bounds(self.f, loaded, 0).unwrap_or((0, 0));
         // RDNA2 7.2.1 masks EACH component's two low bits. A negative combined
         // immediate/SGPR offset is undefined and cannot establish a constant-data read.
         let imm = i64::from(i.instr.mem.offset & !3);
-        let (lo, hi) = (lo & !3, hi & !3);
-        if imm + i64::from(lo) < 0 {
+        if proven && imm + i64::from(off.0) < 0 {
             return Err(refuse("the combined offset may be negative"));
         }
-        let start = i64::from(base_lo & !3) + imm + i64::from(lo);
-        let end = i64::from(base_hi & !3) + imm + i64::from(hi) + i64::from(4 * n);
         let data = self
             .f
             .code_data
             .as_ref()
             .ok_or_else(|| refuse("no trailing constant data was retained"))?;
         let data_end = i64::from(data.at) + 4 * data.words.len() as i64;
-        if start < i64::from(data.at) || end > data_end {
+        let (base_lo, base_hi) = match self.code_values.kind(*base) {
+            Some(CodeKind::Low(lo, hi)) => (lo, hi),
+            _ => (data.at, data.at),
+        };
+        let (lo, hi) = (off.0 & !3, off.1 & !3);
+        let (start, end) = if proven {
+            (
+                i64::from(base_lo & !3) + imm + i64::from(lo),
+                i64::from(base_hi & !3) + imm + i64::from(hi) + i64::from(4 * n),
+            )
+        } else {
+            (i64::from(data.at), data_end)
+        };
+        if proven && (start < i64::from(data.at) || end > data_end) {
             return Err(refuse(
                 "the complete load range is not within the binary's trailing constant data",
             ));
@@ -1928,14 +2009,14 @@ impl Tr<'_> {
         }
         let tu = self.g.t_u32();
         let var = self.code_table(start, end);
-        let value = self.read(off)?;
+        let value = self.read(loaded)?;
         let value = self.bits_of(value);
         let two = self.g.k(2);
         let offset = self.g.op(Op::ShiftRightLogical, tu, &[value, two]);
         let base = self.code_read(*base)?;
         let base = self.g.op(Op::ShiftRightLogical, tu, &[base, two]);
         let index = self.g.ibin(IBin::Add, base, offset);
-        let first = self.g.k((base_lo & !3) / 4 + lo / 4);
+        let first = self.g.k(start / 4);
         let index = self.g.ibin(IBin::Sub, index, first);
         // A first-lane address is bounded only when its EXEC has a source lane.
         // Scalar loads still execute in an empty host half (even for a proved Copy).

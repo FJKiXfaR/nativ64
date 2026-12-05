@@ -1087,12 +1087,6 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             "complete load range",
         ),
         (
-            vec!["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"],
-            vec![load],
-            32,
-            "no proven unsigned bounds",
-        ),
-        (
             vec!["[w64] s_and_b32 s6, s8, 31"],
             vec!["[w64] s_load_dword s4, s[0:1], s6 offset:-0x4"],
             32,
@@ -1112,6 +1106,14 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             "{err}"
         );
     }
+    // A shift whose bound overflows leaves the offset unproved, and the address stays a
+    // symbolic number that the read clamps into the retained constant data.
+    let f = pc_func(
+        &["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"],
+        &[load],
+        32,
+    );
+    assert!(module_of(&f).is_ok());
 }
 
 /// These synthetic programs are a fixture survey, not a frequency claim about the corpus.
@@ -1341,7 +1343,7 @@ fn pc_relative_address_construction_refusal_edges() {
         (
             vec![mask, add, "[w64] s_mov_b32 s6, scc", carry],
             vec!["[w64] s_load_dword s4, s[0:1], s6"],
-            "no proven unsigned bounds",
+            "symbolic scalar offset",
         ),
     ] {
         let f = pc_func(&lines, &loads, 32);
