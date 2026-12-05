@@ -94,7 +94,8 @@ fn main() -> ExitCode {
             if what == "shaders"
                 || what == "pipelines"
                 || what == "warm"
-                || what == "seed" =>
+                || what == "seed"
+                || what == "stage" =>
         {
             (what.clone(), dir.clone())
         }
@@ -142,6 +143,20 @@ fn main() -> ExitCode {
             }
         };
     }
+    if what == "stage" {
+        let out = to.as_deref().map(Path::new).unwrap_or(Path::new("."));
+        return match nativ64_gpu::backend::vk::stages_of(Path::new(&dir), out) {
+            Ok(n) => {
+                eprintln!("nativ64-precompile: {n} stage(s) written to {}", out.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("nativ64-precompile: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if what == "warm" {
         let Some(list) = these else {
             eprintln!("nativ64-precompile: warm needs --these <serials>");

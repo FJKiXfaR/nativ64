@@ -274,6 +274,21 @@ mod tests {
     }
 }
 
+/// Writes the native stage blobs of one pipeline description (`<file>.pbin`) into `out`, one file
+/// per stage named after it (`compute.bin`, `vertex.bin`, ...): what the disassembler reads.
+pub fn stages_of(file: &std::path::Path, out: &std::path::Path) -> std::result::Result<usize, String> {
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let Some((pd, _rect, _formats)) = pdump::decode(&bytes) else {
+        return Err(format!("{}: not a pipeline dump", file.display()));
+    };
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    for stage in &pd.stages {
+        let path = out.join(format!("{}.bin", stage.name));
+        std::fs::write(&path, &stage.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(pd.stages.len())
+}
+
 /// Builds every pipeline description in `dir` into the driver's pipeline cache, without a title:
 /// the offline prewarm for `nativ64-precompile <dir>` (the descriptions come from a run that had
 /// `NATIV64_DUMP_PIPELINES=<dir>`). Prints the build statistics, including how many of the built
