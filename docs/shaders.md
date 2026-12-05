@@ -2933,7 +2933,7 @@ no longer holds the barrier back. `subgroup_branches` takes, in order:
   EXEC (a wave that skips a VCC or SCC test may have EXEC lanes, which would run
   the region's stores), every EXEC the region writes only narrows the tested one
   (`s_mov`, `s_and`, `s_andn2`, `v_cmpx`, `s_and_saveexec` of it and joins of
-  those, `structure::exec_reset`) and
+  those, scalar loops included, `structure::exec_reset`) and
   is a forward skip to its join
   and nothing from the join to the end writes memory, exports or meets a
   barrier: every invocation enters (the branch is never taken), vector work
@@ -2951,7 +2951,12 @@ needs no guard), `s_ff1` of a lane mask takes the first set bit of the mask
 (VOPC results are written 0 for EXEC-off lanes as on the console), and
 `v_readlane` with a uniform lane reads that lane; on any other subgroup these
 reads would see only part of the console wave, or another one too, and stay
-refused. In an entered region,
+refused. In an entered region on a subgroup no wider than the wave, two more are
+accepted: the election of the first active lane (`v_cmp_eq` of `s_ff1(exec)`
+and the console lane index) and, in a block every invocation reaches, a lane
+count of masks made by `v_cmp` there (0 in each invocation whose console EXEC
+bit is clear). Half a wave per subgroup sends both through workgroup memory
+(`structure::wave_exchanges`), which still demands workgroup-uniform flow. In an entered region,
 a DPP quad read with `fi:1` (fetch inactive) is exact outside the per-lane
 branches the region nests: the console reads the partner's register whatever
 its EXEC bit, and on the host all four members run the exchange while their

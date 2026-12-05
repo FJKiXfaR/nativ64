@@ -13,7 +13,7 @@ fn dwords(lines: &[&str]) -> usize {
 /// Every lane first zeroes its LDS slot. In the region a lane writes `v2 + lane` there, waits,
 /// and stores what the lane of the other half of its wave wrote. `if_else` picks `v2` in a
 /// scalar branch whose taken side narrows EXEC and restores it, so EXEC is a phi at the join,
-/// then narrows that with a `v_cmpx`.
+/// then narrows that in a loop.
 fn half_wave_region(if_else: bool) -> ParsedShader {
     let mut lines = CS_BUFFER.to_vec();
     lines.extend([
@@ -36,13 +36,19 @@ fn half_wave_region(if_else: bool) -> ParsedShader {
         body.extend(["s_cmp_eq_u32 s2, 0", "s_cbranch_scc1 5"]);
         assert_eq!(dwords(&taken), 5);
         body.extend(taken);
-        // narrows the joined EXEC again
-        body.extend([
+        // a scalar loop that narrows the joined EXEC again, thrice, and restores it
+        let looped = [
             "[w64] s_mov_b64 s[6:7], exec",
             "[w64] v_cmpx_gt_u32 32, v0",
             "v_add_nc_u32 v2, v2, v0",
             "[w64] s_mov_b64 exec, s[6:7]",
-        ]);
+            "s_add_i32 s5, s5, 1",
+            "s_cmp_eq_u32 s5, 3",
+        ];
+        assert_eq!(dwords(&looped), 6);
+        body.push("s_mov_b32 s5, 0");
+        body.extend(looped);
+        body.push("s_cbranch_scc0 -7");
     }
     body.extend([
         "v_add_nc_u32 v2, v2, v0",
@@ -57,7 +63,7 @@ fn half_wave_region(if_else: bool) -> ParsedShader {
     ]);
     let skip = match dwords(&body) {
         14 => "s_cbranch_execz 14",
-        25 => "s_cbranch_execz 25",
+        29 => "s_cbranch_execz 29",
         n => panic!("a region of {n} dwords"),
     };
     lines.push(skip);
@@ -89,9 +95,9 @@ fn run_half_wave_region(if_else: bool, s2: u32) {
             } else {
                 1000
             };
-            let twice = if if_else && lane < 32 { lane } else { 0 };
+            let thrice = if if_else && lane < 32 { 3 * lane } else { 0 };
             if lane < 100 {
-                v2 + lane + twice
+                v2 + lane + thrice
             } else {
                 0
             }
@@ -112,5 +118,67 @@ fn a_wave64_region_with_a_barrier_is_entered_on_subgroups_of_32() {
 fn an_entered_region_keeps_its_exec_through_a_scalar_if() {
     for s2 in [0, 1] {
         run_half_wave_region(true, s2);
+    }
+}
+
+/// The same 256 lanes: in the region, EXEC narrows to the lanes above 20 and the first of them
+/// (`WaveIsFirstLane`: the first set bit of EXEC against the console lane index; lane 21 in
+/// wave 0, lane 64 in wave 1) stores how many of its wave's active lanes are below 80
+/// (`WaveActiveCountBits`): 43 over both halves of wave 0, 16 in wave 1.
+fn elected_in_region() -> ParsedShader {
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_mov_b32 v5, 0",
+        "[w64] v_cmp_gt_u32 vcc, 100, v0",
+        "[w64] s_and_saveexec_b64 s[10:11], vcc",
+    ]);
+    let body = [
+        "s_barrier",
+        "[w64] s_mov_b64 s[8:9], exec",
+        "[w64] v_cmpx_lt_u32 20, v0",
+        "[w64] v_cmp_gt_u32 s[2:3], 80, v0",
+        "[w64] s_ff1_i32_b64 s4, exec",
+        "v_mbcnt_lo_u32_b32 v2, -1, 0",
+        "v_mbcnt_hi_u32_b32 v2, -1, v2",
+        "[w64] v_cmpx_eq_i32 s4, v2",
+        "[w64] s_bcnt1_i32_b64 s0, s[2:3]",
+        "v_mov_b32 v5, s0",
+        "[w64] s_mov_b64 exec, s[8:9]",
+        "buffer_store_dword v5, v1, s[12:15], 0 offen",
+    ];
+    let skip = match dwords(&body) {
+        17 => "s_cbranch_execz 17",
+        n => panic!("a region of {n} dwords"),
+    };
+    lines.push(skip);
+    lines.extend(body);
+    cs_blob(&lines, &CsSpec::new(4 << 1, [256, 1, 1]))
+}
+
+#[test]
+fn an_entered_region_elects_the_first_active_lane_of_each_console_wave() {
+    for sg in [32, 64] {
+        let p = elected_in_region();
+        let t = io::translate_stage(&p, &[], None, sg).unwrap_or_else(|e| panic!("{sg}: {e}"));
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, 335), 0);
+        let Some(g) = device() else { continue };
+        // a module for subgroups of 64 elects within the host subgroup
+        if sg != 32 {
+            continue;
+        }
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 256)
+            .unwrap();
+        for (lane, v) in out.iter().enumerate() {
+            let want = match lane {
+                21 => 43,
+                64 => 16,
+                _ => 0,
+            };
+            assert_eq!(*v, want, "lane {lane}");
+        }
     }
 }
