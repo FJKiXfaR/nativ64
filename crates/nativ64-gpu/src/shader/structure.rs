@@ -1277,8 +1277,8 @@ fn enter_blocker(f: &Func, d: BlockId, j: Option<BlockId>) -> Option<String> {
 
 /// `v` holds no lane outside the EXEC dwords `tested`: it is one of them, narrows one
 /// (`Masks::within`), or is built from them by `s_mov`, `s_and`, `s_andn2` (its first operand),
-/// `v_cmpx` or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the region
-/// does, or is a join of such values, as a scalar if around one makes of EXEC.
+/// `v_cmpx` or `s_and_saveexec` (the EXEC it saves or the one it writes), as an if/else in the
+/// region does, or is a join of such values, as a scalar if or loop around one makes of EXEC.
 fn within_tested(
     f: &Func,
     s: &Structured,
@@ -1721,8 +1721,8 @@ fn cross_lane_address(f: &Func, s: &Structured, region: &[BlockId]) -> Option<St
 ///   wave and one host subgroup: `any(bit)` over the subgroup is the whole group, so the
 ///   barrier is in uniform flow.
 /// - `BranchKind::Enter` for such a region of a compute program in a group of several
-///   subgroups, of any size against the wave, when the branch skips to its join and nothing after the join writes or waits
-///   (`enter_blocker`).
+///   subgroups, of any size against the wave, when the branch skips to its join and nothing
+///   after the join writes or waits (`enter_blocker`).
 ///
 /// A branch stays `Lane` when its region has a scalar side effect or a cross-lane operation
 /// the extra invocations would change (`wide_blocker`); the first reason is kept for the
@@ -1814,10 +1814,10 @@ pub fn subgroup_branches(f: &Func, s: &mut Structured, l: &WideLaunch) {
             } else if kind.is_none() && barrier && l.compute && exec_test {
                 // Entering decides nothing per console wave, so the subgroup may hold part of
                 // a wave or several: only cross-lane reads beyond the quad depend on that, and
-                // `exact` refuses them elsewhere.
+                // `wide_blocker` accepts those the size allows (`exact`, `one_wave`).
                 let whole = whole_blocks(f, s, &pdom, &region);
-                let halves = l.subgroup <= l.wave;
-                why = wide_blocker(f, s, &region, true, exact, halves, true, &whole, &whole)
+                let one_wave = l.subgroup <= l.wave;
+                why = wide_blocker(f, s, &region, true, exact, one_wave, true, &whole, &whole)
                 .or_else(|| enter_blocker(f, d, j))
                 .or_else(|| {
                     exec_reset(f, s, &region, &t.vals).map(|w| {

@@ -182,3 +182,10 @@ fn an_entered_region_elects_the_first_active_lane_of_each_console_wave() {
         }
     }
 }
+
+#[test]
+fn an_election_stays_refused_on_a_subgroup_wider_than_the_wave() {
+    // two console waves in one subgroup: the lowest lane index would be elected over both
+    let e = io::translate_stage(&elected_in_region(), &[], None, 128).unwrap_err();
+    assert!(format!("{e}").contains("the first active lane"), "{e}");
+}
