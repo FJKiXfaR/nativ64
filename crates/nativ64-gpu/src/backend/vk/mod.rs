@@ -280,12 +280,32 @@ mod tests {
 /// pipelines read their own code (`s_getpc`: the FSPX upscaler/frame-generation programs), and
 /// saves the cache the game then starts warm from.
 pub fn precompile(dir: &std::path::Path, on: ProgressFn) -> std::result::Result<usize, String> {
+    precompile_serials(dir, None, on)
+}
+
+/// [`precompile`] over `only` when it is given: the warm worker builds its batch, so a driver
+/// crash costs the batch's remainder, not the whole run.
+pub fn precompile_serials(
+    dir: &std::path::Path,
+    only: Option<&[u32]>,
+    on: ProgressFn,
+) -> std::result::Result<usize, String> {
+    // A description builds to completion on this thread: a driver crash then leaves the serial
+    // it was building in the dump's `.current`, and the next run skips that one and goes on.
+    // Deferred compiles would die on a worker after the loop had moved past the description.
+    std::env::set_var("NATIV64_ASYNC_COMPILE", "0");
+    if std::env::var_os("NATIV64_APP_ID").is_none() {
+        eprintln!(
+            "nativ64-precompile: NATIV64_APP_ID is not set: the cache goes to the default \
+             `title` folder, which a title run (named by its exe) does not read"
+        );
+    }
     let mut gpu = Gpu::open().map_err(|e| format!("no GPU: {e}"))?;
     // Load the cache the title's runs use, so the pipelines built here join it (a rebuild
     // resumes: the ones already in it are hits).
     gpu.persist_pipelines();
     let mut draw = draw::DrawState::new(&gpu);
-    let built = pdump::build_all(&gpu, &mut draw, dir, on)?;
+    let built = pdump::build_serials(&gpu, &mut draw, dir, only, on)?;
     pipeline::report_stats();
     gpu.save_pipeline_cache();
     Ok(built)
@@ -371,6 +391,7 @@ pub fn precompile_shaders(
     root: &std::path::Path,
     max_file: u64,
     limit: Option<std::time::Duration>,
+    dump: Option<&std::path::Path>,
     on: ProgressFn,
 ) -> std::result::Result<ShaderWarm, String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -400,6 +421,26 @@ pub fn precompile_shaders(
         }
     }
     let mut next_report = std::time::Instant::now();
+    // At most every 200 ms: the scan spends minutes inside one archive, so the report is
+    // emitted per chunk too, not only per file.
+    let mut tick = |w: &ShaderWarm, current: &str| {
+        let now = std::time::Instant::now();
+        if now < next_report {
+            return;
+        }
+        next_report = now + std::time::Duration::from_millis(200);
+        on(&Progress {
+            phase: "shaders",
+            done: w.files,
+            total: Some(total),
+            items: w.containers,
+            translated: w.translated,
+            cached: w.cached,
+            failed: w.failed,
+            current,
+            elapsed: began.elapsed(),
+        });
+    };
     let mut w = ShaderWarm::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -410,20 +451,7 @@ pub fn precompile_shaders(
             if limit.is_some_and(|l| began.elapsed() >= l) {
                 return Ok(w);
             }
-            if std::time::Instant::now() >= next_report {
-                next_report = std::time::Instant::now() + std::time::Duration::from_millis(200);
-                on(&Progress {
-                    phase: "shaders",
-                    done: w.files,
-                    total: Some(total),
-                    items: w.containers,
-                    translated: w.translated,
-                    cached: w.cached,
-                    failed: w.failed,
-                    current: "",
-                    elapsed: began.elapsed(),
-                });
-            }
+            tick(&w, "");
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
@@ -437,6 +465,7 @@ pub fn precompile_shaders(
             let Ok(mut f) = std::fs::File::open(&path) else {
                 continue;
             };
+            let name = path.to_string_lossy();
             // Read in chunks with an overlap a container cannot exceed: a shader blob is far
             // smaller than this, so every magic at a chunk's start has its whole container.
             const CHUNK: u64 = 64 << 20;
@@ -450,6 +479,7 @@ pub fn precompile_shaders(
                 }
                 let Ok(read) = f.read(&mut chunk) else { break };
                 chunk.truncate(read);
+                tick(&w, &name);
                 let mut pos = 0;
                 while let Some(off) = find_magic(&chunk[pos..], b"DXBC") {
                     let start = pos + off;
@@ -482,6 +512,23 @@ pub fn precompile_shaders(
                         continue;
                     }
                     w.compute += 1;
+                    if let Some(dir) = dump {
+                        // A compute pipeline's description is the program alone: no root
+                        // signature model (the shader's own bindings are the layout), no render
+                        // targets, no link. The serial is the program's hash, so a rerun writes
+                        // the same file and the build ledger (`done.txt`) lines up.
+                        let serial = crate::shader::fnv1a64(bytes) as u32;
+                        let pd = crate::d3d12::pipeline::PipelineData::for_precompile(
+                            u64::from(serial),
+                            None,
+                            vec![crate::d3d12::pipeline::Stage {
+                                name: "compute",
+                                bytes: std::sync::Arc::from(bytes),
+                            }],
+                            None,
+                        );
+                        pdump::dump(dir, &pd, false, &[]);
+                    }
                     let (hits, misses) = crate::shader::cache::counts();
                     match crate::shader::cache::translate_stage(
                         bytes,

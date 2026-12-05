@@ -251,12 +251,89 @@ pub fn build_all(
     dir: &Path,
     on: super::ProgressFn,
 ) -> Result<usize, String> {
+    build_serials(gpu, draw, dir, None, on)
+}
+
+/// The serials a ledger file lists, one per line.
+fn read_serials(path: &Path) -> std::collections::BTreeSet<u32> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+/// Adds one serial to a ledger file.
+fn append_serial(path: &Path, serial: u32) {
+    append_line(path, &serial.to_string());
+}
+
+/// Appends one line to a ledger file.
+fn append_line(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// A line the prewarm parent reads as progress: it counts a silence longer than its limit as a
+/// hang, and the item the child last named is the one it was on.
+fn report(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// [`build_all`] over `only` when it is given (the warm worker builds its batch), skipping what
+/// `done.txt` and `crashed.txt` already hold: a resumed run does not redo a description the
+/// driver cache has, nor one the driver's compiler dies on.
+pub fn build_serials(
+    gpu: &Gpu,
+    draw: &mut super::draw::DrawState<'_>,
+    dir: &Path,
+    only: Option<&[u32]>,
+    on: super::ProgressFn,
+) -> Result<usize, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut files: Vec<std::path::PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "pbin"))
         .collect();
     files.sort();
+    // What a run built (`done.txt`) is in the driver cache: a resumed run leaves it alone.
+    let built_ledger = dir.join("done.txt");
+    let done = read_serials(&built_ledger);
+    if let Some(only) = only {
+        files.retain(|f| {
+            f.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|s| only.contains(&s))
+        });
+    }
+    // A build that kills the driver leaves the serial it was building in `.current`: the next
+    // run moves it to `crashed.txt` and skips it, so one description cannot stall the prewarm.
+    let ledger = dir.join("crashed.txt");
+    let mut crashed: std::collections::BTreeSet<u32> = std::fs::read_to_string(&ledger)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let current = dir.join(".current");
+    if let Ok(s) = std::fs::read_to_string(&current) {
+        if let Ok(serial) = s.trim().parse::<u32>() {
+            if crashed.insert(serial) {
+                let list: String = crashed.iter().map(|s| format!("{s}\n")).collect();
+                let _ = std::fs::write(&ledger, list);
+            }
+        }
+        let _ = std::fs::remove_file(&current);
+    }
     if draw.bindless().is_none() {
         return Err("no bindless descriptor set".into());
     }
@@ -279,6 +356,19 @@ pub fn build_all(
         let Ok(bytes) = std::fs::read(&file) else {
             continue;
         };
+        let serial: u32 = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if crashed.contains(&serial) || done.contains(&serial) {
+            continue;
+        }
+        let _ = std::fs::write(&current, serial.to_string());
+        // The prewarm parent reads these lines: silence past its limit is a hang, and the line
+        // it last saw names the description that was in flight.
+        let item = std::time::Instant::now();
+        report(&format!("at {serial}"));
         let Some((pd, rect, formats)) = decode(&bytes) else {
             eprintln!(
                 "nativ64-precompile: {} is not a pipeline dump",
@@ -292,17 +382,32 @@ pub fn build_all(
         let outcome = draw
             .pipelines
             .get(bl, &mut draw.samplers, &pd, rect, &formats);
-        match outcome {
-            super::pipeline::Outcome::Built(_) => built += 1,
-            super::pipeline::Outcome::Pending(_) => {}
+        let ok = match outcome {
+            super::pipeline::Outcome::Built(_) => {
+                built += 1;
+                append_serial(&built_ledger, serial);
+                true
+            }
+            super::pipeline::Outcome::Pending(_) => false,
             super::pipeline::Outcome::Failed(w) => {
                 failed += 1;
+                // A refusal is what this translator cannot say about the program; it is written
+                // down for the report, and the next run tries it again (a fix may change it).
+                append_line(&dir.join("refused.txt"), &format!("{serial} {w}"));
                 eprintln!("nativ64-precompile: pipeline {}: {w}", pd.serial);
+                false
             }
-        }
+        };
+        report(&format!(
+            "made {serial} {} {}",
+            item.elapsed().as_millis(),
+            u8::from(ok)
+        ));
+        let _ = std::fs::remove_file(&current);
     }
     eprintln!(
-        "nativ64-precompile: {built} pipeline(s) built, {failed} failed, from {}",
+        "nativ64-precompile: {built} pipeline(s) built, {failed} failed, {} skipped (crashed earlier), from {}",
+        crashed.len(),
         dir.display()
     );
     let _ = gpu;

@@ -1647,6 +1647,9 @@ fn build(
     injected: Option<&Injected>,
     async_words: usize,
 ) -> Result<Made, String> {
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
+        super::pdump::dump(std::path::Path::new(&dir), pd, rect, formats);
+    }
     let async_all = async_words == 0;
     let Some(g) = pd.graphics.as_ref() else {
         return build_compute(gpu, layouts_of, pd, injected, async_words);
@@ -2226,6 +2229,25 @@ fn injected(_serial: u64) -> Option<(Vec<u32>, Vec<RootLayout>)> {
     None
 }
 
+/// Whether the stage is listed in `NATIV64_SKIP_SHADERS` (a file of 16-digit hashes of the
+/// native stage blob, the names the shader dump writes): the driver's compiler is known to die
+/// on its module, so the pipeline is refused and the dispatch that asked for it is skipped
+/// instead of the whole process dying.
+fn skipped_stage(bytes: &[u8]) -> bool {
+    let Some(path) = std::env::var_os("NATIV64_SKIP_SHADERS") else {
+        return false;
+    };
+    static LIST: std::sync::OnceLock<std::collections::HashSet<u64>> = std::sync::OnceLock::new();
+    let set = LIST.get_or_init(|| {
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+            .collect()
+    });
+    set.contains(&crate::shader::fnv1a64(bytes))
+}
+
 /// A compute pipeline (chunk 10c): the CS translated alone (`io::translate_stage`), the pipeline
 /// layout of its static samplers, the push constant being the root block's address.
 fn build_compute(
@@ -2245,6 +2267,9 @@ fn build_compute(
         Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
+            if skipped_stage(bytes) {
+                return Err("skipped: the stage is listed in NATIV64_SKIP_SHADERS".into());
+            }
             let cs = parse_stage(bytes, "compute")?;
             let host = gpu.subgroups.size;
             let t = match super::tcache::translate_stage(bytes, &cs, host, gpu.host()) {
