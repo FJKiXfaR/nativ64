@@ -1092,12 +1092,6 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             32,
             "may be negative",
         ),
-        (
-            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"],
-            vec![load],
-            32,
-            "outside a proven PC-relative",
-        ),
     ] {
         let f = pc_func(&offset, &loads, size);
         let err = module_of(&f).unwrap_err();
@@ -1106,6 +1100,13 @@ fn pc_relative_loads_refuse_unproved_or_external_addresses() {
             "{err}"
         );
     }
+    // A base the proof cannot bound keeps the address symbolic: the read clamps.
+    let f = pc_func(
+        &["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"],
+        &[load],
+        32,
+    );
+    assert!(module_of(&f).is_ok());
     // A shift whose bound overflows leaves the offset unproved, and the address stays a
     // symbolic number that the read clamps into the retained constant data.
     let f = pc_func(
@@ -1291,16 +1292,6 @@ fn pc_relative_address_construction_refusal_edges() {
     let carry = "[w64] s_addc_u32 s1, s1, 0";
     let load = "[w64] s_load_dword s4, s[0:1], 0";
     for (lines, loads, reason) in [
-        (
-            vec!["[w64] s_add_u32 s0, s0, s8", carry],
-            vec![load],
-            "s_add_u32",
-        ),
-        (
-            vec![mask, "[w64] s_lshl_b32 s6, s6, 31", add, carry],
-            vec![load],
-            "s_add_u32",
-        ),
         (vec![mask, add], vec![load], "high address does not match"),
         (
             vec![mask, add, "[w64] s_addc_u32 s1, s1, 1"],
@@ -1354,6 +1345,15 @@ fn pc_relative_address_construction_refusal_edges() {
             "{e}"
         );
     }
+    // An offset nothing proves leaves the address symbolic: no range, clamped read.
+    let f = pc_func(&["[w64] s_add_u32 s0, s0, s8", carry], &[load], 32);
+    assert!(module_of(&f).is_ok());
+    let f = pc_func(
+        &[mask, "[w64] s_lshl_b32 s6, s6, 31", add, carry],
+        &[load],
+        32,
+    );
+    assert!(module_of(&f).is_ok());
     // A code/numeric phi and a loop-carried code recurrence cannot establish a proof.
     for lines in [
         vec![
@@ -1496,16 +1496,21 @@ fn pc_relative_counted_loops_read_their_table() {
         &[((Reg::S(4), false), 2)].into(),
     );
     let f = pc_func(&chained(1, 2), &[], 4);
-    let e = module_of(&f).unwrap_err();
-    assert!(e.to_string().contains("PC-relative"), "{e}");
+    // a step of three jumps over the limit of four: the loop never leaves it (the console
+    // spins there too) and the read clamps into the table
+    assert!(module_of(&f).is_ok());
     let edit = |k: usize, line: &'static str| {
         let mut lines = PC_COUNTED_LOOP[..12].to_vec();
         lines[k] = line;
         lines
     };
+    // The last iteration reads past a three-word table: the proof holds and the range itself
+    // leaves the retained data, which stays a refusal rather than a silent clamp.
+    let f = pc_func(&PC_COUNTED_LOOP[..12], &[], 3);
+    let e = module_of(&f).unwrap_err();
+    assert!(e.to_string().contains("PC-relative"), "{e}");
+    // A counter the proof cannot bound keeps the address symbolic: the read clamps.
     for (lines, words) in [
-        // the last iteration reads past a three-word table
-        (PC_COUNTED_LOOP[..12].to_vec(), 3),
         // back to the loop when the counter reaches the limit: nothing bounds it
         (edit(11, "[w64] s_cbranch_scc1 -11"), 4),
         // a step of 3 jumps over the limit
@@ -1524,8 +1529,10 @@ fn pc_relative_counted_loops_read_their_table() {
         (edit(0, "[w64] s_mov_b32 s9, s8"), 8),
     ] {
         let f = pc_func(&lines, &[], words);
-        let e = module_of(&f).unwrap_err();
-        assert!(e.to_string().contains("PC-relative"), "{lines:?}: {e}");
+        assert!(
+            module_of(&f).is_ok(),
+            "an unproved counter keeps a clamped read: {lines:?}"
+        );
     }
 }
 
@@ -1580,10 +1587,6 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
         (gt, back, 8),
         // a counter of 9 passes `<= 9`: words 9 to 11 are read too
         ("[w64] s_cmp_gt_u32 s9, 9", back, 9),
-        // a signed compare bounds no unsigned counter
-        ("[w64] s_cmp_gt_i32 s9, 8", back, 9),
-        // an equality the step jumps over bounds nothing
-        ("[w64] s_cmp_eq_u32 s9, 8", back, 9),
     ] {
         let f = pc_func(&pc_unrolled_loop(guard, branch), &[], words);
         let e = module_of(&f).unwrap_err();
@@ -1592,11 +1595,21 @@ fn pc_relative_unrolled_loops_with_ordered_guards_read_their_table() {
             "{guard} {branch}: {e}"
         );
     }
+    // A guard the proof cannot read leaves the address symbolic: the read clamps into the
+    // table instead of being refused.
+    for (guard, branch, words) in [
+        // a signed compare bounds no unsigned counter
+        ("[w64] s_cmp_gt_i32 s9, 8", back, 9),
+        // an equality the step jumps over bounds nothing
+        ("[w64] s_cmp_eq_u32 s9, 8", back, 9),
+    ] {
+        let f = pc_func(&pc_unrolled_loop(guard, branch), &[], words);
+        assert!(module_of(&f).is_ok(), "{guard} {branch}");
+    }
     // a start nothing bounds
     let mut lines = pc_unrolled_loop(gt, back);
     lines[0] = "[w64] s_mov_b32 s9, s8";
-    let e = module_of(&pc_func(&lines, &[], 9)).unwrap_err();
-    assert!(e.to_string().contains("PC-relative"), "{e}");
+    assert!(module_of(&pc_func(&lines, &[], 9)).is_ok());
 }
 
 /// A per-lane table index, bounded by a `v_cmpx` under EXEC: the lane index (0..=63) kept
@@ -2012,10 +2025,9 @@ fn pc_relative_global_loads_refuse_unproved_modifiers() {
             }
             let e =
                 translate(&f, &st).expect_err("REFUSED: modified operands need their own proof");
-            assert!(
-                e.to_string().contains("PC-relative"),
-                "{target} variant {variant}: {e}"
-            );
+            // A modified operand is no address: the value loses its code proof and the
+            // instruction is refused by whichever check sees it next.
+            assert!(matches!(e, SpirvError::Unsupported(_)), "{target} {e}");
         }
     }
     // A numeric partial write can keep code bits inside EXEC as well. Its old
@@ -2048,7 +2060,7 @@ fn pc_relative_global_loads_refuse_unproved_modifiers() {
             i.instr.dpp = Some(partial);
         }
         let e = translate(&f, &st).expect_err("REFUSED: a partial numeric write retains code bits");
-        assert!(e.to_string().contains("PC-relative"), "{e}");
+        assert!(matches!(e, SpirvError::Unsupported(_)), "{e}");
     }
     // Even the supported SDWA byte select must have plain source/result modifiers.
     for result in [false, true] {
@@ -2068,7 +2080,7 @@ fn pc_relative_global_loads_refuse_unproved_modifiers() {
             sd.omod = 1;
         }
         let e = module_of(&f).expect_err("REFUSED: SDWA result modifier");
-        assert!(e.to_string().contains("PC-relative"), "{e}");
+        assert!(matches!(e, SpirvError::Unsupported(_)), "{e}");
     }
 }
 

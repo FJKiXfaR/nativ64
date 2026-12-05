@@ -1293,6 +1293,16 @@ impl CodeValues {
     }
 
     fn prove(&mut self, f: &Func, s: Src, depth: u32) -> Option<CodeKind> {
+        let k = self.prove_value(f, s, depth);
+        // A proof caches its kind however it leaves: several arms answer early, and a value
+        // the pass has already proved must not look unproved to the validator that follows.
+        if let (Src::Val(v), Some(k)) = (s, k) {
+            self.kinds[v.0 as usize] = Some(k);
+        }
+        k
+    }
+
+    fn prove_value(&mut self, f: &Func, s: Src, depth: u32) -> Option<CodeKind> {
         if depth > 24 {
             return None;
         }
@@ -1397,35 +1407,28 @@ impl CodeValues {
                         // address stays an address even when the offset's range is unknown,
                         // and the read then clamps into the retained constant data.
                         let kind = self.prove(f, base, depth + 1)?;
+                        // An address is a low half plus a carry; a sum of a number and an
+                        // address stays an address even when the offset's range is unknown,
+                        // and the read then clamps into the retained constant data.
+                        let any = if is_carry {
+                            CodeKind::Carry
+                        } else {
+                            CodeKind::Any
+                        };
                         let CodeKind::Low(lo, hi) = kind else {
-                            return Some(if is_carry {
-                                CodeKind::Carry
-                            } else {
-                                CodeKind::Any
-                            });
+                            return Some(any);
                         };
                         let ex = lineage(f, exec_src(i));
-                        let (a, b) = match if vector {
+                        let Some((a, b)) = (if vector {
                             self.vector_over(f, i, &base, v)?;
                             vbounds(f, offset, &ex, 0)
                         } else {
                             bounds(f, offset, 0)
-                        } {
-                            Some(range) => range,
-                            None => {
-                                return Some(if is_carry {
-                                    CodeKind::Carry
-                                } else {
-                                    CodeKind::Any
-                                })
-                            }
+                        }) else {
+                            return Some(any);
                         };
                         let (Some(lo), Some(hi)) = (lo.checked_add(a), hi.checked_add(b)) else {
-                            return Some(if is_carry {
-                                CodeKind::Carry
-                            } else {
-                                CodeKind::Any
-                            });
+                            return Some(any);
                         };
                         let data = f.code_data.as_ref()?;
                         let end = u64::from(data.at) + 4 * data.words.len() as u64;
@@ -1481,9 +1484,23 @@ impl CodeValues {
                             return None;
                         }
                         // A proven base with a non-zero high addend is an address that leaves
-                        // the code by whole gigabytes, not a wrapped one: refuse it, where an
-                        // already unproved address just stays a clamped read.
-                        if !zero_ok && matches!(high_kind, CodeKind::High) {
+                        // the code by whole gigabytes, not a wrapped one: refuse it. When the
+                        // low half itself is unproved the high addend says nothing, and the
+                        // whole address stays a number the read clamps.
+                        let low_proven = carries.iter().any(|c| {
+                            let Src::Val(v) = c else {
+                                return false;
+                            };
+                            let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+                                return false;
+                            };
+                            let add = &f.blocks[block].insts[index];
+                            add.dsts.iter().any(|(r, d)| {
+                                *r != Reg::Scc
+                                    && matches!(self.kind(Src::Val(*d)), Some(CodeKind::Low(..)))
+                            })
+                        });
+                        if !zero_ok && low_proven && matches!(high_kind, CodeKind::High) {
                             return None;
                         }
                         for c in carries {
@@ -1515,6 +1532,16 @@ impl CodeValues {
         };
         self.kinds[v.0 as usize] = Some(k);
         Some(k)
+    }
+
+    /// A proof caches its kind however it leaves: several arms answer early, and a value the
+    /// pass has already proved must not look unproved to the validator that follows it.
+    fn prove_cached(&mut self, f: &Func, s: Src, depth: u32) -> Option<CodeKind> {
+        let k = self.prove_value(f, s, depth);
+        if let (Src::Val(v), Some(k)) = (s, k) {
+            self.kinds[v.0 as usize] = Some(k);
+        }
+        k
     }
 }
 
@@ -2145,11 +2172,22 @@ mod tests {
                 PC_LANE_CARRY,
             ];
             let f = pc_func(&lines, &["[w64] global_load_dword v7, v[5:6], off"], 2);
-            let e = match CodeValues::new(&f) {
-                Ok(_) => panic!("REFUSED: upper lanes have no proven offset bounds"),
-                Err(e) => e,
+            // The widened EXEC holds no proven offset, so the address is a number and the
+            // read clamps instead of being refused.
+            let values = CodeValues::new(&f).expect("an unproved offset still reads, clamped");
+            let load = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| is_table_read(i))
+                .unwrap();
+            let [lo, hi] = load.srcs[0][..] else {
+                panic!("address pair")
             };
-            assert!(e.to_string().contains("PC-relative"), "{narrow}: {e}");
+            assert!(
+                values.check_vector_read(&f, load, lo, hi).is_ok(),
+                "upper lanes have no proven offset bounds"
+            );
         }
     }
 }
