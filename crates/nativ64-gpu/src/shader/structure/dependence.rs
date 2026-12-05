@@ -529,47 +529,14 @@ fn same_in_every_lane(f: &Func, values: &[bool]) -> Vec<bool> {
 /// read taken as a copy and withdraws, to a fixed point, those whose source is then not the
 /// same in every lane. What is left holds by induction over the execution: each read's source
 /// was computed from earlier copies only. A read under an EXEC that holds at most one lane of
-/// the workgroup is a copy too (`uniform::lone_lane_copy`).
+/// the workgroup is a copy too (`uniform::lone_lane_copies`), and one of a value its EXEC agrees
+/// on (`uniform::exec_lane_copies`).
 pub fn promote_uniform_first_lanes(f: &Func, s: &mut Structured) {
-    let lone: Vec<usize> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|i| {
-            s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
-                && i.instr.name() == "v_readfirstlane_b32"
-                && super::uniform::lone_lane_copy(
-                    f,
-                    &s.masks,
-                    i,
-                    &s.thread_ids,
-                    s.group,
-                    &s.branches,
-                )
-        })
-        .map(|i| i.instr.at)
-        .collect();
+    let lone = super::uniform::lone_lane_copies(f, &s.masks, &s.thread_ids, s.group, &s.branches);
     for at in lone {
         s.masks.lanes.insert(at, LaneUse::Copy);
     }
-    let held: Vec<usize> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|i| {
-            s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
-                && i.instr.name() == "v_readfirstlane_b32"
-                && super::uniform::exec_lane_copy(
-                    f,
-                    &s.masks,
-                    i,
-                    &s.thread_ids,
-                    s.group,
-                    &s.branches,
-                )
-        })
-        .map(|i| i.instr.at)
-        .collect();
+    let held = super::uniform::exec_lane_copies(f, &s.masks, &s.thread_ids, s.group, &s.branches);
     for at in held {
         s.masks.lanes.insert(at, LaneUse::Copy);
     }

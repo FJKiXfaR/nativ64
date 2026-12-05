@@ -959,6 +959,17 @@ fn max_async_words() -> usize {
     })
 }
 
+/// Bound translation too, before a refused module can reach driver compilation.
+/// Graphics keep their final combined cap; an opted-in asynchronous compute module
+/// may use the larger allowance, so do not abort it at the synchronous threshold.
+pub(super) fn max_translation_words() -> usize {
+    if async_words() == usize::MAX {
+        MAX_MODULE_WORDS
+    } else {
+        MAX_MODULE_WORDS.max(max_async_words())
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The threshold of `ASYNC_WORDS` that the `Pipelines` made by this thread start with.

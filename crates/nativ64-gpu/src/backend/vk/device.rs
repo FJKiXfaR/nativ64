@@ -348,6 +348,7 @@ impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
+            max_module_words: super::pipeline::max_translation_words(),
             fragment_barycentric: self.caps.fragment_barycentric,
             sample_rate_shading: self.caps.sample_rate_shading,
             image_int64: self.caps.image_int64,

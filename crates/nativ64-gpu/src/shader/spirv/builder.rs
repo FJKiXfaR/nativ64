@@ -197,6 +197,24 @@ impl Module {
         self.functions.extend_from_slice(words);
     }
 
+    pub(super) fn function_words(&self) -> usize {
+        self.functions.len()
+    }
+
+    /// A lower bound on the finished module's size while a function is still being
+    /// emitted. Dead values can make a raw prefix much larger than the final module:
+    /// count only what the same cleanup as `finish` retains. Appending instructions
+    /// can keep more values alive, but cannot remove any of these retained words.
+    pub(super) fn retained_function_words(&self, body: &[u32]) -> usize {
+        let mut prefix = Self::new();
+        prefix.next_id = self.next_id;
+        prefix.imports.clone_from(&self.imports);
+        prefix.add_function(&self.functions);
+        prefix.add_function(body);
+        prefix.eliminate_dead_values();
+        prefix.functions.len()
+    }
+
     /// Removes the side-effect-free instructions of the function bodies whose result nothing
     /// reads, until none is left, with the debug names and decorations that targeted them.
     /// Every operand word counts as a possible id (literals too), which can only keep more.

@@ -4,6 +4,7 @@
 //! `LaneUse` the emitter reads.
 
 use crate::fx::{HashMap, HashSet};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 use super::wave::{Scan, WaveOp};
@@ -755,8 +756,8 @@ fn divergent_blocks(f: &Func, m: &Masks) -> Divergent {
             cycle.insert(d);
             let mut stack = vec![d];
             while let Some(b) = stack.pop() {
-                for (p, pb) in f.blocks.iter().enumerate() {
-                    if region.contains(&p) && !cycle.contains(&p) && pb.succs().contains(&b) {
+                for &p in &f.blocks[b].preds {
+                    if region.contains(&p) && !cycle.contains(&p) {
                         cycle.insert(p);
                         stack.push(p);
                     }
@@ -1134,42 +1135,79 @@ fn narrows_step(
     false
 }
 
-/// Whether the scalar `res`, and every scalar computed from it or merged with it by a phi, is
-/// only read by vector instructions running in lanes of `d`: a lane outside `d` never uses
-/// its own copy.
-fn read_within(f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
-    read_within_blocks(f, m, res, d, &HashSet::default())
+/// Reverse uses for the lane-local copy proofs. Build once per analysis instead of
+/// rescanning every instruction for every scalar reached by each first-lane read.
+struct Readers(Vec<Vec<Reader>>);
+
+enum Reader {
+    Phi(Val),
+    Branch(BlockId),
+    Inst(BlockId, usize),
 }
 
-/// `read_within`, where a branch of a block of `branch_ok` may test the copy too: only lanes
-/// of `d` run that block (`Lone::regions`).
-fn read_within_blocks(f: &Func, m: &Masks, res: Val, d: Dom, branch_ok: &HashSet<BlockId>) -> bool {
-    let mut seen = HashSet::default();
-    let mut todo = vec![res];
-    let reads = |a: &[Src], v: Val| a.contains(&Src::Val(v));
-    while let Some(v) = todo.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
+impl Readers {
+    fn new(f: &Func) -> Self {
+        let mut readers: Vec<Vec<Reader>> = (0..f.vals.len()).map(|_| Vec::new()).collect();
+        let mut add = |s: Src, reader| {
+            if let Src::Val(v) = s {
+                readers[v.0 as usize].push(reader);
+            }
+        };
         for (b, blk) in f.blocks.iter().enumerate() {
-            // a join or loop header passes the copy on: follow what reads it there
-            todo.extend(
-                blk.phis
-                    .iter()
-                    .filter(|p| p.args.iter().any(|(_, a)| *a == Src::Val(v)))
-                    .map(|p| p.dst),
-            );
-            if let Term::Branch { cond, .. } = &blk.term {
-                if cond.iter().any(|(_, a)| *a == Src::Val(v)) && !branch_ok.contains(&b) {
-                    return false;
+            for p in &blk.phis {
+                for (_, s) in &p.args {
+                    add(*s, Reader::Phi(p.dst));
                 }
             }
-            for i in &blk.insts {
-                if !(i.srcs.iter().any(|a| reads(a, v))
-                    || i.imps.iter().any(|(_, a)| *a == Src::Val(v)))
-                {
-                    continue;
+            if let Term::Branch { cond, .. } = &blk.term {
+                for (_, s) in cond {
+                    add(*s, Reader::Branch(b));
                 }
+            }
+            for (k, i) in blk.insts.iter().enumerate() {
+                for s in i.srcs.iter().flatten().chain(i.imps.iter().map(|(_, s)| s)) {
+                    add(*s, Reader::Inst(b, k));
+                }
+            }
+        }
+        Self(readers)
+    }
+
+    /// The scalar `res` and every scalar or phi derived from it are read only
+    /// by vector instructions running in lanes of `d`.
+    fn within(&self, f: &Func, m: &Masks, res: Val, d: Dom) -> bool {
+        self.within_blocks(f, m, res, d, &HashSet::default())
+    }
+
+    /// A branch in `branch_ok` runs only in the lanes of `d` too (`Lone::regions`).
+    fn within_blocks(
+        &self,
+        f: &Func,
+        m: &Masks,
+        res: Val,
+        d: Dom,
+        branch_ok: &HashSet<BlockId>,
+    ) -> bool {
+        let mut seen = HashSet::default();
+        let mut todo = vec![res];
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for reader in &self.0[v.0 as usize] {
+                let i = match *reader {
+                    Reader::Phi(dst) => {
+                        todo.push(dst);
+                        continue;
+                    }
+                    Reader::Branch(b) => {
+                        if !branch_ok.contains(&b) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    Reader::Inst(b, k) => &f.blocks[b].insts[k],
+                };
                 match i.instr.enc {
                     // scalar code, a scalar load (an address or descriptor) included, gives
                     // per-invocation values to follow in turn
@@ -1215,97 +1253,122 @@ fn read_within_blocks(f: &Func, m: &Masks, res: Val, d: Dom, branch_ok: &HashSet
                 }
             }
         }
+        true
     }
-    true
 }
 
 /// A `v_readfirstlane` under an EXEC that holds at most one lane of the wave is a copy when its
-/// result is only read by lanes of that EXEC (`read_within`): that lane, if any, is the first
+/// result is only read by lanes of that EXEC (`Readers::within`): that lane, if any, is the first
 /// active one on any host subgroup width, and its own copy is the value it reads. The EXEC is
 /// narrowed (`exec_narrows`, every dword in wave64) from a lone one (`under_lone_exec`). `ids`
 /// and `group` are the launch's thread-id VGPRs (with their largest value) and workgroup size.
 /// A branch may test the copy inside the region of a lane-wise skip on that EXEC: no other
 /// invocation runs it, so none tests a first-lane read made with no lane.
-pub(super) fn lone_lane_copy(
+pub(super) fn lone_lane_copies(
     f: &Func,
     m: &Masks,
-    inst: &Inst,
     ids: &[(u16, u32)],
     group: [u32; 3],
     branches: &[Option<BranchKind>],
-) -> bool {
-    let Some(&(_, res)) = inst.dsts.first() else {
-        return false;
-    };
+) -> Vec<usize> {
+    let candidates: Vec<&Inst> = first_lane_reads(f, m).collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let full = super::dependence::full_values(f);
+    let readers = Readers::new(f);
     let lone = Lone {
         f,
         m,
         ids,
         group,
         full: &full,
+        pdom: OnceCell::new(),
     };
-    let Some(written) = lone.under_lone_exec(inst, LONE_DEPTH) else {
-        return false;
-    };
-    let Some(&(_, lo)) = written.iter().find(|(r, _)| *r == Reg::ExecLo) else {
-        return false;
-    };
-    read_within_blocks(f, m, res, Dom::Exec(lo), &lone.regions(branches, &written))
+    candidates
+        .into_iter()
+        .filter_map(|inst| {
+            let &(_, res) = inst.dsts.first()?;
+            let written = lone.under_lone_exec(inst, LONE_DEPTH)?;
+            let &(_, lo) = written.iter().find(|(r, _)| *r == Reg::ExecLo)?;
+            readers
+                .within_blocks(f, m, res, Dom::Exec(lo), &lone.regions(branches, &written))
+                .then_some(inst.instr.at)
+        })
+        .collect()
 }
 
 /// A `v_readfirstlane` of a value every lane of an EXEC `d` holds the same of (`uniform_vals`),
 /// run under an EXEC narrowed from `d`, is a copy when its result is only read by lanes of `d`
-/// (`read_within`) or by branches inside the region of a lane-wise skip on its own EXEC: no
+/// (`Readers::within`) or by branches inside the region of a lane-wise skip on its own EXEC: no
 /// invocation outside that EXEC runs the branch, so none tests a first-lane read made with no
 /// lane. The first active lane is one of `d`, and its own copy is the value every other active
 /// lane holds.
-pub(super) fn exec_lane_copy(
+pub(super) fn exec_lane_copies(
     f: &Func,
     m: &Masks,
-    inst: &Inst,
     ids: &[(u16, u32)],
     group: [u32; 3],
     branches: &[Option<BranchKind>],
-) -> bool {
-    let (Some(&(_, res)), Some(Some(Src::Val(v)))) =
-        (inst.dsts.first(), inst.srcs.first().map(|s| s.first()))
-    else {
-        return false;
-    };
-    let (Some(Dom::Exec(d)), Some(Dom::Exec(e))) =
-        (m.uniform_vals[v.0 as usize], exec_dom(f, inst))
-    else {
-        return false;
-    };
-    if !exec_narrows(f, m, e, d) {
-        return false;
+) -> Vec<usize> {
+    let candidates: Vec<(&Inst, Val, Val)> = first_lane_reads(f, m)
+        .filter_map(|inst| {
+            let &(_, res) = inst.dsts.first()?;
+            let Some(Src::Val(v)) = inst.srcs.first()?.first().copied() else {
+                return None;
+            };
+            let (Some(Dom::Exec(d)), Some(Dom::Exec(e))) =
+                (m.uniform_vals[v.0 as usize], exec_dom(f, inst))
+            else {
+                return None;
+            };
+            exec_narrows(f, m, e, d).then_some((inst, res, d))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
     }
     let full = super::dependence::full_values(f);
+    let readers = Readers::new(f);
     let lone = Lone {
         f,
         m,
         ids,
         group,
         full: &full,
+        pdom: OnceCell::new(),
     };
-    let here = lone.execs(inst);
-    if here.len() != if f.wave32 { 1 } else { 2 } {
-        return false;
-    }
-    read_within_blocks(f, m, res, Dom::Exec(d), &lone.regions(branches, &here))
+    candidates
+        .into_iter()
+        .filter_map(|(inst, res, d)| {
+            let here = lone.execs(inst);
+            (here.len() == if f.wave32 { 1 } else { 2 }
+                && readers.within_blocks(f, m, res, Dom::Exec(d), &lone.regions(branches, &here)))
+            .then_some(inst.instr.at)
+        })
+        .collect()
+}
+
+/// The `v_readfirstlane`s still taken to read the first active lane.
+fn first_lane_reads<'a>(f: &'a Func, m: &'a Masks) -> impl Iterator<Item = &'a Inst> {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
+        m.lanes.get(&i.instr.at) == Some(&LaneUse::FirstLane)
+            && i.instr.name() == "v_readfirstlane_b32"
+    })
 }
 
 /// How many definitions `Lone` follows back from a read.
 const LONE_DEPTH: u8 = 6;
 
-/// Proofs that at most one lane of the wave is active (see `lone_lane_copy`).
+/// Proofs that at most one lane of the wave is active (see `lone_lane_copies`).
 struct Lone<'a> {
     f: &'a Func,
     m: &'a Masks,
     ids: &'a [(u16, u32)],
     group: [u32; 3],
     full: &'a [bool],
+    /// `post_idoms` of `f`, computed once for every region asked.
+    pdom: OnceCell<Vec<Option<BlockId>>>,
 }
 
 impl Lone<'_> {
@@ -1355,6 +1418,12 @@ impl Lone<'_> {
         };
         f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| {
             let n = i.instr.name();
+            if !(n.starts_with("v_cmpx_")
+                || n.starts_with("s_and_saveexec_b")
+                || n.starts_with("s_and_b"))
+            {
+                return None;
+            }
             let written: Vec<(Reg, Val)> = i
                 .dsts
                 .iter()
@@ -1513,7 +1582,7 @@ impl Lone<'_> {
     /// to or a block that ends the program.
     fn regions(&self, branches: &[Option<BranchKind>], written: &[(Reg, Val)]) -> HashSet<BlockId> {
         let f = self.f;
-        let pdom = post_idoms(f);
+        let pdom = self.pdom.get_or_init(|| post_idoms(f));
         let mut out = HashSet::default();
         for (d, blk) in f.blocks.iter().enumerate() {
             let (
@@ -2108,13 +2177,14 @@ fn exec_whole(f: &Func, inst: &Inst) -> bool {
 }
 
 /// The meaning of a cross-lane-by-nature instruction under items 1-4, when it has one.
-pub(super) fn lane_use(
+fn lane_use(
     f: &Func,
     m: &Masks,
     slots: &HashSet<u16>,
     inst: &Inst,
     eq_cmps: &[Vec<Src>],
     first_set: &HashSet<Val>,
+    readers: &Readers,
 ) -> Option<LaneUse> {
     let i = &inst.instr;
     let n = i.name();
@@ -2277,7 +2347,7 @@ pub(super) fn lane_use(
                 Some(d) => inst
                     .dsts
                     .first()
-                    .is_some_and(|&(_, r)| read_within(f, m, r, d)),
+                    .is_some_and(|&(_, r)| readers.within(f, m, r, d)),
                 None => false,
             }
         {
@@ -2496,6 +2566,7 @@ fn within_current_exec(f: &Func, b: BlockId, index: usize, half: usize) -> bool 
 /// byte offset of the instruction.
 pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<usize, LaneUse> {
     let eq = eq_compares(f);
+    let readers = Readers::new(f);
     // `s_ff1` of a mask whose result is only ever the lane of a `v_readlane`
     let reads = count_reads(f);
     let mut first_set = HashSet::default();
@@ -2516,7 +2587,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for (index, inst) in blk.insts.iter().enumerate() {
-            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, &readers) {
                 // a read of a value the lanes of its loop agree on is a copy there
                 if matches!(u, LaneUse::FirstLane)
                     && inst.instr.name().starts_with("v_readfirstlane")
@@ -2529,7 +2600,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                         if lu.holds(f, m, v, b, e)
                             && (m.uniform_vals[v.0 as usize] == Some(Dom::Full)
                                 || e.zip(inst.dsts.first())
-                                    .is_some_and(|(e, &(_, r))| read_within(f, m, r, e)))
+                                    .is_some_and(|(e, &(_, r))| readers.within(f, m, r, e)))
                         {
                             u = LaneUse::Copy;
                         }

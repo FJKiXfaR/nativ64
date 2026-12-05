@@ -5381,6 +5381,53 @@ fn a_cndmask_on_a_per_lane_mask_is_not_uniform() {
 }
 
 #[test]
+fn module_size_limit_aborts_before_later_unsupported_instructions() {
+    let mut lines = vec!["v_add_f32 v3, v0, v1"; 1024];
+    lines.push("s_load_dwordx4 s[0:3], s[4:5], 0x0");
+    let f = func(&lines);
+    let s = structure(&f).unwrap();
+    assert!(matches!(translate(&f, &s), Err(SpirvError::Unsupported(_))));
+    let limit = 256;
+    let host = super::Host {
+        max_module_words: limit,
+        ..super::Host::default()
+    };
+    match super::emit::translate_on(&f, &s, host) {
+        Err(SpirvError::TooLarge { words, limit: cap }) => {
+            assert_eq!(cap, limit);
+            assert!(words > cap && words < cap + 64, "{words}");
+        }
+        r => panic!("expected a size refusal before the load, got {r:?}"),
+    }
+}
+
+#[test]
+fn module_size_limit_accepts_the_exact_finished_size() {
+    let f = func(&["v_add_f32 v3, v0, v1"]);
+    let s = structure(&f).unwrap();
+    let expected = translate(&f, &s).unwrap().words;
+    let host = super::Host {
+        max_module_words: expected.len(),
+        ..super::Host::default()
+    };
+    assert_eq!(
+        super::emit::translate_on(&f, &s, host).unwrap().words,
+        expected
+    );
+    assert!(matches!(
+        super::emit::translate_on(
+            &f,
+            &s,
+            super::Host {
+                max_module_words: expected.len() - 1,
+                ..host
+            }
+        ),
+        Err(SpirvError::TooLarge { .. })
+    ));
+}
+
+#[test]
 fn non_alu_instructions_are_unsupported_by_chunk() {
     let fun = func(&["s_load_dwordx4 s[0:3], s[4:5], 0x0"]);
     let s = structure(&fun).unwrap();

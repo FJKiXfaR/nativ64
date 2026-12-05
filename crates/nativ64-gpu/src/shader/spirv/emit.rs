@@ -38,6 +38,11 @@ use crate::shader::structure::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpirvError {
     Unsupported(Unsupported),
+    /// The host will not accept a module this large.
+    TooLarge {
+        words: usize,
+        limit: usize,
+    },
     /// The tree or the IR broke an invariant the emitter relies on.
     Malformed(String),
 }
@@ -46,6 +51,10 @@ impl std::fmt::Display for SpirvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported(u) => write!(f, "unsupported: {u}"),
+            Self::TooLarge { words, limit } => write!(
+                f,
+                "the module has at least {words} words of SPIR-V, above the {limit} words the host accepts"
+            ),
             Self::Malformed(s) => write!(f, "malformed: {s}"),
         }
     }
@@ -112,6 +121,8 @@ pub struct Gen {
     initial_mode: u32,
     /// The host has `shaderIntegerDotProduct`: packed byte dot products are one instruction.
     dot4: bool,
+    /// Raw function words at which to check the retained prefix again.
+    size_check_at: usize,
 }
 
 impl Gen {
@@ -137,7 +148,21 @@ impl Gen {
             mode: None,
             initial_mode: crate::shader::native::DEFAULT_MODE,
             dot4: false,
+            size_check_at: usize::MAX,
         }
+    }
+
+    fn check_size(&mut self, limit: usize) -> R<()> {
+        let emitted = self.m.function_words() + self.body.len();
+        if emitted > self.size_check_at {
+            let words = self.m.retained_function_words(&self.body);
+            if words > limit {
+                return Err(SpirvError::TooLarge { words, limit });
+            }
+            // Avoid cleaning the prefix after every instruction when most of it is dead.
+            self.size_check_at = emitted.saturating_add(limit - words).saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Pack one interpolated f32 as f16 bits with an explicit ties-to-even conversion.
@@ -778,6 +803,9 @@ impl ComputeDerivatives {
 /// host with everything, for the tools that only translate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Host {
+    /// Maximum finished module size in words. Tools default to no limit; a driver
+    /// can stop emission once the retained function prefix already exceeds its cap.
+    pub max_module_words: usize,
     /// Enabled `VK_KHR_fragment_shader_barycentric::fragmentShaderBarycentric`.
     pub fragment_barycentric: bool,
     /// `sampleRateShading`: sample i/j reads use the invocation's SampleId.
@@ -800,6 +828,7 @@ pub struct Host {
 impl Default for Host {
     fn default() -> Self {
         Self {
+            max_module_words: usize::MAX,
             fragment_barycentric: true,
             sample_rate_shading: true,
             image_int64: true,
@@ -909,6 +938,7 @@ fn build<'a>(
     }
     super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
+    g.size_check_at = host.max_module_words;
     g.initial_mode = f.mode;
     g.dot4 = host.integer_dot;
     let (tu, tb) = (g.t_u32(), g.t_bool());
@@ -1140,7 +1170,14 @@ fn build<'a>(
             .exec_mode(main, ExecutionMode::MaximallyReconvergesKHR, &[]);
     }
     t.g.m.name(main, "main");
-    Ok((t.g.m.finish(), inputs, outputs, samplers, flags))
+    let words = t.g.m.finish();
+    if words.len() > host.max_module_words {
+        return Err(SpirvError::TooLarge {
+            words: words.len(),
+            limit: host.max_module_words,
+        });
+    }
+    Ok((words, inputs, outputs, samplers, flags))
 }
 
 impl Tr<'_> {
@@ -1281,6 +1318,7 @@ impl Tr<'_> {
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
+            self.g.check_size(self.host.max_module_words)?;
             if self.stage.as_ref().is_some_and(|s| s.skip_interpolation(i)) {
                 continue;
             }
@@ -2558,5 +2596,33 @@ impl Tr<'_> {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn module_size_limit_does_not_count_dead_prefix_values() {
+        let mut g = Gen::new();
+        let limit = 32;
+        g.size_check_at = limit;
+        let t = g.t_u32();
+        let mut last = g.k(0);
+        for _ in 0..1024 {
+            last = g.op(Op::IAdd, t, &[last, last]);
+        }
+        assert!(g.body.len() > limit);
+        assert!(g.check_size(limit).is_ok());
+        // A later store makes the previously dead chain live. The next check
+        // must count it again, rather than discarding or rewriting the prefix.
+        for _ in 0..limit {
+            g.op0(Op::Store, &[1, last]);
+        }
+        assert!(matches!(
+            g.check_size(limit),
+            Err(SpirvError::TooLarge { .. })
+        ));
     }
 }
