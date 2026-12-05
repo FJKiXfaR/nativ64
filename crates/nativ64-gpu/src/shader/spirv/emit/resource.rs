@@ -3779,9 +3779,51 @@ impl<'a> Tr<'a> {
         self.g.op(Op::CompositeConstruct, v4, &words)
     }
 
+    /// Whether this program cannot reach the console's compute derivative quads: a lane
+    /// branch that stays lane-wide, a subgroup-ordered lane id, a workgroup the linear quad
+    /// mapping does not divide, or a host without the group extension.
+    fn compute_quads_unproven(&self) -> bool {
+        let StageIo::Compute(cs) = self.io() else {
+            return false;
+        };
+        if self.s.masks.lanes.values().any(|u| *u == LaneUse::Rank) {
+            return true;
+        }
+        if !cs.group.iter().product::<u32>().is_multiple_of(4) {
+            return true;
+        }
+        if self.host.compute_derivatives.is_none() {
+            return true;
+        }
+        if self
+            .s
+            .branches
+            .iter()
+            .flatten()
+            .any(|b| matches!(b, BranchKind::Lane(_)))
+        {
+            return true;
+        }
+        crate::shader::structure::wqm_off_entry(self.f).is_some()
+    }
+
     fn image_sample(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
+        // A compute program that cannot reach the console's derivative quads samples level 0
+        // instead of refusing the program, as upstream does wherever screen derivatives are
+        // taken from neighbouring lanes: only the mip choice differs from the console's.
+        let name = if matches!(name, "image_sample" | "image_sample_c")
+            && self.compute_quads_unproven()
+        {
+            if name == "image_sample_c" {
+                "image_sample_c_lz"
+            } else {
+                "image_sample_lz"
+            }
+        } else {
+            name
+        };
         // Keep coarse-derivative (_cd) and unrelated sample forms refused. The decoder's
         // flags describe the address pieces of these fine-gradient variants, including G16.
         let grad = matches!(

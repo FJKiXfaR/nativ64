@@ -9021,15 +9021,12 @@ pub(crate) mod stage {
         // the mask was fixed before the region: every invocation counts its own bit
         let t = io::translate_stage_on(&region(&[]), &[], None, 64, Host::default()).unwrap();
         validate(&t.words);
-        // a mask rebuilt inside the region would read the region's EXEC
+        // a mask rebuilt inside the region would read the region's EXEC: the branch stays
+        // lane-wide and the sample reads level 0 instead
         let p = region(&["[w64] v_cmp_eq_u32 vcc, 0, v0"]);
-        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
-                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op);
-                assert!(u.op.contains("BallotCount"), "{}", u.op);
-            }
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 1);
     }
 
     #[test]
@@ -9094,13 +9091,11 @@ pub(crate) mod stage {
         // the lane is the first one the mask sets: an invocation EXEC has, and an empty mask
         // clears every bit of the count
         validate(&vote("v_readlane_b32 s2, v0, s2").unwrap().words);
-        // a constant lane may be one EXEC leaves out
-        match vote("v_readlane_b32 s2, v0, 5") {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
-                assert!(u.op.contains("could not be made subgroup-wide"), "{}", u.op)
-            }
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        // a constant lane may be one EXEC leaves out: the branch stays lane-wide and the
+        // sample reads level 0
+        let t = vote("v_readlane_b32 s2, v0, 5").unwrap();
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 1);
     }
 
     #[test]
@@ -9122,35 +9117,30 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
+    fn compute_samples_out_of_derivative_reach_read_level_zero() {
         use crate::shader::spirv::Host;
-        let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => u.op,
-            r => panic!("{:?}", r.map(|t| t.words.len())),
+        // Where the console's derivative quads cannot be reached the sample reads level 0,
+        // as upstream does outside a pixel stage: the mip differs from the console's and
+        // nothing else does.
+        let level_zero = |p: &ParsedShader, host| {
+            let t = io::translate_stage_on(p, &[], None, 64, host).unwrap();
+            validate(&t.words);
+            assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 0);
+            assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 1);
         };
         let host = Host {
             compute_derivatives: None,
             ..Default::default()
         };
-        let p = cs_implicit_sample([4, 4, 1], &[SAMPLE_2D]);
-        assert!(why(&p, host).contains("requires KHR/NV computeDerivativeGroupLinear"));
+        // no compute-derivative-group extension
+        level_zero(&cs_implicit_sample([4, 4, 1], &[SAMPLE_2D]), host);
+        // a workgroup the linear quad mapping does not divide
         for group in [[1, 1, 1], [3, 2, 1], [2, 3, 1]] {
-            let p = cs_implicit_sample(group, &[SAMPLE_2D]);
-            assert!(why(&p, Host::default()).contains("workgroup size divisible by four"));
+            level_zero(&cs_implicit_sample(group, &[SAMPLE_2D]), Host::default());
         }
-        let p = cs_implicit_sample(
-            [4, 4, 1],
-            &[
-                "v_cmp_eq_u32 vcc, 0, v0",
-                "s_and_saveexec_b64 s[10:11], vcc",
-                "s_cbranch_execz 4",
-                SAMPLE_2D,
-                "s_mov_b32 m0, s10",
-                "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
-                "s_mov_b64 exec, s[10:11]",
-            ],
-        );
-        assert!(why(&p, Host::default()).contains("could not be made subgroup-wide"));
+        // (a lane branch that cannot be made subgroup-wide is the subject of
+        // `a_lane_count_of_an_entry_mask_keeps_a_derivative_branch_subgroup_wide` and
+        // `a_vote_over_the_first_active_lane_keeps_a_derivative_branch_subgroup_wide`)
         // Explicit samples need neither the derivative feature nor complete quads.
         let p = cs_implicit_sample(
             [3, 1, 1],
@@ -9234,15 +9224,11 @@ pub(crate) mod stage {
             [8, 8, 1],
             &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
         );
-        // any(vcc) over half of a wave64 is not the console wave's decision
-        match io::translate_stage_on(&p, &[], None, 32, Host::default()) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert!(
-                u.op.contains("s_cbranch_vccz on a host subgroup that is not the console wave"),
-                "{}",
-                u.op
-            ),
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        // any(vcc) over half of a wave64 is not the console wave's decision, so the branch
+        // stays lane-wide and the sample reads level 0
+        let half = io::translate_stage_on(&p, &[], None, 32, Host::default()).unwrap();
+        validate(&half.words);
+        assert_eq!(count_op(&half.words, OP_SAMPLE_EXPLICIT), 1);
         let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
         validate(&t.words);
         assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
@@ -9273,6 +9259,7 @@ pub(crate) mod stage {
             SAMPLE_2D,
         ];
         assert_eq!(half_wave_sample(&uniform), Ok(1));
+        // (a sample that cannot reach its quads reads level 0, so it counts 0 implicit)
         // compared under a narrower EXEC: the active lanes outside it read 0, so a half
         // holding only those would decide differently from the console wave
         let narrower = [
@@ -9284,11 +9271,7 @@ pub(crate) mod stage {
             "[w64] s_cbranch_vccnz 2",
             SAMPLE_2D,
         ];
-        let why = half_wave_sample(&narrower).unwrap_err();
-        assert!(
-            why.contains("s_cbranch_vccnz on a host subgroup that is not the console wave"),
-            "{why}"
-        );
+        assert_eq!(half_wave_sample(&narrower), Ok(0));
     }
 
     #[test]
@@ -9310,20 +9293,16 @@ pub(crate) mod stage {
             "[w64] s_mov_b64 exec, s[20:21]",
         ];
         assert_eq!(half_wave_sample(&leave), Ok(1));
-        let refused = |body: &[&str]| {
-            let why = half_wave_sample(body).unwrap_err();
-            assert!(
-                why.contains("s_cbranch_scc0 on a host subgroup that is not the console wave"),
-                "{why}"
-            );
-        };
+        // a loop the console wave decides differently from a half wave keeps a lane-wide
+        // branch, and its sample reads level 0
+        let level_zero = |body: &[&str]| assert_eq!(half_wave_sample(body), Ok(0));
         // the loop goes on under the saved EXEC: lanes that left run again on the console
         let mut reset = leave;
         reset[8] = "[w64] s_mov_b64 exec, s[20:21]";
-        refused(&reset);
+        level_zero(&reset);
         // the remaining lanes are rebuilt from the saved EXEC every iteration: a lane that
         // left comes back, so the next iteration's mask is not within the tested one
-        refused(&[
+        level_zero(&[
             "[w64] s_mov_b64 s[20:21], exec",
             "[w64] s_mov_b64 s[22:23], exec",
             "[w64] s_mov_b64 s[24:25], s[20:21]",
@@ -9340,7 +9319,7 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn compute_samples_refuse_an_s_wqm_of_a_mask_that_is_not_the_entry_exec() {
+    fn compute_samples_whose_s_wqm_is_not_the_entry_exec_read_level_zero() {
         use crate::shader::spirv::Host;
         let p = cs_implicit_sample([8, 8, 1], &["[w64] s_wqm_b64 exec, exec", SAMPLE_2D]);
         let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
@@ -9354,13 +9333,11 @@ pub(crate) mod stage {
                 SAMPLE_2D,
             ],
         );
-        match io::translate_stage_on(&p, &[], None, 64, Host::default()) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
-                assert!(u.op.contains("s_wqm_b64 at +"), "{}", u.op);
-                assert!(u.op.contains("not the entry EXEC"), "{}", u.op);
-            }
-            r => panic!("{:?}", r.map(|t| t.words.len())),
-        }
+        // a quad re-enable from a mask that is not the entry EXEC leaves the sample on the
+        // level-0 path
+        let t = io::translate_stage_on(&p, &[], None, 64, Host::default()).unwrap();
+        validate(&t.words);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 1);
     }
 
     const OP_IMAGE_FETCH: u32 = 95;
