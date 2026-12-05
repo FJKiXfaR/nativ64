@@ -969,6 +969,10 @@ fn wide_blocker(
                                 | LaneUse::LaneIndex { .. }
                                 | LaneUse::SlotWrite { .. }
                                 | LaneUse::SlotRead { .. }
+                                // The emitter drops these: their value only feeds the rest of a
+                                // whole-wave section, whose result is the `WaveOut`. No code is
+                                // left to read the mask, so the extra invocations change nothing.
+                                | LaneUse::WaveSkip
                         ) || (cross_ok
                             && matches!(
                                 u,
