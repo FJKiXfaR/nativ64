@@ -4,6 +4,7 @@
 use spirv::{Op, StorageClass};
 
 use super::{LaneUse, SpirvError, Tr, R};
+use crate::fx::{HashMap, HashSet};
 use crate::shader::gfx10::{Enc, Mods};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::spirv::alu::{Backend, IBin, Unsupported};
@@ -579,8 +580,10 @@ fn settled(f: &Func, ei: Exec, block: usize) -> bool {
 /// Every value the lanes outside `ei` can hold when `reg` is at the phi value `start`: behind
 /// phis (while `ei` is settled there) and behind the writes that left those lanes out. `None`
 /// when that walk is too large, or meets a constant, which no register variable need hold.
-fn joined(f: &Func, ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
+fn joined(f: &Func, may: &[bool], ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
     let mut seen = vec![start];
+    let mut known = HashSet::default();
+    known.insert(start);
     let mut ends = Vec::new();
     let mut k = 0;
     while let Some(&s) = seen.get(k) {
@@ -590,6 +593,8 @@ fn joined(f: &Func, ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
         }
         let next: Vec<Src> = match s {
             Src::Const(_) => return None,
+            // nothing behind a value no code address reaches
+            Src::Val(x) if !may[x.0 as usize] => Vec::new(),
             Src::Val(x) => match f.vals[x.0 as usize].def {
                 ValDef::Phi { block, index } => {
                     let phi = &f.blocks[block].phis[index];
@@ -610,7 +615,7 @@ fn joined(f: &Func, ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
             ends.push(s);
         }
         for n in next {
-            if !seen.contains(&n) {
+            if known.insert(n) {
                 seen.push(n);
             }
         }
@@ -623,11 +628,14 @@ fn joined(f: &Func, ei: Exec, reg: Reg, start: Src) -> Option<Vec<Src>> {
 /// lanes of `i`'s, the lanes `i` leaves out are ones that write left out too, so they hold
 /// the value before it (followed through such writes, and through the phis joining them). A
 /// code address the old value held in the overwritten lanes is then no operand of `i`.
-pub(super) fn old_sources(f: &Func, i: &Inst, a: &(Reg, Src)) -> Vec<Src> {
+fn old_sources(f: &Func, may: &[bool], i: &Inst, a: &(Reg, Src)) -> Vec<Src> {
+    if !matches!(a.1, Src::Val(v) if may[v.0 as usize]) {
+        return vec![a.1];
+    }
     let Some(ei) = exec_src(f, i).filter(|_| old_value(i, a) && whole_write(i)) else {
         return vec![a.1];
     };
-    if let Some(all) = joined(f, ei, a.0, a.1) {
+    if let Some(all) = joined(f, may, ei, a.0, a.1) {
         return all;
     }
     // too large a history: the nearest writes alone
@@ -640,6 +648,54 @@ pub(super) fn old_sources(f: &Func, i: &Inst, a: &(Reg, Src)) -> Vec<Src> {
         s = old;
     }
     vec![s]
+}
+
+/// The values the lanes `i` leaves out can hold for its operand `a` (see `old_sources`).
+fn olds_of<'a>(olds: &'a HashMap<Val, Vec<Src>>, i: &Inst, a: &'a (Reg, Src)) -> &'a [Src] {
+    i.dsts
+        .iter()
+        .find(|d| d.0 == a.0 && old_value(i, a))
+        .and_then(|d| olds.get(&d.1))
+        .map_or(std::slice::from_ref(&a.1), Vec::as_slice)
+}
+
+/// The values a code address may reach through any operand, old values included: a superset of
+/// the values that hold one.
+fn may_hold_code(f: &Func) -> Vec<bool> {
+    let mut users = vec![Vec::new(); f.vals.len()];
+    let mut may = vec![false; f.vals.len()];
+    let mut work = Vec::new();
+    let mut edge = |dst: Val, s: Src| match s {
+        Src::Val(v) => users[v.0 as usize].push(dst),
+        Src::CodeLo(_) | Src::CodeHi if !may[dst.0 as usize] => {
+            may[dst.0 as usize] = true;
+            work.push(dst);
+        }
+        _ => {}
+    };
+    for b in &f.blocks {
+        for p in &b.phis {
+            for a in &p.args {
+                edge(p.dst, a.1);
+            }
+        }
+        for i in &b.insts {
+            for (_, dst) in &i.dsts {
+                for s in i.srcs.iter().flatten().chain(i.imps.iter().map(|a| &a.1)) {
+                    edge(*dst, *s);
+                }
+            }
+        }
+    }
+    while let Some(v) = work.pop() {
+        for &u in &users[v.0 as usize] {
+            if !may[u.0 as usize] {
+                may[u.0 as usize] = true;
+                work.push(u);
+            }
+        }
+    }
+    may
 }
 
 /// A discarded inactive value must never be observed after EXEC widens. Follow phi
@@ -736,54 +792,60 @@ fn exec_src(f: &Func, i: &Inst) -> Option<Exec> {
 /// and phis whose every input is one value through those. The definition of the result
 /// dominates the source's, so it cannot be computed again while the source is live.
 fn restored(f: &Func, s: Src) -> Src {
-    // `None`: no single origin; a phi already on the walk adds none of its own
-    fn origin(f: &Func, s: Src, seen: &mut Vec<Val>) -> Option<Option<Src>> {
-        let Src::Val(v) = s else { return Some(Some(s)) };
-        if seen.contains(&v) {
-            return Some(None);
-        }
-        if seen.len() > 64 {
-            return None;
-        }
-        match f.vals[v.0 as usize].def {
-            ValDef::Arg => Some(Some(s)),
-            ValDef::Inst { block, index } => {
-                let i = &f.blocks[block].insts[index];
-                let Some(dst) = i.dsts.iter().position(|d| d.1 == v) else {
-                    return Some(Some(s));
-                };
-                let name = i.instr.name();
-                let from = if matches!(name, "s_mov_b32" | "s_mov_b64") {
-                    i.srcs.first().and_then(|a| a.get(dst)).copied()
-                } else if name.contains("_saveexec_") && dst < if i.instr.wave32 { 1 } else { 2 } {
-                    let half = if dst == 0 { Reg::ExecLo } else { Reg::ExecHi };
-                    i.imps.iter().find(|a| a.0 == half).map(|a| a.1)
-                } else {
-                    None
-                };
-                match from {
-                    Some(from) => {
-                        seen.push(v);
-                        origin(f, from, seen)
-                    }
-                    None => Some(Some(s)),
+    // every value met through copies and phis, each once: they equal the one source behind them
+    let mut seen = [s; 64];
+    let (mut len, mut k) = (1, 0);
+    let mut origin = None;
+    while k < len {
+        let x = seen[k];
+        k += 1;
+        let mut follow = |y: Src| {
+            if !seen[..len].contains(&y) {
+                if len == seen.len() {
+                    return false;
                 }
+                seen[len] = y;
+                len += 1;
             }
-            ValDef::Phi { block, index } => {
-                seen.push(v);
-                let mut one = None;
-                for (_, a) in &f.blocks[block].phis[index].args {
-                    match origin(f, *a, &mut seen.clone())? {
-                        None => {}
-                        Some(o) if one.is_none_or(|p| p == o) => one = Some(o),
-                        Some(_) => return Some(Some(s)),
+            true
+        };
+        let behind = match x {
+            Src::Val(v) => match f.vals[v.0 as usize].def {
+                ValDef::Arg => false,
+                ValDef::Phi { block, index } => {
+                    if !f.blocks[block].phis[index].args.iter().all(|a| follow(a.1)) {
+                        return s;
                     }
+                    true
                 }
-                Some(one)
-            }
+                ValDef::Inst { block, index } => match copied(&f.blocks[block].insts[index], v) {
+                    Some(y) if follow(y) => true,
+                    Some(_) => return s,
+                    None => false,
+                },
+            },
+            _ => false,
+        };
+        if !behind && origin.replace(x).is_some() {
+            return s;
         }
     }
-    origin(f, s, &mut Vec::new()).flatten().unwrap_or(s)
+    origin.unwrap_or(s)
+}
+
+/// The value `v`, a result of `i`, is a copy of: an `s_mov`'s source or the mask dword a
+/// `*_saveexec` saves.
+fn copied(i: &Inst, v: Val) -> Option<Src> {
+    let dst = i.dsts.iter().position(|d| d.1 == v)?;
+    let name = i.instr.name();
+    if matches!(name, "s_mov_b32" | "s_mov_b64") {
+        return i.srcs.first()?.get(dst).copied();
+    }
+    if !name.contains("_saveexec_") || dst >= if i.instr.wave32 { 1 } else { 2 } {
+        return None;
+    }
+    let half = if dst == 0 { Reg::ExecLo } else { Reg::ExecHi };
+    i.imps.iter().find(|a| a.0 == half).map(|a| a.1)
 }
 
 fn plain(i: &Inst) -> bool {
@@ -1087,6 +1149,9 @@ pub(super) enum CodeKind {
 pub(super) struct CodeValues {
     tainted: Vec<bool>,
     discard_old: Vec<bool>,
+    /// By the destination value of an old operand: the values its left-out lanes can hold,
+    /// when they differ from the operand itself.
+    olds: HashMap<Val, Vec<Src>>,
     kinds: Vec<Option<CodeKind>>,
     visited: Vec<bool>,
     /// The EXEC a vector instruction proved a value under: only its lanes hold it.
@@ -1138,14 +1203,18 @@ impl CodeValues {
     /// The operand to read for the old value `a` of `i` in the lanes it leaves out. Every value
     /// they can hold is in the one register variable, which code values never write, so any
     /// numeric one reads it; a code address among them is returned for the read to refuse.
-    pub(super) fn old_read(&self, f: &Func, i: &Inst, a: &(Reg, Src)) -> Src {
-        let all = old_sources(f, i, a);
+    pub(super) fn old_read(&self, i: &Inst, a: &(Reg, Src)) -> Src {
+        let all = self.olds_of(i, a);
         all.iter()
             .find(|s| self.has(**s))
             .or_else(|| all.iter().find(|s| matches!(s, Src::Val(_))))
             .or_else(|| all.first())
             .copied()
             .unwrap_or(a.1)
+    }
+
+    fn olds_of<'a>(&'a self, i: &Inst, a: &'a (Reg, Src)) -> &'a [Src] {
+        olds_of(&self.olds, i, a)
     }
 
     pub(super) fn has(&self, s: Src) -> bool {
@@ -1181,6 +1250,7 @@ impl CodeValues {
             return Ok(Self {
                 tainted: Vec::new(),
                 discard_old: Vec::new(),
+                olds: HashMap::default(),
                 kinds: Vec::new(),
                 visited: Vec::new(),
                 vexec: Vec::new(),
@@ -1189,10 +1259,22 @@ impl CodeValues {
         let mut this = Self {
             tainted: vec![false; f.vals.len()],
             discard_old: discard_old(f),
+            olds: HashMap::default(),
             kinds: vec![None; f.vals.len()],
             visited: vec![false; f.vals.len()],
             vexec: vec![None; f.vals.len()],
         };
+        let may = may_hold_code(f);
+        let mut olds = HashMap::default();
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            for a in i.imps.iter().filter(|a| old_value(i, a)) {
+                let all = old_sources(f, &may, i, a);
+                if all != [a.1] {
+                    let dst = i.dsts.iter().find(|d| d.0 == a.0).unwrap().1;
+                    olds.insert(dst, all);
+                }
+            }
+        }
         // Propagate provenance even through unsupported instructions. Otherwise a copy,
         // phi or SCC use could disguise a code address as an ordinary numeric operand.
         let ignored = |i: &Inst, a: &(Reg, Src)| {
@@ -1234,7 +1316,7 @@ impl CodeValues {
                             i.imps
                                 .iter()
                                 .filter(|a| old_value(i, a) && !ignored(i, a))
-                                .flat_map(|a| old_sources(f, i, a))
+                                .flat_map(|a| olds_of(&olds, i, a).iter().copied())
                                 .collect(),
                         );
                     }
@@ -1251,13 +1333,14 @@ impl CodeValues {
                                 i.imps
                                     .iter()
                                     .filter(|a| !ignored(i, a))
-                                    .flat_map(|a| old_sources(f, i, a)),
+                                    .flat_map(|a| olds_of(&olds, i, a).iter().copied()),
                             )
                             .collect(),
                     );
                 }
             }
         }
+        this.olds = olds;
         while let Some(v) = work.pop() {
             for &u in &users[v.0 as usize] {
                 if !this.tainted[u.0 as usize] {
@@ -1295,7 +1378,7 @@ impl CodeValues {
                         i.imps
                             .iter()
                             .filter(|a| !this.ignores_old(i, a))
-                            .flat_map(|a| old_sources(f, i, a)),
+                            .flat_map(|a| this.olds_of(i, a).iter().copied()),
                     )
                     .any(|s| this.has(s))
                 {
@@ -1378,7 +1461,7 @@ impl CodeValues {
                         || i.dsts.iter().any(|d| self.kind(Src::Val(d.1)).is_some());
                     for a in &i.imps {
                         if !self.ignores_old(i, a) && (!proven || old_value(i, a)) {
-                            for s in old_sources(f, i, a) {
+                            for &s in self.olds_of(i, a) {
                                 kill(s, &mut dead);
                             }
                         }
@@ -1980,7 +2063,7 @@ impl Tr<'_> {
                             self.g.k(0)
                         } else {
                             // lanes a code value's own write left out hold the value before it
-                            let s = self.code_values.old_read(self.f, i, &(reg, s));
+                            let s = self.code_values.old_read(i, &(reg, s));
                             let o = self.read(s)?;
                             self.bits_of(o)
                         };

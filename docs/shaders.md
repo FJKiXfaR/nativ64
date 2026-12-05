@@ -1383,7 +1383,8 @@ incoming value, as long as each definition of the reading EXEC strictly dominate
 (the same EXEC covers every trip's writes) and no incoming value is a constant. An EXEC
 computed again inside the loop stays refused. Code values never write the numeric
 register variable, so the emitter reads the older value from it. The walk is limited to
-1024 values; past that only the 16 nearest writes are followed.
+1024 values; past that only the 16 nearest writes are followed. It runs once per old
+operand and only where a code address can reach.
 
 Kept refusals, because the index has no static bound: an index read from a root constant at
 run time (seen at byte offset 0x268 of the shader), and an index produced by
