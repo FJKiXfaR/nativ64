@@ -69,6 +69,10 @@ pub enum LaneUse {
     /// invocation's value, in every one. The console reads the lane whatever EXEC holds; the
     /// host reads it among the invocations that run the instruction (0 when it is not one).
     ReadLane { lane: u8 },
+    /// `v_readlane` of a value the lanes may disagree on, at a console lane a scalar names (a
+    /// loop counter walking per-lane data kept in a VGPR): the lane number is the scalar's
+    /// low 5 (wave32) or 6 (wave64) bits, and what reads is as `ReadLane`'s.
+    ReadLaneDyn,
     /// Reconstruct abstract mask operands, then run `v_mbcnt` locally. Each half
     /// describes its operand's provenance, independently of the opcode's lo/hi;
     /// `None` is a numeric word or a proved all-zero/all-one mask.
@@ -2196,7 +2200,10 @@ pub(super) fn lane_use(
         if matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v)) {
             return Some(LaneUse::ReadHostLane);
         }
-        return lane_of(src(1)).map(|lane| LaneUse::ReadLane { lane });
+        if let Some(lane) = lane_of(src(1)) {
+            return Some(LaneUse::ReadLane { lane });
+        }
+        return matches!(src(1), Some(Src::Val(_))).then_some(LaneUse::ReadLaneDyn);
     }
     if matches!(
         n,

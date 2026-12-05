@@ -1239,7 +1239,11 @@ pub fn prepare_stage_wave(
         }
         match st.masks.lanes.get(&i.instr.at) {
             Some(structure::LaneUse::ReadLane { lane }) => u32::from(*lane) >= lanes % 64,
-            Some(structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. }) => true,
+            Some(
+                structure::LaneUse::ReadHostLane
+                | structure::LaneUse::ReadLaneDyn
+                | structure::LaneUse::WaveOut { .. },
+            ) => true,
             Some(structure::LaneUse::Quad { .. }) => lanes % 4 != 0,
             Some(structure::LaneUse::Copy) if i.instr.name() == "v_readlane_b32" => {
                 !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)

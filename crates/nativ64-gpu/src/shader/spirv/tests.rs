@@ -456,7 +456,7 @@ fn interp_wave(
                 }
                 // The invocation of the group at that console lane, whatever its EXEC bit (the
                 // console reads the lane regardless; every lane of the simulation runs the block).
-                Some(LaneUse::ReadLane { lane }) => {
+                Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
                     let xs: Vec<u32> = sts
                         .iter()
                         .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
@@ -465,8 +465,12 @@ fn interp_wave(
                     for n in 0..sts.len() {
                         let g0 = n / host * host;
                         let end = (g0 + host).min(xs.len());
+                        let lane = match u {
+                            LaneUse::ReadLane { lane } => u32::from(lane),
+                            _ => as_u32(rd(&sts[n].env, i.srcs[1][0])?) % wave,
+                        };
                         let x = (g0..end)
-                            .find(|&l| sts[l].lane % wave == u32::from(lane))
+                            .find(|&l| sts[l].lane % wave == lane)
                             .map_or(0, |l| xs[l]);
                         let (reg, val) = i.dsts[0];
                         sts[n].env.insert(val, Opd::V(x));
@@ -4734,6 +4738,24 @@ fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
         lane_uses(&["[w64] v_readlane_b32 s5, v0, 5"]),
         [LaneUse::ReadLane { lane: 5 }]
     );
+}
+
+#[test]
+fn a_readlane_at_a_scalar_lane_takes_that_lane() {
+    // a loop counter walking per-lane data: the lane is the scalar's low five bits (wave32)
+    let lines = ["v_readlane_b32 s8, v0, s0", "v_mov_b32_e32 v5, s8"];
+    assert_eq!(lane_uses(&lines), [LaneUse::ReadLaneDyn]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for pick in [0u32, 5, 31, 37, 0xffff_ffe3] {
+        let out = lock(&fun, &s, 64, 32, |l| vec![(Reg::V(0), 100 + l), (S0, pick)]);
+        for (n, o) in out.iter().enumerate() {
+            let want = 100 + (n as u32 / 32 * 32 + pick % 32);
+            assert_eq!(get(o, Reg::V(5)), want, "pick {pick} lane {n}");
+        }
+    }
+    let e = narrow(&fun, 16).unwrap();
+    assert!(e.contains("read of another lane"), "{e}");
 }
 
 #[test]

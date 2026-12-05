@@ -420,6 +420,7 @@ bf00064c	v_sub_nc_u32 v3, 63, v0
 020060d708510102	[w64] v_readlane_b32 s2, v8, 40
 030060d708070102	[w64] v_readlane_b32 s3, v8, 3
 040060d7080f0102	[w64] v_readlane_b32 s4, v8, 7
+080060d700010002	v_readlane_b32 s8, v0, s0
 040060d7080b0002	[w64] v_readlane_b32 s4, v8, s5
 0803067e	[w64] v_mov_b32 v3, v8
 090065d7c1000102	[w64] v_mbcnt_lo_u32_b32 v9, -1, 0

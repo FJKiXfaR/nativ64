@@ -1354,7 +1354,12 @@ impl Tr<'_> {
                 && i.instr.name() == "v_readlane_b32"
                 && matches!(
                     lane_use,
-                    Some(LaneUse::Copy | LaneUse::ReadHostLane | LaneUse::ReadLane { .. })
+                    Some(
+                        LaneUse::Copy
+                            | LaneUse::ReadHostLane
+                            | LaneUse::ReadLane { .. }
+                            | LaneUse::ReadLaneDyn
+                    )
                 )
             {
                 let x = self.read(i.srcs[0][0])?;
@@ -1680,16 +1685,26 @@ impl Tr<'_> {
                     let is = self.g.op(Op::IEqual, tb, &[me, first]);
                     wave = Wave::Result(Opd::B(self.g.band(is, bit)));
                 }
-                Some(LaneUse::ReadLane { lane }) => {
+                Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a readlane of something that is not a dword");
                     };
                     let Some(me) = self.lane_index(i.instr.wave32)? else {
-                        return bad("a constant lane read in a vertex or pixel program");
+                        return bad("a lane read in a vertex or pixel program");
                     };
                     // the one invocation of the subgroup at that console lane gives its value
-                    let (tb, want, zero) =
-                        (self.g.t_bool(), self.g.k(u32::from(lane)), self.g.k(0));
+                    let want = match u {
+                        LaneUse::ReadLane { lane } => self.g.k(u32::from(lane)),
+                        _ => {
+                            let Some(n) = dword(&srcs, 1) else {
+                                return bad("a readlane at something that is not a dword");
+                            };
+                            let mask = self.g.k(if i.instr.wave32 { 31 } else { 63 });
+                            let tu = self.g.t_u32();
+                            self.g.op(Op::BitwiseAnd, tu, &[n, mask])
+                        }
+                    };
+                    let (tb, zero) = (self.g.t_bool(), self.g.k(0));
                     let is = self.g.op(Op::IEqual, tb, &[me, want]);
                     let mine = self.g.select(is, x, zero);
                     let r = self.g.group_op(WaveOp::Or, Scan::Reduce, mine);

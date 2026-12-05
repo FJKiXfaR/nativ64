@@ -84,7 +84,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
             Some("the first lane of a mask")
         }
         LaneUse::FirstLane => Some("the first active lane"),
-        LaneUse::ReadHostLane | LaneUse::ReadLane { .. } => Some("a read of another lane"),
+        LaneUse::ReadHostLane | LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn => Some("a read of another lane"),
         LaneUse::Rank => Some("a rank in a mask"),
         LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. } => {
             let uniform = inst
