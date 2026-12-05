@@ -784,7 +784,10 @@ fn self_compared(
 /// lanes a guard turns off.
 fn plain_write(i: &Inst, lanes: &HashMap<usize, LaneUse>) -> bool {
     (matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Ds)
-        || (i.instr.enc == Enc::Mimg && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe)))
+        || (i.instr.enc == Enc::Mimg && !(i.instr.img.d16 || i.instr.img.tfe || i.instr.img.lwe))
+        || (i.instr.enc == Enc::Mubuf
+            && i.instr.name().starts_with("buffer_load")
+            && !(i.instr.mem.tfe || i.instr.mem.lds)))
         && i.instr.sdwa.is_none()
         && i.instr.dpp.is_none()
         && i.instr.mods == Default::default()

@@ -629,6 +629,39 @@ fn old_descriptor_word(lane_branch: bool) -> ParsedShader {
     ps_tables(&lines)
 }
 
+/// `old_descriptor_word` with a buffer load as the write.
+fn old_descriptor_word_buffer_load(lane_branch: bool) -> ParsedShader {
+    let mut lines = TEX_CONST_SAMPLER.to_vec();
+    lines.push("s_load_dwordx4 s[16:19], s[8:9], 0x40");
+    lines.extend(VREGS);
+    lines.push("v_mov_b32 v10, s0");
+    if lane_branch {
+        lines.extend([
+            "[w64] v_cmp_lt_f32 vcc, 0.5, v2",
+            "[w64] s_and_saveexec_b64 s[40:41], vcc",
+        ]);
+    }
+    lines.push("buffer_load_dword v10, v1, s[16:19], 0 idxen");
+    if lane_branch {
+        lines.push("[w64] s_mov_b64 exec, s[40:41]");
+    }
+    lines.extend([SAMPLE_2D, "exp mrt0, v4, v5, v6, v10 done"]);
+    ps_tables(&lines)
+}
+
+#[test]
+fn a_buffer_load_replaces_the_old_descriptor_word_in_every_lane() {
+    let t = translate_full(&old_descriptor_word_buffer_load(false), None);
+    assert!(!t.words.is_empty());
+}
+
+#[test]
+fn a_buffer_load_a_lane_branch_guards_keeps_the_old_descriptor_word_in_the_off_lanes() {
+    let (chunk, op) = refused(&old_descriptor_word_buffer_load(true));
+    assert_eq!(chunk, 9);
+    assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
+}
+
 #[test]
 fn an_old_value_no_lane_keeps_does_not_read_a_descriptor_word() {
     let t = translate_full(&old_descriptor_word(false), None);
