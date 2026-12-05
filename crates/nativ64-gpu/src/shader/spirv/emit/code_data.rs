@@ -1139,6 +1139,11 @@ impl CodeValues {
         let dead = this.dead_phis(f);
         for b in &f.blocks {
             for p in &b.phis {
+                // A vector value holds one address per lane; it is proved where it is read
+                // out of its lanes, never as a scalar.
+                if matches!(p.reg, Reg::V(_)) {
+                    continue;
+                }
                 if this.has(Src::Val(p.dst))
                     && this.kind(Src::Val(p.dst)).is_none()
                     && !dead[p.dst.0 as usize]
