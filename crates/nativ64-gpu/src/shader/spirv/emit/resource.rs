@@ -2911,6 +2911,7 @@ impl<'a> Tr<'a> {
             "buffer_atomic_and" => Some(Op::AtomicAnd),
             "buffer_atomic_or" => Some(Op::AtomicOr),
             "buffer_atomic_xor" => Some(Op::AtomicXor),
+            "buffer_atomic_swap" => Some(Op::AtomicExchange),
             "buffer_atomic_cmpswap" if matches!(self.io(), StageIo::Compute(_)) => {
                 Some(Op::AtomicCompareExchange)
             }

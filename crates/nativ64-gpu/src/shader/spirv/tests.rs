@@ -10238,6 +10238,21 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn buffer_atomic_swap_exchanges_through_the_device_atomic() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v1, 0",
+            "v_mov_b32 v2, -1",
+            "buffer_atomic_swap v2, v1, s[12:15], 0 offen offset:16 glc",
+        ]);
+        lines.push("buffer_store_dword v2, off, s[12:15], 0 offset:256");
+        let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+        // OpAtomicExchange returns the value the exchange replaced
+        assert_eq!(count_op(&t.words, 229), 1);
+        assert!(count_op(&t.words, 250) > 0); // guarded by bounds and EXEC
+    }
+
+    #[test]
     fn buffer_atomic_umin_uses_the_existing_guarded_unsigned_device_atomic() {
         for line in [
             "buffer_atomic_umin v2, off, s[12:15], 0 offset:16",
