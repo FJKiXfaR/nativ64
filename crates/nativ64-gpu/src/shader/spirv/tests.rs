@@ -1849,6 +1849,31 @@ fn pc_relative_global_loads_keep_numbers_in_lanes_a_loop_address_left_out() {
     }
 }
 
+#[test]
+fn pc_relative_global_loads_overwrite_the_address_with_whole_mix_and_buffer_results() {
+    for over in [
+        "[w64] v_fma_mix_f32 v6, s8, 1.0, 0",
+        "[w64] buffer_load_dword v6, v2, s[8:11], 0 offen",
+    ] {
+        let f = pc_func(&pc_overwritten_high(&[], over), &[], 9);
+        // the probe module has no buffer: only the address proof must pass there
+        match module_of(&f) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                over.contains("buffer_load") && !e.to_string().contains("PC-relative"),
+                "{over}: {e}"
+            ),
+        }
+    }
+    // the low half of a mixed result keeps the address's upper half
+    let f = pc_func(
+        &pc_overwritten_high(&[], "[w64] v_cvt_f16_f32 v6, s8"),
+        &[],
+        9,
+    );
+    assert!(module_of(&f).is_err());
+}
+
 /// An index masked by an unknown SGPR but cut to a byte (or word) by the SDWA select of the
 /// shift that scales it.
 const PC_SDWA_INDEX: [&str; 7] = [

@@ -1363,8 +1363,8 @@ every lane the address was written for. The lanes left out then never held the a
 they hold the value the register had before the address was written. The proof and the
 emitter read that older value for them, following back through such writes. This only
 applies when the overwrite writes whole 32-bit registers in its active lanes: a table read,
-or a vector ALU operation without 16-bit halves, accumulators, lane access or
-interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
+an untyped buffer dword load, `v_fma_mix_f32`, or another vector ALU operation without
+16-bit halves, accumulators, lane access or interpolation. A narrower EXEC or a partial write stays refused, because lanes that held
 the address would keep it.
 
 The older value may sit behind phis: a loop that reads the table into the address

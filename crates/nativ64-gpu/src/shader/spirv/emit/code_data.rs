@@ -510,11 +510,16 @@ pub(super) fn old_value(i: &Inst, a: &(Reg, Src)) -> bool {
 }
 
 /// `i` writes all 32 bits of its VGPRs in each active lane and keeps the old value only in the
-/// lanes EXEC leaves out: a table read (bytes and words zero-extended), or a vector ALU
-/// operation without 16-bit half, accumulator, lane access or interpolation.
+/// lanes EXEC leaves out: a table read (bytes and words zero-extended), an untyped buffer dword
+/// load, a single-precision mixed multiply-add, or another vector ALU operation without 16-bit
+/// half, accumulator, lane access or interpolation.
 fn whole_write(i: &Inst) -> bool {
     let n = i.instr.name();
+    let lanes_whole = i.instr.dpp.is_none() && i.instr.sdwa.is_none();
     is_table_read(i)
+        || i.instr.enc == Enc::Mubuf && n.starts_with("buffer_load_dword")
+        // its modifiers only select and shape the sources
+        || lanes_whole && n == "v_fma_mix_f32"
         || plain(i)
             && matches!(i.instr.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3)
             && ![
