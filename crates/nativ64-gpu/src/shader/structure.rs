@@ -33,7 +33,7 @@ pub use dependence::{
 };
 pub(crate) use quad_lane::quad_lane_suffices;
 use uniform::narrows;
-pub use uniform::{mask_count_half, Dom, ExecClass, LaneUse};
+pub use uniform::{mask_bitwise, mask_count_half, Dom, ExecClass, LaneUse};
 pub use wave::{ordered_reduction, OrderedNode, OrderedReduction, Scan, WaveOp};
 
 use super::gfx10::{Enc, Instr, Operand};
@@ -2577,6 +2577,7 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
     for u in s.masks.lanes.values_mut() {
         match *u {
             LaneUse::ExecFirst => *u = LaneUse::MaskFirst,
+            LaneUse::ExecMaskWord { half } => *u = LaneUse::MaskWord { half },
             LaneUse::ExecMbcnt { half } => {
                 *u = LaneUse::MbcntMask {
                     halves: [Some(half), None],

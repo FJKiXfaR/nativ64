@@ -1441,23 +1441,65 @@ impl Tr<'_> {
                     continue;
                 }
                 Some(LaneUse::WaveSkip) => continue,
-                Some(u @ (LaneUse::MaskFirst | LaneUse::MaskWord { .. })) => {
-                    let bitwise = match i.instr.name() {
-                        "v_and_b32" => Some(IBin::And),
-                        "v_or_b32" => Some(IBin::Or),
-                        "v_xor_b32" => Some(IBin::Xor),
-                        _ => None,
-                    };
-                    let r = match (u, bitwise) {
-                        // the lane mask as data of a bitwise operation
-                        (LaneUse::MaskWord { half }, Some(op)) => {
-                            let at = usize::from(
-                                !matches!(i.srcs[0][0], Src::Val(v) if self.s.masks.is_mask(v)),
-                            );
-                            let word = self.mask_words_at(i, at, Some(half))?[half as usize];
-                            let other = self.read(i.srcs[1 - at][0])?;
-                            let other = self.bits_of(other);
-                            self.g.ibin(op, other, word)
+                Some(
+                    u @ (LaneUse::MaskFirst
+                    | LaneUse::MaskWord { .. }
+                    | LaneUse::ExecMaskWord { .. }),
+                ) => {
+                    let r = match (u, crate::shader::structure::mask_bitwise(i.instr.name())) {
+                        // the lane masks as data of a bitwise operation: each is the word
+                        // the invocations make (`ExecMaskWord`) or the ballot of the wave
+                        (LaneUse::MaskWord { half } | LaneUse::ExecMaskWord { half }, Some(op)) => {
+                            let mut xs = Vec::new();
+                            for (j, operand) in i.srcs.iter().enumerate() {
+                                let masked =
+                                    matches!(operand[0], Src::Val(v) if self.s.masks.is_mask(v));
+                                xs.push(if !masked {
+                                    let x = self.read(operand[0])?;
+                                    self.bits_of(x)
+                                } else if matches!(u, LaneUse::ExecMaskWord { .. }) {
+                                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                                        return bad("a mask word under lane-wise flow in a vertex or pixel program");
+                                    };
+                                    let x = self.read(operand[0])?;
+                                    let bit = self.mask_bit(&[x]);
+                                    self.exec_mask_word(me, bit, half)
+                                } else {
+                                    self.mask_words_at(i, j, Some(half))?[half as usize]
+                                });
+                            }
+                            match (op, &xs[..]) {
+                                ("and", &[a, b]) => self.g.ibin(IBin::And, a, b),
+                                ("or", &[a, b]) => self.g.ibin(IBin::Or, a, b),
+                                ("xor", &[a, b]) => self.g.ibin(IBin::Xor, a, b),
+                                ("or", &[a, b, c]) => {
+                                    let ab = self.g.ibin(IBin::Or, a, b);
+                                    self.g.ibin(IBin::Or, ab, c)
+                                }
+                                ("xor", &[a, b, c]) => {
+                                    let ab = self.g.ibin(IBin::Xor, a, b);
+                                    self.g.ibin(IBin::Xor, ab, c)
+                                }
+                                // v_and_or_b32: (a & b) | c
+                                ("and", &[a, b, c]) => {
+                                    let ab = self.g.ibin(IBin::And, a, b);
+                                    self.g.ibin(IBin::Or, ab, c)
+                                }
+                                _ => {
+                                    return bad("a bitwise operation on masks of an unknown shape")
+                                }
+                            }
+                        }
+                        // under lane-wise flow, the invocations that run it make the word
+                        (LaneUse::ExecMaskWord { half }, None) => {
+                            let Some(me) = self.lane_index(i.instr.wave32)? else {
+                                return bad(
+                                    "a mask word under lane-wise flow in a vertex or pixel program",
+                                );
+                            };
+                            let x = self.read(i.srcs[0][0])?;
+                            let bit = self.mask_bit(&[x]);
+                            self.exec_mask_word(me, bit, half)
                         }
                         (LaneUse::MaskWord { half }, None) => self.mask_words(i)?[half as usize],
                         _ => {
@@ -1744,6 +1786,36 @@ impl Tr<'_> {
                     let tb = self.g.t_bool();
                     let is = self.g.op(Op::IEqual, tb, &[me, first]);
                     wave = Wave::Result(Opd::B(self.g.band(is, bit)));
+                }
+                Some(LaneUse::Gather) => {
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return bad("a lane gather in a vertex or pixel program");
+                    };
+                    let (Some(addr), Some(x)) = (dword(&srcs, 0), dword(&srcs, 1)) else {
+                        return bad("a lane gather of something that is not a dword");
+                    };
+                    let width = if i.instr.wave32 { 32 } else { 64 };
+                    let tu = self.g.t_u32();
+                    let (off, two, mask) = (
+                        self.g.k(i.instr.mem.offset as u32),
+                        self.g.k(2),
+                        self.g.k(width - 1),
+                    );
+                    let target = self.g.ibin(IBin::Add, addr, off);
+                    let target = self.g.ibin(IBin::Shr, target, two);
+                    let target = self.g.op(Op::BitwiseAnd, tu, &[target, mask]);
+                    let (tb, zero) = (self.g.t_bool(), self.g.k(0));
+                    // one lane at a time: that lane's value to the invocations that name it
+                    let mut r = zero;
+                    for lane in 0..width {
+                        let want = self.g.k(lane);
+                        let is = self.g.op(Op::IEqual, tb, &[me, want]);
+                        let mine = self.g.select(is, x, zero);
+                        let value = self.g.group_op(WaveOp::Or, Scan::Reduce, mine);
+                        let named = self.g.op(Op::IEqual, tb, &[target, want]);
+                        r = self.g.select(named, value, r);
+                    }
+                    wave = Wave::Result(Opd::V(r));
                 }
                 Some(LaneUse::WriteLane { lane }) => {
                     let Some(me) = self.lane_index(i.instr.wave32)? else {

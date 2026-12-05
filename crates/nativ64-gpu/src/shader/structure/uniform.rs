@@ -66,8 +66,16 @@ pub enum LaneUse {
     /// taken where the mask is made, by every lane that can be in it; the lanes that reach the
     /// count may be fewer.
     EarlyCount,
+    /// A mask word (of console half `half`) read as data under lane-wise flow that holds no
+    /// lane the current EXEC lacks: the invocations that run the instruction each set their
+    /// own console bit.
+    ExecMaskWord { half: u8 },
     /// `v_mbcnt` of such a mask word (of console half `half`) onto a number.
     ExecMbcnt { half: u8 },
+    /// `ds_bpermute_b32`: every invocation reads the data of the console lane its address
+    /// names (the console reads the lane whatever EXEC holds; the host reads it among the
+    /// invocations that run the instruction, 0 when the lane is not one).
+    Gather,
     /// `v_readlane` of the lane a `FirstSet` found: that invocation's value, in every one.
     ReadHostLane,
     /// `v_readlane` of a value the lanes may disagree on, at a constant console lane: that
@@ -530,7 +538,7 @@ pub(super) fn incoherent_mask_read(f: &Func, m: &Masks, i: &Inst) -> bool {
     }
     let reconstructs_words = matches!(
         m.lanes.get(&i.instr.at),
-        Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. })
+        Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. } | LaneUse::ExecMaskWord { .. })
     );
     (!reconstructs_words && i.srcs.iter().any(|words| bad(words)))
         || [(Reg::ExecLo, Reg::ExecHi), (Reg::VccLo, Reg::VccHi)]
@@ -644,6 +652,27 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
             if mask_half(f, m, v, &mut HashSet::default()).is_none())
         {
             "mask dword provenance is not proved"
+        } else {
+            "mask reconstruction under per-lane control flow is not proved"
+        }
+    } else if mask_bitwise(name).is_some() {
+        let halves: Vec<Option<u8>> = i
+            .srcs
+            .iter()
+            .flatten()
+            .filter_map(|s| match s {
+                Src::Val(v) if m.masks.contains(v) => {
+                    Some(mask_half(f, m, *v, &mut HashSet::default()))
+                }
+                _ => None,
+            })
+            .collect();
+        if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
+            "masked bitwise modifiers are not supported"
+        } else if halves.iter().any(Option::is_none) {
+            "mask dword provenance is not proved"
+        } else if halves.windows(2).any(|w| w[0] != w[1]) {
+            "masks of different console halves in one bitwise operation"
         } else {
             "mask reconstruction under per-lane control flow is not proved"
         }
@@ -2195,6 +2224,9 @@ fn lane_use(
     if let Some(sel) = quad_sel(i) {
         return Some(LaneUse::Quad { sel });
     }
+    if n == "ds_bpermute_b32" {
+        return (!i.mem.gds && i.dpp.is_none()).then_some(LaneUse::Gather);
+    }
     if n == "ds_swizzle_b32" {
         return (!i.mem.gds).then_some(LaneUse::Swizzle {
             offset: i.mem.offset as u16,
@@ -2229,25 +2261,24 @@ fn lane_use(
     {
         return Some(LaneUse::MaskDword);
     }
-    // a lane mask as data of a bitwise operation: the operation on the reassembled word
-    if matches!(n, "v_and_b32" | "v_or_b32" | "v_xor_b32")
-        && i.sdwa.is_none()
-        && i.mods == Default::default()
-        && inst.srcs.len() == 2
-        && inst.srcs.iter().all(|s| s.len() == 1)
-    {
-        let masked: Vec<Val> = (0..2)
-            .filter_map(|k| match src(k) {
-                Some(Src::Val(v)) if m.masks.contains(&v) => Some(v),
-                _ => None,
-            })
-            .collect();
-        return match masked[..] {
-            [v] => {
-                mask_half(f, m, v, &mut HashSet::default()).map(|half| LaneUse::MaskWord { half })
+    // lane masks as data of a bitwise operation: the operation on the reassembled words
+    if mask_bitwise(n).is_some() {
+        if i.sdwa.is_some()
+            || i.mods != Default::default()
+            || !inst.srcs.iter().all(|s| s.len() == 1)
+        {
+            return None;
+        }
+        let mut half = None;
+        for k in 0..inst.srcs.len() {
+            if let Some(Src::Val(v)) = src(k).filter(|s| m.is_mask_src(s)) {
+                let h = mask_half(f, m, v, &mut HashSet::default())?;
+                if half.replace(h).is_some_and(|prev| prev != h) {
+                    return None;
+                }
             }
-            _ => None,
-        };
+        }
+        return half.map(|half| LaneUse::MaskWord { half });
     }
     if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {
         if let Some(Src::Val(v)) = src(0) {
@@ -2556,16 +2587,74 @@ fn made_with_exec(f: &Func, inst: &Inst) -> bool {
             .any(|s| matches!(s, Src::Val(x) if f.vals[x.0 as usize].reg == Reg::ExecLo))
 }
 
+/// The bitwise operations whose lane-mask operands are read as data words: `and`, `or`, `xor`.
+pub fn mask_bitwise(name: &str) -> Option<&'static str> {
+    match name {
+        "v_and_b32" | "v_and_or_b32" => Some("and"),
+        "v_or_b32" | "v_or3_b32" => Some("or"),
+        "v_xor_b32" | "v_xor3_b32" => Some("xor"),
+        _ => None,
+    }
+}
+
+/// The value an EXEC register holds after following scalar copies (`s_mov` from a register).
+fn through_copies(f: &Func, mut s: Src) -> Src {
+    while let Src::Val(v) = s {
+        let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+            break;
+        };
+        let i = &f.blocks[block].insts[index];
+        match (i.instr.name(), i.srcs.first().map(Vec::as_slice)) {
+            ("s_mov_b32" | "s_mov_b64", Some(&[next])) if i.dsts.len() == 1 => s = next,
+            _ => break,
+        }
+    }
+    s
+}
+
+/// `inst` reads, as its mask, a word `s_and` made (at `index` of `block`) with the value of
+/// EXEC that `inst` runs under, however many copies and restores lie between: the same SSA
+/// value, so the same lanes.
+fn same_exec_value(
+    f: &Func,
+    inst: &Inst,
+    block: BlockId,
+    index: usize,
+    k: usize,
+    half: usize,
+) -> bool {
+    let and = &f.blocks[block].insts[index];
+    if !matches!(and.instr.name(), "s_and_b32" | "s_and_b64") {
+        return false;
+    }
+    let reg = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+    let now = inst.imps.iter().find(|(r, _)| *r == reg).map(|&(_, s)| s);
+    let Some(now) = now.map(|s| through_copies(f, s)) else {
+        return false;
+    };
+    and.srcs.iter().any(|o| {
+        o.get(k - half).is_some_and(|s| {
+            matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == reg)
+                && through_copies(f, *s) == now
+        })
+    })
+}
+
 /// The mask operand of the instruction at `index` of block `b` holds no lane the current
 /// EXEC lacks: each word (the first being of console half `half`) is EXEC itself, zero, or an `s_and` with EXEC made earlier in the
 /// block with no EXEC write since.
 fn within_current_exec(f: &Func, b: BlockId, index: usize, half: usize) -> bool {
+    within_current_exec_at(f, b, index, half, 0)
+}
+
+/// `within_current_exec` of operand `operand`.
+fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, operand: usize) -> bool {
     let insts = &f.blocks[b].insts;
     let exec = |s: &Src, k: usize| {
         let want = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
         matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == want)
     };
-    insts[index].srcs.first().is_some_and(|words| {
+    insts[index].srcs.get(operand).is_some_and(|words| {
         words.iter().enumerate().all(|(k, s)| {
             let k = k + half;
             if exec(s, k) || *s == Src::Const(0) {
@@ -2576,21 +2665,53 @@ fn within_current_exec(f: &Func, b: BlockId, index: usize, half: usize) -> bool 
                 return false;
             };
             if block != b || def >= index {
-                return false;
+                return same_exec_value(f, &insts[index], block, def, k, half);
             }
-            let and = &insts[def];
-            matches!(and.instr.name(), "s_and_b32" | "s_and_b64")
-                && and
-                    .srcs
-                    .iter()
-                    .any(|o| o.get(k - half).is_some_and(|s| exec(s, k)))
-                && insts[def..index].iter().all(|i| {
-                    i.dsts
-                        .iter()
-                        .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
-                })
+            bounded_by_exec(f, b, def, index, k, half, 0)
         })
     })
+}
+
+/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
+/// of its operands is EXEC, or is itself such a word made earlier, with no EXEC write since.
+fn bounded_by_exec(
+    f: &Func,
+    b: BlockId,
+    def: usize,
+    index: usize,
+    k: usize,
+    half: usize,
+    depth: usize,
+) -> bool {
+    let insts = &f.blocks[b].insts;
+    let exec = |s: &Src| {
+        let want = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+        matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == want)
+    };
+    let and = &insts[def];
+    let no_exec_write = insts[def..index].iter().all(|i| {
+        i.dsts
+            .iter()
+            .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
+    });
+    let bounded = |s: &Src| {
+        exec(s)
+            || *s == Src::Const(0)
+            || (depth < 6
+                && matches!(s, Src::Val(v)
+                    if matches!(f.vals[v.0 as usize].def,
+                        ValDef::Inst { block, index: d } if block == b && d < def
+                            && bounded_by_exec(f, b, d, index, k, half, depth + 1))))
+    };
+    let words = || and.srcs.iter().filter_map(|o| o.get(k - half));
+    no_exec_write
+        && match and.instr.name() {
+            // a lane in the result is in both words, so one inside EXEC is enough
+            "s_and_b32" | "s_and_b64" => words().any(bounded),
+            // ... in one of the words, so each must be
+            "s_or_b32" | "s_or_b64" | "s_xor_b32" | "s_xor_b64" => words().all(bounded),
+            _ => false,
+        }
 }
 
 /// Items 1-4 for every instruction that is cross-lane by nature: the `LaneUse`s found, by the
@@ -2648,6 +2769,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                         | LaneUse::MaskWord { .. }
                         | LaneUse::MbcntMask { .. }
                         | LaneUse::Swizzle { .. }
+                        | LaneUse::Gather
                 ) {
                     let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
@@ -2674,10 +2796,27 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                             out.insert(inst.instr.at, LaneUse::EarlyCount);
                             continue;
                         }
+                        if let LaneUse::MaskWord { half } = u {
+                            let masked: Vec<usize> = (0..inst.srcs.len())
+                                .filter(|&j| {
+                                    matches!(inst.srcs[j].first(), Some(Src::Val(v)) if m.masks.contains(v))
+                                })
+                                .collect();
+                            let eligible = masked.first() == Some(&0)
+                                || (mask_bitwise(inst.instr.name()).is_some()
+                                    && !masked.is_empty());
+                            if eligible
+                                && masked.iter().all(|&j| {
+                                    within_current_exec_at(f, b, index, usize::from(half), j)
+                                })
+                            {
+                                out.insert(inst.instr.at, LaneUse::ExecMaskWord { half });
+                            }
+                        }
                         if u == LaneUse::MaskFirst && within_current_exec(f, b, index, 0) {
                             out.insert(inst.instr.at, LaneUse::ExecFirst);
                         }
-                        if u == LaneUse::BallotCount {
+                        if matches!(u, LaneUse::BallotCount | LaneUse::Gather) {
                             out.insert(inst.instr.at, u);
                         }
                         continue;

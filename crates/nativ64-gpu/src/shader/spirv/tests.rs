@@ -5009,6 +5009,40 @@ fn a_lane_mask_as_data_of_a_bitwise_operation_is_the_ballot_word() {
 }
 
 #[test]
+fn lane_masks_as_data_under_lane_wise_flow_and_a_gather_of_lanes() {
+    // the shape of a waterfall over the lanes a mask names: words bounded by EXEC read as data
+    // of bitwise operations, and a per-lane gather of another lane's value
+    let lines = [
+        "s_mov_b32 s25, exec_lo",
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s20, vcc_lo",
+        "s_cbranch_execz 8",
+        "s_and_b32 s16, s25, exec_lo",
+        "v_and_b32 v2, s16, v1",
+        "ds_bpermute_b32 v3, v4, v1",
+        "s_and_b32 s11, s25, s16",
+        "s_or_b32 s2, s11, s16",
+        "v_or3_b32 v5, s2, s11, v1",
+        "s_mov_b32 exec_lo, s20",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    let uses: Vec<LaneUse> = {
+        let mut at: Vec<_> = st.masks.lanes.iter().collect();
+        at.sort_by_key(|(a, _)| **a);
+        at.into_iter().map(|(_, u)| *u).collect()
+    };
+    assert!(uses.contains(&LaneUse::Gather), "{uses:?}");
+    assert_eq!(
+        uses.iter()
+            .filter(|u| matches!(u, LaneUse::ExecMaskWord { half: 0 }))
+            .count(),
+        2,
+        "{uses:?}"
+    );
+    validate(&translate(&fun, &st).unwrap().words);
+}
+
+#[test]
 fn writelane_at_a_constant_lane_of_a_vector_read_at_another_lane() {
     // v8 is no spill slot: the lane that is read is a scalar's
     let lines = [

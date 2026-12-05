@@ -2642,3 +2642,9 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 050060d708030002	v_readlane_b32 s5, v8, s1
 0103107e	v_mov_b32 v8, v1
 080061d700060102	v_writelane_b32 v8, s0, 3
+10020436	v_and_b32 v2, s16, v1
+0000ccda04010003	ds_bpermute_b32 v3, v4, v1
+050072d702160404	v_or3_b32 v5, s2, s11, v1
+19100b87	s_and_b32 s11, s25, s16
+0b100288	s_or_b32 s2, s11, s16
+080088bf	s_cbranch_execz 8

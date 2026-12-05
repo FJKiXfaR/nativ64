@@ -78,13 +78,16 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip | LaneUse::Unused => None,
         LaneUse::FirstActive => Some("the first active lane"),
-        LaneUse::MaskWord { .. } => Some("a mask dword copied to a VGPR"),
+        LaneUse::MaskWord { .. } | LaneUse::ExecMaskWord { .. } => {
+            Some("a mask dword copied to a VGPR")
+        }
         LaneUse::BallotCount | LaneUse::EarlyCount => Some("a lane count of a mask"),
         LaneUse::ExecMbcnt { .. } => Some("a rank in a mask"),
         LaneUse::FirstSet | LaneUse::MaskFirst | LaneUse::ExecFirst => {
             Some("the first lane of a mask")
         }
         LaneUse::FirstLane => Some("the first active lane"),
+        LaneUse::Gather => Some("a gather of another lane"),
         LaneUse::ReadHostLane | LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn => Some("a read of another lane"),
         LaneUse::Rank => Some("a rank in a mask"),
         LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. } => {
