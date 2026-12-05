@@ -1548,11 +1548,7 @@ fn pc_relative_two_add_loops_with_equality_exits_read_their_table() {
     on_gpu(&runner(&p), &p, &[], &[], &want);
     // the same exit written as a `!=` loop back
     let f = pc_func(
-        &pc_two_add_loop(
-            zero,
-            "[w64] s_cmp_lg_u32 s9, 4",
-            "[w64] s_cbranch_scc1 -20",
-        ),
+        &pc_two_add_loop(zero, "[w64] s_cmp_lg_u32 s9, 4", "[w64] s_cbranch_scc1 -20"),
         &[],
         4,
     );
