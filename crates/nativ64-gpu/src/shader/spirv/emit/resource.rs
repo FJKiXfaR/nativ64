@@ -1040,6 +1040,11 @@ pub(in crate::shader::spirv) fn analyze(
                 continue;
             };
             let Some(n) = table_of(f, tables, &a.spill_loads, lo, 0) else {
+                // the program's own constant data (`code_load` proves or refuses it),
+                // however its index was read
+                if code.has(lo) || code.has(hi) {
+                    continue;
+                }
                 if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
                     return refuse("a user-data address whose complete load range cannot be proved inside the root block");
                 }

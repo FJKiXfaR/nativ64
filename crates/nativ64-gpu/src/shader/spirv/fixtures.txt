@@ -2608,3 +2608,13 @@ f9ff84bf	s_cbranch_scc0 -7
 1d0088bf	s_cbranch_execz 29
 0801104a	v_add_nc_u32 v8, v8, v0
 081f20f000080800	image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+870391be	s_mov_b32 s17, 7
+880392be	s_mov_b32 s18, 8
+890393be	s_mov_b32 s19, 9
+001f86be	s_getpc_b64 s[6:7]
+400200f4100000fa	s_load_dword s9, s[0:1], 0x10
+098c0987	s_and_b32 s9, s9, 12
+06090680	s_add_u32 s6, s6, s9
+07800782	s_addc_u32 s7, s7, 0
+030400f4000000fa	s_load_dword s16, s[6:7], null
+06ff068000010000	s_add_u32 s6, s6, 0x100
