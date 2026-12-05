@@ -530,18 +530,132 @@ const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 /// `out` is NULL or writable.
 pub unsafe extern "win64" fn deserialize_x(
     _this: *mut c_void,
-    _state: *const u8,
+    state: *const u8,
     _iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!("nativ64: DeserializePipelineStateX: console pipeline caches are not supported");
+        let mut head = [0u8; 16];
+        if !state.is_null() {
+            std::ptr::copy_nonoverlapping(state, head.as_mut_ptr(), head.len());
+        }
+        eprintln!(
+            "nativ64: DeserializePipelineStateX: console pipeline caches are not supported ({})",
+            head.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
     });
+    dump_blob(state);
     if !out.is_null() {
         *out = std::ptr::null_mut();
     }
     E_NOTIMPL
+}
+
+/// Writes the console's pipeline cache to `NATIV64_DUMP_PSO_BLOB/<n>.pso`, once per call: the
+/// catalogue a run would otherwise have to produce by playing.
+///
+/// The state is a table of records, `0x60` bytes each while the tag holds:
+/// `{u64 tag, (u64 pointer, u64 length) x 4, u64 pointer, u64 pointer, u64 hash}`. The tag is
+/// `0x76042c3a9dd0`. Every section is copied out after checking that the bytes live in a mapped
+/// region, so a wrong guess stops the walk instead of faulting. The file holds, little-endian:
+/// the record count, then per record `{u64 hash, u64 count, (u64 length, bytes) x count}`.
+unsafe fn dump_blob(state: *const u8) {
+    let Some(dir) = std::env::var_os("NATIV64_DUMP_PSO_BLOB") else {
+        return;
+    };
+    if state.is_null() {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The first calls carry the cache; a run makes many, and each costs the mapping's tail.
+    if n >= 4 {
+        return;
+    }
+    let maps = mappings();
+    let room = |addr: usize| -> usize {
+        maps.iter()
+            .find(|(lo, hi)| addr >= *lo && addr < *hi)
+            .map_or(0, |(_, hi)| hi - addr)
+    };
+    let mut out = Vec::new();
+    let mut records: Vec<(u64, Vec<&[u8]>)> = Vec::new();
+    let mut at = state as usize;
+    // The first word is a pointer into the image (address randomised per run), shared by every
+    // record of the table: it identifies the record type, so it is taken from the first one.
+    let kind = std::ptr::read_unaligned((at as *const u64));
+    while records.len() < 4096 && room(at) >= 0x60 {
+        let word = std::ptr::read_unaligned((at as *const u64));
+        if word != kind {
+            break;
+        }
+        let mut sections = Vec::new();
+        let mut ok = true;
+        for k in 0..4 {
+            let pair = at + 8 + k * 16;
+            let ptr = std::ptr::read_unaligned(pair as *const u64);
+            let len = std::ptr::read_unaligned((pair + 8) as *const u64);
+            if len == 0 || len > (1 << 20) || room(ptr as usize) < len as usize {
+                ok = false;
+                break;
+            }
+            sections.push(std::slice::from_raw_parts(ptr as *const u8, len as usize));
+        }
+        if !ok {
+            break;
+        }
+        let hash = std::ptr::read_unaligned((at + 0x58) as *const u64);
+        records.push((hash, sections));
+        at += 0x60;
+    }
+    out.extend_from_slice(&(records.len() as u64).to_le_bytes());
+    for (hash, sections) in &records {
+        out.extend_from_slice(&hash.to_le_bytes());
+        out.extend_from_slice(&(sections.len() as u64).to_le_bytes());
+        for s in sections {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s);
+        }
+    }
+    let dir = std::path::Path::new(&dir);
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join(format!("{n:04}.pso"));
+    if std::fs::write(&path, &out).is_ok() {
+        eprintln!(
+            "nativ64: DeserializePipelineStateX: {} record(s), {} bytes, written to {}",
+            records.len(),
+            out.len(),
+            path.display()
+        );
+    }
+}
+
+/// The readable ranges of this process, `(low, high)` per mapping.
+fn mappings() -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for line in std::fs::read_to_string("/proc/self/maps")
+        .unwrap_or_default()
+        .lines()
+    {
+        let Some((range, _)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((lo, hi)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(lo), Ok(hi)) = (
+            usize::from_str_radix(lo, 16),
+            usize::from_str_radix(hi, 16),
+        ) else {
+            continue;
+        };
+        out.push((lo, hi));
+    }
+    out
 }
 
 /// The console's `SerializePipelineStateX(pso, ...)` (device slots 56 and 66): not available in a
