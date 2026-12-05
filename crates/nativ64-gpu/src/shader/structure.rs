@@ -978,6 +978,15 @@ fn wide_blocker(
                                     _ => true,
                                 }))
                             || (waterfall_ok && *u == LaneUse::Waterfall)
+                            // A whole-wave section sets EXEC to all ones, so every lane of the
+                            // console wave takes part in it whatever EXEC the region had, the
+                            // ones EXEC left out with the identity as their input. The lane
+                            // crossing instructions it drops (`WaveSkip`) change nothing; its
+                            // reduction (`WaveOut`) over the host subgroup is the console's
+                            // when the subgroup is the wave (`cross_ok`), the extra invocations
+                            // of a subgroup-wide region being lanes of that wave.
+                            || *u == LaneUse::WaveSkip
+                            || (cross_ok && matches!(u, LaneUse::WaveOut { .. }))
                             || (matches!(u, LaneUse::Quad { .. })
                                 && whole.contains(&b)
                                 && fetches_inactive_quad(&i.instr))

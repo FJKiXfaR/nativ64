@@ -2422,3 +2422,19 @@ f6ff82bf	[w64] s_branch -10
 098407bf	[w64] s_cmp_lg_u32 s9, 4
 ecff84bf	[w64] s_cbranch_scc0 -20
 ecff85bf	[w64] s_cbranch_scc1 -20
+
+# Whole-wave reduction in the subgroup-wide region of a compute sample (LLVM gfx1013, wave32).
+6a3c96be	s_and_saveexec_b32 s22, vcc_lo
+140088bf	s_cbranch_execz 20
+c13d94be	s_or_saveexec_b32 s20, -1
+070001d580005200	v_cndmask_b32_e64 v7, 0, v0, s20
+fa0e0e3807b104ff	v_or_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1
+fa0e0e38074e04ff	v_or_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1
+fa0e0e38074105ff	v_or_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1
+fa0e0e38074005ff	v_or_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1
+080078d707010102	v_permlanex16_b32 v8, v7, 0, 0
+080f0e38	v_or_b32_e32 v7, v8, v7
+150060d707010102	v_readlane_b32 s21, v7, 0
+1403febe	s_mov_b32 exec_lo, s20
+1502067e	v_mov_b32_e32 v3, s21
+1603febe	s_mov_b32 exec_lo, s22

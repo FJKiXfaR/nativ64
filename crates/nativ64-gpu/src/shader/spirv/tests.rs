@@ -9016,6 +9016,49 @@ pub(crate) mod stage {
         }
     }
 
+    /// A wave32 compute program: a whole-wave reduction in the EXEC-guarded region of an
+    /// implicit-derivative sample (the compiler's `WaveActiveBitOr` before a table lookup).
+    fn cs_wave32_reduction_then_sample() -> ParsedShader {
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend([
+            "v_cvt_f32_u32 v2, v0",
+            "v_mov_b32 v3, 0",
+            "v_cmp_lt_u32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s22, vcc_lo",
+            "s_cbranch_execz 20",
+            "s_or_saveexec_b32 s20, -1",
+            "v_cndmask_b32_e64 v7, 0, v0, s20",
+            "v_or_b32_dpp v7, v7, v7 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
+            "v_or_b32_dpp v7, v7, v7 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
+            "v_or_b32_dpp v7, v7, v7 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
+            "v_or_b32_dpp v7, v7, v7 row_mirror row_mask:0xf bank_mask:0xf fi:1",
+            "v_permlanex16_b32 v8, v7, 0, 0",
+            "v_or_b32_e32 v7, v8, v7",
+            "v_readlane_b32 s21, v7, 0",
+            "s_mov_b32 exec_lo, s20",
+            "v_mov_b32_e32 v3, s21",
+            SAMPLE_2D,
+            "s_mov_b32 exec_lo, s22",
+        ]);
+        let mut c = CsSpec::new(10 << 1, [8, 8, 1]);
+        c.flags = 0xa0020;
+        c.table = Some(8);
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn a_whole_wave_reduction_in_a_subgroup_wide_compute_sample_region_is_accepted() {
+        // Every invocation of the wave reaches the section, as every lane of the console wave
+        // does (EXEC is all ones in it); the lanes EXEC leaves out hold the identity.
+        let p = cs_wave32_reduction_then_sample();
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        validate(&t.words);
+        // OpGroupNonUniformBitwiseOr (360) and OpGroupNonUniformAny (335)
+        assert!(count_op(&t.words, 360) >= 1);
+        assert!(count_op(&t.words, 335) >= 1);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+    }
+
     #[test]
     fn lane_dependent_loop_around_a_compute_sample_is_accepted() {
         let p = cs_implicit_sample(
