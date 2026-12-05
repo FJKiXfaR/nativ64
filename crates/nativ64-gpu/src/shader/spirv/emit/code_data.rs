@@ -805,8 +805,9 @@ pub(super) fn lineage(f: &Func, exec: Option<Exec>) -> Lineage {
                         .iter()
                         .any(|d| d.0 == Reg::ExecHi && Src::Val(d.1) == hi))
             {
-                if let Some(limit) = cmpx_limit(i) {
-                    l.limits.push(limit);
+                // any compare only clears lanes; some also bound a value
+                if i.instr.name().starts_with("v_cmpx_") {
+                    l.limits.extend(cmpx_limit(i));
                     cur = exec_src(i);
                 }
             }

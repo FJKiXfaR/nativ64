@@ -1359,6 +1359,10 @@ back while it is `<= 8` takes 0, 3 and 6, so it reads words 0 to 8. Every value 
 computes is in these sets, by induction over the execution. A set that grows past 1024
 values is unbounded and stays refused, and so are signed compares.
 
+A value computed before EXEC was narrowed still holds for the narrowed lanes. The EXEC
+chain is followed back through every `v_cmpx`, since a compare only clears lanes; only
+the compares of a value against a constant also bound it.
+
 A per-lane table address (`v_add_co_u32` / `v_add_co_ci_u32` under a `v_cmpx` bound) may be
 overwritten by a number, or by the table read itself, under an EXEC whose lanes include
 every lane the address was written for. The lanes left out then never held the address:
