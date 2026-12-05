@@ -1,7 +1,8 @@
 //! Test-only Vulkan runner for translated DXBC programs (set `NATIV64_SPIRV_RUN=1`, and
 //! `NATIV64_SPIRV_DEVICE=<name substring>` to pick the device). Resources are bound by the
 //! D3D11 mapping of `translate`: constant buffers in set 0, textures and raw/structured
-//! `t#` buffers in set 1, samplers in set 2, UAVs in set 3, binding = register.
+//! `t#` buffers in set 1, samplers in set 2, UAVs in set 3, binding = register (plus the
+//! `PS_*_BASE` offsets of `translate` for a fragment-stage run).
 
 use ash::vk;
 use std::sync::{Mutex, OnceLock};
@@ -309,13 +310,24 @@ impl Dev {
             // descriptor layout of the four sets
             let mut binds: [Vec<vk::DescriptorSetLayoutBinding>; 4] = Default::default();
             let all = vk::ShaderStageFlags::ALL;
+            // a pixel shader declares its resources at `PS_*_BASE + register`
+            let frag = matches!(st, Stage::Frag { .. });
+            let (cb, tx, sp) = if frag {
+                (
+                    crate::dxbc::translate::PS_CBUFFER_BASE,
+                    crate::dxbc::translate::PS_TEXTURE_BASE,
+                    crate::dxbc::translate::PS_SAMPLER_BASE,
+                )
+            } else {
+                (0, 0, 0)
+            };
             for r in res {
                 let (set, binding, ty) = match r {
-                    Res::Cbuf(b, _) => (0, *b, vk::DescriptorType::UNIFORM_BUFFER),
-                    Res::Srv(b, _) => (1, *b, vk::DescriptorType::STORAGE_BUFFER),
+                    Res::Cbuf(b, _) => (0, *b + cb, vk::DescriptorType::UNIFORM_BUFFER),
+                    Res::Srv(b, _) => (1, *b + tx, vk::DescriptorType::STORAGE_BUFFER),
                     Res::Uav(b, _) => (3, *b, vk::DescriptorType::STORAGE_BUFFER),
-                    Res::Tex2d { slot, .. } => (1, *slot, vk::DescriptorType::SAMPLED_IMAGE),
-                    Res::Sampler { slot, .. } => (2, *slot, vk::DescriptorType::SAMPLER),
+                    Res::Tex2d { slot, .. } => (1, *slot + tx, vk::DescriptorType::SAMPLED_IMAGE),
+                    Res::Sampler { slot, .. } => (2, *slot + sp, vk::DescriptorType::SAMPLER),
                     Res::UavImage { slot, .. } => (3, *slot, vk::DescriptorType::STORAGE_IMAGE),
                 };
                 binds[set].push(
@@ -503,9 +515,14 @@ impl Dev {
                         };
                         let buf = self.host_buf(data.len(), usage)?;
                         std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len());
+                        let b = match r {
+                            Res::Cbuf(..) => *b + cb,
+                            Res::Srv(..) => *b + tx,
+                            _ => *b,
+                        };
                         buf_infos.push((
                             set,
-                            *b,
+                            b,
                             ty,
                             vk::DescriptorBufferInfo::default()
                                 .buffer(buf.buf)
@@ -550,7 +567,7 @@ impl Dev {
                         tex_images.push((img, mips));
                         img_infos.push((
                             1,
-                            *slot,
+                            *slot + tx,
                             vk::DescriptorType::SAMPLED_IMAGE,
                             vk::DescriptorImageInfo::default()
                                 .image_view(view)
@@ -588,7 +605,7 @@ impl Dev {
                             .map_err(e)?;
                         img_infos.push((
                             2,
-                            *slot,
+                            *slot + sp,
                             vk::DescriptorType::SAMPLER,
                             vk::DescriptorImageInfo::default().sampler(s),
                         ));
