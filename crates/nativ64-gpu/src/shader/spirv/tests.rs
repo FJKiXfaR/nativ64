@@ -7347,8 +7347,8 @@ pub(crate) mod stage {
             &ps_tables(&ps_after(&[], &[&pre[..], &[load]].concat())),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        // a write somewhere: the slot may be the UAV
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+                                                           // a write somewhere: the slot may be the UAV
         let mut with_store = pre.to_vec();
         with_store.extend([
             "s_add_u32 s2, s8, s10",
@@ -7361,7 +7361,7 @@ pub(crate) mod stage {
             &ps_tables(&ps_after(&[], &[&with_store[..], &[load, store]].concat())),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class of the view
         assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 3);
     }
@@ -7499,9 +7499,10 @@ pub(crate) mod stage {
                 None,
             );
             let all = insts(&t.words);
-            // one size at the (clamped) level, one level count, no level-less size
-            assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1, "{line}");
-            assert_eq!(count_op(&t.words, OP_LEVELS), 1, "{line}");
+            // per sampled binding (0 and its unsigned twin 5), one size at the (clamped)
+            // level and one level count; no level-less size
+            assert_eq!(count_op(&t.words, OP_SIZE_LOD), 2, "{line}");
+            assert_eq!(count_op(&t.words, OP_LEVELS), 2, "{line}");
             assert_eq!(count_op(&t.words, OP_SIZE), 0, "{line}");
             let ty = all.iter().find(|(op, _)| *op == OP_SIZE_LOD).unwrap().1[0];
             let vec = all
@@ -7543,7 +7544,8 @@ pub(crate) mod stage {
             &ps_tables(&ps_after(&[], &[&pre[..], &[query]].concat())),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1);
+        // from binding 0 and its unsigned twin
+        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 2);
         assert_eq!(count_op(&t.words, OP_SIZE), 0);
         // a write somewhere: the slot may be the UAV, so both are queried by the record's tag
         let mut with_store = pre.to_vec();
@@ -7561,7 +7563,7 @@ pub(crate) mod stage {
             )),
             None,
         );
-        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 1);
+        assert_eq!(count_op(&t.words, OP_SIZE_LOD), 2);
         assert_eq!(count_op(&t.words, OP_SIZE), 1);
     }
 
@@ -9830,14 +9832,15 @@ pub(crate) mod stage {
         let t = translate_full(&cs_image_copy(&[]), None);
         let w = &t.words;
         assert!(t.images && t.storage_images);
-        assert_eq!(count_op(w, OP_IMAGE_FETCH), 1); // the SRV
+        assert_eq!(count_op(w, OP_IMAGE_FETCH), 2); // the SRV, binding 0 and its unsigned twin
         assert_eq!(count_op(w, OP_IMAGE_WRITE), 3); // the UAV, one per numeric class
         assert_eq!(count_op(w, OP_IMAGE_READ), 0);
-        // the sampled array is binding 0, the storage arrays (float, unsigned, signed)
-        // binding 1, all in set 0
+        // the sampled arrays are binding 0 and its unsigned twin 5, the storage ones (float,
+        // unsigned, signed) binding 1, all in set 0
         assert_eq!(count(w, BINDING, &[0]), 1);
+        assert_eq!(count(w, BINDING, &[5]), 1);
         assert_eq!(count(w, BINDING, &[1]), 3);
-        assert_eq!(count(w, DESCRIPTOR_SET, &[0]), 4);
+        assert_eq!(count(w, DESCRIPTOR_SET, &[0]), 5);
         // StorageImageReadWithoutFormat and WriteWithoutFormat
         let caps: Vec<u32> = insts(w)
             .iter()
@@ -9880,6 +9883,55 @@ pub(crate) mod stage {
         assert_eq!(count_op(w, OP_IMAGE_WRITE), 3);
     }
 
+    #[test]
+    fn sampled_images_are_fetched_with_the_sampled_type_of_their_views_class() {
+        // A fetch from an SRV reads binding 0 (float) and its unsigned twin 5, word 6 of its
+        // record picking the texel kept, so an integer view (a stencil plane) is never
+        // fetched as floats.
+        let t = translate_full(&cs_srv_rw(), None);
+        let w = &t.words;
+        validate(w);
+        let all = insts(w);
+        let int = |signed: u32| {
+            all.iter()
+                .find(|i| i.0 == 21 && i.1[1] == 32 && i.1[2] == signed)
+                .map(|i| i.1[0])
+                .unwrap()
+        };
+        let float = all.iter().find(|i| i.0 == 22 && i.1[1] == 32).unwrap().1[0];
+        // sampled OpTypeImage (25): result, sampled type, dim, depth, arrayed, ms, 1, Unknown
+        let mut sampled: Vec<u32> = all
+            .iter()
+            .filter(|i| i.0 == 25 && i.1[6] == 1 && i.1[7] == 0)
+            .map(|i| i.1[1])
+            .collect();
+        sampled.sort_unstable();
+        let mut want = vec![float, int(0)];
+        want.sort_unstable();
+        assert_eq!(sampled, want);
+        assert_eq!(count(w, BINDING, &[0]), 1);
+        assert_eq!(count(w, BINDING, &[5]), 1);
+        assert_eq!(count_op(w, OP_IMAGE_FETCH), 2);
+    }
+
+    /// `cs_uav_rw` reading the SRV at table dword 0 instead.
+    fn cs_srv_rw() -> ParsedShader {
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx16 s[24:39], s[2:3], null",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            "s_waitcnt vmcnt(0)",
+            "v_add_nc_u32 v8, v8, v0",
+            "image_store v[8:11], v[0:1], s[32:39] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        cs_blob(&lines, &c)
+    }
+
     /// Read texel (x, y) of the UAV at table dword 0 and write it plus x to the UAV at dword 8.
     fn cs_uav_rw() -> ParsedShader {
         let lines = [
@@ -9920,8 +9972,8 @@ pub(crate) mod stage {
         let t = translate_full(&cs_blob(&lines, &c), None);
         validate(&t.words);
         let all = insts(&t.words);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-        // OpTypeImage: result, sampled type, Dim (0 is 1D), ...; no Image1D / Sampled1D
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+                                                           // OpTypeImage: result, sampled type, Dim (0 is 1D), ...; no Image1D / Sampled1D
         assert!(all.iter().filter(|i| i.0 == 25).all(|i| i.1[2] != 0));
         assert!(!all.iter().any(|i| i.0 == 17 && matches!(i.1[0], 43 | 44)));
         // the fetch's coordinate is a vector of two
@@ -9960,7 +10012,7 @@ pub(crate) mod stage {
         let t = translate_full(&cs_image_pair(&[]), None);
         validate(&t.words);
         assert!(t.images && t.storage_images);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1); // the SRV at +0
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // the SRV at +0, both sampled bindings
         assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 3); // the UAV at +0x20, by class
                                                            // the sizes of both descriptors may be read as numbers, the opaque words may not
         let sizes = ["s_lshr_b32 s10, s25, 30", "s_lshr_b32 s11, s33, 30"];
@@ -10059,7 +10111,7 @@ pub(crate) mod stage {
             None,
         );
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class of the view
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 4); // two fetches, each from both sampled bindings
     }
 
     #[test]
@@ -10076,7 +10128,7 @@ pub(crate) mod stage {
         c.table = Some(5);
         c.used = vec![(0, 0, 5)];
         let srv = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&srv.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&srv.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         c.used[0].0 = 3;
         let uav = translate_full(&cs_blob(&lines, &c), None);
         assert_eq!(count_op(&uav.words, OP_IMAGE_READ), 3);
@@ -10096,12 +10148,12 @@ pub(crate) mod stage {
         c.table = Some(5);
         c.used = vec![(0, 0, 5)];
         let t = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 0);
         // With a UAV row, either binding can be selected at run time.
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let t = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3); // one per numeric class of the view
         assert!(t.images && t.storage_images && !t.memory_addresses);
         // Both kinds carry the size metadata, so a numeric size read keeps the selection.
@@ -10188,8 +10240,9 @@ pub(crate) mod stage {
                     assert_eq!(loads[&image], block, "descriptor loaded before its guard");
                 }
             }
-            // the storage read and write branch over the view's three numeric classes
-            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2);
+            // the storage reads and write branch over the view's three numeric classes, the
+            // fetches read both sampled bindings
+            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 4);
             assert_eq!(count_op(&t.words, OP_IMAGE_READ), 6);
             assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 3);
         }
@@ -10289,8 +10342,8 @@ pub(crate) mod stage {
             c.table = Some(5);
             c.used = vec![(0, 0, 5)];
             let t = translate_full(&cs_blob(&lines, &c), None);
-            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
-            // two dwords, each a PackHalf2x16
+            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
+                                                               // two dwords, each a PackHalf2x16
             let packs = insts(&t.words)
                 .iter()
                 .filter(|(op, o)| *op == 12 && o[3] == 58)
@@ -10331,7 +10384,7 @@ pub(crate) mod stage {
             "image_load_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
         // a *_mip load of it reads by the record's tag: fetched as an SRV, read as a UAV
         let t = translate_full(&cs_blob(&lines, &c), None);
-        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2); // binding 0 and its unsigned twin
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 3);
         // a *_mip store to it would write level 0: refused
         lines[9] =
@@ -12971,6 +13024,49 @@ pub(crate) mod stage {
             assert_eq!(unpack(&back[1]), want, "{format:?}");
             assert_eq!(unpack(&back[0]), src, "{format:?}");
         }
+    }
+
+    #[test]
+    fn dispatch_fetches_integer_sampled_views_as_integers() {
+        // `cs_srv_rw` from an R8_UINT sampled view (as the stencil plane of a depth-stencil
+        // texture is read) into an R8_UINT storage view: the fetched texel is the integer.
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_srv_rw(), None);
+        let magic = u32::from_le_bytes(*b"nVEW");
+        let mut table = vec![0u32; 16];
+        table[0] = magic;
+        table[1] = 3;
+        table[8] = magic;
+        table[9] = 4;
+        let pack = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks(4)
+                .map(|c| f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect()
+        };
+        let unpack =
+            |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect() };
+        let src: Vec<u8> = (0..16u8).map(|k| 5 * k + 1).collect();
+        let image = |index: u32, storage: bool, bytes: &[u8]| StageImage {
+            index,
+            storage,
+            three_d: false,
+            extent: [4, 4, 1],
+            texels: pack(bytes),
+            wide: false,
+            format: Some(vk::Format::R8_UINT),
+        };
+        let images = [image(3, false, &src), image(4, true, &[0xaa; 16])];
+        let (_, back) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[(5, table)], &images, 1)
+            .unwrap();
+        let want: Vec<u8> = src
+            .iter()
+            .enumerate()
+            .map(|(k, &b)| b.wrapping_add((k % 4) as u8))
+            .collect();
+        assert_eq!(unpack(&back[1]), want);
     }
 
     #[test]

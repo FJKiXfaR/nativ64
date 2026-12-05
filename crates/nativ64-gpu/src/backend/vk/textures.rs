@@ -163,6 +163,10 @@ pub(super) struct TexState {
     /// The `R64_UINT` storage image of binding 3's holes (made when the device takes 64-bit
     /// image atomics).
     hole_atomic64: Option<Hole>,
+    /// The sampled holes other than `hole`, by (unsigned integer, view type): an index holds
+    /// one of the view's type in the sampled binding of the other class (0 float, 5 unsigned
+    /// integer), since programs fetch both (`shader::spirv` `sampled_read`).
+    sampled_holes: HashMap<(bool, i32), Hole>,
     /// While the textures are synced in passes: an upload stops once `staged` reaches the cap
     /// (`UPLOAD_CAP`, or `cap` when set), leaves the rest for the next pass and sets `more`.
     pub(super) capped: bool,
@@ -268,6 +272,7 @@ impl TexState {
         ]
         .into_iter()
         .flatten()
+        .chain(std::mem::take(&mut self.sampled_holes).into_values())
         {
             // SAFETY: made by `hole`; the queue is idle when the backend drops.
             unsafe {
@@ -332,8 +337,177 @@ fn components(mapping: u32) -> vk::ComponentMapping {
 /// `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING`.
 const DEFAULT_MAPPING: u32 = 0x1688;
 
-/// The sampled view of `t` that `desc` (a `D3D12_SHADER_RESOURCE_VIEW_DESC` as words; none: the
-/// resource's own) describes, made on first use and cached on the image.
+/// Whether a sampled view of a resource of DXGI format `resource` described by `desc` (as in
+/// `texture_view`) reads its stencil plane: a depth-stencil resource (19, 20, 44, 45 or the
+/// console's 118) viewed in a stencil format (22 X32_TYPELESS_G8X24_UINT, 47
+/// X24_TYPELESS_G8_UINT, the console's 120 X16_TYPELESS_G8_UINT) or through plane slice 1
+/// (word 6 of a 2D view, 8 of a 2D array's). Direct3D reads the stencil as an unsigned
+/// integer in G.
+pub(super) fn reads_stencil(resource: u32, desc: Option<&[u32; 10]>) -> bool {
+    let Some(w) = desc else { return false };
+    if !matches!(resource, 19 | 20 | 44 | 45 | CONSOLE_D16_S8) {
+        return false;
+    }
+    matches!(w[0], 22 | 47 | 120)
+        || match w[1] {
+            4 => w[6] == 1,
+            5 => w[8] == 1,
+            _ => false,
+        }
+}
+
+/// The numeric class a sampled view is held in (`texture_view`), which its record carries
+/// (`bindless::STORAGE_CLASS_AT`) so that programs fetch it through an image type of that
+/// class: 1 (unsigned integer) for a stencil view or an integer Vulkan format, else 0 (float).
+/// An integer view of a resource whose image is not integer is sampled in the resource's
+/// format, a float one. `resource`, `flags`: the resource's DXGI format and flags.
+pub(super) fn sampled_class(resource: u32, flags: u32, desc: Option<&[u32; 10]>) -> u32 {
+    if reads_stencil(resource, desc) {
+        return 1;
+    }
+    let Some(own) = super::format::lookup(resource, flags) else {
+        return 0;
+    };
+    if own.aspect != vk::ImageAspectFlags::COLOR || super::format::emulates_rgb9e5(resource, flags)
+    {
+        return 0;
+    }
+    let format = match desc.map_or(0, |w| w[0]) {
+        0 => own.format,
+        dxgi => super::format::lookup(dxgi, 0)
+            .filter(|f| f.format == own.format || !super::format::is_integer(f.format))
+            .map_or(own.format, |f| f.format),
+    };
+    u32::from(super::format::is_integer(format))
+}
+
+/// The swizzle of a stencil view: a Vulkan stencil view gives the stencil in R, Direct3D's in
+/// G (its other channels 0, alpha 1), then `mapping` (a `D3D12_SHADER_COMPONENT_MAPPING`
+/// selecting among those four channels, 0 or 1) applies.
+fn stencil_components(mapping: u32) -> vk::ComponentMapping {
+    use vk::ComponentSwizzle as S;
+    let one = |at: u32| match mapping >> at & 7 {
+        1 => S::R,
+        3 | 5 => S::ONE,
+        _ => S::ZERO,
+    };
+    vk::ComponentMapping {
+        r: one(0),
+        g: one(3),
+        b: one(6),
+        a: one(9),
+    }
+}
+
+/// A one-texel image of `format` seen through a view of type `ty` (a cube's six faces, a
+/// volume's one slice), made general and, given `clear`, cleared in `cb`.
+fn make_hole(
+    d: &Device,
+    g: &Gpu,
+    cb: vk::CommandBuffer,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    ty: vk::ImageViewType,
+    clear: Option<vk::ClearColorValue>,
+) -> Option<Hole> {
+    let cube = matches!(ty, vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY);
+    let layers = if cube { 6 } else { 1 };
+    let ci = vk::ImageCreateInfo::default()
+        .flags(if cube {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
+        } else {
+            vk::ImageCreateFlags::empty()
+        })
+        .image_type(if ty == vk::ImageViewType::TYPE_3D {
+            vk::ImageType::TYPE_3D
+        } else {
+            vk::ImageType::TYPE_2D
+        })
+        .format(format)
+        .extent(vk::Extent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(layers)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let sub = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: layers,
+    };
+    // SAFETY: objects are destroyed on each failure path or owned by `TexState`.
+    unsafe {
+        let image = d.create_image(&ci, None).ok()?;
+        let req = d.get_image_memory_requirements(image);
+        let memory = g
+            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .and_then(|ty| {
+                d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .ok()
+            });
+        let Some(memory) = memory else {
+            d.destroy_image(image, None);
+            return None;
+        };
+        let view = d.bind_image_memory(image, memory, 0).ok().and_then(|_| {
+            d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(ty)
+                    .format(format)
+                    .subresource_range(sub),
+                None,
+            )
+            .ok()
+        });
+        let Some(view) = view else {
+            d.free_memory(memory, None);
+            d.destroy_image(image, None);
+            return None;
+        };
+        let to_general = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(sub)];
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_general,
+        );
+        if let Some(clear) = clear {
+            d.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear, &[sub]);
+        }
+        Some(Hole {
+            image,
+            memory,
+            view,
+        })
+    }
+}
+
+/// Set in the first word of the key of a sampled view of the stencil plane.
+const STENCIL_KEY: u32 = 1 << 30;
+
 /// `(most detailed mip, mip levels)` of a texture SRV description. Its union is 8-aligned (a
 /// buffer view's first element is a u64), so the texture fields start at word 4 after a padding
 /// word, each array's slice range (or a cube array's first face and cube count) in words 6-7:
@@ -342,7 +516,19 @@ pub(super) fn srv_mips(w: &[u32; 10]) -> (u32, u32) {
     (w[4], w[5])
 }
 
-fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<vk::ImageView> {
+/// A sampled view with what picks its binding and the holes beside it.
+#[derive(Clone, Copy)]
+struct Sampled {
+    view: vk::ImageView,
+    ty: vk::ImageViewType,
+    /// Held in an unsigned integer format (`sampled_class` 1): binding 5, else 0.
+    uint: bool,
+}
+
+/// The sampled view of `t` that `desc` (a `D3D12_SHADER_RESOURCE_VIEW_DESC` as words; none: the
+/// resource's own) describes, made on first use and cached on the image, with its type and
+/// class.
+fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<Sampled> {
     let volume = t.desc.dimension == TEXTURE3D;
     let line = t.desc.dimension == TEXTURE1D;
     let all_mips = mip_count(&t.desc);
@@ -403,6 +589,10 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     let first = first.min(all_layers - 1);
     let layers = layers.min(all_layers - first).max(1);
     let depth = t.info.aspect.contains(vk::ImageAspectFlags::DEPTH);
+    // a view of the stencil plane reads it as unsigned integers (programs fetch it through an
+    // integer image type, `bindless::STORAGE_CLASS_AT`)
+    let stencil = t.info.aspect.contains(vk::ImageAspectFlags::STENCIL)
+        && reads_stencil(t.desc.format, desc.as_ref());
     let emulated = super::format::emulates_rgb9e5(t.desc.format, t.desc.flags);
     if emulated && !matches!(dxgi, 0 | super::rgb9e5::DXGI) {
         log_once(format!(
@@ -436,11 +626,14 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             }
         }
     };
-    if super::format::is_integer(format) {
-        log_once("an integer sampled view needs an integer shader image type".into());
-        return None;
-    }
-    let mut swizzle = components(mapping);
+    // an integer view is fetched through an integer image type (`sampled_class`)
+    let uint = stencil || super::format::is_integer(format);
+    let sampled = |view| Sampled { view, ty, uint };
+    let mut swizzle = if stencil {
+        stencil_components(mapping)
+    } else {
+        components(mapping)
+    };
     if dxgi == 65 || (dxgi == 0 && t.desc.format == 65) {
         swizzle = super::format::a8_swizzle(swizzle);
     }
@@ -448,7 +641,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         swizzle = super::format::x8_swizzle(swizzle);
     }
     let key: TexKey = [
-        ty.as_raw() as u32,
+        ty.as_raw() as u32 | if stencil { STENCIL_KEY } else { 0 },
         format.as_raw() as u32,
         mip,
         mips,
@@ -460,7 +653,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         swizzle.a.as_raw() as u32,
     ];
     if let Some(&v) = t.views.get(&key) {
-        return Some(v);
+        return Some(sampled(v));
     }
     // EXTENDED_USAGE images can include STORAGE unsupported by this sampled format.
     let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
@@ -471,7 +664,9 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
         .format(format)
         .components(swizzle)
         .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: if depth {
+            aspect_mask: if stencil {
+                vk::ImageAspectFlags::STENCIL
+            } else if depth {
                 vk::ImageAspectFlags::DEPTH
             } else {
                 t.info.aspect
@@ -485,7 +680,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     match unsafe { gpu.device.create_image_view(&ci, None) } {
         Ok(v) => {
             t.views.insert(key, v);
-            Some(v)
+            Some(sampled(v))
         }
         Err(e) => {
             log_once(format!("vkCreateImageView (sampled) for {:?}: {e}", t.desc));
@@ -1198,122 +1393,78 @@ impl<'g> VkBackend<'g> {
         } {
             return Some(h.view);
         }
-        let g = self.gpu;
-        let ci = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(if wide {
-                vk::Format::R64_UINT
-            } else {
-                vk::Format::R8G8B8A8_UNORM
-            })
-            .extent(vk::Extent3D {
-                width: 1,
-                height: 1,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(if wide {
-                vk::ImageUsageFlags::STORAGE
-            } else if storage {
-                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST
-            } else {
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
-            })
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: objects are destroyed on each failure path or owned by `TexState`.
-        unsafe {
-            let image = d.create_image(&ci, None).ok()?;
-            let req = d.get_image_memory_requirements(image);
-            let memory = g
-                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .and_then(|ty| {
-                    d.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(req.size)
-                            .memory_type_index(ty),
-                        None,
-                    )
-                    .ok()
-                });
-            let Some(memory) = memory else {
-                d.destroy_image(image, None);
-                return None;
-            };
-            let sub = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let view = d.bind_image_memory(image, memory, 0).ok().and_then(|_| {
-                d.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(if wide {
-                            vk::Format::R64_UINT
-                        } else {
-                            vk::Format::R8G8B8A8_UNORM
-                        })
-                        .subresource_range(sub),
-                    None,
-                )
-                .ok()
-            });
-            let Some(view) = view else {
-                d.free_memory(memory, None);
-                d.destroy_image(image, None);
-                return None;
-            };
-            let to_general = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(sub)];
-            d.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &to_general,
-            );
-            if !wide {
-                d.cmd_clear_color_image(
-                    cb,
-                    image,
-                    vk::ImageLayout::GENERAL,
-                    &vk::ClearColorValue {
-                        // a sampled hole is neutral grey, opaque: a material read from an
-                        // absent texture keeps its alpha and its colour range; storage
-                        // holes stay zero
-                        float32: if storage { [0.0; 4] } else { NEUTRAL },
-                    },
-                    &[sub],
-                );
-            }
-            let made = Some(Hole {
-                image,
-                memory,
-                view,
-            });
-            if wide {
-                self.tex.hole_atomic64 = made;
-            } else if storage {
-                self.tex.hole_storage = made;
-            } else {
-                self.tex.hole = made;
-            }
-            Some(view)
+        let (format, usage) = if wide {
+            (vk::Format::R64_UINT, vk::ImageUsageFlags::STORAGE)
+        } else if storage {
+            (
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+        } else {
+            (
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+        };
+        // a sampled hole is neutral grey, opaque: a material read from an absent texture
+        // keeps its alpha and its colour range; storage holes stay zero
+        let clear = (!wide).then_some(vk::ClearColorValue {
+            float32: if storage { [0.0; 4] } else { NEUTRAL },
+        });
+        let made = make_hole(
+            d,
+            self.gpu,
+            cb,
+            format,
+            usage,
+            vk::ImageViewType::TYPE_2D,
+            clear,
+        )?;
+        let view = made.view;
+        if wide {
+            self.tex.hole_atomic64 = Some(made);
+        } else if storage {
+            self.tex.hole_storage = Some(made);
+        } else {
+            self.tex.hole = Some(made);
         }
+        Some(view)
+    }
+
+    /// The sampled hole of view type `ty` and class `uint` (unsigned integer, else float):
+    /// zero texels, or `hole`'s neutral grey (2D: `hole` itself).
+    fn sampled_hole(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        uint: bool,
+        ty: vk::ImageViewType,
+    ) -> Option<vk::ImageView> {
+        if !uint && ty == vk::ImageViewType::TYPE_2D {
+            return self.hole(d, cb, false);
+        }
+        let key = (uint, ty.as_raw());
+        if let Some(h) = self.tex.sampled_holes.get(&key) {
+            return Some(h.view);
+        }
+        let (format, clear) = if uint {
+            (
+                vk::Format::R8_UINT,
+                vk::ClearColorValue {
+                    uint32: [0, 0, 0, 1],
+                },
+            )
+        } else {
+            (
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ClearColorValue { float32: NEUTRAL },
+            )
+        };
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let made = make_hole(d, self.gpu, cb, format, usage, ty, Some(clear))?;
+        let view = made.view;
+        self.tex.sampled_holes.insert(key, made);
+        Some(view)
     }
 
     /// The entry a registry view comes to.
@@ -1360,6 +1511,11 @@ impl<'g> VkBackend<'g> {
     /// The view of the texture or placed image registry index `i` names, when its image is
     /// resident.
     fn view_of(&mut self, i: usize) -> Option<vk::ImageView> {
+        self.sampled_of(i).map(|s| s.view)
+    }
+
+    /// `view_of` with the view's type and class.
+    fn sampled_of(&mut self, i: usize) -> Option<Sampled> {
         match self.tex.entries.get(i)?.clone() {
             Entry::Texture { res, desc } => match self.images.get_mut(&res) {
                 Some(Some(t)) => texture_view(self.gpu, t, desc),
@@ -1734,15 +1890,28 @@ impl<'g> VkBackend<'g> {
         let default = self.draw.samplers.get(Spec::default_sampler());
         let default_cmp = self.draw.samplers.get(Spec::default_comparison());
         let mut images = Vec::new();
+        let mut uints = Vec::new();
         let mut storages = Vec::new();
         let mut wides = Vec::new();
         let mut samplers = Vec::new();
         let mut cmp_samplers = Vec::new();
+        let uint_hole = self.sampled_hole(d, cb, true, vk::ImageViewType::TYPE_2D);
         for i in again {
-            let view = self.view_of(i);
-            self.tex.bound[i] = view.unwrap_or_default();
-            if let Some(v) = view.or(hole) {
+            // binding 0 holds a float view and binding 5 an unsigned integer one, the other
+            // binding a hole of the view's type (programs fetch both and keep the one of the
+            // view's class)
+            let sampled = self.sampled_of(i);
+            self.tex.bound[i] = sampled.map_or(vk::ImageView::null(), |s| s.view);
+            let (float, uint) = match sampled {
+                Some(s) if s.uint => (self.sampled_hole(d, cb, false, s.ty), Some(s.view)),
+                Some(s) => (Some(s.view), self.sampled_hole(d, cb, true, s.ty)),
+                None => (None, None),
+            };
+            if let Some(v) = float.or(hole) {
                 images.push((i, v));
+            }
+            if let Some(v) = uint.or(uint_hole) {
+                uints.push((i, v));
             }
             let sview = self.storage_view_of(i);
             self.tex.bound1[i] = sview.unwrap_or_default();
@@ -1784,6 +1953,14 @@ impl<'g> VkBackend<'g> {
                     .image_layout(vk::ImageLayout::GENERAL)
             })
             .collect();
+        let uint_infos: Vec<vk::DescriptorImageInfo> = uints
+            .iter()
+            .map(|&(_, v)| {
+                vk::DescriptorImageInfo::default()
+                    .image_view(v)
+                    .image_layout(vk::ImageLayout::GENERAL)
+            })
+            .collect();
         let storage_infos: Vec<vk::DescriptorImageInfo> = storages
             .iter()
             .map(|&(_, v)| {
@@ -1809,7 +1986,12 @@ impl<'g> VkBackend<'g> {
             .map(|&(_, s)| vk::DescriptorImageInfo::default().sampler(s))
             .collect();
         let mut writes = Vec::with_capacity(
-            images.len() + storages.len() + wides.len() + samplers.len() + cmp_samplers.len(),
+            images.len()
+                + uints.len()
+                + storages.len()
+                + wides.len()
+                + samplers.len()
+                + cmp_samplers.len(),
         );
         for (k, &(i, _)) in images.iter().enumerate() {
             writes.push(
@@ -1819,6 +2001,16 @@ impl<'g> VkBackend<'g> {
                     .dst_array_element(i as u32)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&image_infos[k..=k]),
+            );
+        }
+        for (k, &(i, _)) in uints.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(5)
+                    .dst_array_element(i as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&uint_infos[k..=k]),
             );
         }
         for (k, &(i, _)) in storages.iter().enumerate() {
@@ -1884,6 +2076,62 @@ pub(super) mod tests {
     use crate::d3d12::rootsig::{Binding, RootSignature};
     use crate::shader::spirv::tests::stage;
     use crate::texture::{tile, Layout};
+
+    #[test]
+    fn stencil_views_are_told_by_their_format_or_plane_slice() {
+        let srv = |format: u32, dim: u32, plane_at: usize, plane: u32| {
+            let mut w = [format, dim, DEFAULT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+            w[plane_at] = plane;
+            w
+        };
+        // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, the console's X16_TYPELESS_G8_UINT
+        for (res, view) in [
+            (20, 22),
+            (19, 22),
+            (45, 47),
+            (44, 47),
+            (CONSOLE_D16_S8, 120),
+        ] {
+            assert!(
+                reads_stencil(res, Some(&srv(view, 4, 6, 0))),
+                "{res} {view}"
+            );
+        }
+        // plane slice 1 of a 2D view (word 6) or a 2D array's (word 8), in any format
+        assert!(reads_stencil(44, Some(&srv(62, 4, 6, 1))));
+        assert!(reads_stencil(19, Some(&srv(62, 5, 8, 1))));
+        // the depth plane, the resource's own view, a colour resource
+        assert!(!reads_stencil(20, Some(&srv(21, 4, 6, 0))));
+        assert!(!reads_stencil(44, Some(&srv(46, 4, 6, 0))));
+        assert!(!reads_stencil(20, None));
+        assert!(!reads_stencil(28, Some(&srv(22, 4, 6, 1))));
+        // a 2D array's first slice (word 6) is not its plane
+        assert!(!reads_stencil(44, Some(&srv(41, 5, 6, 1))));
+    }
+
+    #[test]
+    fn sampled_views_carry_the_numeric_class_of_their_vulkan_format() {
+        let view = |format: u32| Some([format, 4, DEFAULT_MAPPING, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(sampled_class(62, 0, None), 1); // R8_UINT
+        assert_eq!(sampled_class(42, 0, view(42).as_ref()), 1); // R32_UINT
+        assert_eq!(sampled_class(28, 0, None), 0);
+        // an integer view of an R8G8B8A8_UNORM image is sampled as the resource's format
+        assert_eq!(sampled_class(28, 0, view(30).as_ref()), 0);
+        // depth reads float, the stencil plane unsigned
+        assert_eq!(sampled_class(20, 2, view(21).as_ref()), 0);
+        assert_eq!(sampled_class(20, 2, view(22).as_ref()), 1);
+        assert_eq!(sampled_class(45, 2, None), 0);
+    }
+
+    #[test]
+    fn a_stencil_view_reads_the_stencil_in_g() {
+        use vk::ComponentSwizzle as S;
+        let m = stencil_components(DEFAULT_MAPPING);
+        assert_eq!((m.r, m.g, m.b, m.a), (S::ZERO, S::R, S::ZERO, S::ONE));
+        // a mapping that moves G to R (1 in bits 0-2), forces 0 and 1 and reads A
+        let m = stencil_components(1 | 4 << 3 | 5 << 6 | 3 << 9);
+        assert_eq!((m.r, m.g, m.b, m.a), (S::R, S::ZERO, S::ONE, S::ONE));
+    }
 
     #[test]
     fn the_hash_sees_every_byte() {

@@ -1398,6 +1398,9 @@ pub(in crate::shader::spirv) struct Res {
     pub(super) root_var: Option<(u32, u32)>,
     /// Sampled-image arrays by image dimension: `(variable, image type)`.
     textures: BTreeMap<u8, (u32, u32)>,
+    /// The unsigned integer sampled images (binding 5) by image dimension: the views of
+    /// integer formats (a stencil plane among them).
+    int_textures: BTreeMap<u8, (u32, u32)>,
     sampler_array: Option<u32>,
     /// The comparison variants (binding 4), read by the depth compares.
     sampler_cmp_array: Option<u32>,
@@ -1439,6 +1442,7 @@ impl Res {
     pub(in crate::shader::spirv) fn flags(&self) -> (bool, bool, bool) {
         (
             !self.textures.is_empty()
+                || !self.int_textures.is_empty()
                 || !self.images.is_empty()
                 || !self.int_images.is_empty()
                 || !self.atomic_images.is_empty()
@@ -1460,6 +1464,7 @@ impl Res {
             root: None,
             root_var: None,
             textures: BTreeMap::new(),
+            int_textures: BTreeMap::new(),
             sampler_array: None,
             sampler_cmp_array: None,
             images: BTreeMap::new(),
@@ -1492,6 +1497,10 @@ struct Buf {
 const SET_BINDLESS: u32 = 0;
 const BIND_SAMPLED: u32 = 0;
 const BIND_STORAGE: u32 = 1;
+/// The unsigned integer twins of binding 0: the integer sampled views, the others' indices
+/// holding a hole of the same view type (`backend::vk::textures`), as binding 0 does at
+/// theirs.
+const BIND_SAMPLED_UINT: u32 = 5;
 const BIND_SAMPLERS: u32 = 2;
 /// The `R64_UINT` views of the 64-bit storage images (atomics only).
 const BIND_ATOMIC64: u32 = 3;
@@ -3154,7 +3163,19 @@ impl<'a> Tr<'a> {
 
     /// The array of sampled images of this dimension (set 0, binding 0).
     fn texture_array(&mut self, dim: u8) -> (u32, u32) {
-        if let Some(&t) = self.res().textures.get(&dim) {
+        self.texture_array_of(dim, false)
+    }
+
+    /// `texture_array`, or (`uint`) its unsigned integer twin (binding 5): an integer view (a
+    /// stencil plane among them) is fetched only through an integer sampled type (Vulkan's
+    /// numeric format match).
+    fn texture_array_of(&mut self, dim: u8, uint: bool) -> (u32, u32) {
+        let cached = if uint {
+            self.res().int_textures.get(&dim).copied()
+        } else {
+            self.res().textures.get(&dim).copied()
+        };
+        if let Some(t) = cached {
             return t;
         }
         let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
@@ -3163,19 +3184,27 @@ impl<'a> Tr<'a> {
             .m
             .capability(Capability::SampledImageArrayNonUniformIndexing);
         self.g.m.capability(Capability::ShaderNonUniform);
-        let tf = self.g.t_f32();
+        let ts = self.scalar(if uint { Class::Uint } else { Class::Float });
         let img = self
             .g
             .m
-            .global(Op::TypeImage, None, &[tf, d, 0, arrayed, 0, 1, 0]);
+            .global(Op::TypeImage, None, &[ts, d, 0, arrayed, 0, 1, 0]);
         let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
         let var = self.global(StorageClass::UniformConstant, arr);
         self.g
             .m
             .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
-        self.g.m.decorate(var, Decoration::Binding, &[BIND_SAMPLED]);
-        self.g.m.name(var, &format!("textures_dim{dim}"));
-        self.res().textures.insert(dim, (var, img));
+        if uint {
+            self.g
+                .m
+                .decorate(var, Decoration::Binding, &[BIND_SAMPLED_UINT]);
+            self.g.m.name(var, &format!("utextures_dim{dim}"));
+            self.res().int_textures.insert(dim, (var, img));
+        } else {
+            self.g.m.decorate(var, Decoration::Binding, &[BIND_SAMPLED]);
+            self.g.m.name(var, &format!("textures_dim{dim}"));
+            self.res().textures.insert(dim, (var, img));
+        }
         (var, img)
     }
 
@@ -3413,7 +3442,7 @@ impl<'a> Tr<'a> {
         let v4 = self.vec4(Class::Float);
         // the four dwords [width, height, depth, levels] as the bits of a float vector
         let res = if let Some(kind) = kind {
-            self.image_size_at(dim, index, mip, kind == 3)
+            self.image_size_at(dim, index, mip, kind == 3, c.active)
         } else {
             // a slot the program indexes at run time, or that no row names: the registry's tag
             // says whether it is an SRV (2) or a UAV (3); the other kinds read zero
@@ -3439,7 +3468,7 @@ impl<'a> Tr<'a> {
                 let matches = self.g.op(Op::IEqual, tb, &[tag, value]);
                 let active = self.and(matches, c.active);
                 self.guarded(Some(active), |t| {
-                    let size = t.image_size_at(dim, index, mip, storage);
+                    let size = t.image_size_at(dim, index, mip, storage, None);
                     t.g.store(tmp, size);
                     Ok(())
                 })?;
@@ -3457,14 +3486,40 @@ impl<'a> Tr<'a> {
 
     /// The size query of one image of the table: a float vector holding the bits of
     /// `[width, height, depth, levels]`.
-    fn image_size_at(&mut self, dim: u8, index: u32, mip: u32, storage: bool) -> u32 {
+    /// A sampled view's is queried in binding 0 and its unsigned integer twin, keeping the one
+    /// of the view's class (`sampled_read`; `active` as there).
+    fn image_size_at(
+        &mut self,
+        dim: u8,
+        index: u32,
+        mip: u32,
+        storage: bool,
+        active: Option<u32>,
+    ) -> u32 {
+        if storage {
+            let (var, img) = self.storage_array(dim);
+            return self.image_size_of(dim, var, img, index, mip, true);
+        }
+        let is_uint = self.sampled_is_uint(index, active);
+        let (var, img) = self.texture_array_of(dim, false);
+        let float = self.image_size_of(dim, var, img, index, mip, false);
+        let (var, img) = self.texture_array_of(dim, true);
+        let uint = self.image_size_of(dim, var, img, index, mip, false);
+        self.select4(is_uint, uint, float)
+    }
+
+    /// `image_size_at` of the image at `index` of array `var` of image type `img`.
+    fn image_size_of(
+        &mut self,
+        dim: u8,
+        var: u32,
+        img: u32,
+        index: u32,
+        mip: u32,
+        storage: bool,
+    ) -> u32 {
         let tu = self.g.t_u32();
         let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-        let (var, img) = if storage {
-            self.storage_array(dim)
-        } else {
-            self.texture_array(dim)
-        };
         let image = self.image_element(var, img, index);
         // the extents the query returns: width, then height or layers, then depth or layers
         // (a 1D texture is a 2D image of one row)
@@ -4069,9 +4124,9 @@ impl<'a> Tr<'a> {
         (var, img)
     }
 
-    /// The numeric class of the storage view registry `index` names (word 6 of its record,
-    /// `bindless::STORAGE_CLASS_AT`): 0 float, 1 unsigned, 2 signed integer. Loaded only
-    /// when `active` (else 0).
+    /// The numeric class of the view registry `index` names (word 6 of its record,
+    /// `bindless::STORAGE_CLASS_AT`, sampled and storage records alike): 0 float, 1 unsigned,
+    /// 2 signed integer. Loaded only when `active` (else 0).
     fn storage_class(&mut self, index: u32, active: Option<u32>) -> R<u32> {
         let rec = self.record(index);
         let off = self.k64(24);
@@ -4469,11 +4524,67 @@ impl<'a> Tr<'a> {
         if storage {
             return self.storage_read(dim, index, coord, active);
         }
-        let (var, img) = self.texture_array(dim);
-        let image = self.image_element(var, img, index);
+        self.sampled_read(dim, index, coord, lod, active)
+    }
+
+    /// Fetch texel `coord` of level `lod` of the sampled view at `index`: from binding 0 and
+    /// from its unsigned integer twin (binding 5), both of which hold an image there (the
+    /// view in the one of its class, a hole in the other), keeping the one of the view's
+    /// class (word 6 of its record). An integer view, such as the stencil plane of a
+    /// depth-stencil texture, gives its integer bits, which a float type may not read. No
+    /// branch: NVIDIA's compiler takes far longer on fetches under per-class branches. The
+    /// texel is returned as four dwords of bits in a float vector.
+    fn sampled_read(
+        &mut self,
+        dim: u8,
+        index: u32,
+        coord: u32,
+        lod: u32,
+        active: Option<u32>,
+    ) -> R<u32> {
+        let is_uint = self.sampled_is_uint(index, active);
         let v4 = self.vec4(Class::Float);
+        let (var, img) = self.texture_array_of(dim, false);
+        let image = self.image_element(var, img, index);
         // ImageOperands Lod
-        Ok(self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod]))
+        let float = self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod]);
+        let (var, img) = self.texture_array_of(dim, true);
+        let image = self.image_element(var, img, index);
+        let vu = self.vec4(Class::Uint);
+        let uint = self.g.op(Op::ImageFetch, vu, &[image, coord, 2, lod]);
+        let uint = self.g.op(Op::Bitcast, v4, &[uint]);
+        Ok(self.select4(is_uint, uint, float))
+    }
+
+    /// Whether the sampled view at `index` is held in an unsigned integer format (its record's
+    /// class, `bindless::STORAGE_CLASS_AT`, is 1). No branch: an inactive lane (`active`
+    /// false) reads record 0, which the table always has, and its answer is not used.
+    fn sampled_is_uint(&mut self, index: u32, active: Option<u32>) -> u32 {
+        let index = match active {
+            Some(a) => {
+                let (tu, zero) = (self.g.t_u32(), self.g.k(0));
+                self.g.op(Op::Select, tu, &[a, index, zero])
+            }
+            None => index,
+        };
+        let rec = self.record(index);
+        let off = self.k64(24);
+        let at = self.add64(rec, off);
+        let class = self.bda_u32(at);
+        let (tb, one) = (self.g.t_bool(), self.g.k(1));
+        self.g.op(Op::IEqual, tb, &[class, one])
+    }
+
+    /// `yes` where `test` holds, else `no`: four-component values chosen by one condition
+    /// (a vector condition, which every SPIR-V version takes).
+    fn select4(&mut self, test: u32, yes: u32, no: u32) -> u32 {
+        let tb = self.g.t_bool();
+        let tb4 = self.g.m.global(Op::TypeVector, None, &[tb, 4]);
+        let cond = self
+            .g
+            .op(Op::CompositeConstruct, tb4, &[test, test, test, test]);
+        let v4 = self.vec4(Class::Float);
+        self.g.op(Op::Select, v4, &[cond, yes, no])
     }
 
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
