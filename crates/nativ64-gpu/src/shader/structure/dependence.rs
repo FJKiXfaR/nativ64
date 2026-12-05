@@ -59,6 +59,35 @@ fn src_wave_uniform(f: &Func, m: &Masks, s: &Src) -> bool {
 /// What `u` does with other lanes, unless its result is the same on every subgroup size.
 /// Exhaustive, so that a new meaning has to be classified here.
 fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'static str> {
+    // A count of a mask word that holds one console half counts that half's set bits, and a
+    // host subgroup of 32 lanes holds exactly one console half of a wave: the count is the
+    // same number there, and nothing has to be exchanged.
+    if matches!(u, LaneUse::BallotCount | LaneUse::EarlyCount) {
+        let half = super::uniform::mask_count_half(f, m, inst, false);
+        if std::env::var_os("NATIV64_DEBUG_WAVE").is_some() {
+            let words: Vec<String> = inst
+                .srcs
+                .iter()
+                .flatten()
+                .map(|s| match s {
+                    Src::Val(v) => format!(
+                        "V{} half {:?} def {:?}",
+                        v.0,
+                        super::uniform::mask_half_pub(f, m, *v),
+                        f.vals[v.0 as usize].def
+                    ),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            eprintln!(
+                "COUNT at {:#x} {} half {:?} words {:?}",
+                inst.instr.at,
+                inst.instr.name(),
+                half,
+                words
+            );
+        }
+    }
     match u {
         // the lane's own value, its own variables, its console index, or its quad (four
         // lanes of one subgroup on every host); `Copy` was proved uniform

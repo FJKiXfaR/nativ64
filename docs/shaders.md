@@ -3616,3 +3616,28 @@ block), and it was withdrawn rather than left in the tree unused.
 
 `NATIV64_DEBUG_MASK=1` prints the refusing instruction, its lane use, and each source's typing,
 so the next attempt starts from the same measurement.
+
+### What larp does with the programs this tree refuses
+
+`/mnt/sdc/gta6/refs/larp` is the community fork of VIctory, the tree this one descends from. It
+keeps the whole-wave section model (`crates/larp-shader/src/emit/wave.rs`, "decision 0003") and
+lowers to DXIL's wave intrinsics rather than SPIR-V's subgroup ones, so there is nothing there
+about subgroups of 32 to borrow for the sections.
+
+What it does have is `emit/by_hash/`: per-program tables keyed by the shader's hash, each entry a
+hand analysis of one program with its instruction offsets, and the emitter reading the table.
+Two of them matter here.
+
+`half_wave_lds.rs` sums a 64-lane reduction through LDS in five rounds where the block is entered
+only by the lanes below K (32, 16, 8, 4, 2), so every round runs in one host wave, no barrier
+is needed, and lane n writes only the slot no other lane of the round reads. That is the proof
+the split form would need, done per program.
+
+`exchanged_adds.rs` records a case where the translated LDS atomic add with a negated operand
+was refused by NVIDIA's driver (`0x8007000E`) while every other spelling passed: driver limits,
+measured one place at a time, are part of what a translation has to be checked against.
+
+For the count in 50688 the same measurement says the refusal is right: `s_bcnt1_i32_b64` counts
+a whole-wave pair whose low word is proved to hold the low half (`half Some(0)`) and whose high
+word holds the high half (`half Some(1)`), so the number is a sum across both host subgroups,
+not a count inside one. `NATIV64_DEBUG_WAVE` prints it (`COUNT at 0x3f88 ... half None`).
