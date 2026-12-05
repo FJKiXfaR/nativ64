@@ -383,3 +383,51 @@ fn cooperative_wqm_entry_exec_accepts_complete_compute_quads() {
         }
     }
 }
+
+#[test]
+fn cooperative_wave64_compaction_rank_runs_on_64_lane_subgroups() {
+    // An append compaction under a per-lane bounds check: lanes take their rank in a
+    // per-lane mask, the first active lane elects itself and writes a base, then every
+    // active lane reads that base from it. A 64-lane host subgroup proves no workgroup
+    // convergence for the console mask either.
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[0:1], vcc",
+        "s_cbranch_execz 19",
+        "[w64] s_ff1_i32_b64 s2, exec",
+        "[w64] s_mov_b64 s[6:7], exec",
+        "[w64] v_cmp_lt_u32 vcc, 9, v0",
+        "[w64] v_mbcnt_lo_u32_b32 v5, -1, 0",
+        "[w64] s_and_b64 s[0:1], vcc, exec",
+        "[w64] v_mbcnt_hi_u32_b32 v7, -1, v5",
+        "[w64] v_mbcnt_lo_u32_b32 v6, s0, 0",
+        "[w64] v_mbcnt_hi_u32_b32 v5, s1, v6",
+        "v_mov_b32 v6, 0",
+        "[w64] v_cmpx_eq_i32 s2, v7",
+        "s_cbranch_execz 1",
+        "v_mov_b32 v6, 7",
+        "[w64] s_mov_b64 exec, s[6:7]",
+        "[w64] v_readfirstlane_b32 s6, v6",
+        "v_add_nc_u32 v5, s6, v5",
+        "[w64] s_mov_b64 exec, s[0:1]",
+    ];
+    let p = cs_blob(&lines, &CsSpec::new(0, [64, 1, 1]));
+    let (f, mut s) = wave_ok(&lines);
+    assert!(io::refuse_wave(&f, &s, 64, false)
+        .unwrap_err()
+        .to_string()
+        .contains("mbcnt mask reconstruction"));
+    io::prepare_stage_wave(&f, &mut s, 64, p.record().unwrap()).unwrap();
+    assert!(s.cooperative);
+    validate(&translate_wave(&f, &s, 64).unwrap().words);
+    validate(&io::translate_stage(&p, &[], None, 64).unwrap().words);
+    let outs = lock(&f, &s, 64, 64, |l| vec![(V0, l)]);
+    for (lane, out) in outs.iter().enumerate().skip(4) {
+        let lane = lane as u32;
+        assert_eq!(
+            get(out, Reg::V(5)),
+            lane.saturating_sub(10) + 7,
+            "lane {lane}"
+        );
+    }
+}

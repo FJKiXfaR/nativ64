@@ -2518,3 +2518,19 @@ fa02024a014009ff	v_add_nc_u32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0
 060060d701410102	[w64] v_readlane_b32 s6, v1, 32
 070060d701010102	[w64] v_readlane_b32 s7, v1, 0
 0403007e	v_mov_b32_e32 v0, v4
+
+# Wave64 first-lane broadcast and mask rank under a per-lane guard (LLVM gfx1013).
+6a2480be	[w64] s_and_saveexec_b64 s[0:1], vcc
+130088bf	s_cbranch_execz 19
+7e1482be	[w64] s_ff1_i32_b64 s2, exec
+7e0486be	[w64] s_mov_b64 s[6:7], exec
+8900827d	[w64] v_cmp_lt_u32 vcc, 9, v0
+050065d7c1000102	[w64] v_mbcnt_lo_u32_b32 v5, -1, 0
+6a7e8087	[w64] s_and_b64 s[0:1], vcc, exec
+070066d7c10a0202	[w64] v_mbcnt_hi_u32_b32 v7, -1, v5
+060065d700000102	[w64] v_mbcnt_lo_u32_b32 v6, s0, 0
+050066d7010c0202	[w64] v_mbcnt_hi_u32_b32 v5, s1, v6
+020e247d	[w64] v_cmpx_eq_i32 s2, v7
+87020c7e	v_mov_b32 v6, 7
+06050c7e	[w64] v_readfirstlane_b32 s6, v6
+060a0a4a	v_add_nc_u32 v5, s6, v5

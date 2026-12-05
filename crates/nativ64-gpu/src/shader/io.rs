@@ -1110,7 +1110,10 @@ pub fn refuse_stage_wave(
     Ok(exchange)
 }
 
-/// Prepare a narrow-subgroup stage, retaining the existing cheap path first.
+/// Prepare a wave stage, retaining the existing cheap path first. A wave64 program then
+/// falls back to workgroup cooperation on 32- or 64-lane subgroups: it exchanges every
+/// console-indexed value through workgroup memory by local invocation index, so it needs
+/// neither half-wave subgroups nor a known invocation-to-subgroup mapping.
 /// A multi-wave fallback is read-only and has no LDS communication:
 /// no console wave can wait for, or observe a write by, another console wave.
 /// Single-wave workgroups need no such scheduling restriction.
@@ -1204,7 +1207,7 @@ pub fn prepare_stage_wave(
         }
         Err(e) => e,
     };
-    if func.wave32 || subgroup_size != 32 {
+    if func.wave32 || !matches!(subgroup_size, 32 | 64) {
         return Err(original);
     }
     let lanes = match &rec.data {
