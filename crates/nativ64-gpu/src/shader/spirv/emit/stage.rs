@@ -107,12 +107,20 @@ impl<'a> Stage<'a> {
         }
     }
 
-    pub(super) fn exec_modes(&self, m: &mut super::Module, main: u32) {
+    pub(super) fn exec_modes(&self, m: &mut super::Module, main: u32, rank: bool) {
         if let StageIo::Mesh(mesh) = self.io {
             super::mesh::exec_modes(mesh, m, main);
         }
         if let StageIo::Compute(c) = self.io {
-            m.exec_mode(main, ExecutionMode::LocalSize, &c.group);
+            // A rank stage needs full subgroups, which Vulkan grants only when X divides by
+            // the subgroup size. Its thread ids come from the console index, so a flat
+            // group of the same invocation count is equivalent.
+            let size = if rank {
+                [c.group.iter().product(), 1, 1]
+            } else {
+                c.group
+            };
+            m.exec_mode(main, ExecutionMode::LocalSize, &size);
             if self.res.compute_derivatives {
                 m.exec_mode(main, ExecutionMode::DerivativeGroupLinearKHR, &[]);
             }

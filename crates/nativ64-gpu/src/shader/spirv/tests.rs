@@ -9925,10 +9925,31 @@ pub(crate) mod stage {
                 assert!(io::translate_stage(&p, &[], None, host).is_err());
             }
         }
-        for group in [[16, 1, 1], [16, 2, 1], [36, 1, 1]] {
+        for group in [[16, 1, 1], [36, 1, 1], [8, 3, 1]] {
             let mut spec = CsSpec::new(2 << 11, group);
             spec.flags |= 0x20;
             assert!(io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).is_err());
+        }
+        // X need not divide by the wave: the group is declared flat and the ids rebuilt.
+        for group in [[16, 2, 1], [8, 4, 1], [4, 4, 4]] {
+            let mut spec = CsSpec::new(2 << 11, group);
+            spec.flags |= 0x20;
+            let t = io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).unwrap();
+            validate(&t.words);
+            assert_eq!(t.full_subgroups, 32);
+            let n: u32 = group.iter().product();
+            let mut at = 5;
+            let mut sizes = Vec::new();
+            while at < t.words.len() {
+                let (wc, op) = ((t.words[at] >> 16) as usize, t.words[at] & 0xffff);
+                if op == spirv::Op::ExecutionMode as u32
+                    && t.words[at + 2] == spirv::ExecutionMode::LocalSize as u32
+                {
+                    sizes.push(t.words[at + 3..at + 6].to_vec());
+                }
+                at += wc;
+            }
+            assert_eq!(sizes, [vec![n, 1, 1]]);
         }
         assert_eq!(
             io::translate_stage(&cs_wave32_ids(), &[], None, 32)

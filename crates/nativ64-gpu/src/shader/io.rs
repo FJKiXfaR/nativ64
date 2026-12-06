@@ -1125,12 +1125,19 @@ pub fn refuse_stage_wave(
         .lanes
         .values()
         .any(|u| *u == structure::LaneUse::Rank)
-        && !matches!(&rec.data, StageData::Compute(c) if c.group[0] % if func.wave32 { 32 } else { 64 } == 0)
+        && !matches!(&rec.data, StageData::Compute(c) if c.group.iter().product::<u32>() % if func.wave32 { 32 } else { 64 } == 0)
     {
+        // The stage declares its local size as (X*Y*Z, 1, 1) and rebuilds the logical thread
+        // ids from the console index, so only the whole group must fill the console waves.
         return Err(SpirvError::Unsupported(spirv::Unsupported {
             chunk: 7,
-            op: "a rank needs full compute subgroups with local size X divisible by the wave"
-                .into(),
+            op: format!(
+                "a rank needs full compute subgroups with a group size divisible by the wave (group {:?})",
+                match &rec.data {
+                    StageData::Compute(c) => Some(c.group),
+                    _ => None,
+                }
+            ),
         }));
     }
     let exchange = refuse_wave(func, st, subgroup_size, host_composes_waves(rec))?;

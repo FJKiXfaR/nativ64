@@ -930,7 +930,7 @@ fn build<'a>(
     if rank_width(f, s) != 0 {
         let width = rank_width(f, s);
         let full = match io {
-            Some(StageIo::Compute(c)) => c.group[0] % width == 0,
+            Some(StageIo::Compute(c)) => c.group.iter().product::<u32>() % width == 0,
             None => lanes.is_some_and(|n| n % width == 0),
             _ => false,
         };
@@ -1154,7 +1154,7 @@ fn build<'a>(
                 iface.push(mode);
             }
             t.g.m.entry_point(model, main, "main", &iface);
-            st.exec_modes(&mut t.g.m, main);
+            st.exec_modes(&mut t.g.m, main, rank_width(f, s) != 0);
         }
         None => {
             if let Some(mode) = t.g.mode {
