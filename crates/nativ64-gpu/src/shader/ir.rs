@@ -130,6 +130,9 @@ pub struct Inst {
     /// Implicit reads: EXEC, VCC, SCC, M0, and the old value of every written VGPR / of a
     /// conditionally written SGPR (named by the register they preserve).
     pub imps: Vec<(Reg, Src)>,
+    /// The words a masked vector compare keeps for the lanes it does not run for. Kept apart
+    /// from `imps`, which the mask analyses read as lane uses: a preserved word is not one.
+    pub olds: Vec<(Reg, Src)>,
 }
 
 /// How a block ends.
@@ -436,6 +439,7 @@ struct Lowered {
     dsts: Vec<Reg>,
     srcs: Vec<Vec<Rd>>,
     imps: Vec<Reg>,
+    mask_olds: Vec<Reg>,
     olds: Vec<Reg>,
 }
 
@@ -765,7 +769,20 @@ fn lower(i: &Instr, movrel_end: u16) -> Result<Option<Lowered>, IrError> {
                     lo.dsts.extend(regs);
                 }
             }
-            Slot::SDstB(_) | Slot::VDstS(_) => lo.dsts.extend(dst_dwords(op, w, i)?),
+            Slot::SDstB(_) | Slot::VDstS(_) => {
+                let regs = dst_dwords(op, w, i)?;
+                if name.starts_with("v_cmp") {
+                    // A vector compare writes its mask under EXEC: a lane it did not run for
+                    // keeps the register's old bit, so the word means the compare only inside
+                    // the EXEC and never outside it.
+                    lo.mask_olds.extend(
+                        regs.iter()
+                            .copied()
+                            .filter(|r| !matches!(r, Reg::ExecLo | Reg::ExecHi)),
+                    );
+                }
+                lo.dsts.extend(regs);
+            }
             // an atomic returns its old value only with glc
             Slot::VDst(_) if i.enc == Enc::Flat && is_flat_atomic(i) && !i.mem.glc => {}
             Slot::VDst(_) => {
@@ -1827,6 +1844,7 @@ fn fetch_lowered(i: &Instr, regs: &EntryRegs) -> Lowered {
             .collect(),
         srcs: vec![vec![Rd::Reg(Reg::S(4)), Rd::Reg(Reg::S(5))]],
         imps: mask_regs(i.wave32),
+        mask_olds: Vec::new(),
         olds: Vec::new(),
     }
 }
@@ -2093,6 +2111,10 @@ impl Builder<'_> {
                 imps.push((r, self.read(st, r, at, false)?));
             }
         }
+        let mut olds = Vec::new();
+        for &r in &l.mask_olds {
+            olds.push((r, self.read(st, r, at, false)?));
+        }
         let scc_in = imps.iter().find(|(r, _)| *r == Reg::Scc).map(|(_, s)| *s);
         if let Some(fd) = fold(instr, &srcs, scc_in, self.code) {
             let explicit: Vec<Reg> = l.dsts.iter().copied().filter(|r| *r != Reg::Scc).collect();
@@ -2126,6 +2148,7 @@ impl Builder<'_> {
             dsts,
             srcs,
             imps,
+            olds,
         });
         Ok(())
     }
@@ -2626,9 +2649,11 @@ pub fn inst_text(i: &Inst) -> String {
     if matches!(i.instr.enc, Enc::Smem | Enc::Mubuf) && i.instr.mem.offset != 0 {
         let _ = write!(s, " offset:{}", i.instr.mem.offset);
     }
-    if !i.imps.is_empty() {
-        let v: Vec<String> = i.imps.iter().map(|(r, x)| format!("{r}={x}")).collect();
-        let _ = write!(s, " ; {}", v.join(", "));
+    let mut notes: Vec<String> = i.imps.iter().map(|(r, x)| format!("{r}={x}")).collect();
+    // A preserved word, not a read: marked so the two do not read alike.
+    notes.extend(i.olds.iter().map(|(r, x)| format!("keep {r}={x}")));
+    if !notes.is_empty() {
+        let _ = write!(s, " ; {}", notes.join(", "));
     }
     s
 }

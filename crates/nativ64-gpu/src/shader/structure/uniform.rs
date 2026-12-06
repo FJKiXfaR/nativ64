@@ -2755,11 +2755,79 @@ fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, opera
                 return false;
             };
             if block != b || def >= index {
-                return same_exec_value(f, &insts[index], block, def, k, half);
+                return same_exec_value(f, &insts[index], block, def, k, half)
+                    || word_keeps_exec(f, *v, k, (b, index));
             }
             bounded_by_exec(f, b, def, index, k, half, 0)
+                || word_keeps_exec(f, *v, k, (b, index))
         })
     })
+}
+
+/// A vector compare sets the bits of the lanes it ran for and keeps the rest of the word as
+/// the register held: `Inst::imps` records that value. The word holds no bit outside the EXEC
+/// at `use_at` when that value was zero, or the EXEC itself with nothing narrowing the EXEC
+/// since, and a scalar operation over such words keeps zeroes zero.
+fn word_keeps_exec(f: &Func, v: Val, k: usize, use_at: (BlockId, usize)) -> bool {
+    fn walk(
+        f: &Func,
+        v: Val,
+        k: usize,
+        use_at: (BlockId, usize),
+        fuel: &mut usize,
+    ) -> bool {
+        if *fuel == 0 {
+            return false;
+        }
+        *fuel -= 1;
+        let info = &f.vals[v.0 as usize];
+        let exec = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+        let ValDef::Inst { block, index } = info.def else {
+            return false;
+        };
+        let inst = &f.blocks[block].insts[index];
+        let name = inst.instr.name();
+        if name.starts_with("v_cmp") {
+            // The value the register held is the one the compare preserved.
+            let Some((_, old)) = inst.olds.iter().find(|(r, _)| *r == info.reg) else {
+                return false;
+            };
+            return match old {
+                Src::Const(0) => true,
+                Src::Val(a) => {
+                    f.vals[a.0 as usize].reg == exec
+                        && block == use_at.0
+                        && f.blocks[block].insts[index..use_at.1].iter().all(|i| {
+                            i.dsts
+                                .iter()
+                                .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
+                        })
+                }
+                _ => false,
+            };
+        }
+        if name.starts_with("s_") && !name.starts_with("s_load") {
+            // A word through a scalar operation: every source must hold no bit outside EXEC.
+            return inst.srcs.iter().flatten().all(|s| match s {
+                Src::Const(0) => true,
+                Src::Val(a) => {
+                    if f.vals[a.0 as usize].reg == exec {
+                        block == use_at.0
+                            && f.blocks[block].insts[index..use_at.1].iter().all(|i| {
+                                i.dsts
+                                    .iter()
+                                    .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
+                            })
+                    } else {
+                        walk(f, *a, k, use_at, fuel)
+                    }
+                }
+                _ => false,
+            });
+        }
+        false
+    }
+    walk(f, v, k, use_at, &mut 16)
 }
 
 /// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one

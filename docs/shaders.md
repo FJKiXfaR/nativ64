@@ -3671,3 +3671,17 @@ Closing this needs the IR to keep what the fold and the pruning drop: an explici
 for a scalar constant write that a later masked write preserves, and the preserved-value
 implicit read on every vector write. That is an intermediate representation change with a
 pipeline-wide blast radius, not a rule in the structurer, and it is not attempted here.
+
+### The preserved word is now in the IR, and what it said
+
+`Inst::olds` records the word a masked vector compare keeps for the lanes it did not run for,
+kept apart from `Inst::imps` because the mask analyses read implicit operands as lane uses
+(a preserved word is not one). The dump marks them `keep s3=%200`.
+
+With that in place the mask words of `50819` were measured one by one: the compares at
+`+0x4e4` and `+0x4f8` keep `%197` and `%200`, which are phis of loop-carried VGPR values, and
+the word the v_mov consumes keeps `%172`, a root-signature load. None of them is zero or the
+EXEC, so the bits outside EXEC are not provable zero, and counting the word's bits is not the
+count of active lanes. The structurer rule (`word_keeps_exec`) accepts only a preserved zero or
+a preserved EXEC with nothing narrowing the EXEC since, so these stay refused, now for a
+measured reason rather than a missing one.
