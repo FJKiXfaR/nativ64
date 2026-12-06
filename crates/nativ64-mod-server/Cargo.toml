@@ -1,0 +1,17 @@
+[package]
+name = "nativ64-mod-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "Headless session server: the tick loop over a link, with mods and events"
+publish = false
+
+[dependencies]
+nativ64-mod = { path = "../nativ64-mod" }
+nativ64-mod-net = { path = "../nativ64-mod-net", features = ["enet"] }
+nativ64-mod-proto = { path = "../nativ64-mod-proto" }
+
+[[bin]]
+name = "nativ64-modserver"
+path = "src/main.rs"
