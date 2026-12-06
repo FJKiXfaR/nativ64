@@ -1,0 +1,11 @@
+[package]
+name = "nativ64-mod"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "Runtime mod loader for nativ64: in-memory hooks, a C API table and a mod host"
+publish = false
+
+[dependencies]
+libc = "0.2"

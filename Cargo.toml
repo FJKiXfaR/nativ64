@@ -1,3 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader", "crates/nativ64-status"]
+members = [
+    "crates/nativ64",
+    "crates/nativ64-gpu",
+    "crates/nativ64-loader",
+    "crates/nativ64-status",
+    "crates/nativ64-mod",
+]

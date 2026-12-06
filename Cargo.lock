@@ -185,6 +185,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nativ64-mod"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nativ64-status"
 version = "0.1.0"
 dependencies = [
