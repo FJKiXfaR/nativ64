@@ -1075,7 +1075,7 @@ pub fn refuse_wave(
         }
     } else {
         match structure::wave_dependence(func, st) {
-            Some(_) if votes_by_half(func, st, subgroup_size, host_composed) => return Ok(console),
+            Some(_) if waves_by_half(func, st, subgroup_size, host_composed) => return Ok(console),
             Some(d) => d,
             None => return Ok(console),
         }
@@ -1089,11 +1089,10 @@ pub fn refuse_wave(
     }))
 }
 
-/// Whether a wave32 program's wave-wide branches can vote per 32-lane half of the host subgroup:
-/// graphics stages compose their own console waves, and any whole quads make one, so a subgroup
-/// of two to four of them votes by halves (`Structured::vote_width`). Other wave dependences
-/// (first lanes, lane reads, reductions) still need the whole wave in one subgroup.
-fn votes_by_half(
+/// Host-composed graphics waves occupy whole 32-lane parts of a wider subgroup.
+/// Votes, mask words and first-lane reads must all select this invocation's part;
+/// reductions and console-indexed operations retain their existing restrictions.
+fn waves_by_half(
     func: &ir::Func,
     st: &structure::Structured,
     subgroup_size: u32,
@@ -1102,7 +1101,7 @@ fn votes_by_half(
     host_composed
         && func.wave32
         && matches!(subgroup_size, 64 | 128)
-        && structure::wave_votes_only(func, st)
+        && structure::wave_by_halves(func, st)
 }
 
 /// Applies `refuse_wave` with the stage's launch topology. Vertex and pixel stages keep the
@@ -1249,7 +1248,7 @@ pub fn prepare_stage_wave(
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {
             st.exchange = exchange;
-            if votes_by_half(func, st, subgroup_size, host_composes_waves(rec))
+            if waves_by_half(func, st, subgroup_size, host_composes_waves(rec))
                 && structure::wave_dependence(func, st).is_some()
             {
                 st.vote_width = 32;
