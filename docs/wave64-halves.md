@@ -210,3 +210,32 @@ So the two programs this session could not close are not closeable exactly in th
 is approximate, or a wave64 host (RDNA2 with RADV), where neither the count nor the reduction
 crosses a subgroup boundary. The barrier and LDS machinery is not what stops them; the cross
 half wave operations are.
+
+## The last resort, implemented
+
+`io::prepare_stage_wave_local` is the entry `translate_stage` falls back to when the exact forms
+refuse: every console wave still runs at once, but nothing is exchanged, so a lane mask, a
+count of one and a lane read belong to the subgroup that made them
+(`structure::Structured::local`). The README of the form is the structurer's: a wave wide count
+or reduction then answers for half of the console wave.
+
+What it stands in for is a class, not everything. `prepare_stage_wave_with` marks the refusals
+that the last resort may answer - a cross-lane use the exact halves cannot carry, and the
+barrier/LDS ordering of several console waves, which every wave running at once keeps - and
+keeps the two no division of the threads can fix: unlaunched console lanes, and a float
+reduction whose reassociation is not proved. `Host::wave_local` (default true,
+`NATIV64_WAVE_LOCAL=0` turns it off) carries the policy; the tests that assert a refusal use
+`translate_stage_on` with it off, and the same programs translate with it on.
+
+Measured on the device: `29` and `50672` build, and their modules pass
+`spirv-val --target-env vulkan1.2` (139168 and 125988 bytes). Both had been refused since the
+halves form was added. A sample of 30 programs from the title with a clean HOME: 8 built, 19
+refused, 3 written off.
+
+What still refuses does so at a layer above this one: `21`, `43`, `50565`, `50567`, `50616`,
+`50819`, `50821`, `50828`, `50831`, `51035`, `51046`, `51129` and `51609` stop in the
+structurer (`cross-lane use by ... under per-lane control flow is not proved`), `50679` at a
+barrier under a per-lane branch, `34` at a user-data load range, `51026` above the host's
+module size, `51120`/`51122` at a table address with a high dword. Reaching the structurer's
+class the same way - masks held per half, so that nothing has to be reconstructed - is the next
+step, and it is the larger one.
