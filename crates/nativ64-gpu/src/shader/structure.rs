@@ -2506,6 +2506,11 @@ pub struct Structured {
     /// at its own exchanges (`io::prepare_stage_wave` fills it when taking turns is refused
     /// for a store the program makes).
     pub halves: bool,
+    /// With `halves`, the approximate last resort: nothing is exchanged, so a lane mask, a
+    /// count and a lane read belong to the subgroup that computed them rather than to the
+    /// console wave (`io::prepare_stage_wave_local` fills it). A wave wide count or reduction
+    /// then answers for half of the console wave.
+    pub local: bool,
     /// Entry SGPRs the stage sets to the same value in every invocation of the workgroup
     /// (a compute program's user data and thread-group ids); `io::prepare_stage_wave` fills it.
     pub uniform_sgprs: HashSet<u16>,
@@ -2575,6 +2580,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         ordered_reductions: HashMap::default(),
         cooperative: false,
             halves: false,
+            local: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),
         group: [0; 3],

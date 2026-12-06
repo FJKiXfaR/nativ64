@@ -865,6 +865,11 @@ pub struct Host {
     /// `VK_EXT_shader_atomic_float` with the buffer float32 add and min/max features: the
     /// console's floating point atomics.
     pub float_atomics: bool,
+    /// A workgroup of several console waves whose exact forms are all refused may still run
+    /// with each host subgroup as a wave of its own (`io::prepare_stage_wave_local`): a wave
+    /// wide count or reduction then answers per half. `NATIV64_WAVE_LOCAL=0` keeps the
+    /// refusal instead.
+    pub wave_local: bool,
 }
 
 impl Default for Host {
@@ -880,6 +885,7 @@ impl Default for Host {
             mesh_alloc_counts: false,
             integer_dot: true,
             float_atomics: true,
+            wave_local: true,
         }
     }
 }
@@ -1442,7 +1448,14 @@ impl Tr<'_> {
             // Multi-wave cooperation excludes all LDS and device-memory writes. These
             // rendezvous carry no observable communication; outputs rendezvous in the
             // mesh wrapper after every console wave has completed.
-            if self.s.cooperative && self.group_lanes()? > 64 && i.instr.name() == "s_barrier" {
+            // Waves that take turns never meet at a barrier: only one of them is running.
+            // When they all run at once (the halves form) the barrier is the workgroup
+            // barrier it is on the console, so it stays.
+            if self.s.cooperative
+                && !self.s.halves
+                && self.group_lanes()? > 64
+                && i.instr.name() == "s_barrier"
+            {
                 continue;
             }
             if self.s.cooperative

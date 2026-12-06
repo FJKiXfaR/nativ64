@@ -387,6 +387,7 @@ impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
+            wave_local: std::env::var("NATIV64_WAVE_LOCAL").map_or(true, |v| v.trim() != "0"),
             max_module_words: super::pipeline::max_translation_words(),
             fragment_barycentric: self.caps.fragment_barycentric,
             sample_rate_shading: self.caps.sample_rate_shading,

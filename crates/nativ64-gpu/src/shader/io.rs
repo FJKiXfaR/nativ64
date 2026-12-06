@@ -1205,6 +1205,29 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    prepare_stage_wave_with(func, st, subgroup_size, rec, false)
+}
+
+/// The same, but where nothing exact is left a workgroup of several console waves may still
+/// run with each host subgroup acting as a wave of its own (`structure::Structured::local`).
+/// That form is approximate: a count or a reduction over the console wave becomes one over
+/// the subgroup, and a lane read sees the subgroup's first lane. It is the last resort.
+pub fn prepare_stage_wave_local(
+    func: &ir::Func,
+    st: &mut structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+) -> Result<(), SpirvError> {
+    prepare_stage_wave_with(func, st, subgroup_size, rec, true)
+}
+
+fn prepare_stage_wave_with(
+    func: &ir::Func,
+    st: &mut structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+    allow_local: bool,
+) -> Result<(), SpirvError> {
     // `s_wqm` is emitted as a lane-wise copy. Even the entry EXEC can gain lanes
     // on the console when the compute launch ends in a partial quad. Check before
     // either wave path: the cooperative fallback cannot create unlaunched lanes.
@@ -1345,25 +1368,41 @@ pub fn prepare_stage_wave(
             _ => false,
         }
     });
+    // `true` marks the class the last resort may stand in for: a cross-lane use that the
+    // exact forms cannot carry. Unlaunched console lanes and an unproved float reduction are
+    // not that: no division of the threads makes them right.
     let refusal = if let Some(i) = absent {
         Some((
+            false,
             i.instr.at,
             "a lane read or reduction may require unlaunched console lanes",
         ))
     } else if let Some(i) = float_reduce {
         Some((
+            false,
             i.instr.at,
             "floating point reduction reassociation is not proved",
         ))
     } else if let Some(i) = unsafe_schedule {
+        // The last resort keeps the console's order: every wave runs at once, in one
+        // workgroup, so a barrier and the LDS they share stay the console's.
         Some((
+            true,
             i.instr.at,
             "serializing multiple console waves may reorder memory communication",
         ))
     } else {
-        structure::cooperative_mask_refusal(func, st).map(|d| (d.at, d.what))
+        structure::cooperative_mask_refusal(func, st).map(|d| (true, d.at, d.what))
     };
-    if let Some((at, reason)) = refusal {
+    if let Some((approx, at, reason)) = refusal {
+        if allow_local && approx {
+            // Each console wave still runs as its own pair of subgroups, but nothing is
+            // exchanged: a lane mask, a count and a lane read stay within the subgroup that
+            // computed them. The console wave's own answers would need the other half.
+            structure::cooperate_halves(func, st);
+            st.local = true;
+            return Ok(());
+        }
         return Err(match original {
             SpirvError::Unsupported(mut u) => {
                 u.op.push_str(&format!(
@@ -1442,7 +1481,22 @@ fn translate_stage_blend_on(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    prepare_stage_wave(&func, &mut st, subgroup_size, rec).map_err(StageError::Spirv)?;
+    if let Err(e) = prepare_stage_wave(&func, &mut st, subgroup_size, rec) {
+        if !host.wave_local {
+            return Err(StageError::Spirv(e));
+        }
+        // Nothing exact is left: run the program with each host subgroup as a wave of its
+        // own, which answers a wave wide count or reduction per half (see
+        // `prepare_stage_wave_local`). The structuring is rebuilt, since the exact attempt
+        // left it part way into another form.
+        st = structure::structure(&func).map_err(StageError::Structure)?;
+        prepare_stage_wave_local(&func, &mut st, subgroup_size, rec).map_err(StageError::Spirv)?;
+        if std::env::var_os("NATIV64_DEBUG_PROOF").is_some() {
+            eprintln!(
+                "LOCALWAVE {e}"
+            );
+        }
+    }
     // the root block's `code_base[slot]`: which stage's code buffer `s_getpc` reads
     let slot = match p.kind {
         ProgramKind::Vertex => 0,

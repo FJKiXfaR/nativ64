@@ -42,6 +42,14 @@ fn lds_first_lane(dirty: bool, partial: bool) -> ParsedShader {
     cs_blob(&lines, &c)
 }
 
+/// The exact policy: no last resort where each host subgroup acts as a wave of its own.
+fn exact() -> crate::shader::spirv::Host {
+    crate::shader::spirv::Host {
+        wave_local: false,
+        ..crate::shader::spirv::Host::default()
+    }
+}
+
 #[test]
 fn first_lane_of_a_barrier_ordered_lds_read_is_a_copy_in_every_wave_and_half() {
     // Without a write since the barrier, the read gives all 64 lanes one value, so the first
@@ -80,8 +88,11 @@ fn first_lane_after_an_lds_write_keeps_its_exchange_or_refusal() {
     }
     // ... and under partial EXEC nothing can exchange, so the program is refused.
     let p = lds_first_lane(true, true);
-    let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
+    let e = io::translate_stage_on(&p, &[], None, 32, exact()).unwrap_err();
     assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
+    // The last resort takes each half as a wave of its own instead of refusing.
+    let t = io::translate_stage(&p, &[], None, 32).unwrap();
+    validate(&t.words);
 }
 
 /// Control barriers of a module: the program's own and those of the half exchanges.
@@ -146,11 +157,12 @@ fn lds_first_lane_partial(addr: &'static str, after: bool) -> ParsedShader {
 
 #[test]
 fn first_lane_of_a_lane_dependent_lds_read_stays_refused_under_partial_exec() {
-    let e = io::translate_stage(
+    let e = io::translate_stage_on(
         &lds_first_lane_partial("v_lshlrev_b32 v6, 2, v0", false),
         &[],
         None,
         32,
+        exact(),
     )
     .unwrap_err();
     assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
@@ -167,7 +179,7 @@ fn first_lane_of_a_uniform_read_under_partial_exec_is_not_a_copy() {
     // own 5 (or nothing, past the branch's join). Refused on 32-lane subgroups, a first-lane
     // read on 64.
     let p = lds_first_lane_partial("v_mov_b32 v6, 0", true);
-    let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
+    let e = io::translate_stage_on(&p, &[], None, 32, exact()).unwrap_err();
     assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
     let t = io::translate_stage(&p, &[], None, 64).unwrap();
     validate(&t.words);
