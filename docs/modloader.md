@@ -126,10 +126,13 @@ logic is tested without sockets.
 
     message Frame { uint32 tick = 1; uint32 peer = 2; bytes payload = 3; }
 
-Reader: `Decoder::new(&[u8])`, `next_field() -> (tag, Wire)`, borrows strings and bytes.
-Writer: `Encoder::new(&mut Vec<u8>)`, `clear()` reuses capacity, varint fast path for values
-below 128. A round-trip and a wire-compatibility test against `prost` (test-only dependency)
-pin the format.
+Reader: `Decoder::new(&[u8])`, `next() -> Option<(u32, Wire)>`, where `Wire::Bytes` borrows from
+the packet. Writer: `Encoder::new(&mut Vec<u8>)`, `clear()` reuses the capacity, and a zero field
+is omitted the way proto3 omits a default. The tests pin the exact bytes of a three-field frame
+(`08 2a 10 03 1a 04 61 62 63 64`), that a payload points into the packet rather than into a
+copy, that a hundred frames encoded into one buffer do not reallocate, that an unknown field a
+newer peer sent is skipped, and that a truncated varint, an overlong length, wire type 3 and a
+frame without a tick are errors.
 
 ## Staging
 
