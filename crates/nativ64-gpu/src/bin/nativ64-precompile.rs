@@ -373,11 +373,20 @@ fn orchestrate(dir: &Path, seconds: Option<u64>) -> Result<(), String> {
     let lost = read_set(&dir.join("crashed.txt"));
     todo.retain(|s| !done.contains(s) && !lost.contains(s));
     let total = todo.len();
+    // A child loads the whole driver cache before its first build and writes it whole before it
+    // exits, and that is a cost that grows with the file: a batch has to be long enough to make it
+    // small next to the builds. 16 was the floor when the cache was new; the file now holds
+    // thousands of pipelines, so the batch grows with it.
+    // the driver cache this precompile feeds, beside the recordings it was told to build
+    let cache_bytes = nativ64_gpu::backend::vk::record_dir_for_title()
+        .and_then(|d| d.parent().map(|p| p.join("pipelines.bin")))
+        .and_then(|f| std::fs::metadata(f).ok())
+        .map_or(0, |m| m.len());
     let chunk = std::env::var("NATIV64_WARM_CHUNK")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(16)
-        .max(1);
+        .unwrap_or_else(|| (cache_bytes / (32 << 20)) as usize)
+        .clamp(16, 256);
     let began = std::time::Instant::now();
     let mut c = Count::default();
     let mut at = 0usize;

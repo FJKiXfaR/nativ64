@@ -1269,3 +1269,11 @@ the whole flow is one command after a title run:
 `done.txt`, `crashed.txt` and `refused.txt` still sit beside the recordings: a resumed run skips
 what the driver cache already holds and what its compiler died on, and a batch that hangs costs
 its own description (the build runs in a child process) rather than the run.
+
+What a batch costs besides its builds is a whole read and a whole write of `pipelines.bin`, so the
+batch grows with that file: one description per 32 MiB of cache, between 16 and 256. With the
+cache at 885 MiB that is a batch of 28, and the measured cost is 2.2 s per pipeline (56 built in
+26 s) against 3.1 s at batches of 16. A title with 56,000 pipelines at that rate is about 34
+hours, in sessions (`--seconds N`) that resume where they stopped; the cache itself would be
+around 8 GiB, which is the default `NATIV64_PIPELINE_CACHE_MB` ceiling, so a full precompile of
+that size wants it raised.
