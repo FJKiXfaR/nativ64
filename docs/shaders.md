@@ -3709,3 +3709,14 @@ modules, so the emission is correct and only the device capability is missing.
 The fallback that needs no float2 is an integer compare-exchange loop: read the word, compute
 min/max in f32, `OpAtomicCompareExchange` on the integer word, retry while it fails. That is
 the next step for this class.
+
+The compare-exchange fallback closed the class on this device: `32` and `36` now build
+(`1 pipeline(s) built`) through `bda_atomic_float_cas`, which reads the word, computes in f32,
+exchanges the integer bits and retries from the value that won (`atomic_update`, shared with
+the LDS path). The pointer is a `u32` pointer throughout and only the arithmetic is in f32.
+Scope is Device, semantics Relaxed: these atomics carry no cross-wave ordering of their own.
+
+The f32 min/max itself is `GLSL.std.450` `FMin`/`FMax`, whose result is undefined when one
+operand is NaN; the console instruction is documented as returning the other operand. The
+difference is not modelled, and no program in the corpus carries a NaN through these atomics
+that could be checked, so this is recorded as a known gap rather than assumed equal.

@@ -1568,12 +1568,19 @@ const SET_STATIC: u32 = 1;
 const FEEDBACK_SLOT: u64 = 24;
 const FEEDBACK_HEADER: u64 = 16;
 
-/// A flat read-modify-write: the SPIR-V integer atomics, or a floating point extension
-/// instruction named only by its opcode.
+/// A flat read-modify-write: the SPIR-V integer atomics, or a floating point operation that
+/// may be a named extension instruction or a compare/exchange loop.
+#[derive(Clone, Copy, PartialEq)]
+enum FloatAtomic {
+    Add,
+    Min,
+    Max,
+}
+
 #[derive(Clone, Copy)]
 enum FlatAtomic {
     Int(Op),
-    Float(u32),
+    Float(FloatAtomic),
 }
 
 impl<'a> Tr<'a> {
@@ -1755,18 +1762,24 @@ impl<'a> Tr<'a> {
     /// semantics: the old value.
     /// A floating point atomic through the console's 64 bit address. The value read is the
     /// one the atomic replaced, as the register held it (bit for bit).
-    fn bda_atomic_f32(&mut self, opcode: u32, addr: u32, data: u32) -> u32 {
+    fn bda_atomic_f32(&mut self, kind: FloatAtomic, addr: u32, data: u32) -> u32 {
         // 6035 is OpAtomicFAddEXT; 5614 and 5615 are OpAtomicFMinEXT and OpAtomicFMaxEXT.
-        let (cap, ext) = if opcode == 6035 {
-            (
+        let (opcode, cap, ext) = match kind {
+            FloatAtomic::Add => (
+                6035,
                 Capability::AtomicFloat32AddEXT,
                 "SPV_EXT_shader_atomic_float_add",
-            )
-        } else {
-            (
+            ),
+            FloatAtomic::Min => (
+                5614,
                 Capability::AtomicFloat32MinMaxEXT,
                 "SPV_EXT_shader_atomic_float_min_max",
-            )
+            ),
+            FloatAtomic::Max => (
+                5615,
+                Capability::AtomicFloat32MinMaxEXT,
+                "SPV_EXT_shader_atomic_float_min_max",
+            ),
         };
         self.g.m.capability(cap);
         self.g.m.extension(ext);
@@ -1778,6 +1791,27 @@ impl<'a> Tr<'a> {
         let old = self.g.op_code(opcode, tf, &[ptr, scope, sem, d]);
         let tu = self.g.t_u32();
         self.g.op(Op::Bitcast, tu, &[old])
+    }
+
+    /// A floating point atomic a device without `VK_EXT_shader_atomic_float2` can still do:
+    /// read the word, compute in f32, exchange, retry from the value that won.
+    fn bda_atomic_float_cas(&mut self, kind: FloatAtomic, addr: u32, data: u32) -> u32 {
+        let tu = self.g.t_u32();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
+        let scope = self.g.k(1); // Device
+        self.atomic_update(ptr, tu, scope, |t, old| {
+            let tf = t.g.t_f32();
+            let a = t.g.op(Op::Bitcast, tf, &[old]);
+            let b = t.g.op(Op::Bitcast, tf, &[data]);
+            let m = match kind {
+                FloatAtomic::Add => t.g.op(Op::FAdd, tf, &[a, b]),
+                FloatAtomic::Min => t.g.ext(tf, GL::FMin, &[a, b]),
+                FloatAtomic::Max => t.g.ext(tf, GL::FMax, &[a, b]),
+            };
+            let tu = t.g.t_u32();
+            t.g.op(Op::Bitcast, tu, &[m])
+        })
     }
 
     fn bda_atomic_u32(&mut self, op: Op, addr: u32, data: u32) -> u32 {
@@ -3336,13 +3370,13 @@ impl<'a> Tr<'a> {
         // The console's floating point atomics are SPIR-V extension instructions this
         // crate's bindings do not name (`OpAtomicFAddEXT` 6035, `OpAtomicFMinEXT` 5614,
         // `OpAtomicFMaxEXT` 5615). They are emitted by opcode below.
-        let float_atomic = self.host.float_atomics.then(|| match name {
-            "global_atomic_fadd" | "global_atomic_add_f32" => 6035u32,
-            "global_atomic_fmin" | "global_atomic_min_f32" => 5614,
-            "global_atomic_fmax" | "global_atomic_max_f32" => 5615,
-            _ => 0,
-        });
-        let float_atomic = float_atomic.filter(|code| *code != 0);
+        let float_atomic = match name {
+            "global_atomic_fadd" | "global_atomic_add_f32" => Some(FloatAtomic::Add),
+            "global_atomic_fmin" | "global_atomic_min_f32" => Some(FloatAtomic::Min),
+            "global_atomic_fmax" | "global_atomic_max_f32" => Some(FloatAtomic::Max),
+            _ => None,
+        };
+
         // the 32-bit read-modify-write atomics, as `buffer_atomic_*` emits them
         let atomic = match name {
             "global_atomic_add" => Some(Op::AtomicIAdd),
@@ -3422,7 +3456,8 @@ impl<'a> Tr<'a> {
             self.guarded(Some(ok), |t| {
                 let old = match op {
                     FlatAtomic::Int(o) => t.bda_atomic_u32(o, dev, data),
-                    FlatAtomic::Float(code) => t.bda_atomic_f32(code, dev, data),
+                    FlatAtomic::Float(kind) if t.host.float_atomics => t.bda_atomic_f32(kind, dev, data),
+                    FlatAtomic::Float(kind) => t.bda_atomic_float_cas(kind, dev, data),
                 };
                 t.g.store(tmp, old);
                 Ok(())
@@ -6091,10 +6126,23 @@ impl<'a> Tr<'a> {
         } else {
             self.g.t_u32()
         };
+        let scope = self.g.k(2); // Workgroup
+        self.atomic_update(ptr, ty, scope, update)
+    }
+
+    /// The compare/exchange retry loop `lds_update` and the floating point atomics share:
+    /// read the word, compute the replacement, exchange it, retry from whatever won.
+    fn atomic_update(
+        &mut self,
+        ptr: u32,
+        ty: u32,
+        scope: u32,
+        update: impl FnOnce(&mut Self, u32) -> u32,
+    ) -> u32 {
         let pf = self.g.t_ptr(StorageClass::Function, ty);
         let expected = self.g.m.id();
         self.g.local(pf, expected, None);
-        let (scope, sem) = (self.g.k(2), self.g.k(0)); // Workgroup, relaxed
+        let sem = self.g.k(0); // relaxed
         let initial = self.g.op(Op::AtomicLoad, ty, &[ptr, scope, sem]);
         self.g.store(expected, initial);
         let (header, body, cont, merge) =
