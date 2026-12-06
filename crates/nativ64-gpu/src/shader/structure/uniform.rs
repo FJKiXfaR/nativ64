@@ -3024,23 +3024,31 @@ fn within_current_exec(f: &Func, b: BlockId, index: usize, half: usize) -> bool 
 
 /// `within_current_exec` of operand `operand`.
 fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, operand: usize) -> bool {
-    let insts = &f.blocks[b].insts;
+    let Some(insts) = f.blocks.get(b).map(|x| x.insts.as_slice()) else {
+        return false;
+    };
+    let Some(inst) = insts.get(index) else {
+        return false;
+    };
     let exec = |s: &Src, k: usize| {
         let want = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
-        matches!(s, Src::Val(v) if f.vals[v.0 as usize].reg == want)
+        matches!(s, Src::Val(v) if f.vals.get(v.0 as usize).is_some_and(|i| i.reg == want))
     };
-    insts[index].srcs.get(operand).is_some_and(|words| {
+    inst.srcs.get(operand).is_some_and(|words| {
         words.iter().enumerate().all(|(k, s)| {
             let k = k + half;
             if exec(s, k) || *s == Src::Const(0) {
                 return true;
             }
             let Src::Val(v) = s else { return false };
-            let ValDef::Inst { block, index: def } = f.vals[v.0 as usize].def else {
+            let Some(info) = f.vals.get(v.0 as usize) else {
+                return false;
+            };
+            let ValDef::Inst { block, index: def } = info.def else {
                 return false;
             };
             if block != b || def >= index {
-                return same_exec_value(f, &insts[index], block, def, k, half)
+                return same_exec_value(f, inst, block, def, k, half)
                     || word_keeps_exec(f, *v, k, (b, index));
             }
             bounded_by_exec(f, b, def, index, k, half, 0)
@@ -3054,23 +3062,39 @@ fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, opera
 /// at `use_at` when that value was zero, or the EXEC itself with nothing narrowing the EXEC
 /// since, and a scalar operation over such words keeps zeroes zero.
 fn word_keeps_exec(f: &Func, v: Val, k: usize, use_at: (BlockId, usize)) -> bool {
-    fn walk(
-        f: &Func,
-        v: Val,
-        k: usize,
-        use_at: (BlockId, usize),
-        fuel: &mut usize,
-    ) -> bool {
+    // A value or a place this func no longer has (a pass rebuilt the blocks, and a value it did
+    // not keep still names the old one) says nothing about the word: the analysis answers no,
+    // which keeps a word from being claimed as EXEC-keeping on a guess.
+    fn reg_of(f: &Func, v: Val) -> Option<Reg> {
+        f.vals.get(v.0 as usize).map(|i| i.reg)
+    }
+    fn no_exec_write(f: &Func, block: BlockId, from: usize, to: usize) -> bool {
+        let Some(insts) = f.blocks.get(block).map(|b| b.insts.as_slice()) else {
+            return false;
+        };
+        from <= to
+            && to <= insts.len()
+            && insts[from..to].iter().all(|i| {
+                i.dsts
+                    .iter()
+                    .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
+            })
+    }
+    fn walk(f: &Func, v: Val, k: usize, use_at: (BlockId, usize), fuel: &mut usize) -> bool {
         if *fuel == 0 {
             return false;
         }
         *fuel -= 1;
-        let info = &f.vals[v.0 as usize];
         let exec = if k == 0 { Reg::ExecLo } else { Reg::ExecHi };
+        let Some(info) = f.vals.get(v.0 as usize) else {
+            return false;
+        };
         let ValDef::Inst { block, index } = info.def else {
             return false;
         };
-        let inst = &f.blocks[block].insts[index];
+        let Some(inst) = f.blocks.get(block).and_then(|b| b.insts.get(index)) else {
+            return false;
+        };
         let name = inst.instr.name();
         if name.starts_with("v_cmp") {
             // The value the register held is the one the compare preserved.
@@ -3080,13 +3104,9 @@ fn word_keeps_exec(f: &Func, v: Val, k: usize, use_at: (BlockId, usize)) -> bool
             return match old {
                 Src::Const(0) => true,
                 Src::Val(a) => {
-                    f.vals[a.0 as usize].reg == exec
+                    reg_of(f, *a) == Some(exec)
                         && block == use_at.0
-                        && f.blocks[block].insts[index..use_at.1].iter().all(|i| {
-                            i.dsts
-                                .iter()
-                                .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
-                        })
+                        && no_exec_write(f, block, index, use_at.1)
                 }
                 _ => false,
             };
@@ -3096,13 +3116,8 @@ fn word_keeps_exec(f: &Func, v: Val, k: usize, use_at: (BlockId, usize)) -> bool
             return inst.srcs.iter().flatten().all(|s| match s {
                 Src::Const(0) => true,
                 Src::Val(a) => {
-                    if f.vals[a.0 as usize].reg == exec {
-                        block == use_at.0
-                            && f.blocks[block].insts[index..use_at.1].iter().all(|i| {
-                                i.dsts
-                                    .iter()
-                                    .all(|(r, _)| !matches!(r, Reg::ExecLo | Reg::ExecHi))
-                            })
+                    if reg_of(f, *a) == Some(exec) {
+                        block == use_at.0 && no_exec_write(f, block, index, use_at.1)
                     } else {
                         walk(f, *a, k, use_at, fuel)
                     }
