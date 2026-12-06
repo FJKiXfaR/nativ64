@@ -5,6 +5,16 @@ tModLoader give their games: mods are separate binaries that are handed an API, 
 installed while the process runs, and nothing on disk changes. This document states the design
 and the order the pieces are built in. It is the reference for the `loader` branch.
 
+## Where the work lives
+
+Two branches, one rule. `work` carries the renderer: the shader translator, the Vulkan backend and
+the D3D12 front end. `loader` carries this device and sits on top of the `work` head, so a renderer
+fix is authored on `work` and reaches `loader` by rebuilding `loader` on the new head rather than
+by committing it here; loader changes never travel the other way. The split is checked with the
+same commands that accept the work: `cargo test -p nativ64-gpu --lib` accepts `work`,
+`cargo test -p nativ64-mod -p nativ64-mod-proto -p nativ64-mod-net -p nativ64-mod-server` accepts
+`loader`, and `cargo build --workspace` accepts the pair.
+
 ## What it is not
 
 - Not a patcher. `NATIV64_PATCH` in `nativ64-loader/src/patches.rs` rewrites image bytes from
