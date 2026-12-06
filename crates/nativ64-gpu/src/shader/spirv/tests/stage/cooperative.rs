@@ -96,12 +96,23 @@ fn cooperative_wave64_stage_policy_gates_divergent_communication() {
         )
         .unwrap();
         let mut s = structure(&f).unwrap();
-        let e = io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap_err();
-        assert!(
-            e.to_string().contains("reorder memory communication"),
-            "{e}"
-        );
-        assert!(!s.cooperative);
+        match side_effect.starts_with("ds_") {
+            // LDS is state the waves of a workgroup share, so taking turns would reorder it.
+            true => {
+                let e = io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap_err();
+                assert!(
+                    e.to_string().contains("reorder memory communication"),
+                    "{e}"
+                );
+                assert!(!s.cooperative && !s.halves);
+            }
+            // A store orders nothing against another wave without a barrier: the waves run
+            // at once, and each one meets only its own other half.
+            false => {
+                io::prepare_stage_wave(&f, &mut s, 32, rec).unwrap();
+                assert!(s.halves && !s.cooperative);
+            }
+        }
     }
 }
 

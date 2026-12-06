@@ -1,0 +1,126 @@
+# Two halves of a console wave on a 32 lane host
+
+A console wave is 64 lanes. A host subgroup is 32. The tree already has two ways of running
+such a program and refuses a third; this page is the design of that third way, the one the
+remaining eighteen pipelines need.
+
+## What the tree does today
+
+`refuse_stage_wave` (`crates/nativ64-gpu/src/shader/io.rs`) turns a wave64 program into
+sections when the host subgroup can hold the whole wave, which for a 32 lane host means the
+program has no cross-lane use, or its use is confined to one console half.
+
+When that fails there is the cooperative fallback: every invocation of the workgroup follows
+the *same* console wave's scalar control flow, waves take turns, and the 64 lanes of the wave
+that is running are the whole workgroup. Every exchange goes through workgroup memory with a
+workgroup `OpControlBarrier` (`emit/cooperative.rs`, `exchange_barrier`), which is legal
+precisely because all invocations execute the same instruction at the same time.
+
+Taking turns is only sound when nothing about the program can tell the order. The gate in
+`io.rs` refuses to take turns when the workgroup has more than one console wave and the
+program contains a barrier or an LDS access, since those are the only ways one wave can
+observe another. It also refuses when it contains a store or an atomic, for a weaker reason:
+a wave could poll a location another wave writes, and taking turns can then hang. That
+refusal is what stops the eighteen.
+
+## The shape of the third mode
+
+Do not take turns. Let every console wave run at once, each as two host subgroups, and make
+the two halves of one wave meet only at their own exchange sites. Nothing outside that pair
+is involved, so stores, atomics, LDS and divergent paths between *different* waves stop
+being a problem.
+
+This needs one primitive the current mode does not have: a rendezvous between two subgroups
+of the same wave, without a workgroup barrier (illegal when waves diverge) and without
+waiting for any other wave.
+
+### The protocol
+
+For a wave `w` and the exchange site that is being executed, in workgroup memory:
+
+- `sources[64 * w + lane]`: the value each lane publishes (already allocated today as a flat
+  array indexed by the physical invocation).
+- `seqs[2 * w + half]`: a counter per half. The site does
+  `mine = OpAtomicIAdd(seqs[2*w+half], 1, Workgroup, Relaxed)`.
+- `marks[2 * w + half]`: the last value published by that half
+  (`OpAtomicUMax(marks[2*w+half], mine + 1, Workgroup, Release)`).
+- The lane spins on `OpAtomicUMax(marks[2*w+other], 0, Workgroup, Acquire)` until it is
+  `>= mine + 1`, then reads `sources`.
+
+Both halves of a wave execute the same sites in the same order, because they share the
+wave's scalar control flow (a scalar value that differs between them is already refused as
+not wave-uniform). So the counters stay in step without any reset: the sequence number
+carries across sites and across loop iterations, which is what a per-site slot table would
+need a second rendezvous to avoid.
+
+The atomic on the mark is what orders the exchange: `Release` on the mark write, `Acquire` on
+the read, both under the workgroup memory scope, so the `sources` write is visible before the
+mark and the read after it. A plain store plus a fence would also do; the atomic keeps it to
+one instruction on every driver seen so far.
+
+### Status
+
+Implemented: `Structured::halves`, `cooperate_halves`, `exchange_rendezvous` and
+`halves_counters` in the emitter, and the third branch of the gate in `io.rs`. Fourteen of the
+twenty wave64 programs the title refused now compile through the driver: `50688` to `50701`
+except the pair below. What remains:
+
+- `29`, `50566`, `50672`, `51871`: a barrier or an LDS access in a workgroup of several waves.
+  The barrier must be reached by every invocation, which waves on different scalar paths
+  cannot do, so taking turns stays the only form available to them and their stores keep it
+  refused.
+- `50702`, `50703`: past this gate and stopped by the next one, a scalar mask consumer whose
+  console words are not canonical (`execute_mask_refusal` in `structure.rs`).
+- The three tests that asserted the old blanket refusal now assert the halves mode and
+  validate the module: `cooperative_wave64_stage_policy_gates_divergent_communication`,
+  `crosslane_cooperative_rank_stage_keeps_writes_without_native_wave64` and
+  `first_lane_of_a_buffer_flag_the_program_writes_runs_the_halves_at_once`.
+
+## Where it plugs in
+
+- `Structured::halves` next to `Structured::cooperative` (`structure.rs`), set by a
+  `cooperate_halves` that keeps `Lane` and `Quad` branches as they are, unlike
+  `cooperate_waves`, which turns them into `BranchKind::Wave` because taking turns makes the
+  scalar flow shared.
+- `exchange_rendezvous` in `emit/cooperative.rs` replaces the three `exchange_barrier` calls
+  (`cooperative_sources`, `exchange_group`, `exchange_ordered`) when `halves` is set: it
+  publishes the mark and spins instead of barriering the workgroup.
+- The `exchange` set in `Structured` keeps its meaning for the workgroup-wide mode only; in
+  halves mode the sites are the same set, but the invariant becomes "both halves of the wave
+  reach the same dynamic instance", which is what the sections already prove for lane reads.
+- The gate in `io.rs` gains a third branch: multi-wave workgroup, no barrier, some store or
+  LDS access, and no scalar value that is not wave-uniform, then `cooperate_halves`.
+
+### What stays refused, and why
+
+- A workgroup of several waves with `s_barrier`: the barrier must be reached by every
+  invocation, and waves on different scalar paths cannot do that without taking turns. This
+  is the reason `29`, `50672` and `50679` stay out, and it is not a limitation of the
+  protocol.
+- A lane read of a console lane the workgroup never launches (a group size that is not a
+  multiple of 64), for the same reason it is refused today: there is no value to reproduce.
+- A floating reduction that is not an ordered expression, unchanged.
+- Scalar consumers of a mask that do not reconstruct both console words, unchanged.
+
+## Tests
+
+1. A synthetic compute blob, 128 lanes, one lane count over both halves and one
+   `buffer_store_dword` outside it: `translate_stage(.., 32)` builds, `validate` passes, and
+   the two halves of each wave are the only pair that meets (checked by counting the
+   `OpAtomicUMax` marks per wave in the emitted words).
+2. The same blob with an `s_barrier`: still refused, with the barrier reason.
+3. A loop around the exchange: the sequence numbers advance in both halves, no reset.
+4. The existing `cooperative` tests keep passing unchanged, since taking turns stays the
+   default for every program that qualifies for it.
+
+## Risks
+
+- Forward progress: the spin waits for the other half of the same workgroup. Vulkan does not
+  promise that, in the same way it does not promise it for any workgroup-memory handshake; a
+  host that schedules one subgroup of a workgroup without the other would hang. Every driver
+  in the tree's evidence so far schedules all invocations of a workgroup together, and a hang
+  here is visible (a timeout, not a wrong pixel).
+- The spin loop costs a workgroup memory round trip per exchange. The serialized mode costs a
+  full workgroup rendezvous per exchange, so this is not obviously slower.
+- A driver that reorders the mark atomics against the `sources` stores would break the
+  protocol; the `Release`/`Acquire` pair is the part to check first if a picture goes wrong.

@@ -12990,9 +12990,12 @@ pub(crate) mod stage {
             assert!(!s.masks.lanes.values().any(|u| *u == LaneUse::Rank));
             validate(&io::translate_stage(&p, &[], None, 32).unwrap().words);
         }
-        // Different console waves may communicate through these stores: no serialization.
+        // Different console waves communicate through these stores only where a barrier
+        // orders them, and there is none here: the waves run at once, each meeting only its
+        // own other half through workgroup memory.
         let p = cs_blob(&lines, &CsSpec::new(4 << 1, [128, 1, 1]));
-        assert!(io::translate_stage(&p, &[], None, 32).is_err());
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        validate(&t.words);
     }
 
     #[test]

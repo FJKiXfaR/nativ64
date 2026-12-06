@@ -1297,14 +1297,23 @@ pub fn prepare_stage_wave(
         StageData::Mesh(m) => u32::from(m.group_lanes),
         _ => return Err(original),
     };
+    // Taking turns is observable through the state the waves of a workgroup share: the
+    // barrier that orders them and the LDS they exchange through. A store carries no such
+    // ordering without a barrier, so a program that stores needs no turns at all: every wave
+    // runs at once and meets only its own other half (`structure::cooperate_halves`).
     let unsafe_schedule = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
         if lanes <= 64 {
             return false;
         }
         let n = i.instr.name();
-        n.contains("store")
-            || n.contains("atomic")
-            || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
+        n.starts_with("s_barrier") || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
+    });
+    let writes = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        if lanes <= 64 {
+            return false;
+        }
+        let n = i.instr.name();
+        n.contains("store") || n.contains("atomic")
     });
     // Floating point reductions do not have a proved reassociation here.
     let float_reduce = func.blocks.iter().flat_map(|b| &b.insts).find(|i| {
@@ -1365,7 +1374,11 @@ pub fn prepare_stage_wave(
             e => e,
         });
     }
-    structure::cooperate_waves(func, st);
+    if writes.is_some() {
+        structure::cooperate_halves(func, st);
+    } else {
+        structure::cooperate_waves(func, st);
+    }
     // All console-indexed operations use workgroup memory in this mode.
     st.exchange.extend(st.masks.lanes.keys().copied());
     st.exchange.extend(

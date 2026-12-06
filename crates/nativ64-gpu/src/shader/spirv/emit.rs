@@ -786,6 +786,9 @@ struct Tr<'a> {
     mask_exchange: Option<u32>,
     /// One source dword per invocation for console-addressed swizzles and reductions.
     swizzle_exchange: Option<u32>,
+    /// The per console wave sequence counters and marks of the two-half rendezvous.
+    halves_seq: Option<u32>,
+    halves_mark: Option<u32>,
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
     sg_id: Option<u32>,
@@ -1101,6 +1104,8 @@ fn build<'a>(
         exchange_vars: None,
         mask_exchange: None,
         swizzle_exchange: None,
+        halves_seq: None,
+        halves_mark: None,
         sg_id: None,
         subgroup_number: None,
         local_id: None,

@@ -25,12 +25,7 @@ impl Tr<'_> {
         }
         let index = self.console_index();
         let (array, ptr) = self.cooperative_sources(x, index)?;
-        let base = if self.s.cooperative {
-            self.selected_base()
-        } else {
-            let mask = self.g.k(!63);
-            self.g.ibin(IBin::And, index, mask)
-        };
+        let base = self.wave_base();
         let mut values = Vec::with_capacity(tree.nodes.len());
         for node in &tree.nodes {
             let value = match *node {
@@ -55,7 +50,7 @@ impl Tr<'_> {
             };
             values.push(value);
         }
-        self.exchange_barrier();
+        self.exchange_rendezvous()?;
         Ok(values[tree.root])
     }
 
@@ -145,7 +140,7 @@ impl Tr<'_> {
     pub(super) fn cooperative_read(&mut self, x: u32, lane: u32) -> R<u32> {
         let mask = self.g.k(63);
         let lane = self.g.ibin(IBin::And, lane, mask);
-        let base = self.selected_base();
+        let base = self.wave_base();
         let target = self.g.ibin(IBin::Add, base, lane);
         let index = self.console_index();
         self.exchange_swizzle(x, index, target, None)
@@ -159,12 +154,7 @@ impl Tr<'_> {
         }
         let index = self.console_index();
         let (array, ptr) = self.cooperative_sources(x, index)?;
-        let base = if self.s.cooperative {
-            self.selected_base()
-        } else {
-            let mask = self.g.k(!63);
-            self.g.ibin(IBin::And, index, mask)
-        };
+        let base = self.wave_base();
         let count = self.g.k(self.group_lanes()?);
         let mask = self.g.k(63);
         let lane = self.g.ibin(IBin::And, index, mask);
@@ -220,7 +210,7 @@ impl Tr<'_> {
                 _ => unreachable!(),
             };
         }
-        self.exchange_barrier();
+        self.exchange_rendezvous()?;
         Ok(acc)
     }
 
@@ -245,8 +235,86 @@ impl Tr<'_> {
         let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
         let at = self.g.op(Op::AccessChain, ptr, &[array, index]);
         self.g.store(at, x);
-        self.exchange_barrier();
+        self.exchange_rendezvous()?;
         Ok((array, ptr))
+    }
+
+    /// The console wave's first lane: the selected one when waves take turns, the
+    /// invocation's own wave when they run at once.
+    pub(super) fn wave_base(&mut self) -> u32 {
+        if self.s.cooperative {
+            return self.selected_base();
+        }
+        let mask = self.g.k(!63);
+        let index = self.console_index();
+        self.g.ibin(IBin::And, index, mask)
+    }
+
+    /// The two halves of one console wave meet here: each publishes its sequence number in
+    /// workgroup memory and waits for the other half's. The halves share the wave's scalar
+    /// flow, so both run the same sites in the same order and the numbers stay in step
+    /// without a reset, through loops and divergent vector branches alike. A workgroup
+    /// barrier would need every wave of the workgroup at once, which waves on different
+    /// scalar paths never are.
+    pub(super) fn exchange_rendezvous(&mut self) -> R<()> {
+        if !self.s.halves {
+            self.exchange_barrier();
+            return Ok(());
+        }
+        let tu = self.g.t_u32();
+        let index = self.console_index();
+        let (five, six, two, one) = (self.g.k(5), self.g.k(6), self.g.k(2), self.g.k(1));
+        let wave = self.g.ibin(IBin::Shr, index, six);
+        let group = self.g.ibin(IBin::Shr, index, five);
+        let half = self.g.ibin(IBin::And, group, one);
+        let pair = self.g.ibin(IBin::Shl, wave, one);
+        let mine_slot = self.g.ibin(IBin::Add, pair, half);
+        let other_half = self.g.ibin(IBin::Xor, half, one);
+        let other_slot = self.g.ibin(IBin::Add, pair, other_half);
+        let (seqs, marks) = self.halves_counters()?;
+        let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
+        let (relaxed, acquire, release) = (self.g.k(0), self.g.k(2), self.g.k(4));
+        let seq_at = self.g.op(Op::AccessChain, ptr, &[seqs, mine_slot]);
+        let old = self.g.op(Op::AtomicIAdd, tu, &[seq_at, two, relaxed, one]);
+        let mine = self.g.ibin(IBin::Add, old, one);
+        let mark_at = self.g.op(Op::AccessChain, ptr, &[marks, mine_slot]);
+        self.g.op(Op::AtomicUMax, tu, &[mark_at, two, release, mine]);
+        let (head, end) = (self.g.m.id(), self.g.m.id());
+        self.g.branch(head);
+        self.g.label(head);
+        let other_at = self.g.op(Op::AccessChain, ptr, &[marks, other_slot]);
+        let zero = self.g.k(0);
+        let seen = self.g.op(Op::AtomicUMax, tu, &[other_at, two, acquire, zero]);
+        let done = self.g.icmp(ICmp::UGe, seen, mine);
+        self.g.op0(Op::LoopMerge, &[end, head, 0]);
+        self.g.term(Op::BranchConditional, &[done, end, head]);
+        self.g.label(end);
+        Ok(())
+    }
+
+    /// The sequence counters and the marks, two of each per console wave.
+    fn halves_counters(&mut self) -> R<(u32, u32)> {
+        if let (Some(s), Some(m)) = (self.halves_seq, self.halves_mark) {
+            return Ok((s, m));
+        }
+        let waves = self.group_lanes()?.div_ceil(64).max(1);
+        let tu = self.g.t_u32();
+        let count = self.g.k(2 * waves);
+        let mut pairs = [(0u32, "halves_seqs"), (0u32, "halves_marks")];
+        for slot in &mut pairs {
+            let arr = self.g.m.fresh_array(tu, count);
+            let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
+            let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
+            self.g.m.name(v, slot.1);
+            match self.stage.as_mut() {
+                Some(s) => s.vars.push(v),
+                None => self.extra_iface.push(v),
+            }
+            slot.0 = v;
+        }
+        self.halves_seq = Some(pairs[0].0);
+        self.halves_mark = Some(pairs[1].0);
+        Ok((pairs[0].0, pairs[1].0))
     }
 
     pub(super) fn exchange_barrier(&mut self) {

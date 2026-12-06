@@ -489,7 +489,9 @@ fn first_lane_of_a_buffer_flag_under_partial_exec_is_a_copy_for_a_branch_in_its_
 }
 
 #[test]
-fn first_lane_of_a_buffer_flag_the_program_writes_stays_refused() {
-    let e = io::translate_stage(&first_lane_of_a_buffer_flag(true), &[], None, 32).unwrap_err();
-    assert!(format!("{e:?}").contains("first active lane"), "{e:?}");
+fn first_lane_of_a_buffer_flag_the_program_writes_runs_the_halves_at_once() {
+    // The write cannot order one console wave against another without a barrier, so nothing
+    // takes turns: every wave runs at once and meets only its own other half.
+    let t = io::translate_stage(&first_lane_of_a_buffer_flag(true), &[], None, 32).unwrap();
+    validate(&t.words);
 }

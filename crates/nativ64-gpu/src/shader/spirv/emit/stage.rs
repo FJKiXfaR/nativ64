@@ -569,14 +569,13 @@ impl<'a> Tr<'a> {
             None => x,
         };
         self.g.store(at, x);
-        let (wg, sem) = (self.g.k(2), self.g.k(0x108));
-        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        self.exchange_rendezvous()?;
         let present = self.g.icmp(super::ICmp::ULt, target, size);
         let safe = self.g.select(present, target, index);
         let source = self.g.op(Op::AccessChain, ptr, &[array, safe]);
         let value = self.g.load(tu, source);
         let value = self.g.select(present, value, zero);
-        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        self.exchange_rendezvous()?;
         Ok(value)
     }
 

@@ -2502,6 +2502,10 @@ pub struct Structured {
     pub ordered_reductions: HashMap<usize, OrderedReduction>,
     /// Execute one console wave at a time with the entire workgroup cooperating.
     pub cooperative: bool,
+    /// Let every console wave run at once, each as its own pair of host halves meeting only
+    /// at its own exchanges (`io::prepare_stage_wave` fills it when taking turns is refused
+    /// for a store the program makes).
+    pub halves: bool,
     /// Entry SGPRs the stage sets to the same value in every invocation of the workgroup
     /// (a compute program's user data and thread-group ids); `io::prepare_stage_wave` fills it.
     pub uniform_sgprs: HashSet<u16>,
@@ -2570,6 +2574,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         vote_width: 0,
         ordered_reductions: HashMap::default(),
         cooperative: false,
+            halves: false,
         uniform_sgprs: HashSet::default(),
         thread_ids: Vec::new(),
         group: [0; 3],
@@ -2624,6 +2629,38 @@ pub fn cooperate_waves(f: &Func, s: &mut Structured) {
     }
     s.guards = guards(f, &s.masks, &s.branches);
     s.cooperative = true;
+}
+
+/// Waves run at once, each as two host halves that meet only at their own exchange sites.
+/// Lane branches stay lane branches, since no flow is shared between waves, and the console
+/// words are collected per wave by the exchanges themselves.
+pub fn cooperate_halves(f: &Func, s: &mut Structured) {
+    if !f.wave32 {
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::Rank) {
+                let half = u8::from(i.instr.name() == "v_mbcnt_hi_u32_b32");
+                s.masks.lanes.insert(
+                    i.instr.at,
+                    LaneUse::MbcntMask {
+                        halves: [Some(half), None],
+                    },
+                );
+            }
+        }
+    }
+    for u in s.masks.lanes.values_mut() {
+        match *u {
+            LaneUse::ExecFirst => *u = LaneUse::MaskFirst,
+            LaneUse::ExecMaskWord { half } => *u = LaneUse::MaskWord { half },
+            LaneUse::ExecMbcnt { half } => {
+                *u = LaneUse::MbcntMask {
+                    halves: [Some(half), None],
+                }
+            }
+            _ => {}
+        }
+    }
+    s.halves = true;
 }
 
 /// Whole-mask scalar consumers must retain the console's low/high dword provenance.
