@@ -367,6 +367,9 @@ fn table_addend(
 fn high_is_zero(f: &Func, s: Src, depth: u32) -> bool {
     match s {
         Src::Const(0) => true,
+        // an unwritten register reads as zero in this translation (`read`), so a high dword
+        // that is undefined on some path is zero there, like a phi of zeros
+        Src::Undef => true,
         Src::Val(v) if depth <= 24 => {
             let info = f.vals[v.0 as usize];
             match info.def {
