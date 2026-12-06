@@ -2,6 +2,7 @@ mod cooperative;
 mod crosslane;
 mod half;
 mod mbcnt;
+mod xlane64;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
@@ -5590,6 +5591,7 @@ pub(crate) mod stage {
     mod user_data;
     mod vm;
     mod vsharp;
+    mod xlane64;
     use super::super::gpu::StageImage;
     use super::*;
     use crate::shader::container::tests::{container, dxil, sig};
