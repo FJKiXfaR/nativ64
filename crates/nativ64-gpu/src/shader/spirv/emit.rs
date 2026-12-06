@@ -1302,7 +1302,7 @@ impl Tr<'_> {
         self.g.store(var, x);
         if let Some(&keep) = self.early_counts.get(&val) {
             let bit = self.mask_bit(&[if mask { Opd::B(x) } else { Opd::V(x) }]);
-            let count = self.g.ballot_count(bit);
+            let count = self.wave_count(bit);
             self.g.store(keep, count);
         }
         if let Some(&keep) = self.leaves.get(&val) {
@@ -1671,11 +1671,11 @@ impl Tr<'_> {
                         }
                     } else {
                         match lane_use {
-                            Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
+                            Some(LaneUse::BallotCount) => self.wave_count(bit),
                             Some(LaneUse::FirstSet) if self.observes_console_lanes() => {
                                 self.first_console_key(i.instr.wave32, bit)?
                             }
-                            Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
+                            Some(LaneUse::FirstSet) => self.wave_first_bit(bit),
                             _ => {
                                 // Wave64: the low count sees only the low 32 lanes, the high
                                 // count only the high 32 (the host subgroup is the console
@@ -1711,13 +1711,16 @@ impl Tr<'_> {
                         let any = if self.s.cooperative {
                             self.cooperative_any(bit)?
                         } else {
-                            self.g.any(bit)
+                            self.wave_any(bit)
                         };
                         self.g.bnot(any)
                     } else {
                         let ne = self.g.bxor(a, b);
                         if self.s.cooperative {
                             let any = self.cooperative_any(ne)?;
+                            self.g.bnot(any)
+                        } else if self.s.vote_width != 0 {
+                            let any = self.wave_any(ne);
                             self.g.bnot(any)
                         } else {
                             let e = self.g.bnot(ne);
@@ -1734,6 +1737,7 @@ impl Tr<'_> {
                     let value = if self.observes_console_lanes() {
                         self.read_console_key(i.instr.wave32, x, lane)?
                     } else {
+                        let lane = self.wave_host_lane(lane);
                         self.g.shuffle(x, lane)
                     };
                     wave = Wave::Result(Opd::V(value));
@@ -2106,6 +2110,8 @@ impl Tr<'_> {
         }
         let mut words = if self.s.exchange.contains(&i.instr.at) {
             self.exchange_mask(bits)?
+        } else if self.s.vote_width != 0 {
+            [self.wave_ballot(bits[0]), self.g.k(0)]
         } else {
             let tu = self.g.t_u32();
             let mut words = [self.g.k(0); 2];
@@ -2333,9 +2339,72 @@ impl Tr<'_> {
         Ok(self.subgroup_first(x, pred))
     }
 
+    /// Ballot word for this invocation's own 32-lane console wave. Selecting a
+    /// word also keeps an empty half empty when the other half has active lanes.
+    fn wave_ballot(&mut self, pred: u32) -> u32 {
+        let ballot = self.g.ballot(pred);
+        let (id, five) = (self.subgroup_id(), self.g.k(5));
+        let word = self.g.ibin(IBin::Shr, id, five);
+        let tu = self.g.t_u32();
+        self.g.op(Op::VectorExtractDynamic, tu, &[ballot, word])
+    }
+
+    fn wave_any(&mut self, pred: u32) -> u32 {
+        if self.s.vote_width == 0 {
+            return self.g.any(pred);
+        }
+        let (word, zero) = (self.wave_ballot(pred), self.g.k(0));
+        self.g.icmp(ICmp::Ne, word, zero)
+    }
+
+    fn wave_count(&mut self, pred: u32) -> u32 {
+        if self.s.vote_width == 0 {
+            return self.g.ballot_count(pred);
+        }
+        let word = self.wave_ballot(pred);
+        self.g.iun(IUn::BitCount, word)
+    }
+
+    /// A console-relative first bit, including -1 for an empty mask.
+    fn wave_first_bit(&mut self, pred: u32) -> u32 {
+        if self.s.vote_width == 0 {
+            return self.g.ballot_first(pred);
+        }
+        let word = self.wave_ballot(pred);
+        self.g.iun(IUn::FindLsb, word)
+    }
+
+    /// Convert a relative lane back to a host lane, without crossing its wave.
+    fn wave_host_lane(&mut self, lane: u32) -> u32 {
+        if self.s.vote_width == 0 {
+            return lane;
+        }
+        let (id, mask, low) = (self.subgroup_id(), self.g.k(!31), self.g.k(31));
+        let base = self.g.ibin(IBin::And, id, mask);
+        let lane = self.g.ibin(IBin::And, lane, low);
+        self.g.ibin(IBin::Or, base, lane)
+    }
+
     /// A first-lane read within one host subgroup. An empty EXEC uses a valid
     /// shuffle lane; consumers of a bounded address must also bound their load index.
     fn subgroup_first(&mut self, x: u32, pred: Option<u32>) -> u32 {
+        if self.s.vote_width != 0 {
+            // Even when EXEC is empty, the fallback must be a participating lane
+            // of this half. Lane zero (or the other half's first lane) may be absent.
+            let active = self.g.kb(true);
+            let fallback = self.wave_first_bit(active);
+            let relative = match pred {
+                Some(e) => {
+                    let first = self.wave_first_bit(e);
+                    let absent = self.g.k(u32::MAX);
+                    let any = self.g.icmp(ICmp::Ne, first, absent);
+                    self.g.select(any, first, fallback)
+                }
+                None => fallback,
+            };
+            let lane = self.wave_host_lane(relative);
+            return self.g.shuffle(x, lane);
+        }
         match pred {
             Some(e) => {
                 let any = self.g.any(e);
@@ -2466,21 +2535,8 @@ impl Tr<'_> {
                     let x = self.g.select(bit, one, zero);
                     let vote = self.wave_first_lane(x, Some(bit))?;
                     self.g.op(Op::INotEqual, tb, &[vote, zero])
-                } else if self.s.vote_width != 0 {
-                    // The host subgroup holds several console waves: the lanes of this lane's
-                    // own group vote, by their word of the ballot.
-                    let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
-                    let ballot = self.g.ballot(bit);
-                    let (id, five) = (
-                        self.subgroup_id(),
-                        self.g.k(self.s.vote_width.trailing_zeros()),
-                    );
-                    let word = self.g.op(Op::ShiftRightLogical, tu, &[id, five]);
-                    let mine = self.g.op(Op::VectorExtractDynamic, tu, &[ballot, word]);
-                    let zero = self.g.k(0);
-                    self.g.op(Op::INotEqual, tb, &[mine, zero])
                 } else {
-                    self.g.any(bit)
+                    self.wave_any(bit)
                 };
             }
             return Ok(if t.taken_when_set {
