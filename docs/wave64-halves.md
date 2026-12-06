@@ -121,6 +121,10 @@ except the pair below. What remains:
   in the tree's evidence so far schedules all invocations of a workgroup together, and a hang
   here is visible (a timeout, not a wrong pixel).
 - The spin loop costs a workgroup memory round trip per exchange. The serialized mode costs a
-  full workgroup rendezvous per exchange, so this is not obviously slower.
+  full workgroup rendezvous per exchange, so this is not obviously slower. The budget this has
+  to fit is a frame of 16 ms with the 1 percent low inside it; nothing is added to a vertex or
+  pixel path (the form only applies to a compute workgroup of several waves), and no host work
+  is added per frame. A frame time comparison against the serialized mode is still owed once
+  the title runs again.
 - A driver that reorders the mark atomics against the `sources` stores would break the
   protocol; the `Release`/`Acquire` pair is the part to check first if a picture goes wrong.
