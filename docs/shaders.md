@@ -3720,3 +3720,23 @@ The f32 min/max itself is `GLSL.std.450` `FMin`/`FMax`, whose result is undefine
 operand is NaN; the console instruction is documented as returning the other operand. The
 difference is not modelled, and no program in the corpus carries a NaN through these atomics
 that could be checked, so this is recorded as a known gap rather than assumed equal.
+
+### Why the barrier and LDS programs stay refused, measured
+
+`29`, `50566`, `50672` and `51871` contain real LDS (`ds_read_b32`, `ds_write_b32`,
+`ds_swizzle_b32`) and `s_barrier`. The halves form runs every console wave at once in one
+workgroup, so a workgroup barrier and one LDS array indexed by console lane are exactly what
+the console has; opening the gate for them was tried (`s_barrier` kept instead of dropped, the
+gate routing barrier, DS and store programs to the halves form) and four tests refused it in
+the same way:
+
+    first_lane_of_a_lane_dependent_lds_read_stays_refused_under_partial_exec
+    first_lane_after_an_lds_write_keeps_its_exchange_or_refusal
+    first_lane_of_a_uniform_read_under_partial_exec_is_not_a_copy
+    cooperative_wave64_stage_policy_gates_divergent_communication
+
+Each of them is a `v_readfirstlane_b32` over LDS under a partial EXEC: the single wave path
+refuses it (the first active lane of a 64 lane wave is not the subgroup's first active lane),
+and the fallback then translated it, so the refusal disappeared without the cross half read
+being proved. The change was withdrawn rather than adjusting the tests: what has to be shown
+first is the halves form's handling of every cross half lane read, not the gate.
