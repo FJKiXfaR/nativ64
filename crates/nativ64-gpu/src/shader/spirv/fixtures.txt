@@ -2705,3 +2705,5 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 0b810b81	[w64] s_add_i32 s11, s11, 1
 0b810a81	[w64] s_add_i32 s10, s11, 1
 0b8b06bf	[w64] s_cmp_eq_u32 s11, 11
+24000cb0	s_movk_i32 s12, 0x24
+2c000cb0	s_movk_i32 s12, 0x2c

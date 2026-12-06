@@ -8184,7 +8184,6 @@ pub(crate) mod stage {
     }
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
     fn image_gather4_l_fetches_the_footprint_at_the_level() {
         for gather in [
             "image_gather4_l v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
@@ -8215,10 +8214,21 @@ pub(crate) mod stage {
         // accepted: the four fetches clamp to the level and each texel that was outside reads
         // the border colour, which a gather of the edge does not
         let edge = translate(&ps_tables(&ps_after(&clamped("0x492"), &[gather])), None);
-        for word0 in ["0x1b6", "0x1b6/white"] {
+        // the ISA's other border forms: clamp half border (4) on both axes, and mirror once
+        // half border (5) on V, whose reflection costs one more select per texel
+        let selects = [
+            ("0x1b6", 4),
+            ("0x1b6/white", 4),
+            ("0x24", 4),
+            ("0x24/white", 4),
+            ("0x2c", 8),
+        ];
+        for (word0, extra) in selects {
             let w = translate(&ps_tables(&ps_after(&clamped(word0), &[gather])), None);
             assert_eq!(count_op(&w, 95), 4, "{word0}"); // OpImageFetch
-            assert_eq!(count_op(&w, 169) - count_op(&edge, 169), 4, "{word0}"); // OpSelect
+
+            // the border select per texel, and the reflection one where an axis mirrors
+            assert_eq!(count_op(&w, 169) - count_op(&edge, 169), extra, "{word0}");
         }
         // opaque white reads 1.0 where black reads 0.0
         let consts = |w: &[u32]| {
@@ -8233,9 +8243,9 @@ pub(crate) mod stage {
         );
         let black = translate(&ps_tables(&ps_after(&clamped("0x1b6"), &[gather])), None);
         assert!(consts(&white) >= consts(&black));
-        // a border colour that is a table entry is not known here
+        // a border colour that is a table entry cannot be looked up by the fetches
         let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x1b6/table"), &[gather])));
-        assert!(op.contains("does not clamp to the edge"), "{op}");
+        assert!(op.contains("border colour from the table"), "{op}");
         // a table S# is not known at translation: accepted, assumed to clamp
         let table = [
             "s_mov_b32 s9, 0",
@@ -8256,10 +8266,13 @@ pub(crate) mod stage {
             "0x16" => "s_movk_i32 s12, 0x16",
             // clamp to the border on U and V (6), Z too
             "0x1b6" | "0x1b6/white" | "0x1b6/table" => "s_movk_i32 s12, 0x1b6",
+            // clamp half border on U and V (4), and mirror once half border on V (5)
+            "0x24" | "0x24/white" => "s_movk_i32 s12, 0x24",
+            "0x2c" => "s_movk_i32 s12, 0x2c",
             _ => "s_movk_i32 s12, 0x8492",
         };
         l[5] = match word0 {
-            "0x1b6/white" => "s_mov_b32 s15, 0x80000000",
+            "0x1b6/white" | "0x24/white" => "s_mov_b32 s15, 0x80000000",
             "0x1b6/table" => "s_mov_b32 s15, 0xc0000000",
             _ => l[5],
         };
