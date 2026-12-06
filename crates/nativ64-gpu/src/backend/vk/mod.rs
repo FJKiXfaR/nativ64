@@ -32,6 +32,10 @@ mod mesh_tests;
 mod parallel;
 mod passmap;
 mod pdump;
+
+/// The folder a title run records pipeline descriptions to: what `nativ64-precompile` builds
+/// when it is given no folder.
+pub use pdump::record_dir_for_title;
 mod pipecache;
 mod pipeline;
 pub(crate) mod pool;

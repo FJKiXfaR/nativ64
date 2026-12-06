@@ -1745,6 +1745,8 @@ fn constant_bias(depth_format: u32, bias: i32) -> f32 {
     bias as f32 * scale
 }
 
+/// [`build_uncounted`] with the description recorded on the way in and the pipeline noted as
+/// compiled online when one of its stages had to be translated rather than read from a precompile.
 fn build(
     gpu: &Gpu,
     layouts_of: &LayoutsOf<'_>,
@@ -1754,9 +1756,25 @@ fn build(
     injected: Option<&Injected>,
     async_words: usize,
 ) -> Result<Made, String> {
-    if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
-        super::pdump::dump(std::path::Path::new(&dir), pd, rect, formats);
+    // before the build, so a driver that dies on this pipeline still leaves its description
+    super::pdump::record(pd, rect, formats);
+    let misses_before = super::tcache::misses();
+    let built = build_uncounted(gpu, layouts_of, pd, rect, formats, injected, async_words);
+    if super::tcache::misses() > misses_before {
+        super::pdump::note_online(pd.serial);
     }
+    built
+}
+
+fn build_uncounted(
+    gpu: &Gpu,
+    layouts_of: &LayoutsOf<'_>,
+    pd: &PipelineData,
+    rect: bool,
+    formats: &[u32],
+    injected: Option<&Injected>,
+    async_words: usize,
+) -> Result<Made, String> {
     let async_all = async_words == 0;
     let Some(g) = pd.graphics.as_ref() else {
         return build_compute(gpu, layouts_of, pd, injected, async_words);

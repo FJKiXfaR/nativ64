@@ -1245,3 +1245,27 @@ only: no title run and no memory dump are needed while it works.
 Order: run once with `NATIV64_SHADER_CACHE=1 NATIV64_DUMP_PIPELINES=<dir>` (or `..._PIPELINE_LIBRARY`); then any
 time after, `nativ64-precompile seed <game-dir> --to <dir>` and `nativ64-precompile pipelines <dir>` warm both
 caches offline. The run then starts with the translations and host pipelines already made.
+
+## Pipeline recordings and the precompile
+
+Every pipeline the title builds is recorded on the way in, without an environment variable: the
+description (stages' bytecode, fixed-function state, root signature) is written to
+`pipelines/<serial>.pbin` in the run's cache folder, beside `pipelines.bin`. A description already
+recorded is left alone unless it changed, so the second creation of a serial costs a read. The
+folder is the run's own cache, which is what makes the recordings findable later; setting
+`NATIV64_DUMP_PIPELINES` points them somewhere else, which is what a probe or a test wants.
+
+A pipeline whose build had to translate at least one shader, rather than read the translation from
+the precompile, is named in `pipelines/online.txt`. That ledger is how a run says what it compiled
+on the fly; the recordings beside it are already the descriptions, so the next precompile covers
+them whether or not the ledger is read.
+
+`nativ64-precompile` with no argument builds every recorded description, and
+`nativ64-precompile pipelines` does the same; both find the cache folder from `NATIV64_APP_ID`, so
+the whole flow is one command after a title run:
+
+    NATIV64_APP_ID=game_scarlett_master nativ64-precompile
+
+`done.txt`, `crashed.txt` and `refused.txt` still sit beside the recordings: a resumed run skips
+what the driver cache already holds and what its compiler died on, and a batch that hangs costs
+its own description (the build runs in a child process) rather than the run.

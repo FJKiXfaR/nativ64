@@ -529,6 +529,14 @@ fn lookup(c: &Cache, key: &Key) -> Option<Entry> {
 }
 
 /// `translate` unless the cache holds the answer for `key`; what it returns is stored.
+/// Shader translations this process has done: a pipeline whose count grew between the start and
+/// the end of its build had to be compiled rather than read from a precompile.
+pub(super) fn misses() -> u64 {
+    CACHE
+        .get()
+        .map_or(0, |c| c.stats.misses.load(Ordering::Relaxed))
+}
+
 fn through(key: Key, translate: impl FnOnce() -> Entry) -> Entry {
     let Some(c) = CACHE.get() else {
         return translate();

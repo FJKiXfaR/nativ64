@@ -9,7 +9,8 @@
 use super::Gpu;
 use crate::d3d12::pipeline::{GraphicsState, InputElement, PipelineData, Stage};
 use crate::d3d12::rootsig::{Binding, Parameter, Range, RootSignature, StaticSampler};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const MAGIC: &[u8; 8] = b"N64PIPE1";
 
@@ -233,7 +234,79 @@ pub fn decode(bytes: &[u8]) -> Option<(PipelineData, bool, Vec<u32>)> {
     Some((pd, rect, formats))
 }
 
-/// `NATIV64_DUMP_PIPELINES=<dir>`: writes the description of a pipeline about to be built.
+/// Where the title records the descriptions it builds, `None` before the device knows its cache.
+static RECORD_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The run's cache folder, set by the device next to its `pipelines.bin`. Recordings go to
+/// `pipelines/` under it, so the title's own cache carries what `nativ64-precompile` reads.
+pub fn set_record_root(cache: &Path) {
+    let _ = RECORD_ROOT.set(cache.join("pipelines"));
+}
+
+/// The folder of recorded descriptions: `NATIV64_DUMP_PIPELINES` when set (a test or a probe can
+/// point it anywhere), else the run's cache folder. `None` when neither is known.
+pub fn record_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
+        return Some(PathBuf::from(dir));
+    }
+    RECORD_ROOT.get().cloned()
+}
+
+/// The folder a title run with this environment records to, without a device: what
+/// `nativ64-precompile` builds when it is given no folder.
+pub fn record_dir_for_title() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("NATIV64_DUMP_PIPELINES") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = nativ64::process::main_module().and_then(|m| {
+        Path::new(&m.path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+    });
+    let file = super::pipecache::file_for(
+        std::env::var_os("NATIV64_APP_ID"),
+        exe.as_deref(),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+    )?;
+    Some(file.parent()?.join("pipelines"))
+}
+
+/// Records a description on its way to be built, so a later run can build it without the title.
+/// The name is the serial: a description recorded before is left alone unless it changed (the
+/// same serial can be created with other target formats).
+pub fn record(pd: &PipelineData, rect: bool, formats: &[u32]) {
+    let Some(dir) = record_dir() else { return };
+    record_into(&dir, pd, rect, formats);
+}
+
+/// [`record`] into an explicit folder.
+pub(super) fn record_into(dir: &Path, pd: &PipelineData, rect: bool, formats: &[u32]) {
+    let bytes = encode(pd, rect, formats);
+    let path = dir.join(format!("{:010}.pbin", pd.serial));
+    if std::fs::read(&path).is_ok_and(|old| old == bytes) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(path, bytes);
+}
+
+/// A pipeline whose build had to translate at least one shader: the run compiled it online
+/// rather than reading it from the precompile. Appended to `online.txt` beside the recordings so
+/// the next `nativ64-precompile` covers it.
+pub fn note_online(serial: u64) {
+    let Some(dir) = record_dir() else { return };
+    note_online_into(&dir, serial);
+}
+
+/// [`note_online`] in an explicit folder.
+pub(super) fn note_online_into(dir: &Path, serial: u64) {
+    let _ = std::fs::create_dir_all(dir);
+    append_line(&dir.join("online.txt"), &serial.to_string());
+}
+
+/// `NATIV64_DUMP_PIPELINES=<dir>` / [`record`]: writes the description of a pipeline about to be
+/// built.
 pub fn dump(dir: &Path, pd: &PipelineData, rect: bool, formats: &[u32]) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(
@@ -474,5 +547,63 @@ impl<'a> Reader<'a> {
     }
     fn name(&mut self) -> Option<String> {
         Some(String::from_utf8_lossy(self.bytes()?).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d12::pipeline::PipelineData;
+
+    fn scratch(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nativ64-record-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn description(serial: u64) -> PipelineData {
+        PipelineData::for_precompile(serial, None, Vec::new(), None)
+    }
+
+    #[test]
+    fn a_description_is_recorded_once_under_its_serial() {
+        let dir = scratch("once");
+        let pd = description(7);
+        record_into(&dir, &pd, false, &[]);
+        let path = dir.join("0000000007.pbin");
+        let first = std::fs::read(&path).expect("recorded");
+        // a second recording of the same description leaves the file as it was, which is what
+        // makes recording every build cheap
+        let before = std::fs::metadata(&path).and_then(|m| m.modified()).expect("a modification time");
+        record_into(&dir, &pd, false, &[]);
+        assert_eq!(std::fs::read(&path).expect("still there"), first);
+        let after = std::fs::metadata(&path).and_then(|m| m.modified()).expect("a modification time");
+        assert_eq!(before, after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_description_that_changed_is_recorded_again() {
+        let dir = scratch("changed");
+        let pd = description(9);
+        record_into(&dir, &pd, false, &[]);
+        let first = std::fs::read(dir.join("0000000009.pbin")).expect("recorded");
+        // the same serial with another set of target formats is another description
+        record_into(&dir, &pd, true, &[28]);
+        let again = std::fs::read(dir.join("0000000009.pbin")).expect("still there");
+        assert_ne!(first, again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_online_build_is_named_beside_the_recordings() {
+        let dir = scratch("online");
+        note_online_into(&dir, 51120);
+        note_online_into(&dir, 51122);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("online.txt")).expect("a ledger"),
+            "51120\n51122\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

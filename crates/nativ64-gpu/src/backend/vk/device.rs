@@ -418,6 +418,9 @@ impl Gpu {
             log_once("no pipeline cache: neither XDG_CACHE_HOME nor HOME".into());
             return;
         };
+        if let Some(parent) = file.parent() {
+            super::pdump::set_record_root(parent);
+        }
         if let Some(dir) = super::tcache::dir_for(&file) {
             super::tcache::open(dir);
         }
