@@ -279,3 +279,31 @@ rendezvous waiting.
 
 Measured on the device, each of these builds: `32`, `33`, `36`, `29`, `50672`, `43`, `50567`,
 `50828`, `50831`.
+
+### The DPP forms, and what the last resort reads off the instruction
+
+A DPP8 permutes inside a group of eight, and a group of eight lies inside one 32-lane half, so
+a subgroup that is a console half answers exactly what the console wave answers. The exact
+derivation only took a DPP8 that stays inside each quad; it now also takes one whose selectors
+reach across the two quads of the group (`LaneUse::Dpp8`, emitted as a shuffle of the group's
+lanes). A DPP16 form the derivation declines (here a `row_mirror` in a whole-wave section, then
+a `v_permlanex16_b32`) is filled in by the last resort from the instruction's own control word,
+since the control word already says which lane each output lane reads. `50780` and `51035`
+build on the device.
+
+Measured: the DPP8 permutation is checked against the console's own answer lane by lane in the
+tests' lock-step interpreter (`dpp_quad_perm_swaps_the_source_then_runs_the_instruction`).
+
+### Two refusals that are not the translator's to close
+
+`51026` (2097173 words of SPIR-V against a 2097152 word cap) is the host's memory, not the
+translation: `pipeline.rs` records that modules between two and three million words made the
+driver hold about ten gigabytes of host memory each and killed replays for lack of memory, so
+the cap is a documented constraint and this program needs an opt-in rather than a fix.
+
+`51120` and `51122` read a loaded descriptor's words as numbers (`BASE_ADDRESS_HI`, bits
+`0x3fffffff`). That is the console's descriptor layout being taken apart by the program itself,
+and answering it means reconstructing the console descriptor from the host image descriptor -
+the reverse of every other descriptor path here. The table address proof no longer stops them
+(a high dword that is undefined on one path reads as zero, as the emitter already reads it),
+and the next refusal is that one.
