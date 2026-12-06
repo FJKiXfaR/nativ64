@@ -3641,3 +3641,9 @@ For the count in 50688 the same measurement says the refusal is right: `s_bcnt1_
 a whole-wave pair whose low word is proved to hold the low half (`half Some(0)`) and whose high
 word holds the high half (`half Some(1)`), so the number is a sum across both host subgroups,
 not a count inside one. `NATIV64_DEBUG_WAVE` prints it (`COUNT at 0x3f88 ... half None`).
+
+The cooperative fallback now has a second form: when a workgroup of several waves stores and
+has no barrier or LDS access, the waves run at once and each one meets only its own other half
+through workgroup memory (`docs/wave64-halves.md`). Of the forty four programs that were
+refused, fourteen compile through the driver after that change, and none of the remaining
+wave64 ones are stopped by the store rule any more.

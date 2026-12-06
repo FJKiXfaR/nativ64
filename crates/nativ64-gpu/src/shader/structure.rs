@@ -2695,6 +2695,29 @@ pub fn cooperative_mask_refusal(f: &Func, s: &Structured) -> Option<WaveDependen
             }
             _ => true,
         };
+        if !proved && std::env::var_os("NATIV64_DEBUG_MASK").is_some() {
+            let words: Vec<String> = i
+                .srcs
+                .iter()
+                .flatten()
+                .map(|x| match x {
+                    Src::Val(v) => format!(
+                        "V{} half {:?} unif {:?}",
+                        v.0,
+                        uniform::mask_half_pub(f, &s.masks, *v),
+                        s.masks.uniform.get(v)
+                    ),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            eprintln!(
+                "MASKCONSUMER at {:#x} {} lane {:?} words {:?}",
+                i.instr.at,
+                i.instr.name(),
+                s.masks.lanes.get(&i.instr.at),
+                words
+            );
+        }
         (!proved).then_some(WaveDependence {
             at: i.instr.at,
             what: "a scalar mask consumer without canonical console low/high words",
