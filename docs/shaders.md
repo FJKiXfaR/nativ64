@@ -3805,3 +3805,21 @@ descriptors would read that stale register as a descriptor's word. What this pip
 the dead-path model (an edge whose branch ran with an empty EXEC is undefined, the way the other
 seven words already are), which is a structural change and not a widening of the descriptor
 rule. The second attempt was withdrawn for the same reason as the first.
+
+The dead-edge rule was then implemented on its own, in the analysis rather than in the IR: an
+edge a branch takes only with an empty EXEC (`s_cbranch_execz` taken, `s_cbranch_execnz` fallen)
+is treated like an edge from a register nobody wrote, which is what turns the eight phis of
+51120 into a descriptor join. 51120 translates (29681 words, `spirv-val` agrees) and
+`a_sampler_joined_with_computed_numbers_that_are_read_as_numbers_is_refused` fails: its sampler
+words are the copies of a loaded descriptor, but on the skipped path the same registers hold
+numbers the shader computed, and `v_readfirstlane` reads them even when no lane is active. So an
+empty EXEC does not by itself make the stale value unreadable, and a first-lane read is exactly
+the way it becomes readable again.
+
+The rule that survives both cases is about the consumer, not the edge: a join may count as a
+descriptor when every path to a *lane read* of it goes through a descriptor operand, and a
+first-lane read does not. Implementing the IR-level version instead (making the phi arg
+undefined) broke ten tests at once, because the structure pass reads phi args to decide what is a
+copy; the analysis is where this belongs. The change is withdrawn, the corpus is unchanged at
+38 built, and the next implementation starts from the consumer rule above with those two cases
+as its tests.
