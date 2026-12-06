@@ -188,3 +188,25 @@ Two experiments in this session went as far as that wiring and were withdrawn, b
 refused, and gating the proof on every ordered program refused a converged lane count beside an
 LDS write that the single wave path accepts. The remaining work is to give the barrier and LDS
 programs the by-block treatment above instead of a whole-program gate.
+
+## What the last resort costs, in the ancestor's own words
+
+`../scarlett/crates/victory-shader/src/emit/mod.rs:786-796` is the last resort for programs
+still stopped where not every lane runs: `with_local_waves`, each host half acting as a wave of
+its own. The comment states the price plainly: "Other programs are taken the same way last of
+all, each half-wave giving its own results (approximate: a tile-wide result becomes two
+half-tile ones)", and `VICTORY_WAVE_LOCAL=idiom` exists to refuse those instead. Earlier in the
+same file (around line 770) the reason for that switch is recorded: wave reductions whose
+values were wrong "showed as colour banding".
+
+So the two programs this session could not close are not closeable exactly in this model:
+
+  `29` stops at `a lane count of a mask (at +0x17c)` inside a per-lane region, where a console
+  wave counts both sides of the branch and a pair of host halves cannot.
+  `50672` stops at `a reduction over the wave (at +0x73c)`, where the wave-wide result becomes
+  two half-wave ones.
+
+`29` and `50672` are therefore correct to stay refused: they need either a per-half mode that
+is approximate, or a wave64 host (RDNA2 with RADV), where neither the count nor the reduction
+crosses a subgroup boundary. The barrier and LDS machinery is not what stops them; the cross
+half wave operations are.
