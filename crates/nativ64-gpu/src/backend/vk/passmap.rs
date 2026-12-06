@@ -1232,7 +1232,18 @@ impl VkBackend<'_> {
                         let b = unsafe { std::slice::from_raw_parts(*address as *const u8, n) };
                         match b.iter().filter(|&&x| x != 0).count() {
                             0 => format!("{head}: ALL ZERO ({n} bytes looked at)"),
-                            z => format!("{head}: nonzero bytes {z}/{n}"),
+                            z => {
+                                // NATIV64_PASS_MAP_HEX=1 (diagnostic): the first 48 bytes as hex.
+                                let hex: String =
+                                    if std::env::var_os("NATIV64_PASS_MAP_HEX").is_some() {
+                                        let h: String =
+                                            b.iter().take(48).map(|x| format!("{x:02x}")).collect();
+                                        format!(", first {h}")
+                                    } else {
+                                        String::new()
+                                    };
+                                format!("{head}: nonzero bytes {z}/{n}{hex}")
+                            }
                         }
                     }
                 }

@@ -680,7 +680,8 @@ fn bary_entry_register_can_be_reused_in_a_loop_after_ordinary_interpolation() {
         |p| put32(p, PS_AT + 0x14, 0x20),
     );
     let w = ordinary(&ps);
-    assert_eq!(main_fingerprint(&w), 0x8b5e2f92f8ca245f);
+    // the module now carries the loop's DontUnroll control, so this is the merged shape
+    assert_eq!(main_fingerprint(&w), 0x4d21198600220abd);
     assert_eq!(count(&w, Decoration::PerVertexKHR as u32, &[]), 0);
     for front in [false, true] {
         let inputs = [

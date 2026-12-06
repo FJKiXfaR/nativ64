@@ -28,8 +28,8 @@ mod quad_lane;
 mod uniform;
 mod wave;
 pub use dependence::{
-    console_exchanges, promote_uniform_first_lanes, wave_dependence, wave_exchanges,
-    wave_votes_only, workgroup_flow, WaveDependence,
+    console_exchanges, promote_uniform_first_lanes, wave_by_halves, wave_dependence,
+    wave_exchanges, workgroup_flow, WaveDependence,
 };
 pub(crate) use dependence::identity_filled;
 pub(crate) use dependence::wave_exchanges_within;
@@ -2564,8 +2564,9 @@ pub struct Structured {
     /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
     /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
-    /// Lanes of each console wave that vote together in a host subgroup of several whole waves
-    /// (a wave32 vertex or pixel program on 64 or 128 lanes), 0 when the subgroup votes as one:
+    /// Lanes of each console wave for votes, ballots and first-lane reads in a host
+    /// subgroup of several whole waves (wave32 graphics on 64 or 128 lanes). Zero
+    /// when the subgroup is one console wave:
     /// a wave-wide branch then enters on its own 32-lane half's lanes only (`io::refuse_wave`
     /// fills it).
     pub vote_width: u32,

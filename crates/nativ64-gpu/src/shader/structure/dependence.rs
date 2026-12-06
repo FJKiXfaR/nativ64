@@ -721,10 +721,36 @@ pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
     dependences(f, s, None, false).next().map(|(d, _)| d)
 }
 
-/// True when every operation of `f` that needs the whole wave in one subgroup is a wave-wide
-/// branch (the vote of the console wave can then be taken on its own lanes of a wider subgroup).
-pub fn wave_votes_only(f: &Func, s: &Structured) -> bool {
-    dependences(f, s, None, false).all(|(d, _)| d.what == "a wave-wide branch")
+/// Every wave dependence has an exact lowering within a 32-lane part of a wider
+/// host subgroup. Console-indexed elections still need their workgroup exchange:
+/// host lane order is only a console lane order for host-composed graphics waves.
+pub fn wave_by_halves(f: &Func, s: &Structured) -> bool {
+    let indexed = s
+        .masks
+        .lanes
+        .values()
+        .any(|u| matches!(u, LaneUse::LaneIndex { .. }));
+    dependences(f, s, None, false).all(|(d, _)| {
+        d.what == "a wave-wide branch"
+            || matches!(
+                s.masks.lanes.get(&d.at),
+                Some(
+                    LaneUse::FirstLane
+                        | LaneUse::MaskFirst
+                        | LaneUse::MaskWord { .. }
+                        | LaneUse::MaskWordOp { .. }
+                        | LaneUse::BallotCount
+                        | LaneUse::EarlyCount
+                        | LaneUse::MaskZero { .. }
+                        | LaneUse::MasksEqual { .. }
+                )
+            )
+            || (!indexed
+                && matches!(
+                    s.masks.lanes.get(&d.at),
+                    Some(LaneUse::FirstSet | LaneUse::ReadHostLane)
+                ))
+    })
 }
 
 /// Numeric mask words/indices and non-quad DS addressing use console lane order.

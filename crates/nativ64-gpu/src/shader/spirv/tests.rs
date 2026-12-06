@@ -2,6 +2,8 @@ mod cooperative;
 mod crosslane;
 mod half;
 mod mbcnt;
+mod wave32_half;
+mod xlane64;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
@@ -31,6 +33,14 @@ fn encoding(text: &str) -> Vec<u8> {
                     .collect();
             }
         }
+    }
+    // a backward `s_cbranch_scc0` further than the fixtures go (SOPP 0x84, a 16-bit offset)
+    if let Some(n) = text
+        .strip_prefix("[w64] s_cbranch_scc0 -")
+        .and_then(|n| n.parse::<u16>().ok())
+    {
+        let imm = 0u16.wrapping_sub(n).to_le_bytes();
+        return vec![imm[0], imm[1], 0x84, 0xbf];
     }
     panic!("no fixture for `{text}`");
 }
@@ -5879,12 +5889,14 @@ pub(crate) mod stage {
     mod entered_barrier;
     mod grad_samples;
     mod lds_subword;
+    mod loop_exit;
     mod pixel_wave32;
     mod pixel_wqm;
     mod uniform_barrier;
     mod user_data;
     mod vm;
     mod vsharp;
+    mod xlane64;
     use super::super::gpu::StageImage;
     use super::*;
     use crate::shader::container::tests::{container, dxil, sig};
@@ -10202,10 +10214,31 @@ pub(crate) mod stage {
                 assert!(io::translate_stage(&p, &[], None, host).is_err());
             }
         }
-        for group in [[16, 1, 1], [16, 2, 1], [36, 1, 1]] {
+        for group in [[16, 1, 1], [36, 1, 1], [8, 3, 1]] {
             let mut spec = CsSpec::new(2 << 11, group);
             spec.flags |= 0x20;
             assert!(io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).is_err());
+        }
+        // X need not divide by the wave: the group is declared flat and the ids rebuilt.
+        for group in [[16, 2, 1], [8, 4, 1], [4, 4, 4]] {
+            let mut spec = CsSpec::new(2 << 11, group);
+            spec.flags |= 0x20;
+            let t = io::translate_stage(&cs_blob(&lines, &spec), &[], None, 32).unwrap();
+            validate(&t.words);
+            assert_eq!(t.full_subgroups, 32);
+            let n: u32 = group.iter().product();
+            let mut at = 5;
+            let mut sizes = Vec::new();
+            while at < t.words.len() {
+                let (wc, op) = ((t.words[at] >> 16) as usize, t.words[at] & 0xffff);
+                if op == spirv::Op::ExecutionMode as u32
+                    && t.words[at + 2] == spirv::ExecutionMode::LocalSize as u32
+                {
+                    sizes.push(t.words[at + 3..at + 6].to_vec());
+                }
+                at += wc;
+            }
+            assert_eq!(sizes, [vec![n, 1, 1]]);
         }
         assert_eq!(
             io::translate_stage(&cs_wave32_ids(), &[], None, 32)

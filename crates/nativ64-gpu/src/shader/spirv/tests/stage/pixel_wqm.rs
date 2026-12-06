@@ -30,11 +30,10 @@ fn pixel(wave32: bool, body: &[&str]) -> ParsedShader {
     p
 }
 
-/// Host subgroup sizes a first-lane read of each console width may run on: a wave32
-/// program is refused on subgroups of 64 before any WQM proof.
+/// Check the helper policy on native and split host-composed waves.
 fn subgroups(wave32: bool) -> &'static [u32] {
     if wave32 {
-        &[32]
+        &[32, 64, 128]
     } else {
         &[32, 64]
     }

@@ -2676,3 +2676,32 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 19100b87	s_and_b32 s11, s25, s16
 0b100288	s_or_b32 s2, s11, s16
 080088bf	s_cbranch_execz 8
+
+# wave32 half-subgroup reads (llvm-mc gfx1013, wavefrontsize32)
+800387be	s_mov_b32 s7, 0
+800388be	s_mov_b32 s8, 0
+8302827d	v_cmp_lt_u32 vcc_lo, 3, v1
+6a0f86be	s_bcnt1_i32_b32 s6, vcc_lo
+00050e7e	v_readfirstlane_b32 s7, v0
+080060d7000b0002	v_readlane_b32 s8, v0, s5
+080060d700510102	v_readlane_b32 s8, v0, 40
+0402047e	v_mov_b32 v2, s4
+81800885	s_cselect_b32 s8, 1, 0
+6a02047e	v_mov_b32 v2, vcc_lo
+0702047e	v_mov_b32 v2, s7
+81038bbe	[w64] s_mov_b32 s11, 1
+44000cb0	[w64] s_movk_i32 s12, 0x44
+04810480	[w64] s_add_u32 s4, s4, 1
+0c840a81	[w64] s_add_i32 s10, s12, 4
+0b810c81	[w64] s_add_i32 s12, s11, 1
+0a840b81	[w64] s_add_i32 s11, s10, 4
+0c810c81	[w64] s_add_i32 s12, s12, 1
+0b840a81	[w64] s_add_i32 s10, s11, 4
+0c810a81	[w64] s_add_i32 s10, s12, 1
+0b840c81	[w64] s_add_i32 s12, s11, 4
+0a810b81	[w64] s_add_i32 s11, s10, 1
+0b9006bf	[w64] s_cmp_eq_u32 s11, 16
+0b850b81	[w64] s_add_i32 s11, s11, 5
+0b810b81	[w64] s_add_i32 s11, s11, 1
+0b810a81	[w64] s_add_i32 s10, s11, 1
+0b8b06bf	[w64] s_cmp_eq_u32 s11, 11
