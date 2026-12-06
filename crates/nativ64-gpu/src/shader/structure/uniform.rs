@@ -2762,7 +2762,8 @@ fn within_current_exec_at(f: &Func, b: BlockId, index: usize, half: usize, opera
     })
 }
 
-/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
+/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
+/// The `s_and` at `def` of block `b` makes a word no lane the EXEC at `index` lacks is in: one
 /// of its operands is EXEC, or is itself such a word made earlier, with no EXEC write since.
 fn bounded_by_exec(
     f: &Func,

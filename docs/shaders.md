@@ -3647,3 +3647,27 @@ has no barrier or LDS access, the waves run at once and each one meets only its 
 through workgroup memory (`docs/wave64-halves.md`). Of the forty four programs that were
 refused, fourteen compile through the driver after that change, and none of the remaining
 wave64 ones are stopped by the store rule any more.
+
+### Why the compare chain in 50819 cannot be closed at the structuring layer
+
+The mask word at `+0x504` is a vector compare's destination, and the proof it needs is that
+the bits outside the current EXEC are zero. The program does arrange that: `s_mov_b32 s3, 0`
+sits before the loop and only compares write `s3` inside. The intermediate representation
+cannot show it.
+
+Scalar constant writes fold away while the IR is built (`ir.rs`: "Scalar constants fold while
+building ... A folded instruction leaves no `Inst`"), so the zeroing has no `Inst`, and the
+read after it is a constant: the IR shows `s_lshl_b64 {%145, #0x0}, #0x6` where the assembly
+reads `s3`. The last *recorded* write of `s3` on that path is then the descriptor load at
+`+0x1e0`, and a walk over recorded writes proves the opposite of the truth.
+
+The other half of the proof is missing for the same kind of reason: a masked vector write's
+preserved value is an implicit read (`Inst::imps`), and the compare in `50819` carries only
+the EXEC read (`imps [(ExecLo, Val(144))]`), because the builder prunes a preserved value that
+is written before it is read. So neither the compare nor the phi of a loop shows the value
+the outside-EXEC bits hold.
+
+Closing this needs the IR to keep what the fold and the pruning drop: an explicit instruction
+for a scalar constant write that a later masked write preserves, and the preserved-value
+implicit read on every vector write. That is an intermediate representation change with a
+pipeline-wide blast radius, not a rule in the structurer, and it is not attempted here.
