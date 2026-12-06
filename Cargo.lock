@@ -309,6 +309,15 @@ name = "nativ64-mod-proto"
 version = "0.1.0"
 
 [[package]]
+name = "nativ64-mod-server"
+version = "0.1.0"
+dependencies = [
+ "nativ64-mod",
+ "nativ64-mod-net",
+ "nativ64-mod-proto",
+]
+
+[[package]]
 name = "nativ64-status"
 version = "0.1.0"
 dependencies = [

@@ -8,4 +8,5 @@ members = [
     "crates/nativ64-mod",
     "crates/nativ64-mod-proto",
     "crates/nativ64-mod-net",
+    "crates/nativ64-mod-server",
 ]
