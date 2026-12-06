@@ -3794,3 +3794,14 @@ register_reused_for_a_number_is_not_a_number_read_of_the_view`, `a_descriptor_wo
 a_vgpr_lane_is_still_the_descriptor`, `loop_carried_buffer_indices_that_mix_with_numbers_become_
 numeric_v_sharps` and `sampler_words_and_unproven_descriptor_kinds_are_not_buffer_fields`. The
 change was withdrawn; the tree stays at 38 built, 5 refused, 3 written off.
+
+Following the join further with a trace of the demand map settles what the join carries. The
+`b1` edge of the first word is `%8`, the user-data SGPR, and the same register is read as a
+number by `v_lshl_add_u32` at `+0x44`; every other word's `b1` edge is `undef`. The edge is
+therefore not a descriptor the program holds: the branch that reaches it ran with an empty
+EXEC, the compiler left the register as it found it, and the join is register reuse, not a
+second source of the descriptor. A rule that accepts the join because its edges look like
+descriptors would read that stale register as a descriptor's word. What this pipeline needs is
+the dead-path model (an edge whose branch ran with an empty EXEC is undefined, the way the other
+seven words already are), which is a structural change and not a widening of the descriptor
+rule. The second attempt was withdrawn for the same reason as the first.
