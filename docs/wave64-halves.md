@@ -128,3 +128,33 @@ except the pair below. What remains:
   the title runs again.
 - A driver that reorders the mark atomics against the `sources` stores would break the
   protocol; the `Release`/`Acquire` pair is the part to check first if a picture goes wrong.
+
+## The exchange under lane divergence
+
+Every exchange site today assumes the two halves reach it together. That holds while the
+program's control flow is workgroup uniform, and it is what the structurer checks before it
+lets a cross-lane use through (`the first active lane without workgroup-uniform exchange
+control flow`). It does not hold under a lane-dependent branch, which is exactly the case the
+four barrier and LDS programs are refused for: lanes 0-31 and 32-63 of one console wave take
+different paths, so the pair never meets at the same site.
+
+The console has no such problem: the two halves are one wave, and a wave's lanes stay in step
+even when EXEC is narrowed (an instruction simply does nothing for the lanes EXEC excludes).
+The host model can reproduce that only by taking the rendezvous out of the divergent region:
+
+  write   each lane stores its value at its console lane index in workgroup memory, always,
+          outside any EXEC-narrowed region (a masked store would leave stale words behind)
+  converge a workgroup barrier every lane reaches, which requires the store to be in uniform
+          control flow, so the divergence has to be flattened around it
+  read    each lane reads the console lane it needs, again unconditionally
+  clear   the words are cleared before the next write, or the next exchange reads stale data
+
+That is what makes it work under divergence: the exchange becomes a fixed four step sequence
+at a convergence point the translator places, not a meeting of two peers that must arrive
+together. The price is a barrier per exchange site, which is why it must be emitted only where
+the structurer proves the site is reached by all lanes (uniform control flow), and why the
+fast peer rendezvous stays for the sites that are already uniform.
+
+Status: not implemented. The four programs (`29`, `50566`, `50672`, `51871`) stay refused until
+it is, and the gate experiment that opened them is recorded in `docs/shaders.md` with the four
+tests that refused it.
