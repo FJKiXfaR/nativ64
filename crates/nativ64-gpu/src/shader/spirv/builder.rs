@@ -10,8 +10,13 @@ const VERSION_1_5: u32 = 0x0001_0500;
 
 /// One instruction's words: `(word count << 16) | opcode`, then the operands.
 pub fn inst(op: Op, operands: &[u32]) -> Vec<u32> {
+    inst_raw(op as u32, operands)
+}
+
+/// An instruction whose opcode this crate's `spirv` bindings do not name (an extension op).
+pub fn inst_raw(opcode: u32, operands: &[u32]) -> Vec<u32> {
     let mut v = Vec::with_capacity(operands.len() + 1);
-    v.push(((operands.len() as u32 + 1) << 16) | op as u32);
+    v.push(((operands.len() as u32 + 1) << 16) | opcode);
     v.extend_from_slice(operands);
     v
 }

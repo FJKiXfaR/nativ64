@@ -3685,3 +3685,27 @@ EXEC, so the bits outside EXEC are not provable zero, and counting the word's bi
 count of active lanes. The structurer rule (`word_keeps_exec`) accepts only a preserved zero or
 a preserved EXEC with nothing narrowing the EXEC since, so these stay refused, now for a
 measured reason rather than a missing one.
+
+### Floating point atomics: what the driver offers and what was added
+
+`global_atomic_fadd`, `global_atomic_fmin` and `global_atomic_fmax` are VOP3 instructions on
+gfx10 (address in a VGPR pair, data, scalar base), so they reach the table's chunk 9 rather
+than `flat()`. `resource_exec` now routes `global_atomic_*` in a VOP3 encoding to `flat`,
+which already reads that operand shape, and `flat` emits the three as
+`OpAtomicFAddEXT` (6035), `OpAtomicFMinEXT` (5614) and `OpAtomicFMaxEXT` (5615) through
+`op_code`, with a float pointer, a bitcast of the register value, and the matching capability
+and `SPV_EXT_shader_atomic_float*` extension.
+
+The device side probes both extensions: `VK_EXT_shader_atomic_float` for add and
+`VK_EXT_shader_atomic_float2` for min/max. On the NVIDIA device in this tree the probe reports
+
+    FLOATATOMIC ext true false      (atomic_float present, atomic_float2 absent)
+
+so `Host::float_atomics` stays false there and the two programs (`32`, `36`) stay refused,
+while `33` (an integer `global_atomic_*` VOP3) now translates. With `Host::default` (which
+says true) both `32` and `36` translate and `spirv-val --target-env vulkan1.2` accepts the
+modules, so the emission is correct and only the device capability is missing.
+
+The fallback that needs no float2 is an integer compare-exchange loop: read the word, compute
+min/max in f32, `OpAtomicCompareExchange` on the integer word, retry while it fails. That is
+the next step for this class.

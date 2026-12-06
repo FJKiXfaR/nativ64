@@ -1568,6 +1568,14 @@ const SET_STATIC: u32 = 1;
 const FEEDBACK_SLOT: u64 = 24;
 const FEEDBACK_HEADER: u64 = 16;
 
+/// A flat read-modify-write: the SPIR-V integer atomics, or a floating point extension
+/// instruction named only by its opcode.
+#[derive(Clone, Copy)]
+enum FlatAtomic {
+    Int(Op),
+    Float(u32),
+}
+
 impl<'a> Tr<'a> {
     fn res(&mut self) -> &mut Res {
         &mut self.st().res
@@ -1745,6 +1753,33 @@ impl<'a> Tr<'a> {
 
     /// A read-modify-write of the `u32` at a device address, at device scope with relaxed
     /// semantics: the old value.
+    /// A floating point atomic through the console's 64 bit address. The value read is the
+    /// one the atomic replaced, as the register held it (bit for bit).
+    fn bda_atomic_f32(&mut self, opcode: u32, addr: u32, data: u32) -> u32 {
+        // 6035 is OpAtomicFAddEXT; 5614 and 5615 are OpAtomicFMinEXT and OpAtomicFMaxEXT.
+        let (cap, ext) = if opcode == 6035 {
+            (
+                Capability::AtomicFloat32AddEXT,
+                "SPV_EXT_shader_atomic_float_add",
+            )
+        } else {
+            (
+                Capability::AtomicFloat32MinMaxEXT,
+                "SPV_EXT_shader_atomic_float_min_max",
+            )
+        };
+        self.g.m.capability(cap);
+        self.g.m.extension(ext);
+        let tf = self.g.t_f32();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tf);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[addr]);
+        let d = self.g.op(Op::Bitcast, tf, &[data]);
+        let (scope, sem) = (self.g.k(1), self.g.k(0));
+        let old = self.g.op_code(opcode, tf, &[ptr, scope, sem, d]);
+        let tu = self.g.t_u32();
+        self.g.op(Op::Bitcast, tu, &[old])
+    }
+
     fn bda_atomic_u32(&mut self, op: Op, addr: u32, data: u32) -> u32 {
         let tu = self.g.t_u32();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
@@ -2854,6 +2889,10 @@ impl<'a> Tr<'a> {
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
             Enc::Flat => self.flat(c),
+            // On gfx10 a `global_atomic_*` with the 32 bit read-modify-write form is a VOP3
+            // instruction with the address in a VGPR pair; its operands have the shape
+            // `flat` reads (address, data, scalar base).
+            Enc::Vop3 if c.inst.instr.name().starts_with("global_atomic_") => self.flat(c),
             _ => Ok(None),
         }
     }
@@ -3294,6 +3333,16 @@ impl<'a> Tr<'a> {
 
     fn flat(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let name = c.inst.instr.name();
+        // The console's floating point atomics are SPIR-V extension instructions this
+        // crate's bindings do not name (`OpAtomicFAddEXT` 6035, `OpAtomicFMinEXT` 5614,
+        // `OpAtomicFMaxEXT` 5615). They are emitted by opcode below.
+        let float_atomic = self.host.float_atomics.then(|| match name {
+            "global_atomic_fadd" | "global_atomic_add_f32" => 6035u32,
+            "global_atomic_fmin" | "global_atomic_min_f32" => 5614,
+            "global_atomic_fmax" | "global_atomic_max_f32" => 5615,
+            _ => 0,
+        });
+        let float_atomic = float_atomic.filter(|code| *code != 0);
         // the 32-bit read-modify-write atomics, as `buffer_atomic_*` emits them
         let atomic = match name {
             "global_atomic_add" => Some(Op::AtomicIAdd),
@@ -3309,6 +3358,7 @@ impl<'a> Tr<'a> {
             _ => None,
         };
         let (load, n): (bool, usize) = match name {
+            _ if float_atomic.is_some() => (false, 1),
             "global_load_dword" => (true, 1),
             "global_load_dwordx2" => (true, 2),
             "global_load_dwordx3" => (true, 3),
@@ -3354,6 +3404,7 @@ impl<'a> Tr<'a> {
         base = self.add_k64(base, u64::from(c.inst.instr.mem.offset as u32));
         let tb = self.g.t_bool();
         let zero64 = self.k64(0);
+        let atomic = atomic.map(FlatAtomic::Int).or(float_atomic.map(FlatAtomic::Float));
         if let Some(op) = atomic {
             let Some(&data) = c.srcs.get(1).and_then(|d| d.first()) else {
                 return bad("a flat atomic without data");
@@ -3369,7 +3420,10 @@ impl<'a> Tr<'a> {
             self.g.store(tmp, zero);
             let ok = self.and(valid, c.active);
             self.guarded(Some(ok), |t| {
-                let old = t.bda_atomic_u32(op, dev, data);
+                let old = match op {
+                    FlatAtomic::Int(o) => t.bda_atomic_u32(o, dev, data),
+                    FlatAtomic::Float(code) => t.bda_atomic_f32(code, dev, data),
+                };
                 t.g.store(tmp, old);
                 Ok(())
             })?;

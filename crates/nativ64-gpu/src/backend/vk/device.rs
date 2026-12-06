@@ -178,6 +178,43 @@ struct SubmitState {
 }
 
 /// Optional features the images and samplers of the replay use when they are there.
+/// `VK_EXT_shader_atomic_float` for `shaderBufferFloat32AtomicAdd` and
+/// `VK_EXT_shader_atomic_float2` for `shaderBufferFloat32AtomicMinMax`: the two halves of
+/// the console's floating point atomics.
+fn shader_float_atomics(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    let has = |n: &std::ffi::CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+    if std::env::var_os("NATIV64_DEBUG_MASK").is_some() {
+        eprintln!(
+            "FLOATATOMIC ext {} {}",
+            has(vk::EXT_SHADER_ATOMIC_FLOAT_NAME),
+            has(vk::EXT_SHADER_ATOMIC_FLOAT2_NAME)
+        );
+    }
+    if !has(vk::EXT_SHADER_ATOMIC_FLOAT_NAME) || !has(vk::EXT_SHADER_ATOMIC_FLOAT2_NAME) {
+        return false;
+    }
+    let mut add = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+    let mut minmax = vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut add)
+        .push_next(&mut minmax);
+    // SAFETY: a query on a physical device of this instance.
+    unsafe {
+        instance.get_physical_device_features2(phys, &mut f2);
+    }
+    if std::env::var_os("NATIV64_DEBUG_MASK").is_some() {
+        eprintln!(
+            "FLOATATOMIC add {} minmax {}",
+            add.shader_buffer_float32_atomic_add, minmax.shader_buffer_float32_atomic_min_max
+        );
+    }
+    add.shader_buffer_float32_atomic_add != 0 && minmax.shader_buffer_float32_atomic_min_max != 0
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Caps {
     pub fragment_barycentric: bool,
@@ -211,6 +248,8 @@ pub(super) struct Caps {
     pub integer_dot: bool,
     /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
     pub resource_min_lod: bool,
+    /// `VK_EXT_shader_atomic_float` with the buffer float32 add and min/max features.
+    pub float_atomics: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
     pub multi_draw_indirect: bool,
     /// Maximum records in one Vulkan indirect draw call.
@@ -355,6 +394,7 @@ impl Gpu {
             shared_int64: self.caps.shared_int64,
             integer_dot: self.caps.integer_dot,
             resource_min_lod: self.caps.resource_min_lod,
+            float_atomics: self.caps.float_atomics,
             compute_derivatives: self.caps.compute_derivatives,
             mesh_alloc_counts: self.mesh_alloc_counts,
         }
@@ -472,6 +512,7 @@ impl Gpu {
                         .min(32),
                     conservative: false,
                     image_int64: false,
+                    float_atomics: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
                     integer_dot: have.f13.shader_integer_dot_product != 0,
                     resource_min_lod: have.core.shader_resource_min_lod != 0,
@@ -503,6 +544,7 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
+                caps.float_atomics = shader_float_atomics(&instance, phys, &have_exts);
                 caps.fragment_barycentric = fragment_barycentric(&instance, phys, &have_exts);
                 caps.compute_derivatives = compute_derivatives(&instance, phys, &have_exts);
                 caps.robust_pipelines = pipeline_robustness(&instance, phys, &have_exts);
@@ -730,6 +772,15 @@ impl Gpu {
             .shader_maximal_reconvergence(true);
         let (fault_exts, device_fault) = super::fault::extensions(&have);
         exts.extend(fault_exts.iter().map(|n| n.as_ptr()));
+        let float_atomics = shader_float_atomics(instance, phys, &have);
+        if float_atomics {
+            exts.push(vk::EXT_SHADER_ATOMIC_FLOAT_NAME.as_ptr());
+            exts.push(vk::EXT_SHADER_ATOMIC_FLOAT2_NAME.as_ptr());
+        }
+        let mut fa = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
+            .shader_buffer_float32_atomic_add(true);
+        let mut fa2 = vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT::default()
+            .shader_buffer_float32_atomic_min_max(true);
         let int64 = image_int64(instance, phys, &have);
         if int64 {
             exts.push(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME.as_ptr());
@@ -784,6 +835,11 @@ impl Gpu {
         }
         if robust {
             info = info.push_next(&mut prf);
+        }
+        if float_atomics {
+            info = info
+                .push_next(&mut fa)
+                .push_next(&mut fa2);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {

@@ -359,6 +359,18 @@ impl Gen {
         self.terminated = false;
     }
 
+    /// `op` for an opcode the bindings do not name (SPIR-V extension instructions).
+    fn op_code(&mut self, opcode: u32, ty: u32, operands: &[u32]) -> u32 {
+        self.open();
+        self.fwd.clear();
+        let id = self.m.id();
+        let mut ops = vec![ty, id];
+        ops.extend_from_slice(operands);
+        self.body
+            .extend(super::builder::inst_raw(opcode, &ops));
+        id
+    }
+
     fn op(&mut self, op: Op, ty: u32, operands: &[u32]) -> u32 {
         self.open();
         if !self.pure.get(op as usize).copied().unwrap_or(false) {
@@ -850,6 +862,9 @@ pub struct Host {
     pub mesh_alloc_counts: bool,
     /// `shaderIntegerDotProduct`: packed 4x8-bit dot products in one instruction.
     pub integer_dot: bool,
+    /// `VK_EXT_shader_atomic_float` with the buffer float32 add and min/max features: the
+    /// console's floating point atomics.
+    pub float_atomics: bool,
 }
 
 impl Default for Host {
@@ -864,6 +879,7 @@ impl Default for Host {
             compute_derivatives: Some(ComputeDerivatives::Khr),
             mesh_alloc_counts: false,
             integer_dot: true,
+            float_atomics: true,
         }
     }
 }
