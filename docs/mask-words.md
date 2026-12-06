@@ -52,9 +52,11 @@ A value's representation has to be decided per value from its readers, not from 
 3. keep EXEC and everything the structurer derives from it out of this entirely: those stay a
    mask pair.
 
-Two refusals are left in this family: `51129` (`v_cndmask_b32` at `+0x2d4`) and `50565`
-(`image_sample_l` at `+0x4d0`). Both read a mask whose definition is not a word operation - a
-`v_cndmask_b32` reads a lane predicate, so the value is a mask there and the word it also needs
-has to be materialized at that use, and an `image_sample_l` reads its operand as data without a
-word definition behind it. Both are the second half of the rule above: materialize at the use
-site where a consumer needs the word and the value stays a mask elsewhere.
+The second half of the rule is `LaneUse::MaskDataOperands`: where a consumer needs the word
+while the value stays a mask everywhere else - a `v_cndmask_b32` picking between a mask word and
+zero, whose predicate is the same mask - the word is collected at the read, from the bits the
+invocations hold at that point. The last source of a masked instruction is its lane predicate
+and keeps its bit; every other mask operand becomes a word. This typing sits at the end of the
+lane-use derivation, so it only answers what nothing else types. `51129` builds on the device
+with it, and `50565` gets past its masks and stops at a sampler that is neither a constant nor
+loaded from a table.
