@@ -307,3 +307,17 @@ and answering it means reconstructing the console descriptor from the host image
 the reverse of every other descriptor path here. The table address proof no longer stops them
 (a high dword that is undefined on one path reads as zero, as the emitter already reads it),
 and the next refusal is that one.
+
+### A mask pair split into 32-bit word operations
+
+The console's compiler splits a wave64 mask pair into its two halves and works on them as
+scalars: `s_not_b32` of the low word, `s_and_b32` of two words, the result then used as data.
+Each such 32-bit operation is now typed as a word of a half (`LaneUse::MaskWordOp`): the
+operand words are the halves' words, combined by the same bitwise operation. That is exact when
+both operands prove one half, and in the last resort the word is the subgroup's own ballot,
+since a subgroup is a console half. A consumer of such a word reads a register value rather
+than a lane mask, so the cross-lane refusal no longer applies to it.
+
+`21` builds on the device now. `51046`, `51129` and `50565` still refuse at their consumer - a
+`v_add_nc_u32`, a `v_cndmask_b32` and an `image_sample_l` that take the word - which is the
+next layer: what those three read is a word whose own definition the typing did not reach.
