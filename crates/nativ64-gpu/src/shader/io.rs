@@ -1413,6 +1413,15 @@ fn prepare_stage_wave_with(
             e => e,
         });
     }
+    if allow_local {
+        // The last resort answers each cross-lane use inside the subgroup that made it, so
+        // there is nothing to exchange and no rendezvous that per-lane control flow could
+        // keep apart. Every console wave still runs at once, so a barrier and LDS keep their
+        // meaning.
+        structure::cooperate_halves(func, st);
+        st.local = true;
+        return Ok(());
+    }
     if writes.is_some() {
         structure::cooperate_halves(func, st);
     } else {

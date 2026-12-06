@@ -1994,6 +1994,20 @@ impl Tr<'_> {
                     let r = self.g.select(is, x, old);
                     wave = Wave::Result(Opd::V(r));
                 }
+                // A swizzle takes its pattern from the instruction's own offset, so it needs
+                // no analysis: in the last resort the subgroup that runs it is the console
+                // wave's 32-lane group, and the swizzle stays inside that group.
+                Some(_) | None if self.s.local && i.instr.name() == "ds_swizzle_b32" => {
+                    let Some(x) = dword(&srcs, 0) else {
+                        return bad("a DS swizzle of something that is not a dword");
+                    };
+                    wave = Wave::Result(Opd::V(self.ds_swizzle(
+                        x,
+                        i.instr.mem.offset as u16,
+                        None,
+                        false,
+                    )?));
+                }
                 Some(u @ (LaneUse::ReadLane { .. } | LaneUse::ReadLaneDyn)) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a readlane of something that is not a dword");
