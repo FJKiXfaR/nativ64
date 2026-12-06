@@ -2126,6 +2126,11 @@ impl Tr<'_> {
                 words[k] = word;
             }
         }
+        // A wave32 half only ever populates its own 32-bit word, whichever half
+        // of the host subgroup it is: the high word stays zero.
+        if self.s.vote_width != 0 {
+            debug_assert_eq!(words[1], self.g.k(0));
+        }
         Ok(words)
     }
 

@@ -2656,6 +2656,7 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 6a0f86be	s_bcnt1_i32_b32 s6, vcc_lo
 00050e7e	v_readfirstlane_b32 s7, v0
 080060d7000b0002	v_readlane_b32 s8, v0, s5
+080060d700510102	v_readlane_b32 s8, v0, 40
 0402047e	v_mov_b32 v2, s4
 81800885	s_cselect_b32 s8, 1, 0
 6a02047e	v_mov_b32 v2, vcc_lo

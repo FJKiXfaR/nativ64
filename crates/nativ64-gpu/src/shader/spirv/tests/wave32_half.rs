@@ -38,6 +38,13 @@ const HALF_EMPTY_READ: &[&str] = &[
     "v_mov_b32 v2, s7",
 ];
 
+// A lane index >= 32 in wave32: the console masks it with 31, so lane 40
+// reads lane 8 of the own 32-lane wave.
+const HALF_LANE40: &[&str] = &[
+    "v_readlane_b32 s8, v0, 40",
+    "v_mov_b32 v2, s8",
+];
+
 fn half_program(lines: &[&str], host: u32) -> (Func, Structured) {
     let (f, mut s) = wave_ok(lines);
     assert!(crate::shader::io::refuse_wave(&f, &s, host, true).is_ok());
@@ -142,6 +149,10 @@ fn wave32_half_reads_and_ballots_execute_on_a_device() {
                 [0, u32::MAX, u32::MAX, 0],
                 [0xaaaa_aaaa, 0x5555_5555, 0x8000_0000, 1],
                 [u32::MAX; 4],
+                // first participating lane of a half is lane 5, not lane 0: the
+                // empty-EXEC fallback of subgroup_first must not assume lane 0
+                [0x20, 0x8000_0020, 0x20, 0],
+                [0, 0x20, 0, 0x20],
             ] {
                 let input: Vec<_> = (0..128)
                     .flat_map(|lane| {
@@ -199,5 +210,55 @@ fn wave32_half_reads_and_ballots_execute_on_a_device() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn wave32_readlane_index_ge_32_reads_lane_40_mod_32() {
+    let (f, mut s) = wave_ok(HALF_LANE40);
+    // the constant lane 40 is masked with 31 for a wave32 program: lane 8
+    assert!(s
+        .masks
+        .lanes
+        .values()
+        .any(|u| matches!(u, LaneUse::ReadLane { lane: 8 })));
+    // on wider host subgroups a constant-lane read is not admitted (it lowers
+    // as a whole-wave reduction, not within the own 32-lane half)
+    for host in [64, 128] {
+        assert!(crate::shader::io::refuse_wave(&f, &s, host, true).is_err());
+    }
+    s.vote_width = 0;
+    let p = translate_wave(&f, &s, 128).unwrap();
+    validate(&p.words);
+    if !gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = Gpu::new().unwrap();
+    let host = 32;
+    if host < g.subgroup_sizes.0 || host > g.subgroup_sizes.1 {
+        eprintln!("wave32_half: subgroup{host} unavailable on this device");
+        return;
+    }
+    let run = g
+        .load_full_wave32(&p.words, p.inputs.len() * 128, p.outputs.len() * 128)
+        .unwrap();
+    let input: Vec<_> = (0..128)
+        .flat_map(|lane| {
+            p.inputs.iter().map(move |reg| match reg {
+                Reg::V(0) => 1000 + lane,
+                _ => 0,
+            })
+        })
+        .collect();
+    let got = run.go(&input).unwrap();
+    for lane in 0..128usize {
+        let want = 1000 + lane as u32 - lane as u32 % 32 + (40 & 31);
+        let k = p
+            .outputs
+            .iter()
+            .position(|&(r, m)| r == Reg::V(2) && !m)
+            .unwrap();
+        assert_eq!(got[lane * p.outputs.len() + k], want, "lane {lane}");
     }
 }
