@@ -48,6 +48,10 @@ pub struct CrossLane {
     /// Byte offset of the instruction.
     pub at: usize,
     pub name: String,
+    /// Whether the last resort answers this refusal: the console halves would have to agree
+    /// exactly, where each host half holding its own word is a different answer rather than no
+    /// answer (`uniform::MaskRefusal`).
+    pub exact: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,21 +318,35 @@ impl Masks {
 /// `saveexec` forms) whose inputs are masks or the constants 0 / -1, or a phi of such values.
 /// Typing starts optimistic and drops what its inputs refute, so loop-carried masks type.
 pub fn type_masks(f: &Func) -> Masks {
+    type_masks_policy(f, false)
+}
+
+/// `type_masks` for the last resort: a mask use the exact halves cannot carry is not recorded,
+/// so the program reaches emission with each host half holding its own word.
+pub fn type_masks_local(f: &Func) -> Masks {
+    type_masks_policy(f, true)
+}
+
+fn type_masks_policy(f: &Func, local: bool) -> Masks {
     // what a mask slot gives back is a mask: typing it can type the operations on it, which
     // can type more spills, so the typing runs again with the new seeds until nothing moves
     let mut seeds = HashSet::default();
     for _ in 0..4 {
-        let m = type_masks_with(f, &seeds);
+        let m = type_masks_with_policy(f, &seeds, local);
         let more = m.slot_masks.clone();
         if more == seeds {
             return m;
         }
         seeds = more;
     }
-    type_masks_with(f, &HashSet::default())
+    type_masks_with_policy(f, &HashSet::default(), local)
 }
 
 fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
+    type_masks_with_policy(f, seeds, false)
+}
+
+fn type_masks_with_policy(f: &Func, seeds: &HashSet<Val>, local: bool) -> Masks {
     let mut m = Masks::default();
     m.masks.extend(seeds.iter().copied());
     // the values that are masks by what defines them, not by what they are made of
@@ -473,6 +491,7 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
                     name: format!("{} (incoherent wave64 mask pair)", inst.instr.name()),
+                    exact: false,
                 });
             } else if let Some(name) = cross_lane_use(&m, inst) {
                 if std::env::var_os("NATIV64_DEBUG_MASK").is_some() {
@@ -502,10 +521,21 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                         srcs
                     );
                 }
-                m.cross_lane.push(CrossLane {
-                    at: inst.instr.at,
-                    name: uniform::mask_use_refusal(f, &m, inst).unwrap_or(name),
-                });
+                if let Some(r) = uniform::mask_use_class(f, &m, inst) {
+                    if !(local && r.exact) {
+                        m.cross_lane.push(CrossLane {
+                            at: inst.instr.at,
+                            name: r.text,
+                            exact: r.exact,
+                        });
+                    }
+                } else {
+                    m.cross_lane.push(CrossLane {
+                        at: inst.instr.at,
+                        name,
+                        exact: false,
+                    });
+                }
             }
         }
     }
@@ -531,6 +561,7 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                     m.cross_lane.push(CrossLane {
                         at: blk.at,
                         name: format!("{op} (incoherent wave64 mask pair)"),
+                        exact: false,
                     });
                 }
             }
@@ -2539,10 +2570,30 @@ pub fn structure(f: &Func) -> Result<Structured, StructError> {
     structure_with(f, false)
 }
 
+/// `structure` for the last resort: a cross-lane use whose answer would only have to be exact
+/// (a mask rebuilt under per-lane control flow, two console halves in one operation) is let
+/// through, so that each host half can give its own answer instead of the program being
+/// refused. Uses that are not modelled at all still refuse.
+pub fn structure_local(f: &Func) -> Result<Structured, StructError> {
+    structure_with_policy(f, false, true)
+}
+
 /// Like `structure`; `allow_cross_lane` skips the cross-lane check (to see what else stops a
 /// program, for the corpus report). The result is not usable for emission then.
 pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, StructError> {
-    let masks = type_masks(f);
+    structure_with_policy(f, allow_cross_lane, false)
+}
+
+fn structure_with_policy(
+    f: &Func,
+    allow_cross_lane: bool,
+    local: bool,
+) -> Result<Structured, StructError> {
+    let masks = if local {
+        type_masks_local(f)
+    } else {
+        type_masks(f)
+    };
     if !allow_cross_lane {
         if let Some(c) = masks.cross_lane.first() {
             return Err(StructError::CrossLane(c.clone()));

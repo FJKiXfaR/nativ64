@@ -1480,23 +1480,28 @@ fn translate_stage_blend_on(
     let code = stage_code(p, rec);
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
-    let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    if let Err(e) = prepare_stage_wave(&func, &mut st, subgroup_size, rec) {
-        if !host.wave_local {
-            return Err(StageError::Spirv(e));
+    // The exact forms first; where nothing exact is left and the host takes the last resort,
+    // the program is put together again with each host subgroup as a wave of its own, which
+    // answers a wave wide count or reduction per half (`prepare_stage_wave_local`, and
+    // `structure_local` for the mask uses that would only have to be exact).
+    let exact = (|| {
+        let mut st = structure::structure(&func).map_err(StageError::Structure)?;
+        prepare_stage_wave(&func, &mut st, subgroup_size, rec).map_err(StageError::Spirv)?;
+        Ok::<_, StageError>(st)
+    })();
+    let mut st = match exact {
+        Ok(st) => st,
+        Err(e) if host.wave_local => {
+            let mut st = structure::structure_local(&func).map_err(StageError::Structure)?;
+            prepare_stage_wave_local(&func, &mut st, subgroup_size, rec)
+                .map_err(StageError::Spirv)?;
+            if std::env::var_os("NATIV64_DEBUG_PROOF").is_some() {
+                eprintln!("LOCALWAVE {e}");
+            }
+            st
         }
-        // Nothing exact is left: run the program with each host subgroup as a wave of its
-        // own, which answers a wave wide count or reduction per half (see
-        // `prepare_stage_wave_local`). The structuring is rebuilt, since the exact attempt
-        // left it part way into another form.
-        st = structure::structure(&func).map_err(StageError::Structure)?;
-        prepare_stage_wave_local(&func, &mut st, subgroup_size, rec).map_err(StageError::Spirv)?;
-        if std::env::var_os("NATIV64_DEBUG_PROOF").is_some() {
-            eprintln!(
-                "LOCALWAVE {e}"
-            );
-        }
-    }
+        Err(e) => return Err(e),
+    };
     // the root block's `code_base[slot]`: which stage's code buffer `s_getpc` reads
     let slot = match p.kind {
         ProgramKind::Vertex => 0,

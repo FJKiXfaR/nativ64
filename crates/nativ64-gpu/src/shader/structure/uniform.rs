@@ -629,15 +629,45 @@ pub fn mask_count_half(f: &Func, m: &Masks, inst: &Inst, scalar_scc: bool) -> Op
     }
 }
 
+/// Why a mask-data consumer was not accepted. `exact` marks the refusals the last resort can
+/// answer, where each host half holding its own word is a different answer rather than no
+/// answer: a mask that would have to be rebuilt exactly, or two console halves mixed. The
+/// others describe a shape that is not modelled at all, which no division of the threads fixes.
+pub(super) struct MaskRefusal {
+    pub text: String,
+    pub exact: bool,
+}
+
+impl MaskRefusal {
+    /// Classify by the reason the caller found: the two that say the answer would have to be
+    /// rebuilt exactly are the ones a half-local answer stands in for.
+    fn new(text: String, reason: &str) -> Self {
+        let exact = reason == "mask reconstruction under per-lane control flow is not proved"
+            || reason == "masks of different console halves in one bitwise operation"
+            || reason == "source lanes under per-lane control flow are not proved";
+        Self { text, exact }
+    }
+
+    fn shaped(text: String) -> Self {
+        Self { text, exact: false }
+    }
+}
+
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.
+#[allow(dead_code)]
 pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> {
+    mask_use_class(f, m, i).map(|r| r.text)
+}
+
+/// The same as `mask_use_refusal`, keeping the class: whether the last resort can answer it.
+pub(super) fn mask_use_class(f: &Func, m: &Masks, i: &Inst) -> Option<MaskRefusal> {
     let name = i.instr.name();
     if name == "v_writelane_b32"
         && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(Src::Const(_)))
     {
-        return Some(format!(
+        return Some(MaskRefusal::shaped(format!(
             "{name} (dynamic console-lane writes are not modeled; preserving the other VGPR lanes is not proved)"
-        ));
+        )));
     }
     if name.starts_with("v_mbcnt") && i.instr.dpp.is_none() {
         let reason = if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
@@ -655,7 +685,7 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
         } else {
             "mask word or accumulator is not a proved numeric dword"
         };
-        return Some(format!("{name} ({reason})"));
+        return Some(MaskRefusal::new(format!("{name} ({reason})"), reason));
     }
     if name == "ds_swizzle_b32" {
         let reason = if i.instr.mem.gds {
@@ -663,7 +693,7 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
         } else {
             "source lanes under per-lane control flow are not proved"
         };
-        return Some(format!("{name} ({reason})"));
+        return Some(MaskRefusal::new(format!("{name} ({reason})"), reason));
     }
     if i.instr.dpp.is_some() || !i.srcs.iter().flatten().any(|s| m.is_mask_src(s)) {
         return None;
@@ -708,7 +738,7 @@ pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> 
     } else {
         return None;
     };
-    Some(format!("{name} ({reason})"))
+    Some(MaskRefusal::new(format!("{name} ({reason})"), reason))
 }
 
 /// The quad permutation of a `ds_swizzle_b32` or a DPP instruction, when it stays inside the
