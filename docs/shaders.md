@@ -3773,3 +3773,24 @@ added. Synthetic LLVM fixtures validate graphics entry points and probe modules;
 the opt-in `wave32_half` device test explicitly requests subgroup32 and subgroup64
 where supported and compares independent halves with empty, sparse, full and
 opposite masks.
+
+## A descriptor that arrives through a join
+
+Pipelines 51120 and 51122 load an eight-word image descriptor from a table and also receive the
+same descriptor as a user-data argument, so the compiler joins the two in a phi and passes the
+join to `image_sample` (`%63 = phi b1: %8, b2: %44` where `%8` is an argument and `%44` the
+head of `s_load_dwordx8`). The analysis demands the bits the program reads of every loaded word
+and refuses when a demanded bit is one the view record does not reconstruct, which is what keeps
+a numeric read of an opaque field from silently becoming a wrong number. Here nothing is read as
+a number: the words are consumed only as the image operand.
+
+The rule that would cover it is narrow. A join is still a descriptor when every edge is a
+descriptor word or undefined, and when the remaining edge is a shader argument, that argument
+must be used only in descriptor positions (a copy of it counts as a descriptor position, a
+compare or arithmetic does not). Widening the rule to "any edge is a descriptor word" was tried
+and breaks four tests that pin the opposite case, where a compiler reuses a descriptor register
+for a number and the number read after the join is the computed one: `an_image_descriptor_
+register_reused_for_a_number_is_not_a_number_read_of_the_view`, `a_descriptor_word_spilled_to_
+a_vgpr_lane_is_still_the_descriptor`, `loop_carried_buffer_indices_that_mix_with_numbers_become_
+numeric_v_sharps` and `sampler_words_and_unproven_descriptor_kinds_are_not_buffer_fields`. The
+change was withdrawn; the tree stays at 38 built, 5 refused, 3 written off.
