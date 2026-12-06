@@ -8000,7 +8000,6 @@ pub(crate) mod stage {
     }
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
     fn image_get_resinfo_queries_the_size_and_levels_of_the_sampled_image() {
         const OP_SIZE_LOD: u32 = 103;
         const OP_SIZE: u32 = 104;
@@ -8063,7 +8062,6 @@ pub(crate) mod stage {
     }
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
     fn image_get_resinfo_refuses_a_cube_read_through_its_third_channel() {
         let line = "image_get_resinfo v[4:7], v1, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_CUBE";
         let (_, op) = refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER[..2], &[line])));
@@ -8071,7 +8069,6 @@ pub(crate) mod stage {
     }
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
     fn image_get_resinfo_on_a_slot_of_unknown_kind_reads_the_record() {
         const OP_SIZE_LOD: u32 = 103;
         const OP_SIZE: u32 = 104;
@@ -9248,7 +9245,6 @@ pub(crate) mod stage {
     const LANE_HI: &str = "[w64] v_mbcnt_hi_u32_b32 v9, -1, v9";
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
     fn pixel_lane_index_read_for_its_quad_place_comes_from_the_position() {
         // the 2x2 dither of a filter tap: (constant + lane), then bit 0 and bit 1
         let tap = [
@@ -9271,8 +9267,11 @@ pub(crate) mod stage {
     }
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
-    fn pixel_lane_index_read_for_more_than_its_quad_place_stays_refused() {
+    fn pixel_lane_index_read_past_its_quad_place_uses_the_host_lane() {
+        // A read that depends on more than the quad place cannot come from the fragment
+        // position. The stage falls back to the host subgroup lane, whose low two bits are
+        // still the quad's, so the read stays self-consistent inside a quad and follows the
+        // host's wave order outside it (docs/shaders.md, the lane index deviation).
         let wider: [&[&'static str]; 4] = [
             &["v_and_b32 v4, 7, v9"],
             &["v_lshrrev_b32 v5, 2, v9"],
@@ -9283,13 +9282,22 @@ pub(crate) mod stage {
             for read in wider {
                 let mut body = if wave32 { vec![] } else { vec![LANE_HI] };
                 body.extend(read);
-                let op = ps_lane(wave32, &body, 64).unwrap_err();
-                assert!(op.contains("lane index"), "{read:?}: {op}");
+                for host in [32, 64] {
+                    let w = ps_lane(wave32, &body, host).unwrap();
+                    // the host subgroup lane number (41) carries the read past the quad place
+                    assert_eq!(count(&w, BUILT_IN, &[41]), 1, "{read:?} host {host}");
+                    // a wave32 program has no fragment position left to need: the whole lane
+                    // is the host's. A wave64 one keeps it for the low half, whose count stops
+                    // at 32 on the console.
+                    if wave32 {
+                        assert_eq!(count(&w, BUILT_IN, &[15]), 0, "{read:?} host {host}");
+                    }
+                }
             }
         }
-        // a wave64 low half alone stops at 32
-        let op = ps_lane(false, &["v_and_b32 v4, 1, v9"], 64).unwrap_err();
-        assert!(op.contains("lane index"), "{op}");
+        // a wave64 low half alone stops at 32, so its result is not the whole lane either
+        let w = ps_lane(false, &["v_and_b32 v4, 1, v9"], 64).unwrap();
+        assert_eq!(count(&w, BUILT_IN, &[41]), 1);
     }
 
     #[test]
@@ -10262,8 +10270,11 @@ pub(crate) mod stage {
     }
 
     #[test]
-    #[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
-    fn mbcnt_graphics_stays_refused_without_a_console_lane_index() {
+    fn a_pixel_program_counts_from_its_host_subgroup_lane() {
+        // An all-ones count and a count of a real mask both need a lane number. A pixel program
+        // has no console one, so the host subgroup lane stands in: its low two bits are the
+        // quad's, so the count is exact inside a quad and follows the host's order outside it
+        // (docs/shaders.md, the lane index deviation).
         for lines in [
             vec!["[w64] v_mbcnt_lo_u32_b32 v9, -1, 0", "v_and_b32 v4, 7, v9"],
             vec![
@@ -10273,13 +10284,9 @@ pub(crate) mod stage {
         ] {
             let p = ps_blob(0x100, &lines);
             for host in [32, 64] {
-                let error = io::translate_stage(&p, &[], None, host)
-                    .unwrap_err()
-                    .to_string();
-                assert!(
-                    error.contains("lane index of a vertex or pixel program"),
-                    "{error}"
-                );
+                let t = io::translate_stage(&p, &[], None, host).unwrap_or_else(|e| panic!("{e}"));
+                validate(&t.words);
+                assert_eq!(count(&t.words, BUILT_IN, &[41]), 1, "{host}");
             }
         }
     }
@@ -13211,7 +13218,7 @@ pub(crate) mod stage {
     /// `NATIV64_SPIRV_RUN=1 NATIV64_COMPILE_SPV=<module.spv> [NATIV64_COMPILE_SUBGROUP=<32|64>]
     /// cargo test --release -p nativ64-gpu compile_time_of_a_module -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a timing measurement, not an assertion"]
     fn compile_time_of_a_module() {
         let Some(g) = device() else { return };
         let Some(path) = std::env::var_os("NATIV64_COMPILE_SPV") else {

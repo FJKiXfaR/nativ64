@@ -43,6 +43,16 @@ fn machine(s8: u32, entries: &[(u64, u32)], records: &[(u32, Record)]) -> Vm {
     vm.root.insert((1, 8), TABLE);
     vm.root.insert((2, 0), VIEWS);
     vm.root.insert((3, 8), 0x100);
+    // the window table: one record that maps every title address to itself, so a raw address
+    // load reads the memory the test mapped at that address
+    // {start 0, end u64::MAX, device 0}: an identity mapping
+    const WINDOW: [u32; 6] = [0, 0, u32::MAX, u32::MAX, 0, 0];
+    let windows = 0x4000u64;
+    vm.root.insert((6, 0), windows);
+    vm.root.insert((7, 0), 1);
+    for (i, w) in WINDOW.into_iter().enumerate() {
+        vm.mem.insert(windows + 4 * i as u64, w);
+    }
     for &(at, index) in entries {
         vm.mem.insert(TABLE + at, TAG);
         vm.mem.insert(TABLE + at + 4, index);
@@ -113,7 +123,6 @@ fn address_only(kind: u8, dwords: u8, dynamic: bool) -> ParsedShader {
 }
 
 #[test]
-#[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
 fn a_four_dword_used_view_supplies_a_numeric_base_without_a_buffer_operand() {
     const OUTPUT: u64 = 0x4_0000_0000;
     for kind in [0, 3] {
@@ -429,7 +438,6 @@ fn numeric_byte_conversions_still_refuse_opaque_image_fields() {
 }
 
 #[test]
-#[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
 fn a_raw_scalar_load_sign_extends_its_48_bit_base() {
     // RADV addresses are canonical upper-half ones (0xffff_8001_...): the pair holds the
     // 48-bit form (high dword 0x8001), and the load goes to the sign-extended address.

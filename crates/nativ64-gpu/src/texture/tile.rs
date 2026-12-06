@@ -636,7 +636,7 @@ mod tests {
 
     /// `cargo test --release -p nativ64-gpu detile_speed -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "a speed measurement, not an assertion"]
     fn detile_speed() {
         let l = Layout::new(&desc(3, (3840, 2160, 1), 1, 61, 0x100 | 24, 0)).unwrap();
         let tiled = pattern(1, l.size as usize);

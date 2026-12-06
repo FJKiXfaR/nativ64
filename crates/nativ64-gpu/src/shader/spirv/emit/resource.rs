@@ -2916,13 +2916,12 @@ impl<'a> Tr<'a> {
         match c.inst.instr.enc {
             Enc::Smem => self.smem(c, b, k),
             Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
-            Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_get_resinfo(c),
+            Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_resinfo(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg if c.inst.instr.name() == "image_bvh_intersect_ray" => self.bvh(c, false),
             Enc::Mimg if c.inst.instr.name() == "image_bvh64_intersect_ray" => self.bvh(c, true),
-            Enc::Mimg if c.inst.instr.name() == "image_get_resinfo" => self.image_resinfo(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
             Enc::Flat => self.flat(c),
@@ -5787,73 +5786,6 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Select, v4, &[cond, yes, no])
     }
 
-    /// `image_get_resinfo`: the size of the image at the level its address holds, and its
-    /// number of levels when dmask asks. Vulkan's `OpImageQuerySizeLod` gives width and
-    /// height for a 2D or cube image (the depth of those is one); `OpImageQueryLevels` gives
-    /// the level count. The console's dmask channels are width, height, depth, levels.
-    fn image_get_resinfo(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
-        let i = &c.inst.instr;
-        let m = i.img;
-        if m.a16 || m.d16 || m.tfe || m.lwe {
-            return refuse("image_get_resinfo with a16, d16, tfe or lwe");
-        }
-        let dim = match m.dim {
-            1 | 3 => m.dim,
-            d => return refuse(&format!("image_get_resinfo on dimension {d}")),
-        };
-        let ns = c.srcs.len();
-        if ns < 2 || c.srcs[ns - 1].len() < 8 {
-            return bad("an image size query whose operands do not match its form");
-        }
-        // the slot's kind, as `image_ls` reads it: a UAV's sampled-array element would be
-        // another image, so a query on one is refused until storage views carry a size.
-        let first = match c.inst.srcs[ns - 1].first() {
-            Some(Src::Val(v)) => Some(*v),
-            _ => None,
-        };
-        let origin = first.and_then(|v| self.res().analysis.origin.get(&v).copied());
-        let kind = origin.and_then(|(sgpr, offset)| self.io().descriptor_kind(sgpr, offset));
-        if kind == Some(3) {
-            return refuse("image_get_resinfo on a UAV");
-        }
-        if c.srcs[ns - 2].is_empty() {
-            return bad("an image size query without its level");
-        }
-        let level = self.bits_of(c.srcs[ns - 2][0]);
-        let index = self.bits_of(c.srcs[ns - 1][0]);
-        self.non_uniform(index);
-        let (tex, img_ty) = self.texture_array(dim);
-        let image = self.array_element(tex, img_ty, index);
-        let img = self.g.op(Op::Image, img_ty, &[image]);
-        let tu = self.g.t_u32();
-        self.g.m.capability(Capability::ImageQuery);
-        let tsize = self.g.m.global(Op::TypeVector, None, &[tu, 2]);
-        let size = self.g.op(Op::ImageQuerySizeLod, tsize, &[img, level]);
-        let w = self.g.op(Op::CompositeExtract, tu, &[size, 0]);
-        let h = self.g.op(Op::CompositeExtract, tu, &[size, 1]);
-        let levels = if m.dmask & 8 != 0 {
-            self.g.op(Op::ImageQueryLevels, tu, &[img])
-        } else {
-            self.g.k(0)
-        };
-        let one = self.g.k(1);
-        let mut out = Vec::new();
-        for ch in 0..4 {
-            if m.dmask >> ch & 1 == 0 {
-                continue;
-            }
-            out.push(Opd::V(match ch {
-                0 => w,
-                1 => h,
-                2 => one,
-                _ => levels,
-            }));
-        }
-        if out.len() != c.inst.dsts.len() {
-            return bad("an image size query whose results do not match its mask");
-        }
-        Ok(Some(out))
-    }
 
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         self.image_ls(c, false)

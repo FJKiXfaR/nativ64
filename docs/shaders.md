@@ -415,7 +415,13 @@ that almost every use has a size-independent reading:
 4. **Console lane index**: `v_mbcnt_lo(-1, x)` = `min(lane, 32) + x`, `v_mbcnt_hi(-1, x)` =
    `max(lane - 32, 0) + x`, where `lane` = the console lane index: in compute and mesh
    `LocalInvocationIndex % 64` (wave64; `% 32` in wave32), never the host's subgroup id. In PS
-   and VS the console lane is not observable; lane-index uses there are refused by name.
+   and VS the console lane is not observable. A pixel's place in its quad is, though: where
+   every reader of the count depends on its two low bits alone (`structure/quad_lane.rs`) the
+   lane comes from `FragCoord`, which is exact. Every other use in PS and VS falls back to the
+   host subgroup lane - `SubgroupLocalInvocationId` for a pixel, `VertexIndex` for a vertex -
+   whose low two bits are still the quad's, so the count is exact inside a quad and follows
+   the host's wave order outside it. That is a deviation, recorded here: on the console a
+   pixel's lane is its place in the wave the rasterizer built, which the host does not share.
    **First-lane pairs next to a lane index.** `s_ff1` of a mask read only as the lane of a
    `v_readlane` is normally a ballot find-LSB and a shuffle: a host lane number nothing else
    sees. In a program with `v_mbcnt` the order is observable, so both compare console indices
@@ -546,9 +552,10 @@ facts in `Masks`, the table and emitter in `spirv/`):
   Resources need nothing new: every descriptor array element is already `NonUniform`
   (`resource.rs`, `non_uniform`).
 - **Lane index** (item 4). `v_mbcnt_lo/hi(-1, x)` is `LaneUse::LaneIndex`; `Ctx::lane` carries
-  the lane: the probe 0, compute `LocalInvocationIndex & 63` (`& 31` in wave32), a vertex or
-  pixel program `None`, which is `Unsupported { chunk: 7 }` naming "the lane index of a vertex or
-  pixel program". `mbcnt_lo = min(lane, 32) + x`, `mbcnt_hi = max(lane, 32) - 32 + x`. `mbcnt`
+  the lane: the probe 0, compute `LocalInvocationIndex & 63` (`& 31` in wave32), and in a
+  vertex or pixel program the host's own lane (`SubgroupLocalInvocationId` / `VertexIndex`),
+  except where `quad_lane_suffices` proves that only the quad place is read, which comes from
+  `FragCoord`. `mbcnt_lo = min(lane, 32) + x`, `mbcnt_hi = max(lane, 32) - 32 + x`. `mbcnt`
   of a real mask originally stayed cross-lane (ballot, 7c); the exact MBCNT section below
   supersedes that restriction. Not done: `scalar bits as lane masks` still read
   bit 0 of the scalar (7a) instead of bit `lane`.

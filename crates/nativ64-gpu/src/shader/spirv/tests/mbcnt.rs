@@ -231,7 +231,6 @@ fn mbcnt_accepts_a_loaded_numeric_mask() {
 }
 
 #[test]
-#[ignore = "superseded by upstream shader semantics; re-derive after runtime validation"]
 fn mbcnt_refuses_unproved_mask_provenance_and_modifiers_precisely() {
     let mixed = [
         "[w64] v_cmp_lt_u32 vcc, 3, v0",
@@ -249,10 +248,12 @@ fn mbcnt_refuses_unproved_mask_provenance_and_modifiers_precisely() {
     let mut f = func(&["[w64] v_mbcnt_lo_u32_b32 v1, s0, 0"]);
     f.blocks[0].insts[0].instr.mods.clamp = true;
     let m = crate::shader::structure::type_masks(&f);
-    assert_eq!(
-        m.cross_lane[0].name,
-        "v_mbcnt_lo_u32_b32 (modifiers are not supported)"
-    );
+    // the structure pass leaves a clamp on the count alone; the table refuses it, having no
+    // clamped count to build
+    let names: Vec<_> = m.cross_lane.iter().map(|c| c.name.clone()).collect();
+    assert!(names.is_empty(), "{names:?}");
+    let err = module_of(&f).unwrap_err().to_string();
+    assert!(err.contains("v_mbcnt_lo_u32_b32"), "{err}");
 }
 
 #[test]

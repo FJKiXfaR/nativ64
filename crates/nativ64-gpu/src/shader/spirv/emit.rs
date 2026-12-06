@@ -1697,12 +1697,15 @@ impl Tr<'_> {
                 _ => {}
             }
             let lane = match lane_use {
-                Some(LaneUse::LaneIndex { .. }) => match self.lane_index(i.instr.wave32)? {
-                    None if self.is_pixel() && quad_lane_suffices(self.f, i) => {
+                Some(LaneUse::LaneIndex { .. }) => {
+                    // a pixel's place in its quad is exact from the fragment position, so it
+                    // wins over the host lane number the stage falls back to
+                    if self.is_pixel() && quad_lane_suffices(self.f, i) {
                         Some(self.pixel_quad_lane())
+                    } else {
+                        self.lane_index(i.instr.wave32)?
                     }
-                    lane => lane,
-                },
+                }
                 Some(LaneUse::MbcntMask { .. } | LaneUse::ExecMbcnt { .. }) => {
                     self.lane_index(i.instr.wave32)?
                 }

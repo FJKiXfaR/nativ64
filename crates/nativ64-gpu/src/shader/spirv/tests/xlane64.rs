@@ -118,7 +118,6 @@ fn permlanex16_wave64_exchanges_the_16_lane_rows_of_both_halves() {
 }
 
 #[test]
-#[ignore = "v443: cross-lane read unsupported on 32-lane host subgroups (chunk 7)"]
 fn readlane_wave64_reads_lanes_of_both_host_subgroups() {
     let lines = [
         "[w64] s_or_saveexec_b64 s[4:5], -1",
