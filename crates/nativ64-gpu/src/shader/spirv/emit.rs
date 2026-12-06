@@ -1625,6 +1625,44 @@ impl Tr<'_> {
                     self.guarded(pred, |t| t.write(reg, val, Opd::V(r)))?;
                     continue;
                 }
+                Some(LaneUse::MaskWordOp { half }) => {
+                    // the half's words, combined by a 32-bit scalar operation; in the last
+                    // resort the subgroup a console half runs in makes the word with its own
+                    // ballot, so nothing is exchanged
+                    let mut xs = Vec::new();
+                    for operand in &i.srcs {
+                        let masked =
+                            matches!(operand.first(), Some(&Src::Val(v)) if self.s.masks.is_mask(v));
+                        xs.push(if !masked {
+                            let x = self.read(operand[0])?;
+                            self.bits_of(x)
+                        } else if self.s.local {
+                            let x = self.read(operand[0])?;
+                            let bit = self.mask_bit(&[x]);
+                            let bit = self.without_helpers(bit, operand);
+                            self.g.ballot(bit)
+                        } else {
+                            let j = xs.len();
+                            self.mask_words_at(i, j, Some(half))?[half as usize]
+                        });
+                    }
+                    let ones = self.g.k(u32::MAX);
+                    let r = match (i.instr.name(), &xs[..]) {
+                        ("s_not_b32", &[a]) => self.g.ibin(IBin::Xor, a, ones),
+                        ("s_and_b32", &[a, b]) => self.g.ibin(IBin::And, a, b),
+                        ("s_or_b32", &[a, b]) => self.g.ibin(IBin::Or, a, b),
+                        ("s_xor_b32", &[a, b]) => self.g.ibin(IBin::Xor, a, b),
+                        ("s_andn2_b32", &[a, b]) => {
+                            let not = self.g.ibin(IBin::Xor, b, ones);
+                            self.g.ibin(IBin::And, a, not)
+                        }
+                        _ => return bad("a scalar mask word operation of an unknown shape"),
+                    };
+                    let (reg, val) = i.dsts[0];
+                    let pred = self.exec_pred(b, k, i)?;
+                    self.guarded(pred, |t| t.write(reg, val, Opd::V(r)))?;
+                    continue;
+                }
                 Some(LaneUse::FirstLane) => {
                     let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
                     else {

@@ -19,6 +19,10 @@ pub enum LaneUse {
     MaskDword,
     /// Reassemble a nonuniform mask dword before a VGPR move.
     MaskWord { half: u8 },
+    /// A 32-bit scalar operation on the words of one half of a wave64 mask pair: the console's
+    /// compiler splits the pair into `_b32` operations (`s_not_b32`, `s_and_b32`, ...), whose
+    /// results are words again, used as data.
+    MaskWordOp { half: u8 },
     /// A DPP16 right shift within each row of 16, under whole-wave EXEC: the lanes its row
     /// and bank masks do not enable keep the destination's previous value.
     RowShift {
@@ -298,6 +302,28 @@ fn mask_half_with_scc(
                     let valid = half == want;
                     *grounded |= valid;
                     return valid;
+                }
+                // A 32-bit scalar operation on one word of a wave64 mask pair (the compiler
+                // splits the pair into two `_b32` operations): the word stays in its half.
+                if !f.wave32
+                    && i.dsts.iter().filter(|(r, _)| *r != Reg::Scc).count() == 1
+                    && is_word_op(i.instr.name())
+                {
+                    let mask: Vec<Val> = i
+                        .srcs
+                        .iter()
+                        .flatten()
+                        .filter_map(|s| match s {
+                            Src::Val(x) if m.is_mask(*x) => Some(*x),
+                            _ => None,
+                        })
+                        .collect();
+                    // a mask uniform over the lanes holds the same word for both halves
+                    return !mask.is_empty()
+                        && mask.iter().all(|x| {
+                            m.uniform.get(x) == Some(&None)
+                                || proves(f, m, *x, want, seen, grounded, scalar_scc)
+                        });
                 }
                 let Some(op) = super::mask_op_of(i) else {
                     return false;
@@ -784,6 +810,14 @@ fn quad_sel(i: &crate::shader::gfx10::Instr) -> Option<[u8; 4]> {
             (q(0) == q(1) && q(0).iter().all(|&s| s < 4)).then(|| q(0))
         }
     }
+}
+
+/// The 32-bit scalar operations the console's compiler splits a wave64 mask pair into.
+fn is_word_op(name: &str) -> bool {
+    matches!(
+        name,
+        "s_not_b32" | "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32"
+    )
 }
 
 /// The lane use of a DPP form the exact derivation declined, read from the instruction's own
@@ -2335,6 +2369,7 @@ fn lane_use(
     first_set: &HashSet<Val>,
     in_section: &HashSet<usize>,
     readers: &Readers,
+    local: bool,
 ) -> Option<LaneUse> {
     let i = &inst.instr;
     let n = i.name();
@@ -2451,6 +2486,33 @@ fn lane_use(
             }
         }
         return half.map(|half| LaneUse::MaskWord { half });
+    }
+    if is_word_op(n) && !f.wave32 && inst.dsts.iter().filter(|(r, _)| *r != Reg::Scc).count() == 1 {
+        // a 32-bit scalar operation on the words of a mask pair: the console's compiler
+        // splits the pair into halves. Exact when both operands prove one half; in the last
+        // resort the word is the subgroup's own ballot, so neither the half nor its
+        // agreement matters.
+        let mut half = None;
+        for s in inst.srcs.iter().flatten() {
+            let Src::Val(v) = s else { continue };
+            if !m.masks.contains(v) || m.uniform.get(v) == Some(&None) {
+                continue;
+            }
+            match mask_half(f, m, *v, &mut HashSet::default()) {
+                Some(h) if half.is_none() => half = Some(h),
+                Some(h) if !local && half != Some(h) => return None,
+                Some(_) => {}
+                None => {
+                    if !local {
+                        return None;
+                    }
+                }
+            }
+        }
+        if half.is_none() && !local {
+            return None;
+        }
+        return Some(LaneUse::MaskWordOp { half: half.unwrap_or(0) });
     }
     if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {
         if let Some(Src::Val(v)) = src(0) {
@@ -2962,6 +3024,7 @@ pub(super) fn lane_uses(
     m: &Masks,
     slots: &HashSet<u16>,
     in_section: &HashSet<usize>,
+    local: bool,
 ) -> HashMap<usize, LaneUse> {
     let eq = eq_compares(f);
     let readers = Readers::new(f);
@@ -2985,7 +3048,9 @@ pub(super) fn lane_uses(
     let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for (index, inst) in blk.insts.iter().enumerate() {
-            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set, in_section, &readers) {
+            if let Some(mut u) =
+                lane_use(f, m, slots, inst, &eq, &first_set, in_section, &readers, local)
+            {
                 // a read of a value the lanes of its loop agree on is a copy there
                 if matches!(u, LaneUse::FirstLane)
                     && inst.instr.name().starts_with("v_readfirstlane")

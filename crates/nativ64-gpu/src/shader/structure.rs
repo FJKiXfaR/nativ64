@@ -481,7 +481,7 @@ fn type_masks_with_policy(f: &Func, seeds: &HashSet<Val>, local: bool) -> Masks 
     // cooperation is modelled as that section, so the lane rules do not apply to them
     // individually. An unrecognized span's instructions are still translated one by one.
     let in_section: HashSet<usize> = sections.keys().copied().collect();
-    m.lanes = uniform::lane_uses(f, &m, &m.slots, &in_section);
+    m.lanes = uniform::lane_uses(f, &m, &m.slots, &in_section, local);
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
     m.lanes.extend(sections);
@@ -506,7 +506,7 @@ fn type_masks_with_policy(f: &Func, seeds: &HashSet<Val>, local: bool) -> Masks 
                     name: format!("{} (incoherent wave64 mask pair)", inst.instr.name()),
                     exact: false,
                 });
-            } else if let Some(name) = cross_lane_use(&m, inst) {
+            } else if let Some(name) = cross_lane_use_in(Some(f), &m, inst) {
                 if std::env::var_os("NATIV64_DEBUG_MASK").is_some() {
                     let srcs: Vec<String> = inst
                         .srcs
@@ -710,6 +710,31 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
 
 /// The name under which `inst` crosses lanes, when it does.
 pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
+    cross_lane_use_in(None, m, inst)
+}
+
+/// Whether `v` is a mask that its own definition materializes as the 32-bit word (a `MaskWord`
+/// or a scalar word operation), so that a consumer reads it as data of the register, not as a
+/// lane mask that would have to be reconstructed.
+fn materialized_word(f: Option<&Func>, m: &Masks, v: Val) -> bool {
+    let Some(f) = f else {
+        return false;
+    };
+    let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+        return false;
+    };
+    let at = f.blocks[block].insts[index].instr.at;
+    matches!(
+        m.lanes.get(&at),
+        Some(
+            uniform::LaneUse::MaskWord { .. }
+                | uniform::LaneUse::MaskWordOp { .. }
+                | uniform::LaneUse::ExecMaskWord { .. }
+        )
+    )
+}
+
+fn cross_lane_use_in(f: Option<&Func>, m: &Masks, inst: &Inst) -> Option<String> {
     let i = &inst.instr;
     if m.lanes.contains_key(&i.at) {
         return None;
@@ -720,7 +745,9 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
     if cross_lane_by_nature(i) {
         return Some(i.name().to_string());
     }
-    let reads_mask = inst.srcs.iter().flatten().any(|s| m.is_mask_src(s));
+    let reads_mask = inst.srcs.iter().flatten().any(|s| {
+        m.is_mask_src(s) && !matches!(s, Src::Val(v) if materialized_word(f, m, *v))
+    });
     if !reads_mask {
         return None;
     }
