@@ -158,3 +158,33 @@ fast peer rendezvous stays for the sites that are already uniform.
 Status: not implemented. The four programs (`29`, `50566`, `50672`, `51871`) stay refused until
 it is, and the gate experiment that opened them is recorded in `docs/shaders.md` with the four
 tests that refused it.
+
+## What the ancestor in this tree already does (`../scarlett`)
+
+`scarlett/crates/victory-shader` is the same translator on D3D12 and has run these programs, and
+it names the three pieces the port needs:
+
+  `all_lane_blocks(st) -> Option<Vec<bool>>` (`emit/lower.rs:564`) is the analysis: per IR block,
+  whether every lane of the wave that started the program runs it, as the complement of the
+  regions of the per-lane branches (blocks reachable from a branch that do not post-dominate
+  it). None with an indirect exit. nativ64 already carries the equivalent as
+  `dependence::workgroup_uniform(f, s) -> (values, blocks)`.
+  `exchange` (`lower.rs:366`) is gated on those blocks: a cross half exchange only exists where
+  every lane runs, which is exactly the refusal the four programs meet today.
+  `fence_only` (`lower.rs:328`, built at 1785-1810) is what makes a barrier under a per-lane
+  branch survivable: it is emitted as a fence only, the barrier without the wait for the group,
+  because a lane that never arrives would leave the rest waiting. `group_sync()`
+  (`emit/mod.rs:262`, `VICTORY_GROUP_SYNC`) chooses whether the wait is emitted at all; 1 means
+  only where every lane arrives.
+  `local` / `local_ok` / `local_any` (`lower.rs:368-374`) is the fallback where nothing can be
+  exchanged: each host half acts as a wave of its own.
+
+So the shape of the port is: barrier under a block `workgroup_uniform` says every lane reaches
+-> real `ControlBarrier`; otherwise the fence only. LDS keeps one array for the workgroup. The
+exchange stays gated on the same blocks, which keeps today's refusals for the uneven sites.
+
+Two experiments in this session went as far as that wiring and were withdrawn, both recorded in
+`docs/shaders.md`: opening the gate without the proof let four tests through that have to be
+refused, and gating the proof on every ordered program refused a converged lane count beside an
+LDS write that the single wave path accepts. The remaining work is to give the barrier and LDS
+programs the by-block treatment above instead of a whole-program gate.
