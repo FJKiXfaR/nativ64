@@ -6,8 +6,10 @@
 
 pub mod api;
 pub mod decode;
+pub mod events;
 pub mod hook;
 pub mod host;
+pub mod symbols;
 
 use std::sync::Mutex;
 
