@@ -40,10 +40,7 @@ const HALF_EMPTY_READ: &[&str] = &[
 
 // A lane index >= 32 in wave32: the console masks it with 31, so lane 40
 // reads lane 8 of the own 32-lane wave.
-const HALF_LANE40: &[&str] = &[
-    "v_readlane_b32 s8, v0, 40",
-    "v_mov_b32 v2, s8",
-];
+const HALF_LANE40: &[&str] = &["v_readlane_b32 s8, v0, 40", "v_mov_b32 v2, s8"];
 
 fn half_program(lines: &[&str], host: u32) -> (Func, Structured) {
     let (f, mut s) = wave_ok(lines);
