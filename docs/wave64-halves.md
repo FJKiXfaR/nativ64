@@ -239,3 +239,22 @@ barrier under a per-lane branch, `34` at a user-data load range, `51026` above t
 module size, `51120`/`51122` at a table address with a high dword. Reaching the structurer's
 class the same way - masks held per half, so that nothing has to be reconstructed - is the next
 step, and it is the larger one.
+
+### The structurer's class, reached the same way
+
+`structure::structure_local` runs the same structuring with one difference: a cross-lane use
+whose complaint is exactness - `mask reconstruction under per-lane control flow is not proved`,
+`masks of different console halves in one bitwise operation`, `source lanes under per-lane
+control flow are not proved` (a `ds_swizzle`) - is not recorded as a refusal, because a host
+half holding its own word is a different answer instead of no answer. The two that say the
+shape is not modelled at all (`mask dword provenance is not proved`, a dynamic
+`v_writelane_b32`, GDS, modifiers) still refuse, and so does everything `cross_lane_use`
+reports for reasons other than a mask.
+
+`translate_stage` now tries the exact pair (structuring and the exact wave forms) first and only
+then rebuilds the program with `structure_local` plus `prepare_stage_wave_local`. Measured on
+the device: `43` builds (its module, 62285 words, passes `spirv-val`). `50819` gets one layer
+further and stops at `mask dword provenance is not proved`, which is the next class.
+
+The sample of 19 programs went from 0 built to 1 with this change; across the session the
+device builds 32, 33, 36, 29, 50672 and 43 where it built none of them before.
