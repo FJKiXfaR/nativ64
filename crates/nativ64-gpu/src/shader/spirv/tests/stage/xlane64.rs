@@ -65,8 +65,8 @@ fn wave64_store_after_cmpx_and_exec_restore_lands_in_both_halves() {
     let (out, _) = g
         .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 256)
         .unwrap();
-    for lane in 0..64 {
-        assert_eq!(out[lane], lane as u32, "lane {lane}'s id store");
+    for (lane, v) in out.iter().enumerate().take(64) {
+        assert_eq!(*v, lane as u32, "lane {lane}'s id store");
     }
 }
 
@@ -100,7 +100,7 @@ fn wave64_cmpx_gated_atomic_leaves_the_upper_half_after_exec_restore() {
     let (out, _) = g
         .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 128)
         .unwrap();
-    for lane in 0..64 {
-        assert_eq!(out[lane], 32, "lane {lane}'s readback of the counter");
+    for (lane, v) in out.iter().enumerate().take(64) {
+        assert_eq!(*v, 32, "lane {lane}'s readback of the counter");
     }
 }
