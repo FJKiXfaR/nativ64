@@ -3479,7 +3479,28 @@ helper policy. Even an operand uniform within the current EXEC cannot always
 be copied to every invocation: scalar consumers outside that domain may need
 the actual first-lane result. Unknown helper policies remain refusals.
 Synthetic wave64 pixel entry points validate on host subgroups of 32 and 64,
-wave32 ones on subgroups of 32 (a wave32 first-lane read stays refused on 64);
+wave32 ones on subgroups of 32, 64 and 128;
 tests distinguish helper inclusion, Exact filtering and rejected mixed or
 unbounded masks. Analysis adds no persistent state or GPU allocation. No GPU
 execution of corpus programs is claimed.
+
+## Wave32 graphics inside wider host subgroups
+
+A host-composed vertex or pixel wave32 occupies one 32-lane part of a host
+subgroup of 64 or 128 lanes. `Structured::vote_width = 32` selects the ballot
+word at `SubgroupLocalInvocationId >> 5` for branches on EXEC, mask comparisons,
+counts, mask words and first-set-bit indices. An empty word has no first bit
+(`s_ff1` returns `0xffffffff`), even when another part has active lanes.
+`v_readlane` rebases its relative index to the caller's own part.
+`v_readfirstlane` elects within the same part under its existing EXEC and pixel
+helper policy. If EXEC is empty it uses a participating lane in that part as
+the bounded fallback, including when host lane zero is absent.
+
+This path retains the host-composed partial-wave model. It does not establish a
+mapping between compute/mesh local indices and subgroup lanes. Console-indexed
+operations, ranks and nonuniform reductions keep their existing launch and
+convergence checks. No workgroup array, persistent storage or GPU allocation is
+added. Synthetic LLVM fixtures validate graphics entry points and probe modules;
+the opt-in `wave32_half` device test explicitly requests subgroup32 and subgroup64
+where supported and compares independent halves with empty, sparse, full and
+opposite masks.
