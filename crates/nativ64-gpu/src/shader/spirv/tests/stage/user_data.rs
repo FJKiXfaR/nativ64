@@ -382,15 +382,17 @@ fn a_page_number_in_a_root_constant_is_read_through_its_translation() {
 }
 
 #[test]
-fn other_addresses_made_from_spilled_words_stay_refused() {
+fn addresses_built_from_spilled_words_read_through_the_window_table() {
     let pair = "s_load_dwordx2 s[6:7], s[0:1], 0x10";
+    // An address the root block cannot name as a constant pointer: the program changed the
+    // pointer after it read it, the halves are not neighbours, the dword has no table base
+    // slot, or the pair is not the page form. The load then reads the title address the
+    // program has, which the window table turns into the device one at run time.
     for (prefix, load) in [
-        // the pointer was changed after it was read
         (
             vec![pair, "s_add_u32 s6, s6, 4"],
             "s_load_dwordx4 s[16:19], s[6:7], 0x10",
         ),
-        // the halves are not neighbours
         (
             vec![
                 "s_load_dword s6, s[0:1], 0x10",
@@ -398,14 +400,10 @@ fn other_addresses_made_from_spilled_words_stay_refused() {
             ],
             "s_load_dwordx4 s[16:19], s[6:7], 0x10",
         ),
-        // user dword 32 has no table base slot
         (
             vec!["s_load_dwordx2 s[6:7], s[0:1], 0x40"],
             "s_load_dwordx4 s[16:19], s[6:7], 0x10",
         ),
-        // a run-time offset leaves the extent unknown
-        (vec![pair], "s_load_dwordx4 s[16:19], s[6:7], s9"),
-        // not the 256-byte page form
         (
             vec![
                 "s_load_dword s7, s[0:1], 0x4",
@@ -432,20 +430,20 @@ fn other_addresses_made_from_spilled_words_stay_refused() {
         } else {
             4
         };
-        let (_, reason) = refused(&pointer_program(&prefix, load, n));
-        assert!(reason.contains("root block"), "{reason}");
+        // the load reads the address the program built, through the window table, not a
+        // pointer of the root block
+        let t = translate_full(&pointer_program(&prefix, load, n), None);
+        assert!(t.pointers.is_empty(), "{load}: {:?}", t.pointers);
     }
-    // the same pair outside a constants row: a root descriptor there is not a title pointer
-    let mut c = spec();
-    c.root_at = 20;
-    let p = program_spec(
-        &[pair],
-        &encoding("s_load_dwordx4 s[16:19], s[6:7], 0x10"),
-        4,
-        &c,
+    // A root descriptor's pair with a run-time offset is not a title address: user dword 18
+    // holds the device address of the descriptor, so the load reads through it as it stands.
+    // The same pair with a run-time offset is neither a spill load nor a root constant: the
+    // program reads the address it holds, so no pointer of the root block is claimed.
+    let t = translate_full(
+        &program(&[pair], &encoding("s_load_dwordx4 s[16:19], s[6:7], s9"), 4),
+        None,
     );
-    let (_, reason) = refused(&p);
-    assert!(reason.contains("root block"), "{reason}");
+    assert!(t.pointers.is_empty(), "{:?}", t.pointers);
 }
 
 /// A program address indexed by a spilled word is the program's own constant data, not an

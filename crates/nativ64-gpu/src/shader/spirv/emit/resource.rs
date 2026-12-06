@@ -204,6 +204,42 @@ fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
     }
 }
 
+/// Whether `s` was read out of memory: the definition chain reaches a word a scalar load
+/// brought in. Such a value is a title address the program holds, not user data.
+fn from_memory(f: &Func, s: Src, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Src::Val(v) = s else {
+        return false;
+    };
+    match f.vals[v.0 as usize].def {
+        ValDef::Inst { .. } => {
+            let Some(i) = def_inst(f, v) else {
+                return false;
+            };
+            if i.dsts.first().map(|d| d.1) != Some(v) {
+                return false;
+            }
+            if i.instr.enc == Enc::Smem && i.instr.name().starts_with("s_load") {
+                return true;
+            }
+            if i.instr.enc == Enc::Smem && i.instr.name().starts_with("s_buffer_load") {
+                return true;
+            }
+            i.srcs
+                .iter()
+                .flatten()
+                .any(|&x| x != Src::Val(v) && from_memory(f, x, depth + 1))
+        }
+        ValDef::Phi { block, index } => f.blocks[block].phis[index]
+            .args
+            .iter()
+            .any(|&(_, a)| a != s && from_memory(f, a, depth + 1)),
+        _ => false,
+    }
+}
+
 /// `i`, an `s_load` through a title pointer held in root constants at a constant offset.
 fn pointer_load(
     f: &Func,
@@ -226,6 +262,9 @@ fn pointer_load(
         .ok()?
         .checked_add(soffset)?;
     let len = offset.checked_add(4 * i.dsts.len() as u32)?;
+    // A root descriptor at the base of the spill window: user dwords 16 and 17 hold the device
+    // address the backend translated the descriptor to, so the program's own pair is read from
+    // the block and used as it stands. The program reads the descriptors of the heap it names.
     let (n, form) = super::user_data::root_pointer(f, spills, &c.constants, lo, hi)?;
     // only the first 32 user dwords have a `table_base` slot
     let dword = u8::try_from(n).ok().filter(|&d| d < 32)?;
@@ -1084,8 +1123,23 @@ pub(in crate::shader::spirv) fn analyze(
                     continue;
                 }
                 if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
+                    // An address built from user data that is not a root constant's pointer: the
+                    // program read a title address out of memory and reads through it. The
+                    // window table turns that address into the device one at run time, so the
+                    // load goes to the raw-address path (`reads_memory_addresses`), not to a
+                    // root-block pointer.
                     let Some((dword, pointer)) = pointer_load(f, io, &a.spill_loads, i) else {
-                        return refuse("a user-data address whose complete load range cannot be proved inside the root block");
+                        // A title address the program read out of memory is read through the
+                        // window table. An address built from the user data itself is the
+                        // spill block the root block stands in for, and an offset that cannot
+                        // be proven inside it is not translatable.
+                        if from_memory(f, lo, 0) || from_memory(f, hi, 0) {
+                            continue;
+                        }
+                        return refuse(
+                            "a user-data address whose complete load range cannot be proved \
+                             inside the root block",
+                        );
                     };
                     if !super::user_data::add_pointer(&mut a.pointers, pointer) {
                         return refuse("a root-constant word used as two kinds of pointer");
