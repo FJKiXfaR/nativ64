@@ -2056,8 +2056,20 @@ impl Tr<'_> {
                     if self.code_values.has(old) {
                         return bad("a lane write into a register holding a code address");
                     }
-                    let (x, old) = (self.read(i.srcs[0][0])?, self.read(old)?);
-                    let (x, old) = (self.bits_of(x), self.bits_of(old));
+                    // a mask value is written as its word, not as its bit
+                    let masked = matches!(i.srcs[0].first(), Some(&Src::Val(v)) if self.s.masks.is_mask(v));
+                    let x = if masked {
+                        let words = if self.s.local {
+                            self.mask_words_at(i, 0, Some(0))?
+                        } else {
+                            self.mask_words_at(i, 0, None)?
+                        };
+                        Opd::V(words[0])
+                    } else {
+                        self.read(i.srcs[0][0])?
+                    };
+                    let (x, old) = (self.bits_of(x), self.read(old)?);
+                    let old = self.bits_of(old);
                     let (tb, want) = (self.g.t_bool(), self.g.k(u32::from(lane)));
                     let is = self.g.op(Op::IEqual, tb, &[me, want]);
                     let r = self.g.select(is, x, old);

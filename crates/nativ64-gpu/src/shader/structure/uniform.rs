@@ -2636,7 +2636,9 @@ fn lane_use(
             Some(_)
                 if i.sdwa.is_none()
                     && i.mods == Default::default()
-                    && !matches!(src(0), Some(s) if m.is_mask_src(&s)) =>
+                    // a mask written into a lane slot is the mask's word; in the last resort
+                    // the subgroup's own ballot is that word
+                    && (local || !matches!(src(0), Some(s) if m.is_mask_src(&s))) =>
             {
                 return lane_of(src(1)).map(|lane| LaneUse::WriteLane { lane });
             }
