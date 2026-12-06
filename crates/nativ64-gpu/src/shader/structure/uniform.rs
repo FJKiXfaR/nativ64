@@ -305,8 +305,7 @@ fn mask_half_with_scc(
                 }
                 // A 32-bit scalar operation on one word of a wave64 mask pair (the compiler
                 // splits the pair into two `_b32` operations): the word stays in its half.
-                if !f.wave32
-                    && i.dsts.iter().filter(|(r, _)| *r != Reg::Scc).count() == 1
+                if i.dsts.iter().filter(|(r, _)| *r != Reg::Scc).count() == 1
                     && is_word_op(i.instr.name())
                 {
                     let mask: Vec<Val> = i
@@ -810,6 +809,54 @@ fn quad_sel(i: &crate::shader::gfx10::Instr) -> Option<[u8; 4]> {
             (q(0) == q(1) && q(0).iter().all(|&s| s < 4)).then(|| q(0))
         }
     }
+}
+
+/// Whether `v` comes from EXEC through plain moves: EXEC and the masks the control flow builds
+/// out of it are the structurer's own, and stay a mask pair.
+fn exec_rooted(f: &Func, v: Val) -> bool {
+    let mut v = v;
+    for _ in 0..f.vals.len() {
+        match f.vals[v.0 as usize].def {
+            ValDef::Arg => return matches!(f.vals[v.0 as usize].reg, Reg::ExecLo | Reg::ExecHi),
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                if !matches!(i.instr.name(), "s_mov_b32" | "s_mov_b64") {
+                    return false;
+                }
+                match i.srcs.first().and_then(|d| d.first()) {
+                    Some(Src::Val(next)) => v = *next,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `v` is read as data of a register everywhere it is read: not as the lane predicate
+/// of a masked instruction, not as control flow, not as an interpolation weight. A value read
+/// as a word is only worth materializing when nothing goes on to read its bit.
+fn words_only(f: &Func, m: &Masks, readers: &Readers, v: Val) -> bool {
+    let list = &readers.0[v.0 as usize];
+    !list.is_empty()
+        && list.iter().all(|r| match r {
+            Reader::Inst(b, k) => {
+                let inst = &f.blocks[*b].insts[*k];
+                let name = inst.instr.name();
+                if name.starts_with("v_interp") || name.starts_with("exp") {
+                    return false;
+                }
+                if name.starts_with("s_") {
+                    return false;
+                }
+                // the last source of a masked instruction is the lane predicate
+                let predicate = super::takes_lane_mask(name)
+                    && inst.srcs.last().is_some_and(|ops| ops.contains(&Src::Val(v)));
+                !predicate
+            }
+            _ => false,
+        })
 }
 
 /// The 32-bit scalar operations the console's compiler splits a wave64 mask pair into.
@@ -2512,6 +2559,48 @@ fn lane_use(
         if half.is_none() && !local {
             return None;
         }
+        return Some(LaneUse::MaskWordOp { half: half.unwrap_or(0) });
+    }
+    if is_word_op(n)
+        && inst.dsts.iter().filter(|(r, _)| *r != Reg::Scc).count() == 1
+        && !inst.dsts.iter().any(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+    {
+        // a 32-bit scalar operation on the words of a mask pair: the console's compiler
+        // splits the pair into halves. Exact when both operands prove one half; in the last
+        // resort the word is the subgroup's own ballot, so neither the half nor its
+        // agreement matters. The result is a register word from here on, so it is only
+        // materialized when nothing reads its bit.
+        let mut half = None;
+        let mut saw_mask = false;
+        for s in inst.srcs.iter().flatten() {
+            let Src::Val(v) = s else { continue };
+            if !m.masks.contains(v) || m.uniform.get(v) == Some(&None) {
+                continue;
+            }
+            // a mask the control flow builds out of EXEC is the structurer's, not data
+            if exec_rooted(f, *v) {
+                return None;
+            }
+            saw_mask = true;
+            match mask_half(f, m, *v, &mut HashSet::default()) {
+                Some(h) if half.is_none() => half = Some(h),
+                Some(h) if !local && half != Some(h) => return None,
+                Some(_) => {}
+                None => {
+                    if !local && !f.wave32 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let _ = saw_mask;
+        let Some(&(_, dst)) = inst.dsts.iter().find(|(r, _)| *r != Reg::Scc) else {
+            return None;
+        };
+        if !m.masks.contains(&dst) || !words_only(f, m, readers, dst) {
+            return None;
+        }
+        // wave32 has a single word, so there is no half to tell apart
         return Some(LaneUse::MaskWordOp { half: half.unwrap_or(0) });
     }
     if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {

@@ -23,19 +23,22 @@ word is the subgroup's own ballot, which is the console half's word because a su
 console half. `21` builds on the device with it and the tests' lock-step interpreter agrees
 lane by lane.
 
-## What an experiment showed
+The result of such an operation is a register word from there on, so it is only materialized
+when nothing goes on to read its bit (`words_only`). Three kinds of reader keep the value a mask
+pair instead:
 
-Extending the same typing to every mask that a word operation defines, in wave32 as well as
-wave64, translated four more programs on the device (`51046`, `50819`, `50821`, `51609`) and
-broke three tests that encode invariants, which is why that extension is not in the tree:
+- the lane predicate of a masked instruction (`v_cndmask`, `v_addc`, `v_subb`, `v_subbrev`,
+  `v_div_fmas` and the `_co_ci_` forms) - a value read both as a predicate and as a word cannot
+  be one or the other, and the tests' case (`s_and_b32 s3, s2, 0xffff` read by a `v_cndmask_b32`
+  and a `v_mov_b32`) is refused;
+- the interpolation and export instructions (`v_interp_p1_f32`, `v_interp_p2_f32`, `exp`) -
+  the pixel paths that feed them barycentric weights are checked lane by lane by their tests;
+- anything scalar, and a value rooted in EXEC through plain moves - that is the structurer's
+  own control flow (`s_andn2_b32 exec_lo, s10, exec_lo`), which the barrier analysis reads as a
+  pair.
 
-- a value read both as a lane mask and as a word cannot be one or the other: the tests' case is
-  `s_and_b32 s3, s2, 0xffff` read by a `v_cndmask_b32` (a lane predicate) and by a
-  `v_mov_b32` (a word), and the correct answer is to refuse;
-- the pixel paths that feed `v_interp_p1_f32` / `v_interp_p2_f32` / `exp` with barycentric
-  weights keep the mask representation, and their tests check those weights lane by lane;
-- a mask the structurer builds out of EXEC (including `s_andn2_b32 exec_lo, s10, exec_lo`) is
-  control flow, not data: typing it as a word broke the barrier analysis.
+With those, `50819`, `50821`, `51609` and `51046` build on the device too: their `v_and_b32`
+and `v_add_nc_u32` read a word nothing reads as a bit.
 
 ## What the remaining programs need
 
@@ -49,7 +52,9 @@ A value's representation has to be decided per value from its readers, not from 
 3. keep EXEC and everything the structurer derives from it out of this entirely: those stay a
    mask pair.
 
-The six refusals left in this family (`51046`, `50819`, `50821`, `51609`, `51129`, `50565`) are
-consumers that read a mask as data without the definition having been materialized as a word.
-The rule above is what closes them; the experiment above is what says the naive version of it is
-wrong.
+Two refusals are left in this family: `51129` (`v_cndmask_b32` at `+0x2d4`) and `50565`
+(`image_sample_l` at `+0x4d0`). Both read a mask whose definition is not a word operation - a
+`v_cndmask_b32` reads a lane predicate, so the value is a mask there and the word it also needs
+has to be materialized at that use, and an `image_sample_l` reads its operand as data without a
+word definition behind it. Both are the second half of the rule above: materialize at the use
+site where a consumer needs the word and the value stays a mask elsewhere.
