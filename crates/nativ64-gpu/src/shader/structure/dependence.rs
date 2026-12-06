@@ -93,6 +93,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         // lanes of one subgroup on every host); `Copy` was proved uniform
         LaneUse::MaskDword
         | LaneUse::MaskWordOp { .. }
+        | LaneUse::MaskDataOperands { .. }
         | LaneUse::RowShift { .. }
         | LaneUse::RowOp { .. }
         | LaneUse::PermLane16 { .. }

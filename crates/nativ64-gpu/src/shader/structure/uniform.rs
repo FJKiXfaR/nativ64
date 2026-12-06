@@ -19,6 +19,9 @@ pub enum LaneUse {
     MaskDword,
     /// Reassemble a nonuniform mask dword before a VGPR move.
     MaskWord { half: u8 },
+    /// A mask the instruction reads as data (not as a lane predicate): the word is collected
+    /// from the invocations at the read.
+    MaskDataOperands { half: u8 },
     /// A 32-bit scalar operation on the words of one half of a wave64 mask pair: the console's
     /// compiler splits the pair into `_b32` operations (`s_not_b32`, `s_and_b32`, ...), whose
     /// results are words again, used as data.
@@ -2749,6 +2752,53 @@ fn lane_use(
         } else {
             LaneUse::FirstLane
         });
+    }
+    // a vector instruction that reads a mask as data of the register: the word is collected at
+    // the read, where the bits of the invocations are still that lane's own
+    if super::is_vector(i) {
+        let pred = super::takes_lane_mask(n).then(|| inst.srcs.len().saturating_sub(1));
+        let mut half = None;
+        let mut saw = false;
+        for (j, ops) in inst.srcs.iter().enumerate() {
+            if Some(j) == pred {
+                continue;
+            }
+            for s in ops {
+                let Src::Val(v) = s else { continue };
+                if !m.masks.contains(v) {
+                    continue;
+                }
+                // a word already materialized by its own definition reads as it stands
+                if let ValDef::Inst { block, index } = f.vals[v.0 as usize].def {
+                    if matches!(
+                        m.lanes.get(&f.blocks[block].insts[index].instr.at),
+                        Some(
+                            LaneUse::MaskWord { .. }
+                                | LaneUse::MaskWordOp { .. }
+                                | LaneUse::ExecMaskWord { .. }
+                        )
+                    ) {
+                        continue;
+                    }
+                }
+                saw = true;
+                match mask_half(f, m, *v, &mut HashSet::default()) {
+                    Some(h) if half.is_none() => half = Some(h),
+                    Some(h) if !local && half != Some(h) => return None,
+                    Some(_) => {}
+                    None => {
+                        if !local && !f.wave32 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        if saw {
+            return Some(LaneUse::MaskDataOperands {
+                half: half.unwrap_or(0),
+            });
+        }
     }
     None
 }

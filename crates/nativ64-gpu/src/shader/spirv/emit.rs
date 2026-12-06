@@ -1713,6 +1713,31 @@ impl Tr<'_> {
                 }
                 srcs.push(v);
             }
+            if let Some(LaneUse::MaskDataOperands { half }) = lane_use {
+                // a mask read as data: the word is collected here, from the bits the
+                // invocations hold (the last source of a masked instruction is its lane
+                // predicate and keeps its bit)
+                let pred = crate::shader::structure::takes_lane_mask(i.instr.name())
+                    .then(|| i.srcs.len().saturating_sub(1));
+                for (j, ops) in i.srcs.iter().enumerate() {
+                    if Some(j) == pred {
+                        continue;
+                    }
+                    for (k, s) in ops.iter().enumerate() {
+                        let Src::Val(v) = s else { continue };
+                        if !self.s.masks.is_mask(*v) {
+                            continue;
+                        }
+                        // a subgroup is a console half, so its own ballot is that half's word
+                        let words = if self.s.local {
+                            self.mask_words_at(i, j, Some(0))?
+                        } else {
+                            self.mask_words_at(i, j, Some(half))?
+                        };
+                        srcs[j][k] = Opd::V(if self.s.local { words[0] } else { words[half as usize] });
+                    }
+                }
+            }
             if matches!(
                 lane_use,
                 Some(LaneUse::LaneIndex { .. } | LaneUse::MbcntMask { .. })
