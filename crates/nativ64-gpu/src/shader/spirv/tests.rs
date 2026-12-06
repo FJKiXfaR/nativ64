@@ -34,6 +34,14 @@ fn encoding(text: &str) -> Vec<u8> {
             }
         }
     }
+    // a backward `s_cbranch_scc0` further than the fixtures go (SOPP 0x84, a 16-bit offset)
+    if let Some(n) = text
+        .strip_prefix("[w64] s_cbranch_scc0 -")
+        .and_then(|n| n.parse::<u16>().ok())
+    {
+        let imm = 0u16.wrapping_sub(n).to_le_bytes();
+        return vec![imm[0], imm[1], 0x84, 0xbf];
+    }
     panic!("no fixture for `{text}`");
 }
 
@@ -5586,6 +5594,7 @@ pub(crate) mod stage {
     mod entered_barrier;
     mod grad_samples;
     mod lds_subword;
+    mod loop_exit;
     mod pixel_wave32;
     mod pixel_wqm;
     mod uniform_barrier;

@@ -2661,3 +2661,19 @@ c00100f4040000fa	s_load_dword s7, s[0:1], 0x4
 81800885	s_cselect_b32 s8, 1, 0
 6a02047e	v_mov_b32 v2, vcc_lo
 0702047e	v_mov_b32 v2, s7
+81038bbe	[w64] s_mov_b32 s11, 1
+44000cb0	[w64] s_movk_i32 s12, 0x44
+04810480	[w64] s_add_u32 s4, s4, 1
+0c840a81	[w64] s_add_i32 s10, s12, 4
+0b810c81	[w64] s_add_i32 s12, s11, 1
+0a840b81	[w64] s_add_i32 s11, s10, 4
+0c810c81	[w64] s_add_i32 s12, s12, 1
+0b840a81	[w64] s_add_i32 s10, s11, 4
+0c810a81	[w64] s_add_i32 s10, s12, 1
+0b840c81	[w64] s_add_i32 s12, s11, 4
+0a810b81	[w64] s_add_i32 s11, s10, 1
+0b9006bf	[w64] s_cmp_eq_u32 s11, 16
+0b850b81	[w64] s_add_i32 s11, s11, 5
+0b810b81	[w64] s_add_i32 s11, s11, 1
+0b810a81	[w64] s_add_i32 s10, s11, 1
+0b8b06bf	[w64] s_cmp_eq_u32 s11, 11
