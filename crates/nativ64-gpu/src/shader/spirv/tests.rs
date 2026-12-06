@@ -783,6 +783,18 @@ fn interp_wave(
                         )?;
                     }
                 }
+                Some(LaneUse::Dpp8 { sel }) => {
+                    // output lane i of each group of eight reads that group's lane sel[i]
+                    let xs: Vec<u32> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    for (n, st) in sts.iter_mut().enumerate() {
+                        let source = (n & !7) | sel[n & 7] as usize;
+                        let x = if source < xs.len() { xs[source] } else { 0 };
+                        lane_inst(f, s, at, st, Some(Swap::Source(x)))?;
+                    }
+                }
                 Some(u @ (LaneUse::MaskZero { eq } | LaneUse::MasksEqual { eq })) => {
                     // the two operands' bits per lane, and the group's answer
                     let bit = |st: &LaneSt, k: usize| {
@@ -13973,6 +13985,13 @@ fn dpp_quad_perm_swaps_the_source_then_runs_the_instruction() {
     let out = lock(&fun, &s, 8, 8, |l| vec![(Reg::V(0), 10 + l)]);
     let got: Vec<u32> = out.iter().map(|o| get(o, Reg::V(1))).collect();
     assert_eq!(got, [11, 10, 13, 12, 15, 14, 17, 16]);
+    // dpp8 across the two quads of its group of 8: lanes 0..3 read lane 4, lanes 4..7 read
+    // lane 0, and the next group of 8 repeats that on its own lanes
+    let (fun, s) = wave_ok(&["v_mov_b32_dpp v1, v0 dpp8:[4,4,4,4,0,0,0,0]"]);
+    module_of(&fun).unwrap();
+    let out = lock(&fun, &s, 16, 32, |l| vec![(Reg::V(0), 10 + l)]);
+    let got: Vec<u32> = out.iter().map(|o| get(o, Reg::V(1))).collect();
+    assert_eq!(got, [14, 14, 14, 14, 10, 10, 10, 10, 22, 22, 22, 22, 18, 18, 18, 18]);
 }
 
 #[test]

@@ -581,6 +581,28 @@ impl<'a> Tr<'a> {
 
     /// DPP16 row_shr reads lane r-N of each row; choose an active in-range shuffle
     /// index even at the boundary, then apply BOUND_CTRL to that destination.
+    /// A DPP8: output lane `i` of each group of eight reads that group's lane `sel[i]`. Eight
+    /// lanes lie inside one 32-lane half, so a subgroup that is a console half answers the
+    /// same as the console wave.
+    pub(super) fn dpp8(&mut self, x: u32, sel: &[u8; 8]) -> u32 {
+        let id = self.subgroup_id();
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let seven = self.g.k(7);
+        let within = self.g.op(Op::BitwiseAnd, tu, &[id, seven]);
+        let first = self.g.k(u32::from(sel[0]));
+        let mut pick = first;
+        for i in 1..8u32 {
+            let want = self.g.k(i);
+            let is = self.g.op(Op::IEqual, tb, &[within, want]);
+            let value = self.g.k(u32::from(sel[i as usize]));
+            pick = self.g.select(is, value, pick);
+        }
+        let eight = self.g.k(!7);
+        let group = self.g.op(Op::BitwiseAnd, tu, &[id, eight]);
+        let target = self.g.op(Op::BitwiseOr, tu, &[group, pick]);
+        self.g.shuffle(x, target)
+    }
+
     /// Whether this lane's row and bank are enabled by a DPP's masks: the rows are the
     /// four groups of 16 lanes and the banks the four groups of 4 within a row.
     fn dpp_enabled(&mut self, row_mask: u8, bank_mask: u8) -> (u32, bool) {

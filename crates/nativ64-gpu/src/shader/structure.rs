@@ -485,6 +485,19 @@ fn type_masks_with_policy(f: &Func, seeds: &HashSet<Val>, local: bool) -> Masks 
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
     m.lanes.extend(sections);
+    if local {
+        // The last resort takes a DPP form the exact derivation declined from the
+        // instruction's own control word: its groups lie inside a 32-lane half.
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if !m.lanes.contains_key(&inst.instr.at) {
+                    if let Some(u) = uniform::local_lane_use(&inst.instr) {
+                        m.lanes.insert(inst.instr.at, u);
+                    }
+                }
+            }
+        }
+    }
     for blk in &f.blocks {
         for inst in &blk.insts {
             if !f.wave32 && uniform::incoherent_mask_read(f, &m, inst) {

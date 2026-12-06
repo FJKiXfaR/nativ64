@@ -102,6 +102,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
         | LaneUse::Quad { .. }
+        | LaneUse::Dpp8 { .. }
         | LaneUse::Swizzle { .. }
         // Console-addressed words are checked by `console_exchanges` at every
         // host width, even when it equals the wave width.

@@ -1800,6 +1800,12 @@ impl Tr<'_> {
                     srcs[0][0] = Opd::V(shifted);
                     wave = Wave::Source;
                 }
+                Some(LaneUse::Dpp8 { sel }) => {
+                    let Some(x) = dword(&srcs, 0) else {
+                        return bad("a DPP8 of something that is not a dword");
+                    };
+                    wave = Wave::Result(Opd::V(self.dpp8(x, &sel)));
+                }
                 Some(LaneUse::PermLane16 { x16 }) => {
                     let (Some(x), Some(lo), Some(hi)) =
                         (dword(&srcs, 0), dword(&srcs, 1), dword(&srcs, 2))

@@ -36,6 +36,10 @@ pub enum LaneUse {
         row_mask: u8,
         bank_mask: u8,
     },
+    /// A DPP8: each group of eight lanes reads only inside itself, the selector of output lane
+    /// `i` of the group being `sel[i]`. Every group of eight lies inside one 32-lane half, so
+    /// the answer is the same on a subgroup that is a console half.
+    Dpp8 { sel: [u8; 8] },
     /// `v_permlane16_b32` / `v_permlanex16_b32` under a whole-wave EXEC: lane `l` of each
     /// 32-lane half reads the lane its selector names from its own row of 16 (`x16`: the other
     /// row). The host shuffle needs every invocation to reach it, which a whole EXEC gives.
@@ -779,6 +783,42 @@ fn quad_sel(i: &crate::shader::gfx10::Instr) -> Option<[u8; 4]> {
             let q = |h: usize| [0, 1, 2, 3].map(|k| d.sel[4 * h + k].wrapping_sub(4 * h as u8));
             (q(0) == q(1) && q(0).iter().all(|&s| s < 4)).then(|| q(0))
         }
+    }
+}
+
+/// The lane use of a DPP form the exact derivation declined, read from the instruction's own
+/// control word: every group it names lies inside a 32-lane half, so a subgroup that is a
+/// console half answers the same. `None` for a form whose control the emitter cannot take.
+pub(super) fn local_lane_use(i: &crate::shader::gfx10::Instr) -> Option<LaneUse> {
+    // v_permlane16 reads lane (l & ~15) + ((l + i16) & 15) of its own row; the other form
+    // reads the neighbouring row of the same 32-lane half. Both stay inside the half.
+    if let Some(x16) = match i.name() {
+        "v_permlane16_b32" => Some(false),
+        "v_permlanex16_b32" => Some(true),
+        _ => None,
+    } {
+        return Some(LaneUse::PermLane16 { x16 });
+    }
+    let d = i.dpp?;
+    match d.kind {
+        crate::shader::gfx10::DppKind::Dpp8 | crate::shader::gfx10::DppKind::Dpp8Fi => {
+            d.sel.iter().all(|&s| s < 8).then_some(LaneUse::Dpp8 { sel: d.sel })
+        }
+        crate::shader::gfx10::DppKind::Dpp16 => Some(match d.ctrl {
+            // a right shift picks an in-range lane of the row first (BOUND_CTRL outside it)
+            0x111..=0x11f => LaneUse::RowShift {
+                amount: (d.ctrl & 15) as u8,
+                zero: d.bound_ctrl,
+                row_mask: d.row_mask,
+                bank_mask: d.bank_mask,
+            },
+            _ => LaneUse::RowOp {
+                ctrl: d.ctrl,
+                zero: d.bound_ctrl,
+                row_mask: d.row_mask,
+                bank_mask: d.bank_mask,
+            },
+        }),
     }
 }
 
@@ -2300,6 +2340,18 @@ fn lane_use(
     let n = i.name();
     if let Some(sel) = quad_sel(i) {
         return Some(LaneUse::Quad { sel });
+    }
+    if let Some(d) = i.dpp {
+        // A DPP8 whose groups of eight are not four separate quads: any selector at all is a
+        // permutation inside the group of eight, which no console half splits.
+        if matches!(
+            d.kind,
+            crate::shader::gfx10::DppKind::Dpp8 | crate::shader::gfx10::DppKind::Dpp8Fi
+        ) && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
+            && d.sel.iter().all(|&s| s < 8)
+        {
+            return Some(LaneUse::Dpp8 { sel: d.sel });
+        }
     }
     if n == "ds_bpermute_b32" {
         return (!i.mem.gds && i.dpp.is_none()).then_some(LaneUse::Gather);
