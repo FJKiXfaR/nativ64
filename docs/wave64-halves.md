@@ -258,3 +258,24 @@ further and stops at `mask dword provenance is not proved`, which is the next cl
 
 The sample of 19 programs went from 0 built to 1 with this change; across the session the
 device builds 32, 33, 36, 29, 50672 and 43 where it built none of them before.
+
+### The swizzle, and a tail of the form itself
+
+`ds_swizzle_b32` takes its pattern from the instruction's own offset, so it needs no analysis of
+the lanes: in the half local form the subgroup that runs it is the console wave's 32-lane group
+and the pattern stays inside that group. The structurer had already let the use through,
+`structure_local` skipping `source lanes under per-lane control flow are not proved`, and the
+emitter then refused it by name (`unsupported: ds_swizzle_b32 (chunk 7)`) because `alu::exec`
+wants a `Ctx::wave` the caller only fills from a typed use. The emitter now emits the swizzle
+from the offset where the use is untyped - in that form only, so every exact path keeps its
+proofs.
+
+The same run found a hole in the form: a program with nothing for the refusal chain to report
+fell through `prepare_stage_wave_with` into the exact cooperative shapes, so `Structured::local`
+was never set and the emitter kept asking for proofs the structurer had already skipped. The
+local entry now always takes the halves form and marks itself, without extending the exchange
+set: nothing is exchanged in that form, which is also why per-lane control flow cannot leave a
+rendezvous waiting.
+
+Measured on the device, each of these builds: `32`, `33`, `36`, `29`, `50672`, `43`, `50567`,
+`50828`, `50831`.
