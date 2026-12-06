@@ -79,6 +79,9 @@ type R<T> = Result<T, SpirvError>;
 /// never comes near.
 pub(crate) const LOOP_LIMIT: u32 = 1 << 20;
 
+/// The `OpLoopMerge` loop control that asks the host's compiler not to unroll.
+const LOOP_CONTROL_DONT_UNROLL: u32 = 2;
+
 fn bad<T>(s: &str) -> R<T> {
     Err(SpirvError::Malformed(s.to_string()))
 }
@@ -2597,7 +2600,10 @@ impl Tr<'_> {
         let trips = looping.then(|| self.trips_var());
         self.g.branch(hdr);
         self.g.label(hdr);
-        self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
+        // A loop is never unrolled: a host's complete unroll of a huge loop can crash its
+        // compiler (SIGSEGV in libnvidia-gpucomp on RTX 2070).
+        let control = if looping { LOOP_CONTROL_DONT_UNROLL } else { 0 };
+        self.g.op0(Op::LoopMerge, &[merge, cont, control]);
         self.g.term(Op::Branch, &[body_l]);
         self.g.label(body_l);
         self.frames.push(Frame {
