@@ -120,7 +120,13 @@ frame, hashes the state after each tick, and disconnects a peer whose hash disag
 
 The transport abstraction is `trait Link { fn send(&mut self, peer, channel, &[u8]) -> Result;
 fn recv(&mut self) -> Option<Packet> }` with a loopback implementation for tests, so session
-logic is tested without sockets.
+logic is tested without sockets, and `EnetLink` behind the `enet` feature for real peers. ENet
+initializes once per process, so the crate keeps the one instance and every endpoint creates its
+host from it; a snapshot is sent unreliably and sequenced, everything else reliably. Building
+the feature needs bindgen to find a C header the toolchain keeps outside its default path:
+
+    BINDGEN_EXTRA_CLANG_ARGS="-I/usr/lib/gcc/x86_64-linux-gnu/15/include" \
+        cargo test -p nativ64-mod-net --features enet
 
 ## Protobuf
 

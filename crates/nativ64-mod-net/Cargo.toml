@@ -9,3 +9,10 @@ publish = false
 
 [dependencies]
 nativ64-mod-proto = { path = "../nativ64-mod-proto" }
+enet = { version = "0.3", optional = true }
+
+[features]
+default = []
+# The socket transport: ENet over UDP. Off by default so the session rules build and test
+# without a C toolchain and without opening a port.
+enet = ["dep:enet"]
