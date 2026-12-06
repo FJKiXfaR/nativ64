@@ -48,6 +48,10 @@ pub(in crate::shader::spirv) struct Analysis {
     loaded: HashSet<Val>,
     /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
+    /// The values that hold a descriptor word through a join that mixes it with an edge nobody
+    /// reads: an edge the console left as it found it. The join counts as a descriptor while
+    /// nothing reads its bits as a number.
+    loose_words: HashSet<Val>,
     /// The inputs of a phi that joins a table index with a number the code computed and that
     /// only a descriptor operand reads, `(predecessor block, phi value)`: they are stored as 0
     /// (the null view), so no lane indexes a descriptor array with a computed number.
@@ -911,6 +915,7 @@ fn numeric_demand(
     cooperative: bool,
     slot_flow: &HashMap<Val, Vec<Src>>,
     image_words: &HashMap<Val, u32>,
+    loose: &HashSet<Val>,
     constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
@@ -980,8 +985,11 @@ fn numeric_demand(
                     bit_inputs(i, result)
                 };
                 for (j, srcs) in i.srcs.iter().enumerate() {
+                    // a descriptor operand reached through a join that is only ever consumed as
+                    // a descriptor reads none of its bits as a number
                     let symbolic = descriptor_operand(i, j, i.srcs.len())
-                        && matches!(srcs.first(), Some(Src::Val(v)) if loaded.contains(v));
+                        && matches!(srcs.first(), Some(Src::Val(v))
+                            if loaded.contains(v) || loose.contains(v));
                     if symbolic {
                         continue;
                     }
@@ -1093,6 +1101,7 @@ pub(in crate::shader::spirv) fn analyze(
         origin: HashMap::default(),
         loaded: HashSet::default(),
         numeric_loads: HashSet::default(),
+        loose_words: HashSet::default(),
         zero_edges: HashSet::default(),
         numeric_buffers: HashSet::default(),
         device_words: HashSet::default(),
@@ -1209,6 +1218,32 @@ pub(in crate::shader::spirv) fn analyze(
             flow.insert(*dst, writes.clone());
         }
     }
+    // The edges a branch takes only with an empty EXEC. No lane is active on such an edge, so
+    // whatever a register holds there is what the block left in it, and a join that only mixes
+    // a descriptor word with such an edge never has to read the other value.
+    let dead_edges: HashSet<(usize, usize)> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, blk)| match &blk.term {
+            Term::Branch {
+                op, taken, fall, ..
+            } => match *op {
+                "s_cbranch_execz" => Some((b, *taken)),
+                "s_cbranch_execnz" => Some((b, *fall)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let mut dead_arg: HashSet<Val> = HashSet::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for p in &blk.phis {
+            if p.args.iter().any(|(from, _)| dead_edges.contains(&(*from, b))) {
+                dead_arg.insert(p.dst);
+            }
+        }
+    }
     let roles = descriptor_roles(f, lanes, &slot_flow);
     // The words of the image and sampler descriptors, and the copies and joins of only such
     // words, with the bits a view record gives.
@@ -1253,6 +1288,56 @@ pub(in crate::shader::spirv) fn analyze(
             break;
         }
     }
+    // A join that mixes a descriptor word with something else still holds the descriptor when
+    // the other edge is a register the console left as it found it. The value counts as the
+    // descriptor only while nothing reads its bits: a descriptor operand and a mov do not read
+    // them, a first lane read and an arithmetic use do. The edge looks the same either way, so
+    // the test is on the consumer.
+    let reads_number = |v: Val| -> bool {
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            i.srcs.iter().enumerate().any(|(j, srcs)| {
+                srcs.contains(&Src::Val(v))
+                    && !descriptor_operand(i, j, i.srcs.len())
+                    && !i.instr.name().contains("_mov_")
+            })
+        })
+    };
+    let mut loose: HashSet<Val> = HashSet::default();
+    loop {
+        let before = (image_words.len(), loose.len());
+        for (dst, srcs) in &flow {
+            if image_words.contains_key(dst) || loose.contains(dst) || reads_number(*dst) {
+                continue;
+            }
+            let mut keep = u32::MAX;
+            let mut any = false;
+            let mut mixed = false;
+            for s in srcs {
+                match s {
+                    Src::Val(v) if v == dst => {}
+                    Src::Val(v) => match image_words.get(v) {
+                        Some(m) => {
+                            keep &= m;
+                            any = true;
+                        }
+                        None => mixed = true,
+                    },
+                    Src::Undef => {}
+                    _ => mixed = true,
+                }
+            }
+            if any && (!mixed || dead_arg.contains(dst)) {
+                // recorded apart from the strict words: only the strict ones carried a mask
+                // the view record described
+                loose.insert(*dst);
+                image_words.insert(*dst, keep);
+            }
+        }
+        if (image_words.len(), loose.len()) == before {
+            break;
+        }
+    }
+    a.loose_words = loose.clone();
     // Values that are copies and joins of constants only: not a value the code computed.
     let mut constants: HashSet<Val> = HashSet::default();
     loop {
@@ -1361,6 +1446,7 @@ pub(in crate::shader::spirv) fn analyze(
             cooperative,
             &slot_flow,
             &words,
+            &loose,
             &constants,
         );
         let mut grew = false;
@@ -4842,7 +4928,12 @@ impl<'a> Tr<'a> {
         }
         // the resource: only a table slot has an image we can name
         let rsrc = &c.inst.srcs[ns - 2];
-        let loaded = |t: &mut Self, s: Option<&Src>| matches!(s, Some(Src::Val(v)) if t.res().analysis.loaded.contains(v));
+        // a join that only ever reaches a descriptor operand holds the descriptor too
+        let loaded = |t: &mut Self, s: Option<&Src>| {
+            matches!(s, Some(Src::Val(v))
+                if t.res().analysis.loaded.contains(v)
+                    || t.res().analysis.loose_words.contains(v))
+        };
         if !loaded(self, rsrc.first()) {
             return refuse("an image that is not loaded from a table");
         }

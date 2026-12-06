@@ -3823,3 +3823,24 @@ undefined) broke ten tests at once, because the structure pass reads phi args to
 copy; the analysis is where this belongs. The change is withdrawn, the corpus is unchanged at
 38 built, and the next implementation starts from the consumer rule above with those two cases
 as its tests.
+
+The rule that fits all three cases is implemented in the analysis. A join is a descriptor word
+when at least one edge is a word, the mixed edges are edges a branch takes only with an empty
+EXEC (`s_cbranch_execz` taken or `s_cbranch_execnz` fallen), and nothing reads the joined value
+as a number: a descriptor operand and a mov are reads of the descriptor, a first lane read and an
+arithmetic use are reads of the bits. The three cases it has to keep apart:
+
+- 51120: the first word of a sampled descriptor joins the loaded word with the user-data SGPR the
+  empty-EXEC edge left in the register, and the sample is its only consumer. Accepted.
+- the waterfall sampler: the same join, consumed by `v_readfirstlane`. Refused, because a first
+  lane read sees the register with no lane active.
+- the spilled descriptor word: a live edge joins the word with user data read as a number.
+  Refused, because the edge is not one an empty EXEC produced.
+
+With the rule in place 51120 and 51122 translate (29711 words each, `spirv-val` agrees) and the
+corpus reaches 40 built, 3 refused, 3 written off of 46, unchanged across two clean runs. The
+guard tests that shaped it are
+`a_sampler_joined_with_computed_numbers_that_are_read_as_numbers_is_refused` and
+`a_descriptor_word_spilled_to_a_vgpr_lane_is_still_the_descriptor`; the accepted shape has no
+test of its own, because the test programs that produce it need a register that is both an entry
+argument and a load destination, and the harness does not build one.
