@@ -55,12 +55,17 @@ fn a_wave32_pixel_vote_stays_refused_where_a_wave_spans_subgroups() {
 }
 
 #[test]
-fn a_wave32_pixel_first_lane_read_stays_refused_on_subgroups_of_64() {
+fn a_wave32_pixel_first_lane_read_uses_its_own_half() {
     let mut body = VOTED.to_vec();
     body.push("v_readfirstlane_b32 s5, v0");
     let p = pixel(&body);
-    let e = io::translate_stage(&p, &[], None, 64)
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("a wave32 program"), "{e}");
+    for host in [32, 64, 128] {
+        let w = io::translate_stage(&p, &[], None, host).unwrap().words;
+        validate(&w);
+        if host > 32 {
+            assert!(count_op(&w, 345) > 0, "Shuffle");
+            assert_eq!(count_op(&w, 338), 0, "BroadcastFirst");
+            assert_eq!(count_op(&w, 335), 0, "Any");
+        }
+    }
 }

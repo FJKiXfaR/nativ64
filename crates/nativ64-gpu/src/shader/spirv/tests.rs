@@ -2,6 +2,7 @@ mod cooperative;
 mod crosslane;
 mod half;
 mod mbcnt;
+mod wave32_half;
 mod xlane64;
 
 use std::collections::{BTreeMap, HashMap};
