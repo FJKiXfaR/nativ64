@@ -1,0 +1,11 @@
+[package]
+name = "nativ64-mod-net"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "Session rules for the mod loader: authoritative and lockstep ticks over a link"
+publish = false
+
+[dependencies]
+nativ64-mod-proto = { path = "../nativ64-mod-proto" }
